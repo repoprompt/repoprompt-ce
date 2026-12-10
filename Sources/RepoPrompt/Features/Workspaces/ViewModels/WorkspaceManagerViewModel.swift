@@ -229,9 +229,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         let acknowledgedComposeTabEdits: [UUID: ComposeTabState]
     }
 
+    struct PendingMetadataPatchWrite {
+        let workspaceID: UUID
+        let baseline: FullDocumentWriteBaseline
+    }
+
     var fullDocumentWriteBaselines: [UUID: FullDocumentWriteBaseline] = [:]
     var fullDocumentAdoptionGenerations: [UUID: UInt64] = [:]
     var pendingFullDocumentWrites: [UUID: PendingFullDocumentWrite] = [:]
+    var pendingMetadataPatchWrites: [UUID: PendingMetadataPatchWrite] = [:]
+    /// In-flight metadata patch tasks tracked so subsequent `scheduleSave` calls serialize after
+    /// them without racing CAS baselines, while window close never cancels in-flight metadata patches.
+    var inFlightMetadataPatchTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
     var unpublishedComposeTabEdits: [WorkspaceSelectionIdentity: ComposeTabState] = [:]
     var workspaceRenameIntentByID: [UUID: UUID] = [:]
     var workspaceHiddenIntentByID: [UUID: UUID] = [:]
@@ -543,6 +552,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     let workspaceSearchService: WorkspaceSearchService
     /// Non-nil only in production composition; nil is the isolated legacy test owner.
     let domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient?
+    /// Process-owned lightweight workspace catalog shared across windows bound to the same runtime.
+    let workspaceCatalogStore: WorkspaceCatalogStore?
     /// Local storage owns temporary workspaces and standalone managers without a domain client.
     func ownsLocalPersistence(forActiveWorkspace workspaceID: UUID) -> Bool {
         guard activeWorkspaceID == workspaceID, let workspace = activeWorkspace, workspace.id == workspaceID else { return false }
@@ -752,6 +763,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         promptViewModel: PromptViewModel,
         workspaceSearchService: WorkspaceSearchService = WorkspaceSearchService(),
         domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient? = nil,
+        workspaceCatalogStore: WorkspaceCatalogStore? = nil,
         windowRegistry: (any WorkspaceWindowRegistry)? = nil,
         workspaceActivityCoordinator: WorkspaceActivityCoordinator? = nil,
         workspaceAgentAdmissionCoordinator: WorkspaceAgentAdmissionCoordinator = .shared,
@@ -772,6 +784,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         self.promptViewModel = promptViewModel
         self.workspaceSearchService = workspaceSearchService
         self.domainWorkspaceAuthorityClient = domainWorkspaceAuthorityClient
+        self.workspaceCatalogStore = workspaceCatalogStore
         self.windowRegistry = windowRegistry
         self.workspaceActivityCoordinator = workspaceActivityCoordinator
             ?? (windowRegistry ?? WorkspaceWindowRegistryAccess.current)?.workspaceActivityCoordinator

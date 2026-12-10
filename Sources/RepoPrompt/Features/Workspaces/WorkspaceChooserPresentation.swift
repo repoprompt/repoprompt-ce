@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceCore
 
 /// Library membership is a persisted choice, never inferred from a display name.
 protocol WorkspaceMenuItem {
@@ -16,6 +17,16 @@ extension WorkspaceModel: WorkspaceMenuItem {}
 extension DomainWorkspaceMetadata: WorkspaceMenuItem {
     var id: UUID {
         workspaceID
+    }
+
+    var isTemporaryWorkspace: Bool {
+        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+    }
+}
+
+extension DomainWorkspaceCatalogEntry: WorkspaceMenuItem {
+    var workspaceColor: WorkspaceColor? {
+        color.flatMap(WorkspaceColor.init(rawValue:))
     }
 
     var isTemporaryWorkspace: Bool {

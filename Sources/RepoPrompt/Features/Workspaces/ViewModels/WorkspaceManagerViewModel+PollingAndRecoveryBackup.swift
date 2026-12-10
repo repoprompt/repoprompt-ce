@@ -403,6 +403,23 @@ extension WorkspaceManagerViewModel {
         return true
     }
 
+    func pendingMetadataPatchWriteMatches(
+        operationID: UUID?, workspaceID: UUID, workingRevision: UInt64
+    ) -> Bool {
+        guard let operationID, let pending = pendingMetadataPatchWrites[operationID],
+              pending.workspaceID == workspaceID,
+              fullDocumentAdoptionGenerations[workspaceID, default: 0] == pending.baseline.adoptionGeneration,
+              let current = fullDocumentWriteBaselines[workspaceID],
+              let local = workspace(withID: workspaceID),
+              workspaceFileURL(for: local) == pending.baseline.fileURL,
+              current.fileURL == pending.baseline.fileURL,
+              current.adoptionGeneration == pending.baseline.adoptionGeneration,
+              workingRevision == current.workingRevision &+ 1
+              || workingRevision == current.workingRevision
+        else { return false }
+        return true
+    }
+
     func acknowledgePendingFullDocumentWrite(
         _ outcome: DomainCommandOutcome, workspaceID: UUID, adoptsBaseline: Bool = true
     ) {

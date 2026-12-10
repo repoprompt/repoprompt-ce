@@ -118,13 +118,14 @@ package struct DomainContextMetadata: Codable, Equatable {
     }
 }
 
-package struct DomainWorkspaceMetadata: Codable, Equatable {
+package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
     package let workspaceID: UUID
     package let schemaVersion: Int
     package let dateModified: Date
     package let lastUsed: Date
     package let name: String
     package let repoPaths: [String]
+    package let color: String?
     package let customStoragePath: URL?
     package let isSystemWorkspace: Bool
     package let isHiddenInMenus: Bool
@@ -142,6 +143,7 @@ package struct DomainWorkspaceMetadata: Codable, Equatable {
         lastUsed: Date,
         name: String,
         repoPaths: [String],
+        color: String? = nil,
         customStoragePath: URL?,
         isSystemWorkspace: Bool,
         isHiddenInMenus: Bool,
@@ -158,6 +160,7 @@ package struct DomainWorkspaceMetadata: Codable, Equatable {
         self.lastUsed = lastUsed
         self.name = name
         self.repoPaths = repoPaths
+        self.color = color
         self.customStoragePath = customStoragePath
         self.isSystemWorkspace = isSystemWorkspace
         self.isHiddenInMenus = isHiddenInMenus
@@ -229,6 +232,51 @@ package struct DomainWorkspaceDocument: Codable, Equatable {
             documentBytes: documentBytes,
             metadata: metadata
         )
+    }
+
+    /// Patches only top-level workspace metadata keys in the JSON payload, leaving compose tabs,
+    /// stashed tabs, prompts, selections, and slices untouched.
+    package func patchingMetadata(_ patch: DomainWorkspaceMetadataPatch) throws -> DomainWorkspaceDocument {
+        guard var object = try JSONSerialization.jsonObject(with: documentBytes) as? [String: Any] else {
+            throw DomainWorkspaceDocumentError.invalidTopLevel
+        }
+        if case let .set(name) = patch.name {
+            object["name"] = name
+        }
+        if case let .set(color) = patch.color {
+            if let color {
+                object["color"] = color
+            } else {
+                object.removeValue(forKey: "color")
+            }
+        }
+        if case let .set(isHiddenInMenus) = patch.isHiddenInMenus {
+            object["isHiddenInMenus"] = isHiddenInMenus
+        }
+        if case let .set(isSavedWorkspace) = patch.isSavedWorkspace {
+            if let isSavedWorkspace {
+                object["isSavedWorkspace"] = isSavedWorkspace
+            } else {
+                object.removeValue(forKey: "isSavedWorkspace")
+            }
+        }
+        if case let .set(lastUsed) = patch.lastUsed {
+            object["lastUsed"] = lastUsed.timeIntervalSinceReferenceDate
+        }
+        if case let .set(dateModified) = patch.dateModified {
+            let effectiveDate = patch.preserveNewerDateModified
+                ? max(metadata.dateModified, dateModified)
+                : dateModified
+            object["dateModified"] = effectiveDate.timeIntervalSinceReferenceDate
+        }
+        if case let .set(repoPaths) = patch.repoPaths {
+            object["repoPaths"] = repoPaths
+        }
+        let patchedBytes = try JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys]
+        )
+        return try Self.decode(documentBytes: patchedBytes, fileURL: fileURL)
     }
 }
 
@@ -377,6 +425,127 @@ package struct DomainWorkspaceEvent: Codable, Equatable {
     package let revisions: DomainRevisionState?
     package let timestamp: Date
     package let diagnostic: String?
+}
+
+/// Lightweight workspace catalog record decoupled from tab/prompt/selection documents.
+package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Sendable, Identifiable {
+    package let workspaceID: UUID
+    package let name: String
+    package let repoPaths: [String]
+    package let color: String?
+    package let dateModified: Date
+    package let lastUsed: Date
+    package let customStoragePath: URL?
+    package let fileURL: URL
+    package let isSystemWorkspace: Bool
+    package let isHiddenInMenus: Bool
+    package let consolidatedIntoWorkspaceID: UUID?
+    package let isEphemeral: Bool
+    package let isSavedWorkspace: Bool?
+    package let activeContextID: UUID?
+    package let revisions: DomainRevisionState
+    package let health: DomainAuthorityHealth
+
+    package var id: UUID { workspaceID }
+
+    package var loadableRepoPaths: [String] {
+        isSystemWorkspace ? [] : repoPaths
+    }
+
+    package var canonicalLoadableRepoPaths: [String] {
+        StandardizedPath.canonicalWorkspaceRootPaths(loadableRepoPaths)
+    }
+
+    package init(
+        workspaceID: UUID,
+        name: String,
+        repoPaths: [String],
+        color: String?,
+        dateModified: Date,
+        lastUsed: Date,
+        customStoragePath: URL?,
+        fileURL: URL,
+        isSystemWorkspace: Bool,
+        isHiddenInMenus: Bool,
+        consolidatedIntoWorkspaceID: UUID?,
+        isEphemeral: Bool,
+        isSavedWorkspace: Bool?,
+        activeContextID: UUID?,
+        revisions: DomainRevisionState,
+        health: DomainAuthorityHealth
+    ) {
+        self.workspaceID = workspaceID
+        self.name = name
+        self.repoPaths = repoPaths
+        self.color = color
+        self.dateModified = dateModified
+        self.lastUsed = lastUsed
+        self.customStoragePath = customStoragePath
+        self.fileURL = fileURL
+        self.isSystemWorkspace = isSystemWorkspace
+        self.isHiddenInMenus = isHiddenInMenus
+        self.consolidatedIntoWorkspaceID = consolidatedIntoWorkspaceID
+        self.isEphemeral = isEphemeral
+        self.isSavedWorkspace = isSavedWorkspace
+        self.activeContextID = activeContextID
+        self.revisions = revisions
+        self.health = health
+    }
+
+    package init(from snapshot: DomainWorkspaceSnapshot) {
+        let metadata = snapshot.document.metadata
+        self.init(
+            workspaceID: metadata.workspaceID,
+            name: metadata.name,
+            repoPaths: metadata.repoPaths,
+            color: metadata.color,
+            dateModified: metadata.dateModified,
+            lastUsed: metadata.lastUsed,
+            customStoragePath: metadata.customStoragePath,
+            fileURL: snapshot.document.fileURL,
+            isSystemWorkspace: metadata.isSystemWorkspace,
+            isHiddenInMenus: metadata.isHiddenInMenus,
+            consolidatedIntoWorkspaceID: metadata.consolidatedIntoWorkspaceID,
+            isEphemeral: metadata.isEphemeral,
+            isSavedWorkspace: metadata.isSavedWorkspace,
+            activeContextID: metadata.activeContextID,
+            revisions: snapshot.revisions,
+            health: snapshot.health
+        )
+    }
+}
+
+package struct DomainWorkspaceCatalogSummarySnapshot: Equatable, Sendable {
+    package let runtimeIdentity: DomainRuntimeIdentity
+    package let isBootstrapped: Bool
+    package let publicationSequence: UInt64
+    package let catalogRevision: UInt64
+    package let health: DomainAuthorityHealth
+    package let entries: [DomainWorkspaceCatalogEntry]
+    package let unavailableWorkspaceIDs: Set<UUID>
+
+    package init(
+        runtimeIdentity: DomainRuntimeIdentity,
+        isBootstrapped: Bool,
+        publicationSequence: UInt64,
+        catalogRevision: UInt64,
+        health: DomainAuthorityHealth,
+        entries: [DomainWorkspaceCatalogEntry],
+        unavailableWorkspaceIDs: Set<UUID> = []
+    ) {
+        self.runtimeIdentity = runtimeIdentity
+        self.isBootstrapped = isBootstrapped
+        self.publicationSequence = publicationSequence
+        self.catalogRevision = catalogRevision
+        self.health = health
+        self.entries = entries
+        self.unavailableWorkspaceIDs = unavailableWorkspaceIDs
+    }
+}
+
+package struct DomainWorkspaceCatalogSummarySubscription: Sendable {
+    package let snapshot: DomainWorkspaceCatalogSummarySnapshot
+    package let events: AsyncStream<DomainWorkspaceEvent>
 }
 
 package struct DomainWorkspaceSnapshotSubscription {
@@ -536,6 +705,7 @@ private enum DomainWorkspaceDocumentDecoder {
                 ?? .distantPast,
             name: object["name"] as? String ?? "Untitled Workspace",
             repoPaths: object["repoPaths"] as? [String] ?? [],
+            color: object["color"] as? String,
             customStoragePath: customStoragePath,
             isSystemWorkspace: object["isSystemWorkspace"] as? Bool ?? false,
             isHiddenInMenus: object["isHiddenInMenus"] as? Bool ?? false,

@@ -3,6 +3,7 @@
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
@@ -268,3 +269,199 @@ import XCTest
         }
     }
 #endif
+
+@MainActor
+final class WorkspaceCatalogStoreTests: XCTestCase {
+    func testCatalogStoreServesChooserAndMenuQueriesFromLightweightMetadata() async throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+
+        let savedWS = WorkspaceModel(
+            name: "Alpha Project",
+            repoPaths: ["/Users/dev/alpha"],
+            color: WorkspaceColor.teal.rawValue,
+            lastUsed: Date(timeIntervalSinceReferenceDate: 500),
+            isSavedWorkspace: true
+        )
+        let tempWS = WorkspaceModel(
+            name: "Scratch Worktree",
+            repoPaths: ["/tmp/scratch-worktree"],
+            color: WorkspaceColor.yellow.rawValue,
+            lastUsed: Date(timeIntervalSinceReferenceDate: 600),
+            isSavedWorkspace: false
+        )
+        let hiddenWS = WorkspaceModel(
+            name: "Hidden Project",
+            repoPaths: ["/Users/dev/hidden"],
+            lastUsed: Date(timeIntervalSinceReferenceDate: 700),
+            isHiddenInMenus: true,
+            isSavedWorkspace: true
+        )
+        let systemWS = WorkspaceModel(
+            name: "System",
+            repoPaths: [],
+            lastUsed: Date(timeIntervalSinceReferenceDate: 800),
+            isSystemWorkspace: true
+        )
+
+        for model in [savedWS, tempWS, hiddenWS, systemWS] {
+            let outcome = try await fixture.create(model)
+            XCTAssertEqual(outcome.disposition, .applied)
+        }
+
+        // Open a fresh cold runtime so WorkspaceCatalogStore populates via fastCatalogSummarySnapshot
+        let coldRuntime = fixture.makeRuntime()
+        let catalogStore = WorkspaceCatalogStore(store: coldRuntime.workspaceStore)
+        defer { catalogStore.stop() }
+        await catalogStore.awaitLoaded()
+
+        XCTAssertTrue(catalogStore.isLoaded)
+        XCTAssertEqual(catalogStore.entries.count, 4)
+        XCTAssertEqual(catalogStore.entry(id: savedWS.id)?.workspaceColor, .teal)
+        XCTAssertEqual(catalogStore.entry(id: tempWS.id)?.workspaceColor, .yellow)
+        XCTAssertTrue(catalogStore.entry(id: tempWS.id)?.isTemporaryWorkspace == true)
+        XCTAssertTrue(catalogStore.entry(id: savedWS.id)?.isTemporaryWorkspace == false)
+
+        // Default menu query excludes system, hidden, and temporary workspaces
+        let defaultMenu = catalogStore.menuEntries()
+        XCTAssertEqual(defaultMenu.map(\.id), [savedWS.id])
+
+        // Compact chooser returns saved recent workspaces
+        let compact = catalogStore.chooserEntries(for: .compact(maxRecent: 5))
+        XCTAssertEqual(compact.map(\.id), [savedWS.id])
+
+        // Expanded chooser filters by collection and search text across name and repoPaths
+        let savedFiltered = catalogStore.chooserEntries(for: .expanded(collection: .saved, searchText: "alpha"))
+        XCTAssertEqual(savedFiltered.map(\.id), [savedWS.id])
+        let tempFiltered = catalogStore.chooserEntries(for: .expanded(collection: .temporary, searchText: "worktree"))
+        XCTAssertEqual(tempFiltered.map(\.id), [tempWS.id])
+    }
+
+    func testCatalogStoreAtomicMutationsAndLiveEventsPreserveTabs() async throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+
+        let runtime = fixture.makeRuntime()
+        let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore)
+        defer { catalogStore.stop() }
+        await catalogStore.awaitLoaded()
+
+        let tab = ComposeTabState(name: "Active Tab", promptText: "Important user prompt")
+        let initial = WorkspaceModel(
+            name: "Before Rename",
+            repoPaths: ["/Users/dev/repo"],
+            isSavedWorkspace: false,
+            composeTabs: [tab],
+            activeComposeTabID: tab.id
+        )
+        let created = try await fixture.create(initial, in: runtime)
+        XCTAssertEqual(created.disposition, .applied)
+
+        // Wait for live event to populate the store
+        try await waitUntil { catalogStore.entry(id: initial.id)?.name == "Before Rename" }
+
+        // Rename, set color, promote to saved library, touch lastUsed, hide
+        let renamed = await catalogStore.rename(workspaceID: initial.id, newName: "After Rename")
+        XCTAssertEqual(renamed.disposition, .applied)
+        XCTAssertEqual(catalogStore.entry(id: initial.id)?.name, "After Rename")
+
+        let colored = await catalogStore.setColor(workspaceID: initial.id, color: .violet)
+        XCTAssertEqual(colored.disposition, .applied)
+        XCTAssertEqual(catalogStore.entry(id: initial.id)?.workspaceColor, .violet)
+
+        let promoted = await catalogStore.setLibraryMembership(workspaceID: initial.id, saved: true)
+        XCTAssertEqual(promoted.disposition, .applied)
+        XCTAssertEqual(catalogStore.entry(id: initial.id)?.isSavedWorkspace, true)
+
+        let hidden = await catalogStore.setHiddenInMenus(workspaceID: initial.id, hidden: true)
+        XCTAssertEqual(hidden.disposition, .applied)
+        XCTAssertEqual(catalogStore.entry(id: initial.id)?.isHiddenInMenus, true)
+
+        // Verify compose tab & prompt survived intact in canonical document
+        let canonicalSnapshot = await runtime.workspaceStore.canonicalWorkspaceSnapshot(initial.id)
+        let canonical = try XCTUnwrap(canonicalSnapshot)
+        let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
+        XCTAssertEqual(decoded.name, "After Rename")
+        XCTAssertEqual(decoded.color, WorkspaceColor.violet.rawValue)
+        XCTAssertEqual(decoded.isSavedWorkspace, true)
+        XCTAssertTrue(decoded.isHiddenInMenus)
+        XCTAssertEqual(decoded.composeTabs.count, 1)
+        XCTAssertEqual(decoded.composeTabs.first?.promptText, "Important user prompt")
+
+        // Delete workspace through authority and verify live removal from catalog store
+        let deleted = await runtime.workspaceStore.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .deleteWorkspace(workspaceID: initial.id)
+        ))
+        XCTAssertEqual(deleted.disposition, .applied)
+        try await waitUntil { catalogStore.entry(id: initial.id) == nil }
+    }
+
+    func testAppDomainRuntimeCompositionSharesSingleCatalogStorePerRuntime() throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+        let runtime = fixture.makeRuntime()
+
+        let first = AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: runtime)
+        let second = AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: runtime)
+        XCTAssertTrue(first === second, "All windows for a runtime must share one process-owned WorkspaceCatalogStore")
+        first.stop()
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(2),
+        condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for WorkspaceCatalogStore convergence")
+    }
+}
+
+private struct CatalogStoreRuntimeFixture {
+    let root: URL
+    let workspacesRoot: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WorkspaceCatalogStoreTests-\(UUID().uuidString)", isDirectory: true)
+        workspacesRoot = root.appendingPathComponent("Workspaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspacesRoot, withIntermediateDirectories: true)
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func makeRuntime() -> MCPDomainRuntime {
+        MCPDomainRuntime(
+            configuration: DomainRuntimeConfiguration(
+                mode: .app,
+                profileIdentifier: "workspace-catalog-store-tests",
+                storageDirectory: root,
+                workspaceStorageDirectory: workspacesRoot,
+                eventDirectory: root.appendingPathComponent("Events", isDirectory: true),
+                temporaryDirectory: root.appendingPathComponent("Tmp", isDirectory: true)
+            )
+        )
+    }
+
+    func create(_ model: WorkspaceModel, in runtime: MCPDomainRuntime? = nil) async throws -> DomainCommandOutcome {
+        let targetRuntime = runtime ?? makeRuntime()
+        let fileURL = workspacesRoot
+            .appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: model.name, id: model.id), isDirectory: true)
+            .appendingPathComponent("workspace.json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(model)
+        let document = try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
+        return await targetRuntime.workspaceStore.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .createWorkspace(document)
+        ))
+    }
+}

@@ -309,64 +309,75 @@ extension WorkspaceManagerViewModel {
         guard !finalName.isEmpty else { return }
 
         let previousName = workspaces[index].name
+        let intentDateModified = Date()
         workspaces[index].name = finalName
-        workspaces[index].dateModified = Date()
+        workspaces[index].dateModified = intentDateModified
         invalidateWorkspaceLocationLabels(workspaceID: workspace.id, previousName: previousName, name: finalName)
 
-        // Schedule async save of the specific workspace and index update, with flushes before notify.
-        // The intent token lets an authority projection replace the array element without
-        // losing this request, while a newer rename supersedes the older task.
         let workspaceID = workspace.id
+        guard !workspaces[index].isEphemeral else {
+            workspaceRenameIntentByID.removeValue(forKey: workspaceID)
+            workspaceRenamePriorNamesByID.removeValue(forKey: workspaceID)
+            return
+        }
+
         let intentID = UUID()
-        let intentDateModified = workspaces[index].dateModified
         let priorNames = (workspaceRenameIntentByID[workspaceID] == nil ? [] : workspaceRenamePriorNamesByID[workspaceID] ?? [])
             .union([previousName])
+        let compatibleNames = priorNames.union([finalName])
         workspaceRenameIntentByID[workspaceID] = intentID
-        workspaceRenamePriorNamesByID[workspaceID] = priorNames.union([finalName])
-        let intent = WorkspaceSaveFieldIntent { [weak self] workspace in
-            guard self?.workspaceRenameIntentByID[workspaceID] == intentID,
-                  priorNames.contains(workspace.name) || workspace.name == finalName
-            else { return false }
-            workspace.name = finalName
-            workspace.dateModified = max(workspace.dateModified, intentDateModified)
-            return true
-        }
-        Task { @MainActor [weak self] in
-            guard let self,
-                  workspaceRenameIntentByID[workspaceID] == intentID,
-                  var workspaceToSave = workspaces.first(where: { $0.id == workspaceID })
-            else { return }
+        workspaceRenamePriorNamesByID[workspaceID] = compatibleNames
+
+        let savePredecessors = ownTrackedSaveTasks(workspaceID: workspaceID)
+        let metadataTaskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.inFlightMetadataPatchTasksByWorkspaceID[workspaceID]?.removeValue(forKey: metadataTaskID)
+                if self?.inFlightMetadataPatchTasksByWorkspaceID[workspaceID]?.isEmpty == true {
+                    self?.inFlightMetadataPatchTasksByWorkspaceID.removeValue(forKey: workspaceID)
+                }
+            }
+            for predecessor in savePredecessors {
+                await predecessor.value
+            }
+            guard let self, workspaceRenameIntentByID[workspaceID] == intentID else { return }
             defer {
                 if workspaceRenameIntentByID[workspaceID] == intentID {
                     workspaceRenameIntentByID.removeValue(forKey: workspaceID)
                     workspaceRenamePriorNamesByID.removeValue(forKey: workspaceID)
                 }
             }
-            guard intent.apply(&workspaceToSave) else { return }
-            if let currentIndex = workspaces.firstIndex(where: { $0.id == workspaceID }) {
-                workspaces[currentIndex].name = workspaceToSave.name
-                workspaces[currentIndex].dateModified = workspaceToSave.dateModified
-            }
             do {
-                let finalURL = try await saveWorkspaceToFileAsync(
-                    workspaceToSave, source: .renameWorkspace, fieldIntent: intent
-                )
-                await workspaceDiskWriter.flush(url: finalURL)
-
-                await rebuildAndSaveIndexAsync()
-                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
-
-                await MainActor.run {
-                    NotificationCenter.default.post(
-                        name: .workspaceListDidChange,
-                        object: nil,
-                        userInfo: ["managerID": instanceID]
+                if domainWorkspaceAuthorityClient != nil {
+                    let patch = DomainWorkspaceMetadataPatch(
+                        name: .set(finalName),
+                        dateModified: .set(intentDateModified),
+                        expectedCompatibleNames: Array(compatibleNames)
                     )
+                    _ = try await persistWorkspaceMetadataPatchThroughDomainAuthority(
+                        workspaceID: workspaceID,
+                        patch: patch,
+                        source: .renameWorkspace
+                    )
+                } else {
+                    guard var workspaceToSave = workspaces.first(where: { $0.id == workspaceID }) else { return }
+                    workspaceToSave.name = finalName
+                    workspaceToSave.dateModified = max(workspaceToSave.dateModified, intentDateModified)
+                    let finalURL = try await saveWorkspaceToFileAsync(workspaceToSave, source: .renameWorkspace)
+                    await workspaceDiskWriter.flush(url: finalURL)
+                    await rebuildAndSaveIndexAsync()
+                    await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
                 }
+                NotificationCenter.default.post(
+                    name: .workspaceListDidChange,
+                    object: nil,
+                    userInfo: ["managerID": instanceID]
+                )
             } catch {
                 print("Error saving renamed workspace: \(error)")
             }
         }
+        inFlightMetadataPatchTasksByWorkspaceID[workspaceID, default: [:]][metadataTaskID] = task
     }
 
     func setWorkspaceHidden(_ workspace: WorkspaceModel, hidden: Bool) {
@@ -396,60 +407,77 @@ extension WorkspaceManagerViewModel {
     private func setOrdinaryWorkspaceHidden(_ workspace: WorkspaceModel, hidden: Bool) {
         guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
         let lifecycle = workspaces[index].consolidatedIntoWorkspaceID
+        let intentDateModified = Date()
         workspaces[index].isHiddenInMenus = hidden
-        workspaces[index].dateModified = Date()
+        workspaces[index].dateModified = intentDateModified
 
         let workspaceID = workspace.id
+        guard !workspaces[index].isEphemeral else {
+            workspaceHiddenIntentByID.removeValue(forKey: workspaceID)
+            return
+        }
+
         let intentID = UUID()
-        let intentDateModified = workspaces[index].dateModified
         workspaceHiddenIntentByID[workspaceID] = intentID
-        let intent = hiddenFieldIntent(
-            workspaceID: workspaceID, intentID: intentID, hidden: hidden,
-            lifecycle: lifecycle, intentDateModified: intentDateModified
-        )
-        Task { @MainActor [weak self] in
-            guard let self,
-                  workspaceHiddenIntentByID[workspaceID] == intentID,
-                  var workspaceToSave = workspaces.first(where: { $0.id == workspaceID })
-            else { return }
+        let savePredecessors = ownTrackedSaveTasks(workspaceID: workspaceID)
+        let metadataTaskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.inFlightMetadataPatchTasksByWorkspaceID[workspaceID]?.removeValue(forKey: metadataTaskID)
+                if self?.inFlightMetadataPatchTasksByWorkspaceID[workspaceID]?.isEmpty == true {
+                    self?.inFlightMetadataPatchTasksByWorkspaceID.removeValue(forKey: workspaceID)
+                }
+            }
+            for predecessor in savePredecessors {
+                await predecessor.value
+            }
+            guard let self, workspaceHiddenIntentByID[workspaceID] == intentID else { return }
             defer {
                 if workspaceHiddenIntentByID[workspaceID] == intentID {
                     workspaceHiddenIntentByID.removeValue(forKey: workspaceID)
                 }
             }
-            guard intent.apply(&workspaceToSave) else { return }
-            if let currentIndex = workspaces.firstIndex(where: { $0.id == workspaceID }) {
-                workspaces[currentIndex].isHiddenInMenus = workspaceToSave.isHiddenInMenus
-                workspaces[currentIndex].dateModified = workspaceToSave.dateModified
-            }
             do {
-                let finalURL = try await saveWorkspaceToFileAsync(
-                    workspaceToSave, source: .setWorkspaceHidden, fieldIntent: intent
-                )
-                await workspaceDiskWriter.flush(url: finalURL)
-
-                await rebuildAndSaveIndexAsync()
-                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
-
-                await MainActor.run {
-                    NotificationCenter.default.post(
-                        name: .workspaceListDidChange,
-                        object: nil,
-                        userInfo: ["managerID": instanceID]
+                if domainWorkspaceAuthorityClient != nil {
+                    guard !pendingConsolidatedRestoreIDs.contains(workspaceID) else { return }
+                    let patch = DomainWorkspaceMetadataPatch(
+                        isHiddenInMenus: .set(hidden),
+                        dateModified: .set(intentDateModified),
+                        rejectConsolidatedRecoveryCopy: !hidden,
+                        expectedConsolidatedIntoWorkspaceID: .set(lifecycle)
                     )
+                    _ = try await persistWorkspaceMetadataPatchThroughDomainAuthority(
+                        workspaceID: workspaceID,
+                        patch: patch,
+                        source: .setWorkspaceHidden
+                    )
+                } else {
+                    guard var workspaceToSave = workspaces.first(where: { $0.id == workspaceID }),
+                          workspaceToSave.consolidatedIntoWorkspaceID == lifecycle,
+                          hidden || workspaceToSave.consolidatedIntoWorkspaceID == nil
+                    else { return }
+                    workspaceToSave.isHiddenInMenus = hidden
+                    workspaceToSave.dateModified = max(workspaceToSave.dateModified, intentDateModified)
+                    let finalURL = try await saveWorkspaceToFileAsync(workspaceToSave, source: .setWorkspaceHidden)
+                    await workspaceDiskWriter.flush(url: finalURL)
+                    await rebuildAndSaveIndexAsync()
+                    await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
                 }
+                NotificationCenter.default.post(
+                    name: .workspaceListDidChange,
+                    object: nil,
+                    userInfo: ["managerID": instanceID]
+                )
             } catch {
                 print("Error saving hidden state for workspace: \(error)")
             }
         }
+        inFlightMetadataPatchTasksByWorkspaceID[workspaceID, default: [:]][metadataTaskID] = task
     }
 
     /// Sets or clears (`nil`) a workspace's colour. Mirrors the optimistic hidden-state flow: memory
-    /// first, then one `workspace.json` save and a cross-window reload notice. The colour is not an
-    /// index field, so the workspace index is not rebuilt. Ephemeral workspaces keep the colour in
-    /// memory only; System workspaces and consolidated recovery copies are never coloured. Both are
-    /// judged from the current record, not the caller's copy, so a retained row action cannot colour
-    /// a workspace that has since become a recovery copy.
+    /// first, then an atomic metadata patch and cross-window update. Ephemeral workspaces keep the
+    /// colour in memory only; System workspaces and consolidated recovery copies are never coloured.
     func setWorkspaceColor(_ workspace: WorkspaceModel, color: WorkspaceColor?) {
         guard let index = workspaces.firstIndex(where: { $0.id == workspace.id }),
               Self.acceptsWorkspaceColor(workspaces[index])
@@ -465,8 +493,9 @@ extension WorkspaceManagerViewModel {
             failed.fileURL == fileURL && failed.workspaceFence == fence && failed.colorID == previousColorID ? failed : nil
         }
         guard previousColorID != colorID || hasPendingChoice || failed != nil else { return }
+        let intentDateModified = Date()
         workspaces[index].color = colorID
-        workspaces[index].dateModified = Date()
+        workspaces[index].dateModified = intentDateModified
         guard !workspaces[index].isEphemeral else {
             // A memory-only choice also replaces a pending save of an earlier choice.
             workspaceColorIntentByID.removeValue(forKey: workspaceID)
@@ -474,10 +503,7 @@ extension WorkspaceManagerViewModel {
             return
         }
 
-        // The intent token lets an authority projection replace the array element without losing
-        // this request, while a newer colour choice supersedes the older task.
         let intentID = UUID()
-        let intentDateModified = workspaces[index].dateModified
         let priorColorIDs = (workspaceColorPriorIDsByID[workspaceID] ?? failed?.compatibleColorIDs ?? [])
             .union([previousColorID])
         let compatibleColorIDs = priorColorIDs.union([colorID])
@@ -485,16 +511,19 @@ extension WorkspaceManagerViewModel {
         workspaceColorPriorIDsByID[workspaceID] = compatibleColorIDs
         let authorityCreation = pendingPersistentWorkspaceCreationsByWorkspaceID[workspaceID]
         let legacyCreation = workspaceCreationTasksByID[workspaceID]
-        let intent = WorkspaceSaveFieldIntent { [weak self] workspace in
-            guard self?.workspaceColorIntentByID[workspaceID] == intentID,
-                  Self.acceptsWorkspaceColor(workspace),
-                  priorColorIDs.contains(workspace.color) || workspace.color == colorID
-            else { return false }
-            workspace.color = colorID
-            workspace.dateModified = max(workspace.dateModified, intentDateModified)
-            return true
-        }
-        Task { @MainActor [weak self] in
+        let savePredecessors = ownTrackedSaveTasks(workspaceID: workspaceID)
+        let metadataTaskID = UUID()
+
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.inFlightMetadataPatchTasksByWorkspaceID[workspaceID]?.removeValue(forKey: metadataTaskID)
+                if self?.inFlightMetadataPatchTasksByWorkspaceID[workspaceID]?.isEmpty == true {
+                    self?.inFlightMetadataPatchTasksByWorkspaceID.removeValue(forKey: workspaceID)
+                }
+            }
+            for predecessor in savePredecessors {
+                await predecessor.value
+            }
             guard let self, workspaceColorIntentByID[workspaceID] == intentID else { return }
             defer {
                 if workspaceColorIntentByID[workspaceID] == intentID {
@@ -505,21 +534,31 @@ extension WorkspaceManagerViewModel {
             do {
                 await legacyCreation?.value
                 _ = try await authorityCreation?.publishedWorkspace()
-                // The creation receipt can arrive before its saved document is adopted.
-                if domainWorkspaceAuthorityClient != nil, fullDocumentWriteBaseline(workspaceID: workspaceID) == nil,
-                   let refresh = domainCatalogRefreshAwaiter
-                {
-                    _ = await refresh()
-                }
-                guard let index = workspaceIndex(for: workspaceID) else { return }
-                var workspaceToSave = workspaces[index]
-                guard intent.apply(&workspaceToSave) else { return }
-                if workspaces[index] != workspaceToSave { workspaces[index] = workspaceToSave }
-                let finalURL = try await saveWorkspaceToFileAsync(
-                    workspaceToSave, source: .setWorkspaceColor, fieldIntent: intent
-                )
-                await workspaceDiskWriter.flush(url: finalURL)
-                if domainWorkspaceAuthorityClient == nil {
+                guard workspaceColorIntentByID[workspaceID] == intentID else { return }
+                if domainWorkspaceAuthorityClient != nil {
+                    let patch = DomainWorkspaceMetadataPatch(
+                        color: .set(colorID),
+                        dateModified: .set(intentDateModified),
+                        rejectSystemWorkspace: true,
+                        rejectConsolidatedRecoveryCopy: true,
+                        expectedCompatibleColors: Array(compatibleColorIDs)
+                    )
+                    _ = try await persistWorkspaceMetadataPatchThroughDomainAuthority(
+                        workspaceID: workspaceID,
+                        patch: patch,
+                        source: .setWorkspaceColor
+                    )
+                } else {
+                    guard let index = workspaceIndex(for: workspaceID) else { return }
+                    var workspaceToSave = workspaces[index]
+                    guard Self.acceptsWorkspaceColor(workspaceToSave),
+                          priorColorIDs.contains(workspaceToSave.color) || workspaceToSave.color == colorID
+                    else { return }
+                    workspaceToSave.color = colorID
+                    workspaceToSave.dateModified = max(workspaceToSave.dateModified, intentDateModified)
+                    if workspaces[index] != workspaceToSave { workspaces[index] = workspaceToSave }
+                    let finalURL = try await saveWorkspaceToFileAsync(workspaceToSave, source: .setWorkspaceColor)
+                    await workspaceDiskWriter.flush(url: finalURL)
                     try await verifyLegacyWorkspaceColor(workspaceID: workspaceID, colorID: colorID, fileURL: finalURL)
                 }
                 NotificationCenter.default.post(
@@ -538,6 +577,7 @@ extension WorkspaceManagerViewModel {
                 print("Error saving color for workspace: \(error)")
             }
         }
+        inFlightMetadataPatchTasksByWorkspaceID[workspaceID, default: [:]][metadataTaskID] = task
     }
 
     private func verifyLegacyWorkspaceColor(workspaceID: UUID, colorID: String?, fileURL: URL) async throws {
@@ -580,26 +620,6 @@ extension WorkspaceManagerViewModel {
             }
         #endif
         return !pendingConsolidatedRestoreIDs.contains(workspaceID)
-    }
-
-    /// The hidden-state change of one request. Showing a recovery copy is a restore, which
-    /// `setWorkspaceHidden` routes elsewhere; a consolidation or restore since the request ends it.
-    private func hiddenFieldIntent(
-        workspaceID: UUID,
-        intentID: UUID,
-        hidden: Bool,
-        lifecycle: UUID?,
-        intentDateModified: Date
-    ) -> WorkspaceSaveFieldIntent {
-        WorkspaceSaveFieldIntent { [weak self] workspace in
-            guard self?.workspaceHiddenIntentByID[workspaceID] == intentID,
-                  workspace.consolidatedIntoWorkspaceID == lifecycle,
-                  hidden || workspace.consolidatedIntoWorkspaceID == nil
-            else { return false }
-            workspace.isHiddenInMenus = hidden
-            workspace.dateModified = max(workspace.dateModified, intentDateModified)
-            return true
-        }
     }
 
     /// On success, returns the latest in-memory workspace. Concurrent changes may be newer than the
@@ -697,7 +717,7 @@ extension WorkspaceManagerViewModel {
                 workspaces.append(updated)
             }
 
-            // Same intent as the UI setter, so another window's save during this one keeps it.
+            // Same intent tracking as the UI setter, routed through atomic metadata patch when authority-backed.
             let intentID = UUID()
             workspaceHiddenIntentByID[updated.id] = intentID
             defer {
@@ -705,18 +725,27 @@ extension WorkspaceManagerViewModel {
                     workspaceHiddenIntentByID.removeValue(forKey: updated.id)
                 }
             }
-            let finalURL = try await saveWorkspaceToFileAsync(
-                updated,
-                source: .setWorkspaceHiddenFromSnapshot,
-                fieldIntent: hiddenFieldIntent(
-                    workspaceID: updated.id, intentID: intentID, hidden: hidden,
-                    lifecycle: current.consolidatedIntoWorkspaceID, intentDateModified: updated.dateModified
+            if domainWorkspaceAuthorityClient != nil, !updated.isEphemeral {
+                let patch = DomainWorkspaceMetadataPatch(
+                    isHiddenInMenus: .set(hidden),
+                    dateModified: .set(updated.dateModified),
+                    rejectConsolidatedRecoveryCopy: !hidden,
+                    expectedConsolidatedIntoWorkspaceID: .set(current.consolidatedIntoWorkspaceID)
                 )
-            )
-            await workspaceDiskWriter.flush(url: finalURL)
-
-            await rebuildAndSaveIndexAsync()
-            await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
+                _ = try await persistWorkspaceMetadataPatchThroughDomainAuthority(
+                    workspaceID: updated.id,
+                    patch: patch,
+                    source: .setWorkspaceHiddenFromSnapshot
+                )
+            } else {
+                let finalURL = try await saveWorkspaceToFileAsync(
+                    updated,
+                    source: .setWorkspaceHiddenFromSnapshot
+                )
+                await workspaceDiskWriter.flush(url: finalURL)
+                await rebuildAndSaveIndexAsync()
+                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
+            }
 
             NotificationCenter.default.post(
                 name: .workspaceListDidChange,

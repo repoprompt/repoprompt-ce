@@ -47,6 +47,22 @@ final class AppDomainRuntimeComposition: Sendable {
     /// the canonical domain generation; resource teardown removes only its own exact entry.
     @MainActor var independentRouteOwners: [ObjectIdentifier: [Int: WeakRouteResources]] = [:]
 
+    /// Process-owned lightweight workspace catalog stores keyed by `MCPDomainRuntime.identity.runtimeID`.
+    /// All windows bound to the same runtime share a single `WorkspaceCatalogStore`.
+    @MainActor private var catalogStoresByRuntimeID: [UUID: WorkspaceCatalogStore] = [:]
+
+    @MainActor
+    func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
+        let resolvedRuntime = targetRuntime ?? runtime
+        let runtimeID = resolvedRuntime.identity.runtimeID
+        if let existing = catalogStoresByRuntimeID[runtimeID] {
+            return existing
+        }
+        let store = WorkspaceCatalogStore(store: resolvedRuntime.workspaceStore)
+        catalogStoresByRuntimeID[runtimeID] = store
+        return store
+    }
+
     var runtime: MCPDomainRuntime {
         #if DEBUG
             if let runtime = runtimeForTesting { return runtime }
@@ -84,6 +100,9 @@ final class AppDomainRuntimeComposition: Sendable {
                 slot = (id, runtime)
             }
             let restoreRuntime = {
+                if let testStore = self.catalogStoresByRuntimeID.removeValue(forKey: runtime.identity.runtimeID) {
+                    testStore.stop()
+                }
                 self.testRuntime.withLock { slot in
                     precondition(slot?.id == id)
                     slot = nil

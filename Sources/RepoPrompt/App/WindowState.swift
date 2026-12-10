@@ -114,6 +114,7 @@ class WindowState: ObservableObject {
     // MARK: - Possibly shared references
 
     let workspaceManager: WorkspaceManagerViewModel
+    let workspaceCatalogStore: WorkspaceCatalogStore?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
     weak var windowStatesManager: WindowStatesManager?
 
@@ -658,6 +659,7 @@ class WindowState: ObservableObject {
         aiQueriesService = composition.aiQueriesService
         chatDataService = composition.chatDataService
         workspaceManager = composition.workspaceManager
+        workspaceCatalogStore = composition.workspaceCatalogStore
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
         workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
