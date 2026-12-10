@@ -1071,6 +1071,7 @@ import XCTest
                 XCTAssertEqual(reconstructed.document.contentDigest, wedged.document.contentDigest)
                 let (relaunched, relaunchedPrompt) = makeManager(client: freshClient, windowID: -884)
                 await relaunched.awaitInitialized()
+                try await adoptFullCanonicalCatalog(client: freshClient, manager: relaunched)
                 let relaunchedWorkspace = try XCTUnwrap(relaunched.workspace(withID: workspaceID))
                 relaunched.activeWorkspace = relaunchedWorkspace
                 relaunchedPrompt.loadComposeTabsFromWorkspace(relaunchedWorkspace)

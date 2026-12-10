@@ -12,10 +12,8 @@ import SwiftUI
 
 /// Enables programmatic opening of new windows from non-SwiftUI contexts.
 ///
-/// Every programmatic open records a `MainWindowOpenIntent` *before* asking SwiftUI for the
-/// window. The new `WindowState` claims the oldest pending intent at construction, which is how
-/// restoration tells its own windows apart from user (`.empty`) and MCP (`.mcp`) windows. A window
-/// with no pending intent is SwiftUI's own launch/reopen window.
+/// Each programmatic open passes a unique value into SwiftUI's window group. A scene claims
+/// only the intent for its own value, even when windows arrive out of order or after cancellation.
 ///
 /// Usage:
 /// 1. A SwiftUI view calls `install(openMainWindow:)` to register the action
@@ -30,33 +28,31 @@ final class AppWindowOpener: ObservableObject {
 
     private struct PendingIntent {
         let intent: MainWindowOpenIntent
-        let enqueuedAt: ContinuousClock.Instant
+        let expiresAt: ContinuousClock.Instant
     }
 
-    private var openMainWindowImpl: (() -> Void)?
+    private var openMainWindowImpl: ((UUID) -> Void)?
     @Published private(set) var pendingDockWindowRequestCount = 0
     private var queuedURLWindowInFlight = false
     @Published private(set) var pendingURLWindowRequest = false
-    private var pendingIntents: [PendingIntent] = []
+    private var pendingIntents: [UUID: PendingIntent] = [:]
     private let clock = ContinuousClock()
 
     private init() {}
 
     /// Installs the openWindow action from a SwiftUI view.
     /// MainWindowCommands supports zero-window startup; WindowContentView also installs on appearance.
-    func install(openMainWindow: @escaping () -> Void) {
+    func install(openMainWindow: @escaping (UUID) -> Void) {
         openMainWindowImpl = openMainWindow
 
         let pendingRequestCount = pendingDockWindowRequestCount
         if pendingRequestCount > 0 { pendingDockWindowRequestCount = 0 }
         if pendingURLWindowRequest {
             pendingURLWindowRequest = false
-            enqueue(.empty)
-            openMainWindow()
+            try? self.openMainWindow()
         }
         for _ in 0 ..< pendingRequestCount {
-            enqueue(.empty)
-            openMainWindow()
+            try? self.openMainWindow()
         }
     }
 
@@ -79,9 +75,8 @@ final class AppWindowOpener: ObservableObject {
     func requestWindowForQueuedURLs(hasLiveWindows: Bool, hasPendingURLs: Bool) {
         guard !hasLiveWindows, hasPendingURLs, !queuedURLWindowInFlight else { return }
         queuedURLWindowInFlight = true
-        if let openMainWindowImpl {
-            enqueue(.empty)
-            openMainWindowImpl()
+        if isAvailable {
+            try? openMainWindow()
         } else {
             pendingURLWindowRequest = true
         }
@@ -98,23 +93,30 @@ final class AppWindowOpener: ObservableObject {
         guard let impl = openMainWindowImpl else {
             throw WindowOpenError.openerUnavailable
         }
-        enqueue(intent)
-        impl()
+        let requestID = UUID()
+        if intent != .empty {
+            let now = clock.now
+            pendingIntents = pendingIntents.filter { $0.value.expiresAt > now }
+            pendingIntents[requestID] = PendingIntent(
+                intent: intent, expiresAt: now.advanced(by: Self.pendingIntentLifetime)
+            )
+        }
+        impl(requestID)
     }
 
-    /// Claimed once by each new `WindowState`. `nil` means SwiftUI created the window itself
-    /// (launch window or Dock reopen).
-    func claimPendingIntent() -> MainWindowOpenIntent? {
-        let now = clock.now
-        pendingIntents.removeAll { $0.enqueuedAt.duration(to: now) > Self.pendingIntentLifetime }
-        guard !pendingIntents.isEmpty else { return nil }
-        return pendingIntents.removeFirst().intent
+    /// Nil is SwiftUI's own launch/reopen window. A stale or cancelled scene value still
+    /// represents a programmatic window and opens empty without consuming another request.
+    func claimPendingIntent(for requestID: UUID?) -> MainWindowOpenIntent? {
+        guard let requestID else { return nil }
+        guard let pending = pendingIntents.removeValue(forKey: requestID),
+              clock.now < pending.expiresAt
+        else { return .empty }
+        return pending.intent
     }
 
-    /// Drops an intent whose open was abandoned (for example a cancelled or timed-out waiter).
+    /// Abandons this open without changing the meaning of any other scene value.
     func discardPendingIntent(_ intent: MainWindowOpenIntent) {
-        guard let index = pendingIntents.firstIndex(where: { $0.intent == intent }) else { return }
-        pendingIntents.remove(at: index)
+        pendingIntents = pendingIntents.filter { $0.value.intent != intent }
     }
 
     /// Checks if the opener is ready to create windows.
@@ -122,25 +124,13 @@ final class AppWindowOpener: ObservableObject {
         openMainWindowImpl != nil
     }
 
-    private func enqueue(_ intent: MainWindowOpenIntent) {
-        pendingIntents.append(PendingIntent(intent: intent, enqueuedAt: clock.now))
-    }
-
     #if DEBUG
-        func installForTesting(openMainWindow: @escaping () -> Void) {
-            openMainWindowImpl = openMainWindow
-        }
-
         func resetForTesting() {
             openMainWindowImpl = nil
             pendingDockWindowRequestCount = 0
             queuedURLWindowInFlight = false
             pendingURLWindowRequest = false
             pendingIntents.removeAll()
-        }
-
-        var pendingIntentsForTesting: [MainWindowOpenIntent] {
-            pendingIntents.map(\.intent)
         }
     #endif
 }
@@ -171,10 +161,10 @@ struct MainWindowCommands: Commands {
                 opener.requestMainWindowFromDock()
             }
             .onChange(of: opener.pendingURLWindowRequest, initial: true) { _, _ in
-                opener.install { openWindow(id: "main") }
+                opener.install { openWindow(id: "main", value: $0) }
             }
             .onChange(of: opener.pendingDockWindowRequestCount, initial: true) { _, _ in
-                opener.install { openWindow(id: "main") }
+                opener.install { openWindow(id: "main", value: $0) }
             }
         }
     }

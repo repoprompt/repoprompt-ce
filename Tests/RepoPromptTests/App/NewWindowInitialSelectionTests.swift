@@ -520,6 +520,51 @@ import XCTest
             }
         }
 
+        func testProgrammaticWorkspaceRoutingJoinsCatalogAfterFastDefaultInitialization() async throws {
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                let gate = f.makeGate()
+                let entered = Signal("first catalog projection held before applying")
+                bridge.catalogPreparationDidFinishForTesting = { _ in
+                    entered.fire()
+                    await gate.wait()
+                }
+                try await f.wait(entered)
+                await manager.awaitInitialized()
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
+
+                let route = f.startOwned {
+                    await window.awaitWorkspaceRoutingReadiness()
+                    return manager.workspace(withID: Fixture.requestedID)
+                }
+                let cancelledRoute = f.startOwned {
+                    await window.awaitWorkspaceRoutingReadiness()
+                    return Task.isCancelled
+                }
+                try await AsyncTestWait.waitUntil("both routes join the held initial catalog") {
+                    bridge.initialProjectionWaiterCountForTesting == 2
+                }
+                cancelledRoute.cancel()
+                try await AsyncTestWait.waitUntil("cancellation releases only its route") {
+                    bridge.initialProjectionWaiterCountForTesting == 1
+                }
+                let wasCancelled = await cancelledRoute.value
+                XCTAssertTrue(wasCancelled)
+                XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
+
+                gate.release()
+                let target = await route.value
+                let workspace = try XCTUnwrap(target)
+                XCTAssertEqual(workspace.id, Fixture.requestedID)
+                let activation = await manager.requestWorkspaceSwitch(to: workspace, saveState: true)
+                XCTAssertTrue(activation.didSwitch)
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
+            }
+        }
+
         func testCatalogPreparationCannotOverwriteNewerPointObservedHealthWithoutRevisionChange() async throws {
             try await Fixture.run { f in
                 let (window, manager, _, events) = await f.makeWindowWithHeldInitialProjection()
@@ -2336,6 +2381,45 @@ import XCTest
         }
 
         // MARK: 7. Missing Default is created, then activated
+
+        func testStartupJoinsBridgeOwnedDefaultCreationBeforeFinishingInitialization() async throws {
+            try await Fixture.run(seeds: []) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                let startup = f.holdInitialResolution(manager)
+                await window.joinDomainWorkspaceBridgeForTesting()
+                try await f.wait(startup.entered)
+
+                let publication = f.makeGate()
+                let entered = Signal("bridge has claimed Default creation")
+                var proposedID: UUID?
+                manager.systemWorkspaceCreationWillPublishHandlerForTesting = { workspaceID in
+                    proposedID = workspaceID
+                    entered.fire()
+                    await publication.wait()
+                }
+                defer { manager.systemWorkspaceCreationWillPublishHandlerForTesting = nil }
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.wait(entered)
+                let workspaceID = try XCTUnwrap(proposedID)
+                startup.gate.release()
+                try await AsyncTestWait.waitUntil("startup waits for the exact Default creation") {
+                    manager.systemWorkspaceCreationWaiters[workspaceID]?.isEmpty == false
+                }
+                XCTAssertFalse(manager.isInitialized)
+                XCTAssertNil(manager.activeWorkspaceID)
+                let provisional = await f.runtime.workspaceStore.snapshot()
+                XCTAssertTrue(provisional.workspaces.isEmpty)
+
+                publication.release()
+                await manager.awaitInitialized()
+                XCTAssertEqual(manager.activeWorkspaceID, workspaceID)
+                let published = await f.runtime.workspaceStore.snapshot()
+                XCTAssertEqual(published.workspaces.map(\.document.workspaceID), [workspaceID])
+                XCTAssertEqual(published.workspaces.first?.document.metadata.isSystemWorkspace, true)
+                XCTAssertNil(manager.systemWorkspaceCreationWaiters[workspaceID])
+            }
+        }
 
         func testMissingDefaultIsCreatedBeforeInitialActivation() async throws {
             try await Fixture.run(seeds: Fixture.userOnlySeeds) { f in

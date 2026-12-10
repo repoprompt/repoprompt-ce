@@ -282,7 +282,7 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(activationCount, 2)
         XCTAssertEqual(openCount, 0)
 
-        AppWindowOpener.shared.install {
+        AppWindowOpener.shared.install { _ in
             openCount += 1
         }
         XCTAssertEqual(activationCount, 2)
@@ -328,6 +328,83 @@ final class DockMenuTests: XCTestCase {
         enabled = true
         queued.install { opens += 1 }
         XCTAssertEqual(opens, 1, "Re-enabling never replays a withdrawn window request")
+    }
+
+    func testLateCancelledSceneDoesNotConsumeAnotherOpenIntent() throws {
+        let opener = AppWindowOpener.shared
+        var values: [UUID] = []
+        opener.install { values.append($0) }
+
+        let abandoned = MainWindowOpenIntent.mcp(requestID: UUID())
+        let restore = MainWindowOpenIntent.restore(slotID: UUID())
+        try opener.openMainWindow(intent: abandoned)
+        try opener.openMainWindow(intent: restore)
+        opener.discardPendingIntent(abandoned)
+
+        let lateValue = try XCTUnwrap(values.first)
+        let liveValue = try XCTUnwrap(values.last)
+        XCTAssertNotEqual(lateValue, liveValue)
+        XCTAssertNil(opener.claimPendingIntent(for: nil))
+        XCTAssertEqual(opener.claimPendingIntent(for: lateValue), .empty)
+        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), restore)
+        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), .empty)
+    }
+
+    func testOutOfOrderScenesClaimOnlyTheirOwnAgentRefreshDeferral() async throws {
+        let opener = AppWindowOpener.shared
+        var values: [UUID] = []
+        opener.install { values.append($0) }
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowRequestRouting-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: directory.appendingPathComponent("windowSessions.json"),
+            startupRestorePolicy: .workspaceChooser,
+            openMainWindowTimeout: .seconds(10)
+        )
+        manager.loadWindowRestoreSessionIfNeeded()
+
+        let first = Task { @MainActor in
+            try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+        }
+        defer { first.cancel() }
+        try await AsyncTestWait.waitUntil("first programmatic open") { values.count == 1 }
+        opener.requestEmptyMainWindow()
+
+        let second = Task { @MainActor in
+            try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+        }
+        defer { second.cancel() }
+        try await AsyncTestWait.waitUntil("both programmatic opens and the ordinary open") { values.count == 3 }
+
+        func registerWindow(_ requestID: UUID?) -> WindowState {
+            let window = WindowState(openRequestID: requestID, windowStatesManager: manager)
+            manager.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                manager.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            return window
+        }
+
+        let untagged = registerWindow(nil)
+        let empty = registerWindow(values[1])
+        XCTAssertNil(untagged.openIntent)
+        XCTAssertNil(untagged.claimedInitialRefreshDeferralID)
+        XCTAssertEqual(empty.openIntent, .empty)
+        XCTAssertNil(empty.claimedInitialRefreshDeferralID)
+
+        let secondWindow = registerWindow(values[2])
+        let firstWindow = registerWindow(values[0])
+        let resolvedFirst = try await first.value
+        let resolvedSecond = try await second.value
+        XCTAssertTrue(resolvedFirst === firstWindow)
+        XCTAssertTrue(resolvedSecond === secondWindow)
+        let firstDeferral = try XCTUnwrap(firstWindow.claimedInitialRefreshDeferralID)
+        let secondDeferral = try XCTUnwrap(secondWindow.claimedInitialRefreshDeferralID)
+        XCTAssertNotEqual(firstDeferral, secondDeferral)
     }
 
     func testThrowingOpenMainWindowStillReportsUnavailableOpener() {

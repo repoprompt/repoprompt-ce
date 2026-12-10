@@ -134,12 +134,12 @@ extension WindowState {
         guard !isClosing, let placement = pendingRestorePlacement, let window = nsWindow else { return }
         let manager = windowStatesManager ?? WindowStatesManager.shared
         if let hostID = placement.tabHostWindowID {
-            if let hostState = manager.window(withID: hostID) {
+            if let hostState = manager.window(withID: hostID), !hostState.isClosing {
                 guard let hostWindow = hostState.nsWindow else {
                     // Host is registered but its NSWindow has not attached yet; wait for reconcile.
                     return
                 }
-                if hostWindow !== window, window.tabGroup !== hostWindow.tabGroup {
+                if hostWindow !== window, hostWindow.tabGroup?.windows.contains(window) != true {
                     Self.attachRestoredTab(
                         window,
                         orderIndex: restoredTabOrderIndex,

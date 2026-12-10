@@ -128,8 +128,8 @@ final class WindowRestoreCoordinator {
         var pollInterval: Duration = .milliseconds(25)
     }
 
-    /// Opens a main window tagged `.restore(slotID)` and returns once it has registered.
-    typealias OpenWindow = @MainActor (UUID) async throws -> Void
+    /// Requests a main window tagged `.restore(slotID)`. Registration arrives separately.
+    typealias OpenWindow = @MainActor (UUID) throws -> Void
     /// Hands `entry` (and its snapshot order index) to the registered window; the window calls `completion` exactly once.
     typealias ApplyEntry = @MainActor (Int, WindowSessionEntry, Int, @escaping @MainActor () -> Void) -> Void
 
@@ -154,6 +154,7 @@ final class WindowRestoreCoordinator {
     private var openingTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
     private var openingLoopFinished = false
+    private var skippedEntryCount = 0
 
     init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -294,6 +295,7 @@ final class WindowRestoreCoordinator {
             }
             preferredSlotID = slots[preferredIndex].id
         case .lastActiveWindow:
+            skippedEntryCount = eligible.count - 1
             let preferredEntry = eligible[preferredIndex]
             let slot = Slot(id: UUID(), snapshotIndex: 0, entry: preferredEntry, state: .awaitingWindow)
             slots = [slot]
@@ -432,9 +434,10 @@ final class WindowRestoreCoordinator {
             return .dormantAutoRestoreDisabled
         case .settled(.nothingToRestore), .settled(.complete), .settled(.incomplete):
             guard !hasPendingWindowExecution, !persistenceGate.isRestoreInProgress else { return .pending }
-            let totalAbandoned = failedSlotCount + windowAbandonedCount
-            guard totalAbandoned == 0 else {
-                return .incompleteLeftoversAbandoned(count: totalAbandoned)
+            // A launch that restores only one window cannot prove the omitted windows' sessions are gone.
+            let unobservedEntryCount = failedSlotCount + windowAbandonedCount + skippedEntryCount
+            guard unobservedEntryCount == 0 else {
+                return .incompleteLeftoversAbandoned(count: unobservedEntryCount)
             }
             return .completeAllEntriesConsumed
         }
@@ -481,7 +484,6 @@ final class WindowRestoreCoordinator {
         while !launchWindowClaimed, clock.now < graceDeadline, phase == .opening, !Task.isCancelled {
             try? await Task.sleep(for: configuration.pollInterval)
         }
-        launchWindowClaimed = true
 
         // If the launch window never arrived during grace, open the preferred slot first so
         // foreground work leads, followed by the remaining slots in snapshot order.
@@ -491,14 +493,17 @@ final class WindowRestoreCoordinator {
             guard let index = slots.firstIndex(where: { $0.id == slotID }),
                   slots[index].state == .awaitingWindow
             else { continue }
-            await waitForApplyCapacity()
             await waitForOpener()
-            guard phase == .opening,
-                  let currentIndex = slots.firstIndex(where: { $0.id == slotID }),
+            await waitForApplyCapacity()
+            guard !Task.isCancelled, phase == .opening else { return }
+            guard let currentIndex = slots.firstIndex(where: { $0.id == slotID }),
                   slots[currentIndex].state == .awaitingWindow
             else { continue }
+            // The native launch window can still claim a slot while the opener is unavailable.
+            launchWindowClaimed = true
             slots[currentIndex].state = .opening
             await openWithTimeout(slotID: slotID)
+            guard !Task.isCancelled else { return }
             if let afterOpen = slots.firstIndex(where: { $0.id == slotID }),
                slots[afterOpen].state == .opening
             {
@@ -549,8 +554,10 @@ final class WindowRestoreCoordinator {
 
     private func openWithTimeout(slotID: UUID) async {
         guard let openWindow else { return }
-        let opener = Task { @MainActor in
-            try? await openWindow(slotID)
+        do {
+            try openWindow(slotID)
+        } catch {
+            return
         }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: configuration.slotOpenTimeout)
@@ -560,7 +567,6 @@ final class WindowRestoreCoordinator {
         {
             try? await Task.sleep(for: configuration.pollInterval)
         }
-        opener.cancel()
     }
 
     private func markFailed(slotIndex index: Int) {

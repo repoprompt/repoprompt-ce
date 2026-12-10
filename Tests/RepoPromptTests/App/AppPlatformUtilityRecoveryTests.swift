@@ -182,8 +182,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         XCTAssertTrue(opener.pendingURLWindowRequest)
-        opener.install { opened += 1 }
-        opener.install { opened += 1 }
+        opener.install { _ in opened += 1 }
+        opener.install { _ in opened += 1 }
         XCTAssertEqual(opened, 1)
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         XCTAssertEqual(opened, 1)
@@ -200,13 +200,13 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         var opened = 0
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         opener.mainWindowRegistered()
-        opener.install { opened += 1 }
+        opener.install { _ in opened += 1 }
         XCTAssertEqual(opened, 0)
         opener.resetForTesting()
         opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
         opener.requestMainWindowFromDock()
         opener.mainWindowRegistered()
-        opener.install { opened += 1 }
+        opener.install { _ in opened += 1 }
         XCTAssertEqual(opened, 1)
     }
 
@@ -219,8 +219,8 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
                 opener.resetForTesting()
                 var commandsOpened = 0
                 var windowOpened = 0
-                let commandsInstall = { opener.install { commandsOpened += 1 } }
-                let windowInstall = { opener.install { windowOpened += 1 } }
+                let commandsInstall = { opener.install { _ in commandsOpened += 1 } }
+                let windowInstall = { opener.install { _ in windowOpened += 1 } }
                 if urlRequest {
                     opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
                 } else {

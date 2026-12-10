@@ -158,10 +158,10 @@ struct RepoPromptSwiftUIApp: App {
     // MARK: - Body
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        WindowGroup(id: "main", for: UUID.self) { requestID in
             // IMPORTANT: Each time a new SwiftUI window/scene is created,
             // we instantiate a fresh WindowContentView (and thus a new WindowState)
-            WindowContentView()
+            WindowContentView(openRequestID: requestID.wrappedValue)
                 .environment(\.navigateToLoadedAgentSession) { sessionID in
                     await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
                 }

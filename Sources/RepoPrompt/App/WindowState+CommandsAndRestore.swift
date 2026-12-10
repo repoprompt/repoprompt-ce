@@ -106,6 +106,14 @@ extension WindowState {
         completion?()
     }
 
+    func awaitWorkspaceRoutingReadiness(for workspaceID: UUID? = nil) async {
+        guard !isClosing, !Task.isCancelled else { return }
+        if let workspaceID, workspaceManager.workspace(withID: workspaceID) != nil { return }
+        await workspaceManager.awaitInitialized()
+        guard !isClosing, !Task.isCancelled, !workspaceManager.hasAcceptedDomainCatalogForRestoration else { return }
+        await domainWorkspacePresentationBridge?.awaitInitialProjection()
+    }
+
     var canDispatchPendingRestoreEntry: Bool {
         workspaceManager.isInitialized && workspaceManager.hasAcceptedDomainCatalogForRestoration
     }
@@ -1210,6 +1218,20 @@ extension WindowState {
         _ queuedCommand: AppCommandLifetime
     ) async -> CommandHandlingOutcome {
         let command = queuedCommand.command
+        if let name = command.workspaceName, !name.isEmpty,
+           !workspaceManager.hasAcceptedDomainCatalogForRestoration,
+           !workspaceManager.workspaces.contains(where: { $0.name == name })
+        {
+            await awaitWorkspaceRoutingReadiness()
+            if let interruption = commandInterruptionResult() {
+                return .terminal(interruption)
+            }
+            // An unsettled catalog cannot prove the name is free for creation.
+            guard workspaceManager.hasAcceptedDomainCatalogForRestoration else {
+                return .terminal(.failed(.authorityFailure))
+            }
+        }
+
         guard applyStoredPromptIfNeeded(command) else {
             return .terminal(.failed(.payloadApplicationFailed))
         }

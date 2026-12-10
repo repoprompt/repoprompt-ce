@@ -100,6 +100,7 @@ struct WindowSessionCaptureCandidate {
 struct WindowInitialRefreshDeferral: Equatable {
     let id: UUID
     let waiterID: UUID
+    let requestID: UUID
 }
 
 enum WindowSessionSnapshotBuilder {
@@ -359,6 +360,8 @@ actor WindowSessionDiskWriter {
         let suffix = ext.isEmpty ? "" : ".\(ext)"
         let backupURL = directory.appendingPathComponent("\(baseName).corrupt-\(timestamp)-\(UUID().uuidString.prefix(8))\(suffix)")
         do {
+            try AppProfileLocations.current.validateMetadataFile(fileURL)
+            try AppProfileLocations.current.validateMetadataFile(backupURL)
             try FileManager.default.moveItem(at: fileURL, to: backupURL)
             return backupURL
         } catch {
@@ -582,9 +585,12 @@ class WindowStatesManager: ObservableObject {
     /// to support reclaiming the same number when it returns.
     private var windowWorkspaceNumberHistory: [Int: [UUID: Int]] = [:]
 
-    /// Restored instance numbers available for each workspace from the last session.
-    /// Numbers are consumed as windows for that workspace are restored.
+    /// Saved numbers not yet reserved by a specific restored window.
     private var restoredInstanceNumbersByWorkspace: [UUID: [Int]] = [:]
+
+    /// An exact saved workspace and number belongs to its receiving window, even while a
+    /// different window finishes activation first.
+    private var restoredInstanceClaimsByWindowID: [Int: WorkspaceInstanceAssignment] = [:]
 
     /// Waiters for programmatic window creation.
     /// Each waiter is waiting for a new window to be registered that wasn't in the excluded set.
@@ -664,6 +670,15 @@ class WindowStatesManager: ObservableObject {
         for window in allWindows where !window.isClosing {
             window.applyPendingRestorePlacementIfPossible()
         }
+    }
+
+    func awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: UUID) async {
+        guard !isTerminating, !Task.isCancelled else { return }
+        let windows = allWindows.filter { !$0.isClosing }
+        guard !windows.contains(where: { $0.workspaceManager.workspace(withID: workspaceID) != nil }),
+              let window = windows.first(where: { !$0.workspaceManager.hasAcceptedDomainCatalogForRestoration })
+        else { return }
+        await window.awaitWorkspaceRoutingReadiness()
     }
 
     private func isWaitingForWindowRestore(workspaceID: UUID, openedWindowID: Int?) -> Bool {
@@ -790,6 +805,7 @@ class WindowStatesManager: ObservableObject {
                 tabOrderIndex: snapshotIndex,
                 isWindowOpen: { [weak self] id in self?.hasWindow(id: id) ?? false }
             )
+            reserveRestoredInstanceNumber(for: state, entry: entry)
             state.applyRestorePlacement(placement)
             state.applyWindowRestoreEntry(entry, completion: completion)
         }
@@ -840,6 +856,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func triggerMainWindowOpen(intent: MainWindowOpenIntent) throws {
+        guard !isTerminating else { throw CancellationError() }
         if let customOpenMainWindow {
             try customOpenMainWindow(intent)
         } else {
@@ -859,9 +876,11 @@ class WindowStatesManager: ObservableObject {
         updateWindowRestoreConsumers()
     }
 
-    func claimInitialRefreshDeferralForNewWindow() -> WindowInitialRefreshDeferral? {
-        guard !pendingInitialRefreshDeferrals.isEmpty else { return nil }
-        return pendingInitialRefreshDeferrals.removeFirst()
+    func claimInitialRefreshDeferralForNewWindow(intent: MainWindowOpenIntent?) -> WindowInitialRefreshDeferral? {
+        guard case let .mcp(requestID) = intent,
+              let index = pendingInitialRefreshDeferrals.firstIndex(where: { $0.requestID == requestID })
+        else { return nil }
+        return pendingInitialRefreshDeferrals.remove(at: index)
     }
 
     private func clearPendingInitialRefreshDeferral(waiterID: UUID) {
@@ -902,15 +921,9 @@ class WindowStatesManager: ObservableObject {
     func loadWindowRestoreSessionIfNeeded() {
         guard !hasLoadedRestoreSession else { return }
         hasLoadedRestoreSession = true
+        // Even the chooser launch persists its live windows. Inspect the existing file before
+        // allowing any writes so it can be preserved or backed up without restoring windows.
         let policy = startupRestorePolicy
-        guard policy.restoresSavedWindows else {
-            #if DEBUG
-                WorkspaceRestorePerfLog.log("restore.session skipped reason=autoRestoreDisabled registeredWindows=\(allWindows.count)")
-            #endif
-            restoreCoordinator.disable()
-            updateWindowRestoreConsumers()
-            return
-        }
 
         #if DEBUG
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
@@ -921,6 +934,10 @@ class WindowStatesManager: ObservableObject {
             guard let self else { return }
             let loadResult = await windowSessionWriter.loadResult()
             await MainActor.run {
+                guard !self.isTerminating else {
+                    loadSpan.end()
+                    return
+                }
                 let snapshot: WindowSessionSnapshot?
                 let loadStatusCode: Int
                 switch loadResult {
@@ -951,8 +968,9 @@ class WindowStatesManager: ObservableObject {
                     }
                 #endif
 
-                // Seed instance-number state from snapshot for deterministic restore
-                self.preseedInstanceNumberState(from: snapshot)
+                if policy.restoresSavedWindows {
+                    self.preseedInstanceNumberState(from: snapshot)
+                }
                 self.restoreCoordinator.finishLoading(entries: entries, policy: policy)
                 loadSpan.end(extraFields: [
                     "status": loadStatusCode,
@@ -969,7 +987,6 @@ class WindowStatesManager: ObservableObject {
     /// This ensures that restored windows get the same instance numbers they had before.
     private func preseedInstanceNumberState(from snapshot: WindowSessionSnapshot?) {
         restoredInstanceNumbersByWorkspace.removeAll()
-        nextInstanceNumberByWorkspace.removeAll()
         guard let snapshot else { return }
 
         var maxByWorkspace: [UUID: Int] = [:]
@@ -977,22 +994,22 @@ class WindowStatesManager: ObservableObject {
             guard !entry.isEphemeral, let workspaceID = entry.workspaceID else { continue }
 
             // Only process entries with valid instance numbers
-            guard let number = entry.workspaceInstanceNumber, number >= 1 else { continue }
+            guard let number = entry.workspaceInstanceNumber, number > 0, number < Int.max else { continue }
 
             restoredInstanceNumbersByWorkspace[workspaceID, default: []].append(number)
             maxByWorkspace[workspaceID] = max(maxByWorkspace[workspaceID] ?? number, number)
         }
 
-        // Restore consumes entries in saved window order. Sorting numbers would transfer a
-        // later window's persisted MCP identity to an earlier window on the same workspace.
+        // Deduplicate malformed snapshots. Exact claims take a number out of this pool before
+        // activation. Callers without an exact saved number keep the legacy saved order.
         for (wsID, numbers) in restoredInstanceNumbersByWorkspace {
             var seen: Set<Int> = []
             restoredInstanceNumbersByWorkspace[wsID] = numbers.filter { seen.insert($0).inserted }
         }
 
-        // Set "next" counters just past the highest restored instance
+        // A window may already have allocated a live number while the snapshot was loading.
         for (wsID, maxNumber) in maxByWorkspace {
-            nextInstanceNumberByWorkspace[wsID] = maxNumber + 1
+            nextInstanceNumberByWorkspace[wsID] = max(nextInstanceNumberByWorkspace[wsID] ?? 1, maxNumber + 1)
         }
     }
 
@@ -1000,8 +1017,8 @@ class WindowStatesManager: ObservableObject {
 
     /// Opens a new main window and waits for it to be registered.
     ///
-    /// This method uses `AppWindowOpener` to trigger SwiftUI's `openWindow(id: "main")`,
-    /// then waits for the new window to appear in `allWindows`.
+    /// The SwiftUI scene carries this request's identity back to registration. Unrelated
+    /// windows cannot fulfill it.
     ///
     /// - Returns: The newly created `WindowState`
     /// - Throws: `WindowOpenError.openerUnavailable` if no opener is installed
@@ -1009,13 +1026,14 @@ class WindowStatesManager: ObservableObject {
         deferringInitialAgentSystemWorkspaceRefresh: Bool = false,
         matchingRestoreWorkspaceID: UUID? = nil
     ) async throws -> WindowState {
+        try Task.checkCancellation()
         // Capture existing window IDs to identify the new one
         let excludeWindowIDs = Set(allWindows.map(\.windowID))
         let waiterID = UUID()
         let requestID = UUID()
         let intent = MainWindowOpenIntent.mcp(requestID: requestID)
         let refreshDeferral = deferringInitialAgentSystemWorkspaceRefresh
-            ? WindowInitialRefreshDeferral(id: UUID(), waiterID: waiterID)
+            ? WindowInitialRefreshDeferral(id: UUID(), waiterID: waiterID, requestID: requestID)
             : nil
         if let refreshDeferral {
             pendingInitialRefreshDeferrals.append(refreshDeferral)
@@ -1113,54 +1131,14 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func windowOpenWaiterIndex(for newState: WindowState) -> Int? {
-        if case let .mcp(requestID) = newState.openIntent {
-            if let exactIndex = windowOpenWaiters.firstIndex(where: { waiter in
-                waiter.intentRequestID == requestID
-                    && !waiter.excludeWindowIDs.contains(newState.windowID)
-            }) {
-                return exactIndex
-            }
-            if newState.claimedInitialRefreshDeferralWaiterID != nil {
-                cleanupClaimedInitialRefreshDeferral(
-                    for: newState,
-                    reason: "noMatchingIntentWindowOpenWaiter"
-                )
-            }
-            return nil
+        guard case let .mcp(requestID) = newState.openIntent else { return nil }
+        let index = windowOpenWaiters.firstIndex { waiter in
+            waiter.intentRequestID == requestID && !waiter.excludeWindowIDs.contains(newState.windowID)
         }
-
-        if case .restore = newState.openIntent {
-            return nil
+        if index == nil {
+            cleanupClaimedInitialRefreshDeferral(for: newState, reason: "noMatchingIntentWindowOpenWaiter")
         }
-        if case .empty = newState.openIntent {
-            return nil
-        }
-
-        if let claimedWaiterID = newState.claimedInitialRefreshDeferralWaiterID,
-           let claimedDeferralID = newState.claimedInitialRefreshDeferralID
-        {
-            if let claimedWaiterIndex = windowOpenWaiters.firstIndex(where: { waiter in
-                waiter.id == claimedWaiterID
-                    && waiter.expectedInitialRefreshDeferralID == claimedDeferralID
-                    && !waiter.excludeWindowIDs.contains(newState.windowID)
-            }) {
-                return claimedWaiterIndex
-            }
-
-            cleanupClaimedInitialRefreshDeferral(
-                for: newState,
-                reason: "noMatchingClaimedWindowOpenWaiter"
-            )
-            return windowOpenWaiters.firstIndex(where: { waiter in
-                !waiter.defersInitialAgentSystemWorkspaceRefresh
-                    && !waiter.excludeWindowIDs.contains(newState.windowID)
-            })
-        }
-
-        return windowOpenWaiters.firstIndex(where: { waiter in
-            !waiter.defersInitialAgentSystemWorkspaceRefresh
-                && !waiter.excludeWindowIDs.contains(newState.windowID)
-        })
+        return index
     }
 
     private func verifyInitialRefreshDeferralClaim(waiter: WindowOpenWaiter, newState: WindowState) {
@@ -1352,6 +1330,7 @@ class WindowStatesManager: ObservableObject {
 
         // Skip notifications and updates during termination to prevent observation crashes
         guard !isTerminating else { return }
+        reconcilePendingTabAttachments()
         updateWindowRestoreConsumers()
 
         if touchesProcessWideState {
@@ -1605,6 +1584,7 @@ class WindowStatesManager: ObservableObject {
             fileprivate var assigned: [Int: (workspaceID: UUID, number: Int)] = [:]
             fileprivate var history: [Int: [UUID: Int]] = [:]
             fileprivate var restored: [UUID: [Int]] = [:]
+            fileprivate var claims: [Int: WorkspaceInstanceAssignment] = [:]
 
             init() {}
         }
@@ -1628,10 +1608,12 @@ class WindowStatesManager: ObservableObject {
             previous.assigned = assignedInstanceByWindowID
             previous.history = windowWorkspaceNumberHistory
             previous.restored = restoredInstanceNumbersByWorkspace
+            previous.claims = restoredInstanceClaimsByWindowID
             nextInstanceNumberByWorkspace = state.next
             assignedInstanceByWindowID = state.assigned
             windowWorkspaceNumberHistory = state.history
             restoredInstanceNumbersByWorkspace = state.restored
+            restoredInstanceClaimsByWindowID = state.claims
             return previous
         }
     #endif
@@ -1771,6 +1753,29 @@ class WindowStatesManager: ObservableObject {
 
     // MARK: - Instance Number Management
 
+    private func reserveRestoredInstanceNumber(for state: WindowState, entry: WindowSessionEntry) {
+        guard !state.isClosing, let workspaceID = entry.workspaceID,
+              let number = entry.workspaceInstanceNumber,
+              var available = restoredInstanceNumbersByWorkspace[workspaceID],
+              let index = available.firstIndex(of: number)
+        else { return }
+        available.remove(at: index)
+        restoredInstanceNumbersByWorkspace[workspaceID] = available
+        let windowID = state.windowID
+        restoredInstanceClaimsByWindowID[windowID] = WorkspaceInstanceAssignment(workspaceID: workspaceID, number: number)
+
+        // The initial Default workspace can already be fully active when the session file arrives.
+        // It has no new switch callback to install the claimed number.
+        guard let workspace = state.workspaceManager.activeWorkspace, workspace.id == workspaceID,
+              let previous = assignedInstanceByWindowID[windowID], previous.workspaceID == workspaceID,
+              previous.number != number, !state.workspaceManager.isSwitchingWorkspace,
+              state.workspaceManager.activeWorkspaceSwitch == nil,
+              let assigned = recordWorkspaceSwitch(forWindowID: windowID, to: workspace),
+              !state.isClosing, window(withID: windowID) === state
+        else { return }
+        state.setWorkspaceInstanceAssignment(.init(workspaceID: workspaceID, number: assigned))
+    }
+
     /// Records that a window switched to a given workspace and assigns a new sticky instance number.
     /// Returns the assigned number, or nil if workspace is nil.
     @discardableResult
@@ -1805,62 +1810,42 @@ class WindowStatesManager: ObservableObject {
         }
 
         let wsID = ws.id
-        // The snapshot still carries these identities. A live switch cannot take
-        // an instance number from a saved entry waiting for a window to claim it.
-        let unclaimedNumbers = Set(
+        let occupiedNumbers = Set(assignedInstanceByWindowID.values.lazy.filter { $0.workspaceID == wsID }.map(\.number))
+        var reservedNumbers = Set(
             effectiveUnclaimedRestoreEntries.lazy.filter { $0.workspaceID == wsID }.compactMap(\.workspaceInstanceNumber)
         )
+        reservedNumbers.formUnion(
+            restoredInstanceClaimsByWindowID.values.lazy.filter { $0.workspaceID == wsID }.map(\.number)
+        )
+        let unavailableNumbers = occupiedNumbers.union(reservedNumbers)
 
-        // 1) Try to reclaim a remembered number for this window and workspace if not occupied
-        if let remembered = windowWorkspaceNumberHistory[windowID]?[wsID] {
-            let isOccupied = assignedInstanceByWindowID.contains { otherWindowID, current in
-                otherWindowID != windowID && current.workspaceID == wsID && current.number == remembered
-            }
-            // Settled adoption must not claim a pending saved window's routing identity.
-            let isReserved = unclaimedNumbers.contains(remembered)
-                || (!consumeRestoredNumbers && (restoredInstanceNumbersByWorkspace[wsID]?.contains(remembered) ?? false))
-            if !isOccupied, !isReserved {
-                let assignedNumber = remembered
-                assignedInstanceByWindowID[windowID] = (workspaceID: wsID, number: assignedNumber)
-                // Ensure 'next' is beyond assigned
-                let currentNext = nextInstanceNumberByWorkspace[wsID] ?? 1
-                if assignedNumber >= currentNext {
-                    nextInstanceNumberByWorkspace[wsID] = assignedNumber + 1
-                }
-                NotificationCenter.default.post(
-                    name: .repoPromptWindowInstanceNumberDidChange,
-                    object: nil,
-                    userInfo: ["windowID": windowID, "number": assignedNumber]
-                )
-                return assignedNumber
-            }
-        }
-
-        // 2) Try to consume a restored instance number for this workspace
-        var assignedNumber: Int
-        if consumeRestoredNumbers,
-           var restored = restoredInstanceNumbersByWorkspace[wsID],
-           let availableIndex = restored.firstIndex(where: { !unclaimedNumbers.contains($0) })
+        let assignedNumber: Int
+        if let claim = restoredInstanceClaimsByWindowID[windowID], claim.workspaceID == wsID,
+           !occupiedNumbers.contains(claim.number)
+        {
+            assignedNumber = claim.number
+        } else if let remembered = windowWorkspaceNumberHistory[windowID]?[wsID],
+                  !unavailableNumbers.contains(remembered),
+                  consumeRestoredNumbers || restoredInstanceNumbersByWorkspace[wsID]?.contains(remembered) != true
+        {
+            assignedNumber = remembered
+        } else if consumeRestoredNumbers,
+                  var restored = restoredInstanceNumbersByWorkspace[wsID],
+                  let availableIndex = restored.firstIndex(where: { !unavailableNumbers.contains($0) })
         {
             assignedNumber = restored.remove(at: availableIndex)
             restoredInstanceNumbersByWorkspace[wsID] = restored
-        } else if let next = nextInstanceNumberByWorkspace[wsID] {
-            // 3) Fallback: assign from the monotonic counter (only if seeded from valid data)
-            assignedNumber = next
-            nextInstanceNumberByWorkspace[wsID] = next + 1
         } else {
-            // 4) Completely new workspace (fresh install or newly created)
-            // Start numbering at 1
-            assignedNumber = 1
-            nextInstanceNumberByWorkspace[wsID] = 2
+            var next = nextInstanceNumberByWorkspace[wsID] ?? 1
+            while unavailableNumbers.contains(next) {
+                guard next < Int.max else { return nil }
+                next += 1
+            }
+            assignedNumber = next
         }
 
-        // Ensure the "next" counter is ahead of whatever we assigned
-        let currentNext = nextInstanceNumberByWorkspace[wsID] ?? 1
-        if assignedNumber >= currentNext {
-            nextInstanceNumberByWorkspace[wsID] = assignedNumber + 1
-        }
-
+        let successor = assignedNumber < Int.max ? assignedNumber + 1 : Int.max
+        nextInstanceNumberByWorkspace[wsID] = max(nextInstanceNumberByWorkspace[wsID] ?? 1, successor)
         assignedInstanceByWindowID[windowID] = (workspaceID: wsID, number: assignedNumber)
 
         NotificationCenter.default.post(
@@ -1878,6 +1863,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Clears the instance assignment for a given window.
     func clearInstanceAssignment(forWindowID windowID: Int) {
+        restoredInstanceClaimsByWindowID.removeValue(forKey: windowID)
         if let prev = assignedInstanceByWindowID.removeValue(forKey: windowID) {
             // Remember last number for reclaim (within this window's lifetime)
             var perWS = windowWorkspaceNumberHistory[windowID] ?? [:]

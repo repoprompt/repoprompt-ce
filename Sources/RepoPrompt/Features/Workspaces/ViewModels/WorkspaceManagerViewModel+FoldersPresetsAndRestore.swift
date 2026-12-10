@@ -804,6 +804,13 @@ extension WorkspaceManagerViewModel {
         return attempt
     }
 
+    func finishSystemWorkspaceCreation(workspaceID: UUID) {
+        guard let waiters = systemWorkspaceCreationWaiters.removeValue(forKey: workspaceID) else { return }
+        for waiter in waiters.values {
+            waiter.resume()
+        }
+    }
+
     func waitForSystemWorkspaceCreation(workspaceID: UUID) async throws {
         if systemWorkspaceCreationWaiters[workspaceID] != nil {
             let waiterID = UUID()
@@ -991,11 +998,7 @@ extension WorkspaceManagerViewModel {
             let operationID = UUID()
             systemWorkspaceCreationWaiters[ws.id] = [:]
             Task { @MainActor [self] in
-                defer {
-                    if let waiters = systemWorkspaceCreationWaiters.removeValue(forKey: ws.id) {
-                        waiters.values.forEach { $0.resume() }
-                    }
-                }
+                defer { finishSystemWorkspaceCreation(workspaceID: ws.id) }
                 do {
                     #if DEBUG
                         await systemWorkspaceCreationWillPublishHandlerForTesting?(ws.id)

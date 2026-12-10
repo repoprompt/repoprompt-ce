@@ -380,6 +380,41 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         )
     }
 
+    func testLateNativeLaunchWindowClaimsPreferredSlotBeforeProgrammaticOpening() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(launchWindowGrace: .milliseconds(5)))
+        var openerChecked = false
+        var openerAvailable = false
+        var openedSlots: [UUID] = []
+        var restoredWorkspaces: [Int: UUID] = [:]
+        coordinator.isOpenerAvailable = {
+            openerChecked = true
+            return openerAvailable
+        }
+        coordinator.openWindow = { [weak coordinator] slotID in
+            openedSlots.append(slotID)
+            coordinator?.windowRegistered(windowID: 2, intent: .restore(slotID: slotID))
+        }
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            restoredWorkspaces[windowID] = entry.workspaceID
+            completion()
+        }
+
+        let other = UUID()
+        let preferred = UUID()
+        coordinator.beginLoading()
+        coordinator.finishLoading(entries: [
+            makeEntry(id: other, name: "Other"),
+            makeEntry(id: preferred, name: "Preferred", lastFocused: true)
+        ])
+        try await waitUntil("restore waits for the SwiftUI opener") { openerChecked }
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        openerAvailable = true
+
+        try await waitUntil("both saved windows are restored") { coordinator.phase == .settled(.complete) }
+        XCTAssertEqual(restoredWorkspaces, [1: preferred, 2: other])
+        XCTAssertEqual(openedSlots.count, 1)
+    }
+
     func testLastActiveWindowPolicyRestoresOnlyLastActiveAndOpensNoExtraWindows() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
         var openedCount = 0
@@ -414,7 +449,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.preservedEntries.isEmpty)
         XCTAssertEqual(
             coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0),
-            .completeAllEntriesConsumed
+            .incompleteLeftoversAbandoned(count: 2)
         )
     }
 
@@ -709,6 +744,12 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
     }
 
     func testUnreadableSessionFileIsMovedAsideAndPreserved() async throws {
+        for policy in WindowStartupRestorePolicy.allCases {
+            try await assertUnreadableSnapshotBackedUp(policy: policy)
+        }
+    }
+
+    private func assertUnreadableSnapshotBackedUp(policy: WindowStartupRestorePolicy) async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("WindowRestoreCorrupt-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -720,13 +761,16 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         let manager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: sessionURL,
-            startupRestorePolicy: .allSavedWindows,
+            startupRestorePolicy: policy,
             restoreConfiguration: fastConfig()
         )
         manager.loadWindowRestoreSessionIfNeeded()
 
-        try await waitUntil("corrupt load settles nothingToRestore") {
-            manager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        let expectedPhase: WindowRestoreCoordinator.Phase = policy.restoresSavedWindows
+            ? .settled(.nothingToRestore)
+            : .settled(.disabled)
+        try await waitUntil("window session safety check settles for \(policy)") {
+            manager.restoreCoordinatorPhaseForTesting == expectedPhase
         }
 
         let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
@@ -739,6 +783,12 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
     }
 
     func testNewerVersionSessionFileIsNeverOverwritten() async throws {
+        for policy in WindowStartupRestorePolicy.allCases {
+            try await assertNewerSnapshotPreserved(policy: policy)
+        }
+    }
+
+    private func assertNewerSnapshotPreserved(policy: WindowStartupRestorePolicy) async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("WindowRestoreNewer-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -750,13 +800,17 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
         let manager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: sessionURL,
-            startupRestorePolicy: .allSavedWindows,
+            startupRestorePolicy: policy,
             restoreConfiguration: fastConfig()
         )
         manager.loadWindowRestoreSessionIfNeeded()
+        await manager.persistWindowSessionImmediately(reason: "testAttemptOverwriteDuringLoad")
 
-        try await waitUntil("newer version load settles") {
-            manager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        let expectedPhase: WindowRestoreCoordinator.Phase = policy.restoresSavedWindows
+            ? .settled(.nothingToRestore)
+            : .settled(.disabled)
+        try await waitUntil("window session safety check settles for \(policy)") {
+            manager.restoreCoordinatorPhaseForTesting == expectedPhase
         }
 
         XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
@@ -959,3 +1013,91 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         _ = await runtime.shutdown()
     }
 }
+
+#if DEBUG
+    @MainActor
+    final class WindowRestoreInstanceAssignmentTests: XCTestCase {
+        func testLastActiveRestoreKeepsItsOwnNumberWhenAnEarlierSlotWasOmitted() async throws {
+            try await assertRestoredInstanceNumbers(policy: .lastActiveWindow, saved: [1, 2], expected: [2])
+        }
+
+        func testForegroundFirstRestoreReservesBothNumbersBeforeEitherActivation() async throws {
+            try await assertRestoredInstanceNumbers(
+                policy: .allSavedWindows,
+                saved: [1, 2],
+                expected: [2, 1],
+                expectedUnrelated: 3
+            )
+        }
+
+        func testDuplicateSavedNumbersAreAssignedOnlyOnce() async throws {
+            try await assertRestoredInstanceNumbers(policy: .allSavedWindows, saved: [1, 1], expected: [1, 2])
+        }
+
+        private func assertRestoredInstanceNumbers(
+            policy: WindowStartupRestorePolicy,
+            saved: [Int],
+            expected: [Int],
+            expectedUnrelated: Int? = nil
+        ) async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("WindowRestoreInstances-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let sessionURL = directory.appendingPathComponent("windowSessions.json")
+            let workspace = WorkspaceModel(name: "Saved Workspace", repoPaths: [])
+            let entries = saved.enumerated().map { index, number in
+                WindowSessionEntry(
+                    windowKind: .standard,
+                    workspaceID: workspace.id,
+                    workspaceName: workspace.name,
+                    isSystemWorkspace: false,
+                    isEphemeral: false,
+                    primaryRepoPath: nil,
+                    lastFocused: index == saved.count - 1,
+                    workspaceInstanceNumber: number
+                )
+            }
+            let snapshot = WindowSessionSnapshot(version: WindowSessionSnapshotBuilder.currentVersion, windows: entries)
+            try JSONEncoder().encode(snapshot).write(to: sessionURL, options: .atomic)
+
+            weak var owner: WindowStatesManager?
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: sessionURL,
+                startupRestorePolicy: policy,
+                openMainWindow: { intent in
+                    guard let owner else { return }
+                    let window = WindowState(openIntentOverride: .some(intent), windowStatesManager: owner)
+                    owner.registerWindowState(window)
+                }
+            )
+            owner = manager
+            addTeardownBlock { @MainActor in
+                manager.setTerminatingForTesting(true)
+                for window in manager.allWindows {
+                    window.beginClose()
+                    await window.tearDown()
+                    manager.unregisterWindowState(window)
+                }
+                try FileManager.default.removeItem(at: directory)
+            }
+
+            let launch = WindowState(openIntentOverride: .some(nil), windowStatesManager: manager)
+            manager.registerWindowState(launch)
+            manager.loadWindowRestoreSessionIfNeeded()
+            try await AsyncTestWait.waitUntil("assign saved window slots") {
+                manager.allWindows.count == expected.count
+                    && manager.allWindows.allSatisfy { $0.protectedRestoreEntryForTesting?.workspaceID == workspace.id }
+            }
+
+            XCTAssertEqual(manager.allWindows.first?.windowID, launch.windowID)
+            // This synthetic workspace is absent from the catalog. Drive allocation explicitly
+            // after real window registration so activation ordering is independent of hydration.
+            if let expectedUnrelated {
+                let unrelated = WindowState.reserveWindowIDForTesting()
+                XCTAssertEqual(manager.recordWorkspaceSwitch(forWindowID: unrelated, to: workspace), expectedUnrelated)
+            }
+            let actual = manager.allWindows.compactMap { manager.recordWorkspaceSwitch(forWindowID: $0.windowID, to: workspace) }
+            XCTAssertEqual(actual, expected)
+        }
+    }
+#endif

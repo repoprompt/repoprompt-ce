@@ -447,13 +447,18 @@ class WindowState: ObservableObject {
         )
     }
 
-    convenience init(domainRuntime: MCPDomainRuntime, automaticProviderModelDiscoveryEnabled: Bool = true) {
+    convenience init(
+        domainRuntime: MCPDomainRuntime,
+        automaticProviderModelDiscoveryEnabled: Bool = true,
+        openRequestID: UUID? = nil
+    ) {
         self.init(
             contextBuilderProviderFactory: nil,
             loadStoredAPISettingsDataOnInit: true,
             codexModelPollingService: .shared,
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
-            domainRuntimeOverride: domainRuntime
+            domainRuntimeOverride: domainRuntime,
+            openRequestID: openRequestID
         )
     }
 
@@ -572,7 +577,8 @@ class WindowState: ObservableObject {
         }
 
         convenience init(
-            openIntentOverride: MainWindowOpenIntent??,
+            openRequestID: UUID? = nil,
+            openIntentOverride: MainWindowOpenIntent?? = nil,
             windowStatesManager: WindowStatesManager,
             domainRuntime: MCPDomainRuntime? = nil,
             loadStoredAPISettingsDataOnInit: Bool = false,
@@ -584,6 +590,7 @@ class WindowState: ObservableObject {
                 codexModelPollingService: .shared,
                 automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
                 domainRuntimeOverride: domainRuntime,
+                openRequestID: openRequestID,
                 openIntentOverride: openIntentOverride,
                 windowStatesManagerOverride: windowStatesManager
             )
@@ -605,15 +612,17 @@ class WindowState: ObservableObject {
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
         visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
         mcpTransport: MCPService? = nil,
+        openRequestID: UUID? = nil,
         openIntentOverride: MainWindowOpenIntent?? = nil,
         windowStatesManagerOverride: WindowStatesManager? = nil
     ) {
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
         let manager = windowStatesManagerOverride ?? WindowStatesManager.shared
-        openIntent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent()
+        let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)
+        openIntent = intent
 
-        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow()
+        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow(intent: intent)
         let deferredInitialAgentSystemWorkspaceRefresh = claimedInitialRefreshDeferral != nil
         claimedInitialRefreshDeferralID = claimedInitialRefreshDeferral?.id
         claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
