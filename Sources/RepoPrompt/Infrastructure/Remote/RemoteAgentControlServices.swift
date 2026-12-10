@@ -326,6 +326,42 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         if let voiceContext {
             context = voiceContext
         } else if let sessionID = request.sessionID {
+            if let (writer, _) = detachedCanonicalWriter(
+                sessionID: sessionID, requestedWorkspaceID: request.workspaceID
+            ) {
+                guard writer.session.selectedAgent == .codexExec else {
+                    throw RemoteAgentControlServiceError.commandRejected(
+                        "Tool controls are only available for Codex chats."
+                    )
+                }
+                if hasActiveCodexToolLock() {
+                    throw RemoteAgentControlServiceError.commandRejected(
+                        "Tool controls are locked during an active Codex run."
+                    )
+                }
+                guard let window = windowStatesManager?.allWindows.first(where: { !$0.isClosing }) else {
+                    throw RemoteAgentControlServiceError.commandRejected(
+                        "Open a workspace window on your Mac to update Codex tool settings."
+                    )
+                }
+                try authorizeDispatch()
+                let updatedBinding = try window.agentModeViewModel.mcpApplyRemoteCodexToolMutation(
+                    settingID: mutation.settingID,
+                    enabled: mutation.enabled,
+                    expectedRevision: mutation.expectedRevision
+                )
+                return RemoteCommandResponse(
+                    commandID: request.commandID,
+                    accepted: true,
+                    workspaceID: writer.identity.workspaceID.uuidString,
+                    sessionID: request.sessionID,
+                    message: "Codex tool settings updated.",
+                    resolvedToolCatalog: DesktopRemoteCatalogService.toolCatalog(
+                        binding: updatedBinding,
+                        isMutable: true
+                    )
+                )
+            }
             context = try await contextForSession(
                 sessionID, requestedWorkspaceID: request.workspaceID, authorizeDispatch: authorizeDispatch
             )
@@ -350,11 +386,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             context = try await activateWorkspace(parseWorkspaceID(request.workspaceID), authorizeDispatch: authorizeDispatch)
         }
 
-        if let manager = windowStatesManager,
-           manager.allWindows.contains(where: {
-               !$0.isClosing && !$0.agentModeViewModel.remoteCodexToolBinding().isMutable
-           })
-        {
+        if hasActiveCodexToolLock() {
             throw RemoteAgentControlServiceError.commandRejected(
                 "Tool controls are locked during an active Codex run."
             )
@@ -542,8 +574,14 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceID
                 && $0.workspaceManager.activeWorkspace?.isEphemeral == false
         }
-        let owningWindow = request.sessionID.flatMap { sessionID in
-            windows.first { window in
+        let owningWindow = request.sessionID.flatMap { sessionID -> WindowState? in
+            if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                sessionID: sessionID, expectedWorkspaceID: workspaceID
+            ), writer.isCurrent,
+            let canonicalWindow = windows.first(where: { $0.agentModeViewModel.presentsRuntimeScope(writer.scope) }) {
+                return canonicalWindow
+            }
+            return windows.first { window in
                 window.agentModeViewModel.sessions.values.contains { $0.activeAgentSessionID == sessionID }
             }
         }
@@ -652,6 +690,18 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
         let interactionID = try requiredInteractionID(request.interactionID)
+        if let (writer, host) = detachedCanonicalWriter(
+            sessionID: sessionID, requestedWorkspaceID: request.workspaceID
+        ) {
+            return try respondToDetachedWriter(
+                request,
+                writer: writer,
+                host: host,
+                sessionID: sessionID,
+                interactionID: interactionID,
+                authorizeDispatch: authorizeDispatch
+            )
+        }
         let context = try await contextForSession(
             sessionID, requestedWorkspaceID: request.workspaceID, authorizeDispatch: authorizeDispatch
         )
@@ -794,6 +844,17 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         authorizeDispatch: RemoteDispatchAuthorization
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
+        if let (writer, host) = detachedCanonicalWriter(
+            sessionID: sessionID, requestedWorkspaceID: request.workspaceID
+        ) {
+            return try await cancelDetachedWriter(
+                request,
+                writer: writer,
+                host: host,
+                sessionID: sessionID,
+                authorizeDispatch: authorizeDispatch
+            )
+        }
         let context = try await contextForSession(
             sessionID, requestedWorkspaceID: request.workspaceID, authorizeDispatch: authorizeDispatch
         )
@@ -948,6 +1009,161 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         case .workspaceNotFound:
             throw RemoteAgentControlServiceError.workspaceNotFound
         }
+    }
+
+    static func hasActiveRetainedCodexRun() -> Bool {
+        AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { host in
+            !host.route.isClosing && !host.scope.isRetiring && host.scope.sessions.values.contains {
+                $0.selectedAgent == .codexExec && $0.runState.isActive
+            }
+        }
+    }
+
+    private func hasActiveCodexToolLock() -> Bool {
+        if let manager = windowStatesManager,
+           manager.allWindows.contains(where: {
+               !$0.isClosing && !$0.agentModeViewModel.remoteCodexToolBinding().isMutable
+           })
+        {
+            return true
+        }
+        return Self.hasActiveRetainedCodexRun()
+    }
+
+    private func detachedCanonicalWriter(
+        sessionID: UUID,
+        requestedWorkspaceID: String?
+    ) -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
+        let expectedWorkspaceID = requestedWorkspaceID.flatMap { UUID(uuidString: $0) }
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID
+        ),
+            AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+            let host = writer.scope.executableHost
+        else { return nil }
+        if let manager = windowStatesManager {
+            let census = AgentSessionCarrierResolver.capture(
+                windows: manager.allWindows, sessionIDs: [sessionID]
+            )
+            guard !census.ambiguousSessionIDs.contains(sessionID),
+                  !census.replicatedSessionIDs.contains(sessionID),
+                  census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
+            else { return nil }
+        }
+        return (writer, host)
+    }
+
+    private func respondToDetachedWriter(
+        _ request: RemoteCommandRequest,
+        writer: AgentSessionRuntimeStore.Writer,
+        host: AgentSessionRuntimeHost,
+        sessionID: UUID,
+        interactionID: UUID,
+        authorizeDispatch: RemoteDispatchAuthorization
+    ) throws -> RemoteCommandResponse {
+        let session = writer.session
+        guard let interaction = writer.scope.mcp.mcpPendingInteraction(for: session),
+              interaction.id == interactionID,
+              interaction.kind != .instruction
+        else {
+            throw RemoteAgentControlServiceError.invalidInteractionID
+        }
+        let summary = AgentModeRemoteSessionQueryService.projectInteraction(
+            interaction,
+            createdAt: session.lastActivityAt,
+            supportsPlainApproval: session.pendingApproval?.supportsPlainApprove ?? true,
+            macOnlyApprovalID: session.pendingWorktreeMergeReview?.id ?? session.pendingPermissionsRequest?.id,
+            requiresLocalUserInput: session.pendingUserInputRequest?.questions.contains(where: \.isLegacyMCPToolApproval) == true
+        )
+        if let reason = summary?.responseUnavailableReason {
+            throw RemoteAgentControlServiceError.commandRejected(reason)
+        }
+        let payload: AgentMCPInteractionResponsePayload
+        if let questionAnswers = request.questionAnswers {
+            guard let questionnaire = summary?.questionnaire,
+                  request.answers.isEmpty, request.secret == nil, request.message == nil, request.decision == nil
+            else {
+                throw RemoteAgentControlServiceError.commandRejected("The pending question does not accept these answers.")
+            }
+            payload = try Self.questionResponsePayload(
+                questionAnswers,
+                questionnaire: questionnaire,
+                userInput: interaction.kind == .userInput ? session.pendingUserInputRequest : nil
+            )
+        } else {
+            guard (summary?.questionnaire?.questions.count ?? 0) <= 1 else {
+                throw RemoteAgentControlServiceError.commandRejected("Answer every question before submitting.")
+            }
+            payload = try Self.plainInteractionPayload(request, userInput: session.pendingUserInputRequest)
+        }
+        guard let interactions = writer.scope.installedInteractions,
+              let command = try? writer.admitCommand().get(),
+              command.writer.session === session
+        else {
+            throw RemoteAgentControlServiceError.sessionNotFound
+        }
+        try authorizeDispatch()
+        guard command.isCurrent,
+              AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+              writer.scope.executableHost === host
+        else {
+            throw RemoteAgentControlServiceError.sessionNotFound
+        }
+        let resolution = try interactions.mcpPendingInteractionResolution(
+            for: session, kind: interaction.kind, interactionID: interactionID, payload: payload
+        )
+        try Self.requireRemoteInteractionResolution(resolution)
+        try interactions.applyPendingInteractionResolution(resolution, command: command)
+        writer.scope.mcp.handleObservedMCPStateChange(for: session)
+        return RemoteCommandResponse(
+            commandID: request.commandID,
+            accepted: true,
+            workspaceID: writer.identity.workspaceID.uuidString,
+            sessionID: sessionID,
+            runState: AgentModeRemoteSessionQueryService.mapRunState(session.runState),
+            message: "Remote command accepted.",
+            resolvedSelection: nil
+        )
+    }
+
+    private func cancelDetachedWriter(
+        _ request: RemoteCommandRequest,
+        writer: AgentSessionRuntimeStore.Writer,
+        host: AgentSessionRuntimeHost,
+        sessionID: UUID,
+        authorizeDispatch: RemoteDispatchAuthorization
+    ) async throws -> RemoteCommandResponse {
+        let session = writer.session
+        guard session.runState.isActive else {
+            throw RemoteAgentControlServiceError.commandRejected(
+                "The requested session has no active run to cancel."
+            )
+        }
+        try authorizeDispatch()
+        guard AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+              writer.scope.executableHost === host,
+              session.runState.isActive,
+              let execution = writer.scope.execution
+        else {
+            throw RemoteAgentControlServiceError.commandRejected(
+                "The run changed before cancellation could be applied."
+            )
+        }
+        await execution.cancelRun(
+            tabID: session.tabID,
+            session: session,
+            completion: .terminalPublished,
+            origin: .explicitStop
+        )
+        return RemoteCommandResponse(
+            commandID: request.commandID,
+            accepted: true,
+            workspaceID: writer.identity.workspaceID.uuidString,
+            sessionID: sessionID,
+            runState: AgentModeRemoteSessionQueryService.mapRunState(session.runState),
+            message: "Remote command accepted.",
+            resolvedSelection: nil
+        )
     }
 
     private func contextForSession(

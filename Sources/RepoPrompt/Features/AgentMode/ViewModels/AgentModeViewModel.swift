@@ -59,8 +59,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     typealias MCPRunToolCanceller = AgentSessionRuntimeHost.RunToolCanceller
     typealias ProviderConversationCleaner = ProviderConversationCleanupRegistry.Cleaner
     typealias PersistedProviderConversationCleaner = ProviderConversationCleaner
-    typealias CodexActiveToolQuery = (_ runID: UUID) -> Bool
-    typealias CodexAgentRunWaitQuery = (_ runID: UUID) -> Bool
+    typealias CodexActiveToolQuery = CodexAgentModeCoordinator.ActiveToolQuery
+    typealias CodexAgentRunWaitQuery = CodexAgentModeCoordinator.ActiveAgentRunWaitQuery
     typealias CodexAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
 
     // MARK: - Published Session Proxies

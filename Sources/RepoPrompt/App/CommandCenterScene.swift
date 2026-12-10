@@ -80,7 +80,18 @@ enum CommandCenterConversationHost {
         if let owner = census.uniqueRuntimeOwners[row.sessionID], owner.location.workspaceID == row.workspaceID {
             return .ready(source(for: owner, isEnabled: isEnabled))
         }
-        guard census.uniqueRuntimeOwners[row.sessionID] == nil, !manager.hasPreparedRuntime(row.sessionID) else {
+        guard census.uniqueRuntimeOwners[row.sessionID] == nil else {
+            return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
+        }
+        switch detachedCanonicalWriter(for: row, census: census) {
+        case let .ready(writer, host):
+            return .ready(source(for: writer, host: host, fallbackTitle: row.name, isEnabled: isEnabled))
+        case .unavailable:
+            return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
+        case .absent:
+            break
+        }
+        guard !manager.hasPreparedRuntime(row.sessionID) else {
             return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
         }
         // Browsing history must not materialize a runtime, even when its workspace is open.
@@ -116,14 +127,28 @@ enum CommandCenterConversationHost {
             if let owner = census.uniqueRuntimeOwners[row.sessionID], owner.location.workspaceID == row.workspaceID {
                 return .ready(source(for: owner, isEnabled: isEnabled))
             }
-            guard census.uniqueRuntimeOwners[row.sessionID] == nil,
-                  !WindowStatesManager.shared.hasPreparedRuntime(row.sessionID)
-            else { return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.") }
+            guard census.uniqueRuntimeOwners[row.sessionID] == nil else {
+                return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
+            }
+            switch detachedCanonicalWriter(for: row, census: census) {
+            case let .ready(writer, host):
+                return .ready(source(for: writer, host: host, fallbackTitle: row.name, isEnabled: isEnabled))
+            case .unavailable:
+                return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
+            case .absent:
+                break
+            }
+            guard !WindowStatesManager.shared.hasPreparedRuntime(row.sessionID) else {
+                return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
+            }
             return .saved(session, isCurrent: {
                 let manager = WindowStatesManager.shared
                 let current = AgentSessionCarrierResolver.capture(
                     windows: manager.allWindows, sessionIDs: [row.sessionID], includeRuntimeOwners: true
                 )
+                guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: row.sessionID) else {
+                    return false
+                }
                 return !manager.hasPreparedRuntime(row.sessionID)
                     && current.uniqueRuntimeOwners[row.sessionID] == nil
                     && !current.ambiguousSessionIDs.contains(row.sessionID)
@@ -160,6 +185,82 @@ enum CommandCenterConversationHost {
                     windowID: window.windowID, workspaceID: owner.location.workspaceID,
                     tabID: session.tabID, title: window.workspaceManager.workspace(withID: owner.location.workspaceID)?
                         .composeTabs.first(where: { $0.id == session.tabID && $0.activeAgentSessionID == owner.location.sessionID })?.name ?? owner.location.tab.name,
+                    provider: "\(session.selectedAgent.displayName) · \(session.selectedModelRaw)",
+                    runState: session.runState.rawValue,
+                    rows: display.rows, hasEarlierRows: display.hasEarlier,
+                    hasPendingInteraction: session.hasPendingQuestionUI || session.pendingApproval != nil
+                        || session.pendingPermissionsRequest != nil || session.pendingApplyEditsReview != nil
+                        || session.pendingWorktreeMergeReview != nil || session.pendingCodexHookReview != nil
+                )
+            },
+            changes: session.objectWillChange.map { _ in () }
+                .merge(with: session.monitorReadinessChangePublisher).eraseToAnyPublisher()
+        )
+    }
+
+    private enum DetachedResolution {
+        case ready(AgentSessionRuntimeStore.Writer, AgentSessionRuntimeHost)
+        case unavailable
+        case absent
+    }
+
+    private static func detachedCanonicalWriter(
+        for row: CommandCenterSessionRow,
+        census: AgentSessionCarrierResolver.Snapshot
+    ) -> DetachedResolution {
+        switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: row.sessionID) {
+        case .unavailable(.absent):
+            return .absent
+        case .conflicting, .unavailable:
+            return .unavailable
+        case let .unique(writer):
+            guard writer.identity.workspaceID == row.workspaceID,
+                  AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+                  let host = writer.scope.executableHost,
+                  writer.session.permitsBoundOperationAndSave,
+                  census.affectedWorkspaceIDs(for: row.sessionID).allSatisfy({ $0 == row.workspaceID })
+            else { return .unavailable }
+            return .ready(writer, host)
+        }
+    }
+
+    static func source(
+        for writer: AgentSessionRuntimeStore.Writer,
+        host: AgentSessionRuntimeHost,
+        fallbackTitle: String,
+        isEnabled: @escaping @MainActor () -> Bool = { GlobalSettingsStore.shared.experimentalCommandCenter() }
+    ) -> CommandCenterConversationModel.Source {
+        let session = writer.session
+        let sessionID = writer.identity.sessionID
+        let workspaceID = writer.identity.workspaceID
+        let binding = session.currentRestorationBindingToken
+        let isCurrent: @MainActor () -> Bool = {
+            guard isEnabled(), !WindowStatesManager.shared.isTerminating,
+                  writer.isCurrent,
+                  AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+                  writer.scope.executableHost === host,
+                  session.currentRestorationBindingToken == binding,
+                  session.permitsBoundOperationAndSave
+            else { return false }
+            let census = AgentSessionCarrierResolver.capture(
+                windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID]
+            )
+            return !census.ambiguousSessionIDs.contains(sessionID)
+                && !census.replicatedSessionIDs.contains(sessionID)
+                && census.affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
+        }
+        return CommandCenterConversationModel.Source(
+            isCurrent: isCurrent,
+            snapshot: { limit in
+                guard isCurrent(), !session.terminalCommitInProgress else { return nil }
+                let display = CommandCenterConversationRows.build(
+                    transcript: session.transcript, working: session.items,
+                    hiddenIDs: session.quietLedger.hiddenSourceIDs, limit: limit
+                )
+                let title = AgentMCPCanonicalSessionResolver.displayName(for: writer, fallback: fallbackTitle)
+                return .init(
+                    windowID: nil, workspaceID: workspaceID,
+                    tabID: session.tabID, title: title,
                     provider: "\(session.selectedAgent.displayName) · \(session.selectedModelRaw)",
                     runState: session.runState.rawValue,
                     rows: display.rows, hasEarlierRows: display.hasEarlier,

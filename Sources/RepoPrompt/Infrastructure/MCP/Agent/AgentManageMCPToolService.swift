@@ -228,12 +228,13 @@ struct AgentManageMCPToolService {
 
     static func writerBlocksCleanup(_ writer: AgentSessionRuntimeStore.Writer?) -> Bool {
         guard let writer else { return false }
-        // A dedicated host still owns its control and workspace resources after its run ends.
+        // A dedicated or detached-retained host still owns its control and workspace resources after its run ends.
         // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
         return writer.session.blocksOwnedSubagentCleanup
             || writer.session.selfCompactState.blocksOverseerDelivery
             || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
             || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
+            || AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
     }
 
     static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
@@ -805,6 +806,44 @@ struct AgentManageMCPToolService {
                 isMCPOriginated: session.isMCPOriginated,
                 modelParameterSelections: session.acpModelParameterSelections
             )
+        }
+
+        // Overlay live sessions owned by detached-retained canonical hosts for this workspace.
+        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
+            guard host.scope !== agentModeVM.runtimeSessionStore,
+                  host.route.identity.kind == .independent,
+                  !host.route.isClosing,
+                  !host.scope.isRetiring,
+                  let activation = host.workspaceActivation,
+                  activation.isCurrent,
+                  activation.key.owner.workspaceID == workspace.id,
+                  activation.owns(scope: host.scope, route: host.route),
+                  !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
+            else { continue }
+            for session in host.scope.sessions.values {
+                guard let activeSessionID = session.activeAgentSessionID,
+                      entriesByID[activeSessionID]?["is_live"]?.boolValue != true,
+                      case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                          workspaceID: workspace.id, sessionID: activeSessionID
+                      ),
+                      writer.scope === host.scope,
+                      writer.session === session
+                else { continue }
+                entriesByID[activeSessionID] = AgentManageSessionSummary.object(
+                    sessionID: activeSessionID,
+                    name: AgentMCPCanonicalSessionResolver.displayName(for: writer),
+                    lastModified: session.lastActivityAt,
+                    itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
+                    agentRaw: session.selectedAgent.rawValue,
+                    modelRaw: session.selectedModelRaw,
+                    stateRaw: session.runState.rawValue,
+                    isLive: true,
+                    parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID
+                        : entriesByID[activeSessionID]?["parent_session_id"]?.stringValue.flatMap(UUID.init(uuidString:)),
+                    isMCPOriginated: session.isMCPOriginated,
+                    modelParameterSelections: session.acpModelParameterSelections
+                )
+            }
         }
 
         // Agent-origin discovery is filtered to the caller's direct children so an unrelated sibling

@@ -509,7 +509,7 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
         return live
     }
 
-    private static func mapRunState(_ state: AgentSessionRunState) -> RemoteRunState {
+    static func mapRunState(_ state: AgentSessionRunState) -> RemoteRunState {
         switch state {
         case .idle: .idle
         case .running: .working
@@ -728,6 +728,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
         )
         let toolState = source.remoteCodexToolBinding()
         let toolsAreMutable = agentModes.allSatisfy { $0.remoteCodexToolBinding().isMutable }
+            && !WindowRemoteAgentControlService.hasActiveRetainedCodexRun()
         let toolCatalog = Self.toolCatalog(
             binding: toolState.binding,
             isMutable: toolsAreMutable

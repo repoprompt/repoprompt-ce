@@ -163,19 +163,61 @@
         }
 
         func testRevealWorkDoesNotGrowWithHistory() async throws {
-            let short = try await countRevealWork(turns: 6)
-            let long = try await countRevealWork(turns: 60)
+            let history = Self.items(turns: 60)
+            let tail = Array(history.suffix(history.count / 10))
+            // Use the same Markdown, IDs and ordering at the live end of both histories. Measure
+            // the long history first so warmed Markdown from the short sample cannot help it.
+            let long = try await countRevealWork(turns: 60, source: history)
+            let short = try await countRevealWork(turns: 6, source: tail)
             XCTAssertGreaterThanOrEqual(long.rows, short.rows * 8, "The long fixture must expose its history to the renderer")
+            XCTAssertEqual(long.viewport.width, short.viewport.width, accuracy: 0.5)
+            XCTAssertEqual(long.viewport.height, short.viewport.height, accuracy: 0.5)
             XCTAssertLessThanOrEqual(long.built, short.built + 5)
             XCTAssertLessThanOrEqual(long.measured, short.measured + 5)
         }
 
-        private func countRevealWork(turns: Int) async throws -> (rows: Int, built: Int, measured: Int) {
+        private struct RevealViewport: Equatable {
+            let clipViewID: ObjectIdentifier
+            let documentID: ObjectIdentifier
+            let visible: NSRect
+            let documentBounds: NSRect
+            let viewportSize: NSSize
+            let isFlipped: Bool
+
+            var bottomGap: CGFloat {
+                isFlipped ? documentBounds.maxY - visible.maxY : visible.minY - documentBounds.minY
+            }
+
+            @MainActor
+            init?(scrollView: NSScrollView, window: NSWindow) {
+                let clip = scrollView.contentView
+                guard clip.window === window, let document = scrollView.documentView,
+                      document.window === window else { return nil }
+                let visible = scrollView.documentVisibleRect
+                guard !visible.isEmpty else { return nil }
+                clipViewID = ObjectIdentifier(clip)
+                documentID = ObjectIdentifier(document)
+                self.visible = visible
+                documentBounds = document.bounds
+                viewportSize = clip.bounds.size
+                isFlipped = document.isFlipped
+            }
+        }
+
+        private struct RevealProgress: Equatable {
+            let viewport: RevealViewport
+            let hostLayouts: Int
+            let renderEvents: Int
+        }
+
+        private func countRevealWork(
+            turns: Int, source: [AgentChatItem]
+        ) async throws -> (rows: Int, built: Int, measured: Int, viewport: NSSize) {
             let recorder = Recorder()
             AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
-            let fixture = try await makeFixture(turns: turns, recorder: recorder, deferMount: true)
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+            let fixture = try await makeFixture(turns: turns, recorder: recorder, deferMount: true, sourceItems: source)
             defer {
-                AgentTranscriptTailRenderProbe.sink = nil
                 fixture.window.contentView = nil
                 fixture.window.close()
             }
@@ -209,48 +251,83 @@
             fixture.window.contentView = fixture.host
             var lastProgressAt = ProcessInfo.processInfo.systemUptime
             var tailWasAttached = false
-            var tailWasVisible = false
-            let tailIsVisible = {
-                let tailViews = recorder.attached(last, window: fixture.window)
-                tailWasAttached = tailWasAttached || !tailViews.isEmpty
-                return recorder.bodies[last] != nil && tailViews.contains { !$0.visibleRect.isEmpty }
-            }
+            var witnessedScrollView: NSScrollView?
+            var lastViewport: RevealViewport?
+            var lastTailFrame: NSRect?
             let diagnostics = {
-                let visibleNow = tailIsVisible()
                 let quietAgeMS = Int((ProcessInfo.processInfo.systemUptime - lastProgressAt) * 1000)
                 return [
                     "turns=\(turns)",
                     "tailBodyObserved=\(recorder.bodies[last] != nil)",
                     "tailWasAttached=\(tailWasAttached)",
-                    "tailWasVisible=\(tailWasVisible)",
-                    "tailVisibleNow=\(visibleNow)",
+                    "tailWasVisible=\(witnessedScrollView != nil)",
+                    "tailFrameInClipAtReveal=\(lastTailFrame.map { NSStringFromRect($0) } ?? "n/a")",
+                    "visible=\(lastViewport.map { NSStringFromRect($0.visible) } ?? "n/a")",
+                    "document=\(lastViewport.map { NSStringFromRect($0.documentBounds) } ?? "n/a")",
+                    "bottomGap=\(lastViewport.map { String(describing: $0.bottomGap) } ?? "n/a")",
+                    "hostLayouts=\(fixture.host.layouts)",
+                    "renderEvents=\(recorder.serial)",
                     "built=\(recorder.bodies.count)",
                     "measured=\(recorder.measuredRowCount)",
-                    "quietAgeMS=\(tailWasVisible ? String(quietAgeMS) : "n/a")"
+                    "quietAgeMS=\(witnessedScrollView != nil ? String(quietAgeMS) : "n/a")"
                 ].joined(separator: " ")
             }
-            try await wait(fixture, seconds: 8, gate: "revealed tail", diagnostics: diagnostics, until: tailIsVisible)
-            tailWasVisible = true
+            try await wait(fixture, seconds: 8, gate: "revealed tail", diagnostics: diagnostics) {
+                let tailViews = recorder.attached(last, window: fixture.window)
+                tailWasAttached = tailWasAttached || !tailViews.isEmpty
+                guard recorder.bodies[last] != nil else { return false }
+                for tailView in tailViews {
+                    guard let scrollView = tailView.enclosingScrollView,
+                          let viewport = RevealViewport(scrollView: scrollView, window: fixture.window)
+                    else { continue }
+                    let clip = scrollView.contentView
+                    let tailFrame = clip.convert(tailView.bounds, from: tailView)
+                    lastViewport = viewport
+                    lastTailFrame = tailFrame
+                    if !clip.bounds.intersection(tailFrame).isEmpty {
+                        witnessedScrollView = scrollView
+                        return true
+                    }
+                }
+                return false
+            }
+            let scrollView = try XCTUnwrap(witnessedScrollView)
 
-            var previousWork = (built: recorder.bodies.count, measured: recorder.measuredRowCount)
-            lastProgressAt = ProcessInfo.processInfo.systemUptime
+            // The fixed target is outside the lazy rows, with 16 points of padding.
+            // The macOS 14 sentinel can contribute another point and 12 points of spacing.
+            let expectedBottomGap: ClosedRange<CGFloat> = if #available(macOS 15.0, *) {
+                14 ... 18
+            } else {
+                14 ... 31
+            }
+            var previousProgress: RevealProgress?
             try await wait(fixture, seconds: 8, gate: "settled reveal work", diagnostics: diagnostics) {
                 let now = ProcessInfo.processInfo.systemUptime
-                let work = (built: recorder.bodies.count, measured: recorder.measuredRowCount)
-                // Count all distinct work since mount and start a new observation window on growth.
-                if work != previousWork {
-                    previousWork = work
+                let viewport = RevealViewport(scrollView: scrollView, window: fixture.window)
+                lastViewport = viewport
+                guard let viewport, expectedBottomGap.contains(viewport.bottomGap) else {
+                    previousProgress = nil
+                    lastProgressAt = now
+                    return false
+                }
+                let progress = RevealProgress(
+                    viewport: viewport, hostLayouts: fixture.host.layouts, renderEvents: recorder.serial
+                )
+                // Keep all counts since mount, including repeated work while layout converges.
+                if progress != previousProgress {
+                    previousProgress = progress
                     lastProgressAt = now
                 }
                 return now - lastProgressAt >= 0.25
             }
+            let viewport = try XCTUnwrap(previousProgress).viewport.viewportSize
             let rows = fixture.store.snapshot.presentation.visibleRows.count
             let built = recorder.bodies.count
             let measured = recorder.measuredRowCount
             let sizes = recorder.counts.values.reduce(0) { $0 + ($1["size"] ?? 0) }
             let bodyCalls = recorder.bodies.values.reduce(0, +)
             print("TRANSCRIPT_REVEAL turns=\(turns) rows=\(rows) hiddenBuilt=\(hiddenBodies) hiddenMeasured=\(hiddenMeasurements) built=\(built) measured=\(measured) bodyCalls=\(bodyCalls) sizeCalls=\(sizes)")
-            return (rows, built, measured)
+            return (rows, built, measured, viewport)
         }
 
         func testRowBoundaryKeepsNativeIdentitySelectionAndDeliversChangedInputs() async throws {
@@ -603,7 +680,7 @@
 
         private func makeFixture(
             turns: Int, recorder: Recorder, workload: Workload = .richConclusion,
-            deferMount: Bool = false, viewportHeight: CGFloat = 800
+            deferMount: Bool = false, viewportHeight: CGFloat = 800, sourceItems: [AgentChatItem]? = nil
         ) async throws -> Fixture {
             _ = NSApplication.shared
             let state = WindowState(
@@ -650,7 +727,7 @@
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             session.markCurrentBindingHydrated()
             session.isTranscriptWindowExpanded = true
-            var source = Self.items(turns: turns)
+            var source = sourceItems ?? Self.items(turns: turns)
             if workload == .shortNarration {
                 let index = source.count - 1
                 source[index].text = "Checking "

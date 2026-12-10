@@ -9416,6 +9416,19 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.isPinned == true)
             XCTAssertTrue(CommandCenterSubmissionHost.edit(row, .rename("CC renamed")))
             XCTAssertEqual(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.name, "CC renamed")
+            let otherIncarnation = DomainAgentSessionLinkEndpointIdentity(
+                windowID: endpoint.windowID, workspaceID: endpoint.workspaceID,
+                tabID: endpoint.tabID, sessionID: endpoint.sessionID,
+                persistentBindingGeneration: endpoint.persistentBindingGeneration,
+                bindingTransitionGeneration: endpoint.bindingTransitionGeneration &+ 1
+            )
+            let staleBindingRow = CommandCenterSessionRow(
+                sessionID: sessionID, workspaceID: workspace.id, tabID: tabID, name: row.name,
+                provider: nil, attention: .idle, detail: nil, provenance: .live(otherIncarnation, sequence: 0, observedAt: Date())
+            )
+            XCTAssertFalse(CommandCenterSubmissionHost.canEdit(staleBindingRow))
+            XCTAssertFalse(CommandCenterSubmissionHost.edit(staleBindingRow, .rename("Must not rename another incarnation")))
+            XCTAssertEqual(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.name, "CC renamed")
             let staleRow = CommandCenterSessionRow(sessionID: sessionID, workspaceID: UUID(), tabID: tabID, name: "Wrong project", provider: nil, attention: .idle, detail: nil, provenance: row.provenance)
             XCTAssertFalse(CommandCenterSubmissionHost.edit(staleRow, .rename("Must not rename")))
             XCTAssertEqual(starts, 0)
@@ -11279,6 +11292,250 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     XCTAssertTrue(snapshot.unresolvedSessions.isEmpty)
                     XCTAssertTrue(snapshot.recordsComplete)
                 }
+            }
+        }
+    }
+
+    /// Defect #4 (#1877): After host adoption clears `isAwaitingWorkspaceAdoption`, `refreshSessionListCache`
+    /// populates the index asynchronously (`ownerValidatedSessionListCacheReady == false`). A replica in that
+    /// window must not claim `hasCurrentMetadataOwner == true` and trigger `replica_mismatch` against a ready peer,
+    /// and flipping readiness must invalidate `WindowFence.isCurrent()`.
+    func testPostAdoptionUnreadySessionListCacheYieldsMetadataWithoutReplicaMismatch() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            try await withCarrierWindows(count: 2) { windows in
+                let target = UUID(), parent = UUID()
+                let tab = ComposeTabState(name: "Indexing Replica", activeAgentSessionID: target)
+                let workspace = WorkspaceModel(name: "Indexing Replicas", repoPaths: [], ephemeralFlag: true, composeTabs: [tab])
+                var populated = carrierEntry(target, tabID: tab.id, savedAt: 25, state: "completed")
+                populated.parentSessionID = parent
+                installCarrierWindow(windows[0], workspace: workspace, entries: [target: populated])
+                // Window 1 has completed workspace adoption (isAwaitingWorkspaceAdoption == false)
+                // with a current owner, but its async session-list cache has not finished populating yet.
+                installCarrierWindow(windows[1], workspace: workspace, entries: [:])
+                let owner1 = try XCTUnwrap(windows[1].agentModeViewModel.sessionIndexStore.sessionIndexOwner)
+                windows[1].agentModeViewModel.sessionIndexStore.setSessionListCacheReady(false, for: owner1)
+                XCTAssertFalse(windows[1].agentModeViewModel.isAwaitingWorkspaceAdoption)
+                XCTAssertFalse(windows[1].agentModeViewModel.ownerValidatedSessionListCacheReady)
+
+                let capture = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [target])
+                let readyRow = try XCTUnwrap(capture.rows.first { $0.window === windows[0] })
+                let indexingRow = try XCTUnwrap(capture.rows.first { $0.window === windows[1] })
+                XCTAssertTrue(readyRow.hasCurrentMetadataOwner)
+                XCTAssertFalse(indexingRow.hasCurrentMetadataOwner)
+                XCTAssertTrue(capture.isCurrent())
+
+                for ordered in [windows, Array(windows.reversed())] {
+                    let source = LiveAgentSessionInventorySource(scanner: Scanner(), windows: { ordered }, links: { ([], []) })
+                    let snapshot = try await source.snapshot(read: .init(loadedOnly: true))
+                    XCTAssertEqual(Set(snapshot.records.keys), [target])
+                    XCTAssertEqual(snapshot.records[target]?.parentSessionID, parent)
+                    XCTAssertEqual(snapshot.records[target]?.runState, .completed)
+                    XCTAssertTrue(snapshot.unresolvedSessions.isEmpty)
+                    XCTAssertTrue(snapshot.recordsComplete)
+                }
+
+                // When Window 1's index finishes, the pre-ready capture fence must invalidate cleanly.
+                windows[1].agentModeViewModel.sessionIndexStore.setSessionListCacheReady(true, for: owner1)
+                XCTAssertFalse(capture.isCurrent(), "Flipping ownerValidatedSessionListCacheReady must invalidate WindowFence")
+            }
+        }
+    }
+
+    /// Defect #4 (#1877): A retained live session whose sole physical carrier is its matching stashed
+    /// tab must not be falsely flagged as a contradictory carrier, while a mismatched tab/workspace
+    /// live session must remain contradictory.
+    func testRetainedLiveSessionOnMatchingStashedCarrierIsNotMarkedContradictory() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            try await withCarrierWindows(count: 1) { windows in
+                let window = try XCTUnwrap(windows.first)
+                let target = UUID(), mismatched = UUID()
+                let archivedTab = ComposeTabState(name: "Archived Running", activeAgentSessionID: target)
+                let otherArchivedTab = ComposeTabState(name: "Other Archived", activeAgentSessionID: mismatched)
+                var workspace = WorkspaceModel(name: "Stashed Live", repoPaths: [], ephemeralFlag: true, composeTabs: [])
+                workspace.stashedTabs = [StashedTab(tab: archivedTab), StashedTab(tab: otherArchivedTab)]
+                installCarrierWindow(
+                    window, workspace: workspace,
+                    entries: [
+                        target: carrierEntry(target, tabID: archivedTab.id, state: "completed"),
+                        mismatched: carrierEntry(mismatched, tabID: otherArchivedTab.id)
+                    ],
+                    live: (sessionID: target, tabID: archivedTab.id, state: .running)
+                )
+                // Also install a mismatched live session at a different tabID for `mismatched`.
+                let wrongTabSession = AgentModeViewModel.TabSession(tabID: UUID())
+                wrongTabSession.installPersistentSessionBinding(
+                    .init(tabID: wrongTabSession.tabID, sessionID: mismatched, workspaceID: workspace.id)
+                )
+                window.agentModeViewModel.test_installLiveSession(wrongTabSession)
+
+                let capture = AgentSessionCarrierResolver.capture(windows: [window], sessionIDs: [target, mismatched])
+                XCTAssertFalse(capture.contradictoryCarrierSessionIDs.contains(target))
+                XCTAssertFalse(capture.ambiguousSessionIDs.contains(target))
+                XCTAssertEqual(capture.uniqueLocations[target]?.tab.id, archivedTab.id)
+                XCTAssertNotNil(capture.uniqueLocations[target]?.stashedTabID)
+
+                XCTAssertTrue(capture.contradictoryCarrierSessionIDs.contains(mismatched))
+                XCTAssertTrue(capture.ambiguousSessionIDs.contains(mismatched))
+
+                let source = LiveAgentSessionInventorySource(scanner: Scanner(), windows: { windows }, links: { ([], []) })
+                let inventory = try await source.snapshot(read: .init(loadedOnly: true))
+                XCTAssertEqual(inventory.records[target]?.isArchived, true)
+                XCTAssertEqual(inventory.records[target]?.runState, .running)
+                XCTAssertEqual(inventory.unresolvedSessions[mismatched], "ambiguous_binding")
+
+                // A second process-owned writer can exist without a presenting window.
+                let competingScope = AgentSessionRuntimeStore.shared.makeScope()
+                let competingSession = competingScope.makeSession(tabID: archivedTab.id)
+                competingSession.installPersistentSessionBinding(
+                    .init(tabID: archivedTab.id, sessionID: target, workspaceID: workspace.id)
+                )
+                competingScope.installSession(competingSession)
+                defer { competingScope.removeAllSessions() }
+
+                let conflicted = try await source.snapshot(read: .init(loadedOnly: true))
+                XCTAssertNil(conflicted.records[target])
+                XCTAssertEqual(conflicted.unresolvedSessions[target], "ambiguous_binding")
+            }
+        }
+    }
+
+    /// Defect #4 (#1877): When a canonical window attempts a workspace switch A -> B that suspends
+    /// or is refused before host adoption, `AgentSessionCarrierResolver.capture` and
+    /// `OpenWindowsDelegationProvenanceSource` must keep Workspace A's live session unique to A
+    /// without stamping it with B or marking it contradictory/ambiguous.
+    func testCanonicalHostSuspendedAndRefusedSwitchPreservesCarrierAndProvenanceUniqueness() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            struct StubSwitchRefusal: Error {}
+
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CanonicalCarrierSwitch-\(UUID().uuidString)", isDirectory: true)
+            let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
+            let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
+            try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "canonical-carrier-\(UUID().uuidString)", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"),
+                externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            addTeardownBlock {
+                _ = await runtime.shutdown()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            addTeardownBlock { @MainActor in
+                GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            }
+            let transport = MCPService(
+                controller: ServerController(), hostBootstrapOperation: {},
+                controllerStartOperation: {}, controllerFullShutdownOperation: {}
+            )
+            addTeardownBlock { await transport.fullShutdown() }
+
+            let providerResources = AgentRunProviderComposition(
+                headless: { _, _ in preconditionFailure("Carrier switch test must not launch headless provider") },
+                acp: { _, _ in preconditionFailure("Carrier switch test must not launch ACP provider") },
+                controller: { _, _ in preconditionFailure("Carrier switch test must not launch ACP controller") }
+            )
+            let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                let activeHost = window.agentModeViewModel.runtimeHost
+                if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    await window.tearDown()
+                }
+                if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                    _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+                }
+            }
+
+            let sessionID = UUID()
+            let tabA = ComposeTabState(name: "Host A Session", activeAgentSessionID: sessionID)
+            var workspaceA = WorkspaceModel(
+                name: "Workspace A", repoPaths: [repoA.path],
+                customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+            )
+            workspaceA.composeTabs = [tabA]
+            workspaceA.activeComposeTabID = tabA.id
+            let savedA = AgentSession(
+                id: sessionID, workspaceID: workspaceA.id, composeTabID: tabA.id,
+                name: tabA.name, items: [AgentChatItemPersist(from: .user("hello", sequenceIndex: 0))]
+            )
+            _ = try await AgentSessionDataService.shared.saveAgentSession(savedA, for: workspaceA)
+            let workspaceB = WorkspaceModel(
+                name: "Workspace B", repoPaths: [repoB.path],
+                customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+            )
+
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+            _ = try await authority.create(
+                workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+            )
+            _ = try await authority.create(
+                workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+            )
+            try await AsyncTestWait.waitUntil("project workspaces A and B") {
+                window.workspaceManager.workspace(withID: workspaceA.id) != nil
+                    && window.workspaceManager.workspace(withID: workspaceB.id) != nil
+            }
+            let switchedA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "carrierA", silent: true)
+            XCTAssertTrue(switchedA.didSwitch)
+            let adoptedA = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+            XCTAssertTrue(adoptedA)
+            let vm = window.agentModeViewModel
+            let hostA = vm.runtimeHost
+            let sessionA = await vm.ensureSessionReady(tabID: tabA.id, expectedWorkspaceID: workspaceA.id)
+            XCTAssertEqual(sessionA.activeAgentSessionID, sessionID)
+
+            // Suspend and then refuse host preparation for Workspace B.
+            let enteredPreparation = expectation(description: "entered workspace B host preparation")
+            let releasePreparation = AsyncStream<Void>.makeStream()
+            let previousPreparation = vm.canonicalWorkspaceHostPreparation
+            vm.canonicalWorkspaceHostPreparation = { _, _, _ in
+                enteredPreparation.fulfill()
+                var release = releasePreparation.stream.makeAsyncIterator()
+                _ = await release.next()
+                throw StubSwitchRefusal()
+            }
+            defer {
+                releasePreparation.continuation.finish()
+                vm.canonicalWorkspaceHostPreparation = previousPreparation
+            }
+
+            let switchTask = Task { @MainActor in
+                await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "carrierB", silent: true)
+            }
+            await fulfillment(of: [enteredPreparation], timeout: 3)
+
+            // While switch to B is suspended: capture must not stamp S_A with B or mark contradictory.
+            let suspendedCapture = AgentSessionCarrierResolver.capture(windows: [window], sessionIDs: [sessionID])
+            XCTAssertFalse(suspendedCapture.contradictoryCarrierSessionIDs.contains(sessionID))
+            XCTAssertFalse(suspendedCapture.ambiguousSessionIDs.contains(sessionID))
+            XCTAssertFalse(suspendedCapture.claimedWorkspaceIDs[sessionID]?.contains(workspaceB.id) == true)
+            let provenanceSource = OpenWindowsDelegationProvenanceSource(windows: { [window] })
+            XCTAssertEqual(provenanceSource.resolutionState(for: sessionID), .unique)
+
+            // Release preparation to refuse B: S_A must still stay unique to A, never stamped with B.
+            releasePreparation.continuation.finish()
+            _ = await switchTask.value
+            try await AsyncTestWait.waitUntil("workspace B activation refusal settles") {
+                vm.refusedWorkspaceActivationOwner != nil
+            }
+            XCTAssertNotNil(vm.refusedWorkspaceActivationOwner)
+
+            let refusedCapture = AgentSessionCarrierResolver.capture(windows: [window], sessionIDs: [sessionID])
+            XCTAssertFalse(refusedCapture.contradictoryCarrierSessionIDs.contains(sessionID))
+            XCTAssertFalse(refusedCapture.ambiguousSessionIDs.contains(sessionID))
+            XCTAssertFalse(refusedCapture.claimedWorkspaceIDs[sessionID]?.contains(workspaceB.id) == true)
+            XCTAssertEqual(provenanceSource.resolutionState(for: sessionID), .unique)
+
+            if !hostA.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([hostA.beginFinalShutdown()])
             }
         }
     }

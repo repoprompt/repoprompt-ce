@@ -107,6 +107,7 @@ enum AgentSessionCarrierResolver {
                     && store.sessionIndexOwner == fence.owner
                     && store.latestSessionIndexOwner == fence.latestOwner
                     && viewModel.isAwaitingWorkspaceAdoption == fence.isAwaitingWorkspaceAdoption
+                    && store.ownerValidatedSessionListCacheReady == fence.sessionListCacheReady
             }
         }
     }
@@ -117,6 +118,7 @@ enum AgentSessionCarrierResolver {
         let owner: AgentModeViewModel.SessionIndexOwner?
         let latestOwner: AgentModeViewModel.SessionIndexOwner?
         let isAwaitingWorkspaceAdoption: Bool
+        let sessionListCacheReady: Bool
     }
 
     private struct PhysicalKey: Hashable {
@@ -175,6 +177,7 @@ enum AgentSessionCarrierResolver {
         let workspace: WorkspaceModel?
         let entries: [UUID: AgentSessionIndexEntry]
         let hasCurrentOwner: Bool
+        let sessionListCacheReady: Bool
         let directCarriers: [WorkspaceManagerViewModel.SessionCarrier]
     }
 
@@ -224,11 +227,13 @@ enum AgentSessionCarrierResolver {
             let store = vm.sessionIndexStore
             let owner = store.sessionIndexOwner
             let isAwaitingWorkspaceAdoption = vm.isAwaitingWorkspaceAdoption
+            let sessionListCacheReady = store.ownerValidatedSessionListCacheReady
             let validOwner = !isAwaitingWorkspaceAdoption
                 && (owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false)
             snapshot.fences.append(WindowFence(
                 window: window, workspaceID: workspace?.id, owner: owner, latestOwner: store.latestSessionIndexOwner,
-                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption
+                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption,
+                sessionListCacheReady: sessionListCacheReady
             ))
             let ownerEntries = validOwner ? store.ownerValidatedSessionIndex : [:]
             var entries: [UUID: AgentSessionIndexEntry] = [:]
@@ -257,6 +262,7 @@ enum AgentSessionCarrierResolver {
             tabIDs.formUnion(direct.map(\.tab.id))
             captures.append(WindowCapture(
                 window: window, workspace: workspace, entries: entries, hasCurrentOwner: validOwner,
+                sessionListCacheReady: sessionListCacheReady,
                 directCarriers: direct
             ))
         }
@@ -359,10 +365,12 @@ enum AgentSessionCarrierResolver {
                 }
                 // A historical candidate that loses fallback selection stays metadata-only.
                 guard let effectiveID, ids.contains(effectiveID), let workspace = capture.workspace else { continue }
+                let entry = capture.entries[effectiveID]
                 snapshot.rows.append(Observation(
                     window: window, workspaceID: workspace.id, workspaceName: workspace.name,
                     sessionID: effectiveID, tab: tab, stashedTabID: carrier.stashedTabID,
-                    entry: capture.entries[effectiveID], hasCurrentMetadataOwner: capture.hasCurrentOwner
+                    entry: entry,
+                    hasCurrentMetadataOwner: capture.hasCurrentOwner && (capture.sessionListCacheReady || entry != nil)
                 ))
             }
         }
@@ -380,7 +388,7 @@ enum AgentSessionCarrierResolver {
             let keys = physicalKeys[id] ?? []
             let hasUnmatchedAddress = !keys.isEmpty && addresses.contains { address in
                 !keys.contains { key in
-                    key.workspaceID == address.workspaceID && key.tabID == address.tabID && key.stashedTabID == nil
+                    key.workspaceID == address.workspaceID && key.tabID == address.tabID
                 }
             }
             if addresses.count > 1 || hasUnmatchedAddress {

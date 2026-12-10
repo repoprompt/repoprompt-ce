@@ -618,6 +618,24 @@ final class AgentSessionMCPRuntime {
         )
     }
 
+    func mcpSnapshot(sessionID: UUID) -> AgentRunMCPSnapshot? {
+        guard let session = controlRead(sessionID: sessionID).session else { return nil }
+        return mcpReadSnapshot(for: session)
+    }
+
+    func mcpSnapshot(registration: AgentRunSessionStore.Registration) -> AgentRunMCPSnapshot? {
+        guard let cursor = waitCursor(sessionID: registration.sessionID),
+              cursor.registration == registration,
+              let session = controlRead(sessionID: cursor.registration.sessionID, registration: cursor.registration).session,
+              let context = session.mcpControlContext,
+              context.registration == cursor.registration,
+              context.currentEpoch == cursor.epoch
+        else {
+            return nil
+        }
+        return mcpReadSnapshot(for: session)
+    }
+
     private func buildSnapshot(
         for session: AgentTabSession, context: AgentMCPControlContext,
         canonicalTerminalState: AgentSessionRunState?, canonicalProviderRunID: UUID?,
