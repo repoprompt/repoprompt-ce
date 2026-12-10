@@ -9416,6 +9416,19 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.isPinned == true)
             XCTAssertTrue(CommandCenterSubmissionHost.edit(row, .rename("CC renamed")))
             XCTAssertEqual(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.name, "CC renamed")
+            let otherIncarnation = DomainAgentSessionLinkEndpointIdentity(
+                windowID: endpoint.windowID, workspaceID: endpoint.workspaceID,
+                tabID: endpoint.tabID, sessionID: endpoint.sessionID,
+                persistentBindingGeneration: endpoint.persistentBindingGeneration,
+                bindingTransitionGeneration: endpoint.bindingTransitionGeneration &+ 1
+            )
+            let staleBindingRow = CommandCenterSessionRow(
+                sessionID: sessionID, workspaceID: workspace.id, tabID: tabID, name: row.name,
+                provider: nil, attention: .idle, detail: nil, provenance: .live(otherIncarnation, sequence: 0, observedAt: Date())
+            )
+            XCTAssertFalse(CommandCenterSubmissionHost.canEdit(staleBindingRow))
+            XCTAssertFalse(CommandCenterSubmissionHost.edit(staleBindingRow, .rename("Must not rename another incarnation")))
+            XCTAssertEqual(window.promptManager.currentComposeTabs.first { $0.id == tabID }?.name, "CC renamed")
             let staleRow = CommandCenterSessionRow(sessionID: sessionID, workspaceID: UUID(), tabID: tabID, name: "Wrong project", provider: nil, attention: .idle, detail: nil, provenance: row.provenance)
             XCTAssertFalse(CommandCenterSubmissionHost.edit(staleRow, .rename("Must not rename")))
             XCTAssertEqual(starts, 0)

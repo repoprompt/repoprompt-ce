@@ -714,6 +714,11 @@ extension AgentModeViewModel {
         if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
             sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID
         ), writer.scope !== runtimeSessionStore {
+            if AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer) {
+                throw MCPError.invalidParams(
+                    "The Agent session is owned by a detached background runtime host; control it by session_id or reopen its workspace."
+                )
+            }
             throw MCPError.invalidParams("The Agent session is owned by another window's runtime; target it from that window.")
         }
     }
