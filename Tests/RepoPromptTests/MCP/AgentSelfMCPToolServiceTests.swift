@@ -128,6 +128,205 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
         #endif
     }
 
+    func testAttachedWindowProductionResolverAppliesOutboundFencedAutoWakeAndKeepAlive() async throws {
+        #if DEBUG
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AttachedWindowSelfWake-\(UUID())")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let domain = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "attached-self-wake-\(UUID())", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            try await domain.start()
+            addTeardownBlock {
+                _ = await domain.shutdown()
+                try? FileManager.default.removeItem(at: directory)
+            }
+
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(domain) {
+                let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+                GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+                let window = WindowState()
+                GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+                WindowStatesManager.shared.registerWindowState(window)
+                let manager = ServerNetworkManager.shared
+                let clientName = "attached-self-wake-\(UUID().uuidString)"
+                let connectionID = UUID()
+                let runID = UUID()
+                let tabID = UUID()
+                let previousSelfWake = GlobalSettingsStore.shared.scalarPreferences.agentMode?.allowsSelfWakeConfiguration
+                var activatedGrant: DomainAgentSessionLinkGrant?
+
+                @MainActor
+                func tearDownFixture() async {
+                    GlobalSettingsStore.shared.updateAgentModeScalar(commit: false) { $0.allowsSelfWakeConfiguration = previousSelfWake }
+                    if let activatedGrant {
+                        _ = await AgentSessionLinkRuntimeBridge.sharedLinkAuthority.revoke(
+                            linkID: activatedGrant.id, generation: activatedGrant.generation, reason: .userRequested
+                        )
+                    }
+                    await manager.clearClientConnectionPolicy(for: clientName, windowID: window.windowID, runID: runID)
+                    await manager.removeConnection(connectionID)
+                    await manager.cleanupRunRoutingState(for: runID, windowID: window.windowID)
+                    await manager.stop()
+                    await window.tearDown()
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                }
+
+                do {
+                    await window.workspaceManager.awaitInitialized()
+                    let workspace = window.workspaceManager.createWorkspace(
+                        name: "Attached self wake \(UUID().uuidString.prefix(8))",
+                        repoPaths: [],
+                        ephemeral: true
+                    )
+                    let switchResult = await window.workspaceManager.switchWorkspace(
+                        to: workspace,
+                        saveState: false,
+                        reason: "attachedSelfWakeInitial"
+                    )
+                    XCTAssertEqual(switchResult, .switched)
+                    let workspaceIndex = try XCTUnwrap(
+                        window.workspaceManager.workspaces.firstIndex { $0.id == workspace.id }
+                    )
+                    window.workspaceManager.workspaces[workspaceIndex].composeTabs = [
+                        ComposeTabState(id: tabID, name: "Attached self wake")
+                    ]
+                    window.workspaceManager.workspaces[workspaceIndex].activeComposeTabID = tabID
+                    let reloadResult = await window.workspaceManager.reactivateWorkspaceAfterReplacement(
+                        window.workspaceManager.workspaces[workspaceIndex],
+                        reason: "attachedSelfWakeTab"
+                    )
+                    XCTAssertEqual(reloadResult, .switched)
+                    let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                    window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+
+                    let vm = window.agentModeViewModel
+                    let session = vm.session(for: tabID)
+                    session.hasLoadedPersistedState = true
+                    session.oversight.autoWakeOnUpdates = false
+                    session.oversight.routineWakeIntervalEnabled = false
+                    session.installRunID(runID)
+                    _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    let attempt = session.beginRunAttempt(source: "test.attached-self-wake")
+                    session.runState = .running
+                    let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: tabID)
+                    XCTAssertNil(AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint)?.activation)
+
+                    let target = DomainAgentSessionLinkEndpointIdentity(
+                        windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: UUID(), sessionID: UUID(),
+                        persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+                    )
+                    let sharedAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
+                    guard case let .reserved(reservation, _) = await sharedAuthority.reserveLink(
+                        observer: endpoint, target: target, capabilities: DomainAgentSessionLinkCapability.managed
+                    ), case let .activated(activated) = await sharedAuthority.activateLink(
+                        reservation: reservation,
+                        initialSnapshot: .init(
+                            sessionID: target.sessionID, displayName: "Target", providerDisplayName: "Fake", status: .idle,
+                            board: .empty, idleForSend: true, pendingInteractionKind: nil,
+                            latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date()
+                        ),
+                        sourcePublicationSequence: 1
+                    ) else {
+                        await tearDownFixture()
+                        return XCTFail("Expected live outbound grant on shared authority")
+                    }
+                    activatedGrant = activated.grant
+
+                    let receipt = await manager.installClientConnectionPolicy(
+                        for: clientName,
+                        windowID: window.windowID,
+                        restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
+                        oneShot: true,
+                        reason: "Attached window self-wake test",
+                        ttl: 15,
+                        tabID: tabID,
+                        runID: runID,
+                        additionalTools: nil,
+                        purpose: .agentModeRun,
+                        taskLabelKind: nil,
+                        allowsAgentExternalControlTools: false,
+                        requiresExpectedAgentPID: false
+                    )
+                    XCTAssertNotNil(receipt)
+                    await manager.debugInstallDirectAdmissionConnectionForTesting(
+                        connectionID: connectionID,
+                        connection: TestMCPServerConnection(),
+                        pendingClientID: clientName
+                    )
+                    let applied = await manager.debugApplyPendingPolicy(
+                        clientName: clientName,
+                        connectionID: connectionID,
+                        clientPid: Int(getpid()),
+                        bootstrapClientName: "repoprompt_ce_cli_debug",
+                        sessionKey: "attached-self-wake-\(runID.uuidString)",
+                        pidGateTimeout: 0.25,
+                        requireRunRouting: true
+                    )
+                    XCTAssertEqual(applied.outcome, "applied")
+                    XCTAssertEqual(applied.runID, runID)
+
+                    GlobalSettingsStore.shared.updateAgentModeScalar(commit: false) { $0.allowsSelfWakeConfiguration = true }
+                    let service = window.mcpServer.agentSelfToolService(route: window.mcpServer.routeResources)
+                    let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+                    let invocation = ToolInvocationContext(
+                        origin: .network, invocationID: UUID(), requestID: nil, toolName: MCPWindowToolName.selfConfigureWake,
+                        metadata: .init(connectionID: connectionID, clientName: clientName, windowID: window.windowID),
+                        dispatchAuthorization: nil
+                    )
+
+                    // Positive outbound-fenced Auto-wake patch through production resolveWakeRoute + resolveLinkAuthority
+                    // (without bootstrap activation).
+                    let autoWakePatch: [String: Value] = [
+                        "auto_wake_on_updates": .bool(true), "routine_interval_seconds": .int(300)
+                    ]
+                    let autoWakeResult: Value = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                        try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                            try await service.configureWake(args: autoWakePatch)
+                        }
+                    }
+                    XCTAssertEqual(autoWakeResult.objectValue?["result"], .string("applied"))
+                    XCTAssertEqual(autoWakeResult.objectValue?["changed"], .object(autoWakePatch))
+                    XCTAssertEqual(autoWakeResult.objectValue?["persistence"], .string("requested"))
+                    XCTAssertTrue(session.oversight.autoWakeOnUpdates)
+                    XCTAssertTrue(session.oversight.routineWakeIntervalEnabled)
+                    XCTAssertEqual(session.oversight.routineWakeIntervalSeconds, 300)
+
+                    // Revoking the shared outbound grant refuses further Auto-wake writes while Keep-alive still works.
+                    _ = await sharedAuthority.revoke(
+                        linkID: activated.grant.id, generation: activated.grant.generation, reason: .userRequested
+                    )
+                    activatedGrant = nil
+                    let deniedAutoWake: Value = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                        try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                            try await service.configureWake(args: ["auto_wake_on_updates": .bool(false)])
+                        }
+                    }
+                    XCTAssertEqual(deniedAutoWake.objectValue?["result"], .string("not_allowed"))
+                    XCTAssertTrue(session.oversight.autoWakeOnUpdates)
+
+                    let keepAliveResult: Value = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                        try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                            try await service.configureWake(args: ["keep_alive_enabled": .bool(true)])
+                        }
+                    }
+                    XCTAssertEqual(keepAliveResult.objectValue?["result"], .string("applied"))
+                    XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+                    XCTAssertTrue(session.oversight.periodicIdleWakeAllowsStandalone)
+                } catch {
+                    await tearDownFixture()
+                    throw error
+                }
+                await tearDownFixture()
+            }
+        #else
+            throw XCTSkip("Requires DEBUG MCP routing fixtures.")
+        #endif
+    }
+
     func testIndependentHostSelfConfigureWakeAppliesAndEnforcesActivationAndRouteTokenGates() async throws {
         #if DEBUG
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("IndependentSelfWake-\(UUID())")
@@ -759,8 +958,9 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                 resolveWakeRoute: { _, origin in
                     guard self.resolvedEndpoint == origin.endpoint else { return nil }
                     let vm = self.window.agentModeViewModel
-                    return .init { patch, origin, settings, outbound in
-                        await vm.linkExecutionRuntime.agentSelfConfigureWake(
+                    let links = vm.linkExecutionRuntime
+                    return .init { patch, settings, outbound in
+                        await links.agentSelfConfigureWake(
                             patch: patch, origin: origin, settings: settings, outbound: outbound,
                             isRouteCurrent: { self.wakeRouteCurrent }
                         )

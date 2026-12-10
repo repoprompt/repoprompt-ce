@@ -30,7 +30,7 @@ struct AgentSelfMCPToolService {
     let readSelf: (WindowState, Endpoint, AgentSelfMCPCallOrigin) -> AgentSelfContextSnapshot?
     let scheduleCompact: (WindowState, Endpoint, AgentSelfMCPCallOrigin, String, String) async -> Admission
     var resolveWakeRoute: (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute? = { _, _ in nil }
-    var resolveLinkAuthority: (() -> DomainAgentSessionLinkAuthority)?
+    let resolveLinkAuthority: () -> DomainAgentSessionLinkAuthority
     var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSelf) }
 
     #if DEBUG
@@ -49,9 +49,10 @@ struct AgentSelfMCPToolService {
     }
 
     struct WakeRoute {
+        /// Runs the guarded runtime admission (`agentSelfConfigureWake`) for the bound caller origin
+        /// and returns the changed wake fields, or `nil` when refused; must not fabricate results.
         let apply: @MainActor (
             _ patch: WakePatch,
-            _ origin: AgentSelfMCPCallOrigin,
             _ settings: GlobalSettingsStore,
             _ outbound: DomainAgentSessionLinkOutboundCommit?
         ) async -> [String: Value]?
@@ -115,7 +116,7 @@ struct AgentSelfMCPToolService {
             captureRequestMetadata: captureRequestMetadata,
             resolveWakeRoute: resolveWakeRoute,
             settings: settings,
-            authority: authority ?? resolveLinkAuthority?(),
+            authority: authority ?? resolveLinkAuthority(),
             beforeMutation: beforeMutation
         )
     }
@@ -126,7 +127,7 @@ struct AgentSelfMCPToolService {
         captureRequestMetadata: () async -> MCPRequestMetadata,
         resolveWakeRoute: (MCPRequestMetadata, AgentSelfMCPCallOrigin) async -> WakeRoute?,
         settings: GlobalSettingsStore? = nil,
-        authority: DomainAgentSessionLinkAuthority? = nil,
+        authority: DomainAgentSessionLinkAuthority,
         beforeMutation: (() async -> Void)? = nil
     ) async throws -> Value {
         let denied: Value = .object([
@@ -142,7 +143,7 @@ struct AgentSelfMCPToolService {
         let patch = WakePatch(
             autoWake: autoWake, routineSeconds: routine, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
         )
-        let outbound: DomainAgentSessionLinkOutboundCommit? = if patch.changesAutoWake, let authority {
+        let outbound: DomainAgentSessionLinkOutboundCommit? = if patch.changesAutoWake {
             await authority.outboundGrantCommit(observerEndpoint: endpoint)
         } else {
             nil
@@ -150,7 +151,7 @@ struct AgentSelfMCPToolService {
         let metadata = await captureRequestMetadata()
         guard let route = await resolveWakeRoute(metadata, origin) else { return denied }
         if let beforeMutation { await beforeMutation() }
-        guard let changed = await route.apply(patch, origin, settings, outbound) else { return denied }
+        guard let changed = await route.apply(patch, settings, outbound) else { return denied }
         var result: [String: Value] = ["result": .string("applied"), "changed": .object(changed)]
         if !changed.isEmpty {
             result["persistence"] = .string("requested")

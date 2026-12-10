@@ -294,7 +294,7 @@ extension AgentSessionRuntimeHost {
                       routeID == origin.endpoint.windowID,
                       workspaceActivation?.isCurrent == true
                 else { return nil }
-                return .init { [weak self] patch, origin, settings, outbound in
+                return .init { [weak self] patch, settings, outbound in
                     await links.agentSelfConfigureWake(
                         patch: patch, origin: origin, settings: settings, outbound: outbound
                     ) { [weak self] in
