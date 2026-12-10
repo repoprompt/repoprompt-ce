@@ -568,7 +568,7 @@ package final class OracleBackgroundInvocationRegistry {
         publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
         operation: @escaping @MainActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
-        @MainActor @Sendable func mayStart() -> Bool {
+        let mayStart: @MainActor @Sendable () -> Bool = { [self] in
             let deletion = activeDeletionFence
             return !isShuttingDown && admissionIsCurrent()
                 && !deletion.isDeletionInProgress(owner.binding.sessionID)

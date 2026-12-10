@@ -86,7 +86,7 @@ struct OracleBackgroundControl {
             {
                 return busy
             }
-            let admits = { caller.admitsStart() && prepared.historyIsOpen() }
+            let admits: @MainActor @Sendable () -> Bool = { caller.admitsStart() && prepared.historyIsOpen() }
             guard admits() else { return OracleBackgroundControl.backgroundEnvelope(.busy, caller: caller) }
             guard caller.installStopOwner() else {
                 return OracleBackgroundControl.backgroundEnvelope(.busy, caller: caller)
