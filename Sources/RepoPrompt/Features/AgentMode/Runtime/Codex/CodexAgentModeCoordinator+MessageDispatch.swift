@@ -94,6 +94,7 @@ extension CodexAgentModeCoordinator {
     ) async -> NativeSendOutcome {
         let inputResourcesAreCurrent: @MainActor () -> Bool = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
+                && fallbackContext?.externalInputFence?.isCurrent() != false
         }
         guard inputResourcesAreCurrent() else { return .preDispatchRejected(message: "The input resource generation changed before Codex dispatch.") }
         if let refusal = codexEarlySendRefusal(

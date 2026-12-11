@@ -1375,7 +1375,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testDirectSendActiveACPRejectionAfterTransportWriteReportsSentReceipt() async throws {
-        let fixture = try await makeFixture(failPromptsContaining: "REFUSE_DIRECT_SEND")
+        let fixture = try await makeFixture(failPromptsContaining: "REFUSE_DIRECT_SEND", holdPrompts: true)
+        let gate = try XCTUnwrap(fixture.promptGate)
+        defer { gate.release() }
         let model = fixture.viewModel
         let session = fixture.session
         let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: fixture.candidate.domainEndpoint.sessionID, requiringLoadedState: true))
@@ -1404,6 +1406,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(dispatched)
         XCTAssertEqual(target, incarnation)
         XCTAssertNil(reason)
+        try await gate.waitUntilEntered()
+        let flush = try XCTUnwrap(session.acpSteeringFlushTask)
+        gate.release()
+        await flush.value
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
         XCTAssertTrue(session.pendingInstructions.isEmpty)
         let row = try XCTUnwrap(session.items.last { $0.kind == .user })
         XCTAssertEqual(itemID, row.id.uuidString)

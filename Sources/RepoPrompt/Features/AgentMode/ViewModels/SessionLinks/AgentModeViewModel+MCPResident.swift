@@ -380,7 +380,9 @@ extension AgentModeViewModel {
                 // Active ACP steers settle `.providerPromptWritten` on every definite transport
                 // write (uncertain writes settle `.unconfirmed` -> `outcome_unknown`). The frozen v1
                 // direct-send status enum has no `submitted` value, so `.sent` reports that the
-                // frame reached the live provider transport (unlike `.queued` local deferral).
+                // frame reached the live provider transport (unlike `.queued` local deferral),
+                // not that the provider accepted it. Idle ACP startup observes a different
+                // boundary and may report `outcome_unknown` after a provider rejection.
                 return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
             case .persisted, .runStartFailed:
                 return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)

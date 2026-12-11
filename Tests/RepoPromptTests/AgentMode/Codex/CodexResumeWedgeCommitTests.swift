@@ -119,6 +119,81 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         return fixture
     }
 
+    func testRunStartupPreservesContextOnlyFenceThroughCodexFallbackDrain() async throws {
+        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+        let session = fixture.session
+        await fixture.coordinator.ensureCodexNativeSession(session: session)
+        try await enableStartupWithFakeCodex(fixture)
+        let controller = try XCTUnwrap(fixture.factory.controllers.first)
+        addTeardownBlock { @MainActor in
+            await fixture.coordinator.shutdownCodexSession(session)
+        }
+
+        // The active attempt has no authoritative steer target, so startup must enqueue.
+        var routeIsCurrent = true
+        let fence = AgentDispatchFence { routeIsCurrent }
+        let context = AgentTabSession.CodexFallbackSubmissionContext(
+            queueID: UUID(), providerText: "external follow-up", attachments: [], taggedFileAttachments: [],
+            draftText: "", optimisticUserItemID: nil, origin: .manual, dispatchTicket: nil,
+            isLocalUserInput: false, externalInputFence: fence
+        )
+        let outcome = await fixture.viewModel.startAgentRun(
+            tabID: session.tabID, initialMessage: context.providerText, codexFallbackContext: context
+        )
+        guard case let .queuedFallback(queueID, _) = outcome else {
+            return XCTFail("Expected startup to queue the input, got \(String(describing: outcome))")
+        }
+        XCTAssertEqual(queueID, context.queueID)
+        let head = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(head.id, queueID)
+        XCTAssertNil(head.blockingTurn)
+        XCTAssertEqual(controller.startedTurnCount, 0)
+        XCTAssertTrue(controller.steeredTexts.isEmpty)
+
+        routeIsCurrent = false
+        let claimed = await fixture.coordinator.test_dispatchCodexFallbackHead(
+            session: session, expectedQueueID: queueID, beginsSuccessorAttempt: false
+        )
+        XCTAssertFalse(claimed)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertEqual(controller.startedTurnCount, 0)
+        XCTAssertTrue(controller.steeredTexts.isEmpty)
+    }
+
+    func testRunStartupRechecksContextOnlyFenceBeforeDirectCodexDispatch() async throws {
+        var routeIsCurrent = true
+        let fixture = makeFixture(
+            restored: true, [[.success("fresh-thread")]],
+            mcpServerEnabler: { routeIsCurrent = false
+                return true
+            }, freshSession: true
+        )
+        try await enableStartupWithFakeCodex(fixture)
+        let context = AgentTabSession.CodexFallbackSubmissionContext(
+            queueID: UUID(), providerText: "external direct input", attachments: [], taggedFileAttachments: [],
+            draftText: "", optimisticUserItemID: nil, origin: .manual, dispatchTicket: nil,
+            isLocalUserInput: false, externalInputFence: AgentDispatchFence { routeIsCurrent }
+        )
+        let outcome = await fixture.viewModel.startAgentRun(
+            tabID: fixture.session.tabID, initialMessage: context.providerText, codexFallbackContext: context
+        )
+        guard case let .preDispatchRejected(message) = outcome else {
+            return XCTFail("Expected rejection before Codex dispatch, got \(String(describing: outcome))")
+        }
+        XCTAssertFalse(routeIsCurrent, "The test must reach the coordinator after MCP preparation")
+        XCTAssertEqual(message, "The input resource generation changed before Codex dispatch.")
+        XCTAssertTrue(fixture.factory.controllers.isEmpty)
+        XCTAssertTrue(fixture.session.codexFallbackQueue.isEmpty)
+    }
+
+    private func enableStartupWithFakeCodex(_ fixture: Fixture) async throws {
+        let prompt = fixture.workspaceManager.promptViewModel
+        await prompt.awaitInitialModelRefreshCompletion()
+        fixture.viewModel.promptManager = prompt
+        try XCTUnwrap(prompt.apiSettingsViewModel).isCodexConnected = true
+    }
+
     func testContextWindowSnapshotSurvivesReconnectAndResetsWithConversation() async throws {
         let suite = "codex-window-reconnect-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
