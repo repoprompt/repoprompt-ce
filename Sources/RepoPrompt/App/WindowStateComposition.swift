@@ -70,6 +70,7 @@ struct WindowStateComposition {
     let chatDataService: ChatDataService
     let workspaceManager: WorkspaceManagerViewModel
     let workspaceCatalogStore: WorkspaceCatalogStore?
+    let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
 }
 
@@ -311,11 +312,15 @@ enum WindowStateCompositionFactory {
         )
 
         // 7) The workspace manager projects the domain's workspace authority into this presenter,
-        // while the process-owned WorkspaceCatalogStore serves lightweight metadata across windows.
+        // while process-owned WorkspaceCatalogStore and WorkspaceRuntimeRegistry serve lightweight
+        // metadata and shared active workspace runtimes across windows.
         let workspaceCatalogStore = domainRuntime.map {
             AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: $0)
         }
         workspaceCatalogStore?.start()
+        let workspaceRuntimeRegistry = domainRuntime.map {
+            AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: $0, settingsStore: settingsStore)
+        }
         let domainWorkspaceClient = domainRuntime.map {
             DomainWorkspaceAuthorityClient(store: $0.workspaceStore, windowID: windowID, metadataPathPolicy: $0.configuration.metadataPathPolicy)
         }
@@ -565,6 +570,7 @@ enum WindowStateCompositionFactory {
                 chatDataService: chatDataService,
                 workspaceManager: workspaceManager,
                 workspaceCatalogStore: workspaceCatalogStore,
+                workspaceRuntimeRegistry: workspaceRuntimeRegistry,
                 domainWorkspacePresentationBridge: domainWorkspacePresentationBridge
             )
         #else
@@ -588,6 +594,7 @@ enum WindowStateCompositionFactory {
                 chatDataService: chatDataService,
                 workspaceManager: workspaceManager,
                 workspaceCatalogStore: workspaceCatalogStore,
+                workspaceRuntimeRegistry: workspaceRuntimeRegistry,
                 domainWorkspacePresentationBridge: domainWorkspacePresentationBridge
             )
         #endif

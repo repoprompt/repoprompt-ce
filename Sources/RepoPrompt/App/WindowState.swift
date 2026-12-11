@@ -115,6 +115,11 @@ class WindowState: ObservableObject {
 
     let workspaceManager: WorkspaceManagerViewModel
     let workspaceCatalogStore: WorkspaceCatalogStore?
+    let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
+    @Published private(set) var activeWorkspaceRuntime: WorkspaceRuntime?
+    private var activeWorkspaceRuntimeLease: WorkspaceRuntimeLease?
+    private var workspaceRuntimeSyncGeneration: UInt64 = 0
+    private var workspaceRuntimeSyncTask: Task<Void, Never>?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
     weak var windowStatesManager: WindowStatesManager?
 
@@ -660,6 +665,7 @@ class WindowState: ObservableObject {
         chatDataService = composition.chatDataService
         workspaceManager = composition.workspaceManager
         workspaceCatalogStore = composition.workspaceCatalogStore
+        workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
         workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
@@ -770,6 +776,7 @@ class WindowState: ObservableObject {
             .sink { [weak self] workspaceID in
                 self?.noteActiveWorkspacePublishedForCapture(workspaceID)
                 self?.noteActiveWorkspacePublishedForTitle(workspaceID)
+                self?.syncWorkspaceRuntimeAttachment(workspaceID: workspaceID)
             }
             .store(in: &cancellables)
         workspaceManager.$activeWorkspaceSwitch
@@ -809,6 +816,19 @@ class WindowState: ObservableObject {
                       notifiedWindowID == windowID
                 else { return }
                 requestWindowTitleUpdate(reason: .activeComposeTabChanged)
+                syncWorkspaceRuntimeContext(tabID: promptManager.activeComposeTabID)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .workspaceRepoPathsDidChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                guard let self,
+                      let changedWorkspaceID = notification.userInfo?["workspaceID"] as? UUID,
+                      changedWorkspaceID == workspaceManager.activeWorkspaceID,
+                      let workspace = workspaceManager.workspace(withID: changedWorkspaceID)
+                else { return }
+                syncWorkspaceRuntimeRoots(workspaceID: changedWorkspaceID, rootPaths: workspace.repoPaths)
             }
             .store(in: &cancellables)
 
@@ -909,6 +929,91 @@ class WindowState: ObservableObject {
         windowCounter
     }
 
+    // MARK: - Process-Owned WorkspaceRuntime Viewport Binding
+
+    func syncWorkspaceRuntimeAttachment(workspaceID: UUID?) {
+        guard let registry = workspaceRuntimeRegistry else { return }
+        workspaceRuntimeSyncGeneration &+= 1
+        let generation = workspaceRuntimeSyncGeneration
+        let viewportID = DomainWorkspaceViewportID.window(windowID)
+        let priorTask = workspaceRuntimeSyncTask
+
+        guard !isClosing, let workspaceID else {
+            activeWorkspaceRuntimeLease = nil
+            activeWorkspaceRuntime = nil
+            workspaceRuntimeSyncTask = Task { [weak self] in
+                await priorTask?.value
+                _ = await registry.release(viewportID: viewportID)
+                guard let self, workspaceRuntimeSyncGeneration == generation else { return }
+                activeWorkspaceRuntimeLease = nil
+                activeWorkspaceRuntime = nil
+            }
+            return
+        }
+
+        let contextID = promptManager.activeComposeTabID
+            ?? workspaceManager.workspace(withID: workspaceID)?.activeComposeTabID
+        let rootPaths = workspaceManager.workspace(withID: workspaceID)?.repoPaths ?? []
+
+        workspaceRuntimeSyncTask = Task { [weak self] in
+            await priorTask?.value
+            guard let self, !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
+            let lease = await registry.acquire(
+                workspaceID: workspaceID,
+                viewportID: viewportID,
+                contextID: contextID,
+                rootPaths: rootPaths
+            )
+            guard !isClosing, workspaceRuntimeSyncGeneration == generation else {
+                if isClosing {
+                    _ = await registry.release(viewportID: viewportID)
+                }
+                return
+            }
+            activeWorkspaceRuntimeLease = lease
+            activeWorkspaceRuntime = lease.runtime
+        }
+    }
+
+    func syncWorkspaceRuntimeContext(tabID: UUID?) {
+        guard let registry = workspaceRuntimeRegistry, !isClosing,
+              workspaceManager.activeWorkspaceID != nil
+        else { return }
+        let viewportID = DomainWorkspaceViewportID.window(windowID)
+        let priorTask = workspaceRuntimeSyncTask
+        workspaceRuntimeSyncTask = Task {
+            await priorTask?.value
+            _ = await registry.updateContext(viewportID: viewportID, contextID: tabID)
+        }
+    }
+
+    func syncWorkspaceRuntimeRoots(workspaceID: UUID, rootPaths: [String]) {
+        guard let registry = workspaceRuntimeRegistry, !isClosing else { return }
+        let priorTask = workspaceRuntimeSyncTask
+        workspaceRuntimeSyncTask = Task {
+            await priorTask?.value
+            _ = await registry.updateRoots(workspaceID: workspaceID, rootPaths: rootPaths)
+        }
+    }
+
+    func detachWorkspaceRuntimeForWindowClose() async {
+        workspaceRuntimeSyncGeneration &+= 1
+        let priorTask = workspaceRuntimeSyncTask
+        workspaceRuntimeSyncTask = nil
+        activeWorkspaceRuntimeLease = nil
+        activeWorkspaceRuntime = nil
+        await priorTask?.value
+        if let registry = workspaceRuntimeRegistry {
+            _ = await registry.release(viewportID: .window(windowID))
+        }
+    }
+
+    #if DEBUG
+        func awaitWorkspaceRuntimeSyncForTesting() async {
+            await workspaceRuntimeSyncTask?.value
+        }
+    #endif
+
     // MARK: - Teardown
 
     func tearDown() async {
@@ -945,6 +1050,7 @@ class WindowState: ObservableObject {
         // a long-lived subscription, so explicit cancellation is required to bound closed-window
         // memory and prevent stale windows from multiplying catalog snapshot work.
         domainWorkspacePresentationBridge?.stop()
+        await detachWorkspaceRuntimeForWindowClose()
         // A shared route belongs to the lease owner, not this teardown. In particular a
         // timed-out retirement waiter must not revoke routing needed by the retained host.
         let mayDisposePresentationRoute = !mcpServer.routeResources.isLeaseManaged
@@ -1023,6 +1129,7 @@ class WindowState: ObservableObject {
         pendingWindowTitleUpdateTask?.cancel()
         pendingFocusUpdateTask?.cancel()
         pendingFocusSideEffectsTask?.cancel()
+        workspaceRuntimeSyncTask?.cancel()
         // Do not call unregisterWindowState here; deinit is nonisolated and
         // you can't hop to @MainActor. Unregistration happens in ContentView onDisappear.
     }

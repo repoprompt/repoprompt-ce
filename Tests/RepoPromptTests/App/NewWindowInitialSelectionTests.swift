@@ -366,6 +366,7 @@ import XCTest
                     let idleSession = try XCTUnwrap(viewModel.sessions[carrier.id])
                     XCTAssertEqual(idleSession.activeAgentSessionID, idleID)
                     XCTAssertNil(viewModel.ui.runningSessionTranscript.transcript)
+                    await window.workspaceManager.debugDrainScheduledSaves()
 
                     manager.beginPreparedOversightPreparation(runningID)
                     defer { manager.endPreparedOversightPreparation(runningID) }

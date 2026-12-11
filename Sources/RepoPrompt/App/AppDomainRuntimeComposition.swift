@@ -1,5 +1,7 @@
 import Foundation
+import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 #if DEBUG
     import os
@@ -51,6 +53,10 @@ final class AppDomainRuntimeComposition: Sendable {
     /// All windows bound to the same runtime share a single `WorkspaceCatalogStore`.
     @MainActor private var catalogStoresByRuntimeID: [UUID: WorkspaceCatalogStore] = [:]
 
+    /// Process-owned active workspace runtime registries keyed by `MCPDomainRuntime.identity.runtimeID`.
+    /// All windows and headless/agent hosts bound to the same runtime share one `WorkspaceRuntimeRegistry`.
+    @MainActor private var workspaceRuntimeRegistriesByRuntimeID: [UUID: WorkspaceRuntimeRegistry] = [:]
+
     @MainActor
     func workspaceCatalogStore(for targetRuntime: MCPDomainRuntime? = nil) -> WorkspaceCatalogStore {
         let resolvedRuntime = targetRuntime ?? runtime
@@ -61,6 +67,32 @@ final class AppDomainRuntimeComposition: Sendable {
         let store = WorkspaceCatalogStore(store: resolvedRuntime.workspaceStore)
         catalogStoresByRuntimeID[runtimeID] = store
         return store
+    }
+
+    @MainActor
+    func workspaceRuntimeRegistry(
+        for targetRuntime: MCPDomainRuntime? = nil,
+        settingsStore: GlobalSettingsStore? = nil
+    ) -> WorkspaceRuntimeRegistry {
+        let resolvedRuntime = targetRuntime ?? runtime
+        let runtimeID = resolvedRuntime.identity.runtimeID
+        if let existing = workspaceRuntimeRegistriesByRuntimeID[runtimeID] {
+            return existing
+        }
+        let resolvedSettings = settingsStore ?? .shared
+        let nonGitCodeMapsEnabled = resolvedSettings.nonGitCodeMapsEnabled
+        let codeMapsGloballyDisabled = resolvedSettings.globalCodeMapsDisabled()
+        let registry = WorkspaceRuntimeRegistry(
+            domainRegistry: resolvedRuntime.workspaceRuntimeRegistry,
+            makeFileContextStore: {
+                AgentHostWorkspaceResources.makeFiles(
+                    nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
+                    codeMapsGloballyDisabled: codeMapsGloballyDisabled
+                )
+            }
+        )
+        workspaceRuntimeRegistriesByRuntimeID[runtimeID] = registry
+        return registry
     }
 
     var runtime: MCPDomainRuntime {
@@ -102,6 +134,9 @@ final class AppDomainRuntimeComposition: Sendable {
             let restoreRuntime = {
                 if let testStore = self.catalogStoresByRuntimeID.removeValue(forKey: runtime.identity.runtimeID) {
                     testStore.stop()
+                }
+                if let testRegistry = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtime.identity.runtimeID) {
+                    Task { await testRegistry.shutdown() }
                 }
                 self.testRuntime.withLock { slot in
                     precondition(slot?.id == id)
