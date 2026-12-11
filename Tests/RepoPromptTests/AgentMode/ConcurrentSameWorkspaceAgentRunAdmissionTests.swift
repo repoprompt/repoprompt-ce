@@ -1135,7 +1135,7 @@ import XCTest
             let replica = fixture.window
             let shared = try await presentSharedAgentTab(in: fixture)
 
-            func roots(in window: WindowState, workspaceID: UUID, tabID: UUID) async throws -> Value {
+            func roots(in window: WindowState, workspaceID: UUID, tabID: UUID) async throws -> ToolResultDTOs.FileTreeDTO {
                 let server = window.mcpServer
                 let name = MCPWindowToolName.getFileTree
                 let tool = try XCTUnwrap(server.makeToolCatalog(route: server.routeResources).materializeTools().first { $0.name == name })
@@ -1145,15 +1145,17 @@ import XCTest
                     windowID: window.windowID,
                     tabContextHint: .init(tabID: tabID, workspaceID: workspaceID, windowID: window.windowID)
                 )
-                return try await MCPInvocationContextBridge.withInvocation(.trustedLocal(toolName: name, metadata: metadata)) {
+                let result = try await MCPInvocationContextBridge.withInvocation(.trustedLocal(toolName: name, metadata: metadata)) {
                     try await tool(["type": .string("roots")])
                 }
+                return try XCTUnwrap(result.decode(ToolResultDTOs.FileTreeDTO.self))
             }
 
             for window in [shared.writer, replica] {
                 let reply = try await roots(in: window, workspaceID: fixture.workspaceID, tabID: shared.tab)
-                XCTAssertEqual(reply.objectValue?["tree"]?.stringValue, first.path)
-                XCTAssertNil(reply.objectValue?["errorCode"]?.stringValue)
+                XCTAssertEqual(reply.tree, first.path)
+                XCTAssertEqual(reply.rootsCount, 1)
+                XCTAssertNil(reply.errorCode)
             }
             XCTAssertNil(replica.agentModeViewModel.sessions[shared.tab])
 
@@ -1168,11 +1170,12 @@ import XCTest
             XCTAssertTrue(switched.didSwitch)
 
             let stale = try await roots(in: replica, workspaceID: fixture.workspaceID, tabID: shared.tab)
-            XCTAssertNotNil(stale.objectValue?["errorCode"]?.stringValue)
+            XCTAssertNotNil(stale.errorCode, stale.tree)
+            XCTAssertEqual(stale.rootsCount, 0)
             let moved = try await roots(in: replica, workspaceID: other.id, tabID: tab.id)
-            XCTAssertEqual(moved.objectValue?["tree"]?.stringValue, second.path)
+            XCTAssertEqual(moved.tree, second.path)
             let original = try await roots(in: shared.writer, workspaceID: fixture.workspaceID, tabID: shared.tab)
-            XCTAssertEqual(original.objectValue?["tree"]?.stringValue, first.path)
+            XCTAssertEqual(original.tree, first.path)
         }
 
         func testRemoteFollowUpUsesLiveOwnerWhenEarlierWindowRefusesWorkspace() async throws {
