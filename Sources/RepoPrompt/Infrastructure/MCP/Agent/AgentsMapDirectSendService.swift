@@ -256,9 +256,9 @@ final class AgentsMapDirectSendService {
             return .failure(.init(.targetUnavailable))
         }
         let endpoint = resident.endpoint
-        guard endpoint.windowID == window.windowID,
+        guard endpoint.windowID == model.runtimeHost.routeID,
               let target = try? Wire.Target(
-                  windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+                  windowID: window.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
                   sessionID: endpoint.sessionID, appEpoch: epoch, persistentBindingGeneration: generation,
                   bindingTransitionGeneration: endpoint.bindingTransitionGeneration
               ) else { return .failure(.init(.targetChanged)) }
@@ -297,12 +297,15 @@ final class AgentsMapDirectSendService {
         guard captured.target == expected else {
             return Self.refusal(request, status: .closedOrMissing, code: .targetChanged)
         }
+        let capturedEndpoint = captured.resident.endpoint
         return await model.agentsMapSubmitResidentTask(
             captured.resident, incarnation: expected, requestID: id, text: text, writer: captured.writer, externalInputMetadata: metadata
         ) { [weak window, weak model, weak workspaceManager, weak session] in
             guard let window, let model, let workspaceManager, let session else { return false }
             return windows.agentsMapVisualWindow(withID: expected.windowID) === window && window.mcpServer.windowToolsEnabled
                 && model.workspaceManager === workspaceManager && workspaceManager.activeWorkspaceID == expected.workspaceID
+                && model.runtimeHost.routeID == capturedEndpoint.windowID
+                && model.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID) == capturedEndpoint
                 && ((try? model.authoritativeLiveSession(for: expected.sessionID)) === session)
                 && AgentModeViewModel.isMCPResidentAppOwned(session) && !session.bindingTransitionInProgress
                 && session.persistentSessionBindingIdentity?.generation == expected.persistentBindingGeneration

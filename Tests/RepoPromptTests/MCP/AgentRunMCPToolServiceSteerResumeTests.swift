@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import MCP
@@ -365,6 +366,184 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertTrue(instruction.text?.contains(frame) == true)
         XCTAssertNil(row.crossSessionAttribution)
         XCTAssertNil(session.mcpControlContext)
+        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
+    }
+
+    func testAgentsMapAndExternalClientServiceResolveAndSubmitOnCanonicalHostWithDistinctRouteID() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AgentsMapCanonicalRoute-\(UUID())")
+        let root = directory.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "agents-map-canonical-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+
+        let sessionID = UUID()
+        var tab = ComposeTabState()
+        tab.activeAgentSessionID = sessionID
+        var workspace = WorkspaceModel(
+            name: "Canonical Direct Send",
+            repoPaths: [root.path],
+            customStoragePath: directory.appendingPathComponent("workspace-storage")
+        )
+        workspace.composeTabs = [tab]
+        workspace.activeComposeTabID = tab.id
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let createResult = try await authority.create(
+            workspace,
+            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        )
+        XCTAssertEqual(createResult.disposition, .applied)
+
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("unused") },
+            acp: { _, _ in nil },
+            controller: { _, _ in preconditionFailure("unused") }
+        )
+        let window = WindowState(
+            domainRuntime: runtime,
+            visibleAgentProviderResources: providerResources,
+            mcpTransport: transport
+        )
+        let backingWindow = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        window.nsWindow = backingWindow
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let host = window.agentModeViewModel.runtimeHost
+            window.nsWindow = nil
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if host.workspaceActivation != nil, !host.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+            }
+        }
+        window.mcpServer.updateWindowToolsEnabled(true)
+        let manager = window.workspaceManager
+        try await AsyncTestWait.waitUntil("project the canonical workspace") { manager.workspace(withID: workspace.id) != nil }
+        let switchResult = await manager.requestWorkspaceSwitch(to: workspace, reason: "agents-map-canonical-route-test", silent: true)
+        XCTAssertTrue(switchResult.didSwitch, "Production workspace switch did not complete: \(switchResult)")
+        let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+        XCTAssertTrue(adopted)
+
+        let model = window.agentModeViewModel
+        let host = model.runtimeHost
+        let session = host.scope.makeSession(tabID: tab.id)
+        session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        session.isMCPOriginated = false
+        session.selectedAgent = .codexExec
+        session.installRunID(UUID())
+        _ = session.beginRunAttempt(source: "agents-map-service-canonical-route-fixture")
+        model.test_installLiveSession(session)
+        model.storeDraftText(for: session.tabID, "local draft")
+
+        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true, exactVisualWindow: window, knownSession: session))
+        XCTAssertEqual(host.route.identity.kind, .independent)
+        XCTAssertNotEqual(
+            resident.endpoint.windowID, window.windowID,
+            "Canonical visible workspace composition must allocate an execution route distinct from the visual window ID"
+        )
+        XCTAssertEqual(resident.endpoint.windowID, model.runtimeHost.routeID)
+
+        let service = AgentsMapDirectSendService()
+        let lookup = try JSONDecoder().decode(
+            AgentsMapDirectSend.Lookup.self,
+            from: JSONSerialization.data(withJSONObject: [
+                "session_id": sessionID.uuidString,
+                "workspace_id": resident.endpoint.workspaceID.uuidString,
+                "tab_id": session.tabID.uuidString
+            ])
+        )
+
+        // 1. Agents Map channel: resolve -> submit
+        let firstResumed = Task { @MainActor in
+            try await withCheckedThrowingContinuation {
+                installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
+                session.runState = .waitingForUser
+            }
+        }
+        defer {
+            if let continuation = session.instructionContinuation {
+                session.instructionWait = nil
+                continuation.resume(throwing: CancellationError())
+            }
+        }
+        try await AsyncTestWait.waitUntil("first instruction continuation") { session.instructionContinuation != nil }
+
+        let resolved = await service.handle(.resolve(lookup))
+        guard case let .resolve(.ready, target?, nil) = resolved else {
+            return XCTFail("Expected .ready resolve on canonical host with distinct routeID, got: \(resolved)")
+        }
+        XCTAssertEqual(target.windowID, window.windowID, "Wire target must encode visual windowID, not execution routeID")
+        XCTAssertEqual(target.workspaceID, resident.endpoint.workspaceID)
+        XCTAssertEqual(target.tabID, session.tabID)
+        XCTAssertEqual(target.sessionID, sessionID)
+
+        let agentsMapRequestID = UUID()
+        let agentsMapReply = await service.handle(.submit(id: agentsMapRequestID, target: target, text: "hello from agents map"))
+        guard case let .receipt(replyID, .sent, true, false, true, itemID?, replyTarget, nil) = agentsMapReply else {
+            return XCTFail("Expected .sent receipt from Agents Map service submit, got: \(agentsMapReply)")
+        }
+        XCTAssertEqual(replyID, agentsMapRequestID)
+        XCTAssertEqual(replyTarget, target)
+        let firstInstruction = try await firstResumed.value
+        XCTAssertTrue(firstInstruction.text?.contains("hello from agents map") == true)
+        let firstRow = try XCTUnwrap(session.items.last { $0.kind == .user })
+        XCTAssertEqual(itemID, firstRow.id.uuidString)
+        XCTAssertEqual(firstRow.text, "hello from agents map")
+        XCTAssertEqual(firstRow.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+        XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
+
+        // 2. External Client channel: resolve -> submit
+        let secondResumed = Task { @MainActor in
+            try await withCheckedThrowingContinuation {
+                installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
+                session.runState = .waitingForUser
+            }
+        }
+        try await AsyncTestWait.waitUntil("second instruction continuation") { session.instructionContinuation != nil }
+
+        let externalResolved = await service.handleExternalClient(.resolve(lookup))
+        guard case let .resolve(.ready, externalTarget?, nil) = externalResolved else {
+            return XCTFail("Expected .ready resolve on External Client channel, got: \(externalResolved)")
+        }
+        XCTAssertEqual(externalTarget, target)
+
+        let externalRequestID = UUID()
+        let externalReply = await service.handleExternalClient(.submit(
+            id: externalRequestID, target: externalTarget,
+            message: "hello from launcher", clientLabel: "Launcher", context: "ref note"
+        ))
+        guard case let .receipt(extID, .sent, true, false, true, extItemID?, extTarget, nil) = externalReply else {
+            return XCTFail("Expected .sent receipt from External Client service submit, got: \(externalReply)")
+        }
+        XCTAssertEqual(extID, externalRequestID)
+        XCTAssertEqual(extTarget, externalTarget)
+        let secondInstruction = try await secondResumed.value
+        XCTAssertTrue(secondInstruction.text?.contains("hello from launcher") == true)
+        XCTAssertTrue(secondInstruction.text?.contains("ref note") == true)
+        let secondRow = try XCTUnwrap(session.items.last { $0.kind == .user })
+        XCTAssertEqual(extItemID, secondRow.id.uuidString)
+        XCTAssertEqual(secondRow.text, "hello from launcher")
+        XCTAssertEqual(secondRow.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
         XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
     }
 
