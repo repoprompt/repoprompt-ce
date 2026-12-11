@@ -1508,22 +1508,28 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let declared = withoutRepositoryRoots ? [] : electionRepositories?.declared ?? [repository]
             await replica.workspaceManager.awaitInitialized()
             await window.workspaceManager.awaitInitialized()
-            let created = window.workspaceManager.createWorkspace(name: "Worktree recovery", repoPaths: declared.map(\.path), ephemeral: true)
+            let foreground = ComposeTabState(name: "Overseer", activeAgentSessionID: callerID, promptText: "Owner draft")
+            let foregroundTabID = foreground.id
+            let targetTab = ComposeTabState(name: "Background target", activeAgentSessionID: sessionID)
+            let created = WorkspaceModel(
+                name: "Worktree recovery", repoPaths: declared.map(\.path), ephemeralFlag: true, isSavedWorkspace: true,
+                composeTabs: [foreground, targetTab], activeComposeTabID: foregroundTabID
+            )
+            window.workspaceManager.workspaces.append(created)
             await window.workspaceManager.switchWorkspace(to: created, saveState: false, reason: "worktreeRecoveryTest")
+            if replicaHoldsTarget {
+                var peer = created
+                peer.composeTabs[0].promptText = "Replica draft"
+                replica.workspaceManager.workspaces = [peer]
+                let switchResult = await replica.workspaceManager.switchWorkspace(to: peer, saveState: false, reason: "worktreeRecoveryReplica")
+                XCTAssertTrue(switchResult.didSwitch)
+            }
             if let electionRepositories {
                 try await Self.installAdversarialOrder(electionRepositories, store: window.promptManager.workspaceFileContextStore)
             } else if !withoutRepositoryRoots {
                 _ = try await window.promptManager.workspaceFileContextStore.loadRoot(path: repository.path)
             }
             var workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
-            let foregroundTabID = try XCTUnwrap(workspace.activeComposeTabID)
-            let foregroundIndex = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == foregroundTabID })
-            workspace.composeTabs[foregroundIndex].activeAgentSessionID = callerID
-            let targetTab = ComposeTabState(name: "Background target", activeAgentSessionID: sessionID)
-            workspace.composeTabs.append(targetTab)
-            let workspaceIndex = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == workspace.id })
-            window.workspaceManager.workspaces[workspaceIndex] = workspace
-            window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
             let viewModel = window.agentModeViewModel
             let caller = viewModel.session(for: foregroundTabID)
             _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: callerID, on: caller))
@@ -1566,9 +1572,6 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             XCTAssertTrue(try viewModel.authoritativeLiveSession(for: sessionID) === session)
             workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             if replicaHoldsTarget {
-                replica.workspaceManager.workspaces = [workspace]
-                replica.workspaceManager.activeWorkspace = workspace
-                replica.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
                 for tabID in Array(replica.agentModeViewModel.sessions.keys) {
                     replica.agentModeViewModel.test_removeSession(tabID: tabID)
                 }
@@ -1576,14 +1579,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     viewModel.ownerValidatedSessionIndex, owner: owner, latestOwner: owner, activeWorkspace: workspace
                 )
             }
-            window.promptManager.promptText = "Owner draft"
-            replica.promptManager.promptText = "Replica draft"
-            window.workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
-            if replicaHoldsTarget {
-                replica.workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
+            if !replicaHoldsTarget {
+                replica.promptManager.promptText = "Replica draft"
             }
-            // Draft publication is asynchronous. Capture the no-peer-mutation baseline only
-            // after fixture setup has reached both workspace projections.
+            // Both presentations must have restored their own seeded draft before the command.
             try await AsyncTestWait.waitUntil("foreground drafts published") {
                 window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == foregroundTabID }?.promptText == "Owner draft"
                     && (
