@@ -4,11 +4,23 @@ import RepoPromptShared
 
 /// Approved opt-in vocabulary. Default send/read behavior and legacy errors remain separate.
 package enum OracleBackgroundContract {
-    package static let startDescription = "background=true starts grouped Oracle work across turns. Stop cancels it. Collect with oracle_chat_log op=\"collect\". No single-Oracle or background export."
-    package static let cancelDescription = "op=\"cancel\" with both Oracle IDs cancels this session's call; collect checks cleanup."
-    package static let collectDescription = "op=\"collect\" inspects this session's background calls without waiting: no IDs lists this process; Oracle IDs or chat_id returns progress and finished answers. After restart use saved IDs."
+    package static let startDescription = "background=true starts Oracle work across turns. Stop cancels it. Collect with oracle_chat_log op=\"collect\". No background export."
+    package static let cancelDescription = "op=\"cancel\" needs oracle_turn_id and oracle_group_id (group) or full chat_id UUID (single)."
+    package static let collectDescription = "op=\"collect\" is nonblocking: no IDs lists this process; use saved IDs after restart. Single calls need full chat_id UUID and oracle_turn_id; grouped selectors are unchanged."
     package static let recoveryGuidance = "Collect without IDs after compaction; after restart use saved IDs."
     package static let promptQualification = "Background calls belong to this Agent session; collect or cancel them across turns."
+
+    /// Single background turns reuse the assistant row ID. Its UUID version distinguishes
+    /// them from ordinary (v4) rows and grouped turns without a new stored field.
+    package static func makeStandaloneTurnID() -> UUID {
+        var bytes = UUID().uuid
+        bytes.6 = (bytes.6 & 0x0F) | 0x80
+        return UUID(uuid: bytes)
+    }
+
+    package static func isStandaloneTurnID(_ id: UUID) -> Bool {
+        id.uuid.6 & 0xF0 == 0x80
+    }
 
     package static func schema(tool: String, extending input: Value) -> Value {
         guard case var .object(schema) = input, case var .object(properties)? = schema["properties"] else { return input }
@@ -31,7 +43,7 @@ package enum OracleBackgroundContract {
         case unsupported, busy, notFound = "not_found", interrupted, notRunning = "not_running", cancelling, limit, unavailable, empty
         package var message: String {
             switch self {
-            case .unsupported: "Use app-backed Agent Mode with at least two Oracles and export_response=false, or use a blocking call."
+            case .unsupported: "Use app-backed Agent Mode with export_response=false, or use a blocking call."
             case .busy: "Oracle work is busy or stopping. Collect the returned handle, or wait and retry."
             case .notFound: "Oracle call not found for this session. Collect without IDs to list this process's calls."
             case .interrupted: "This Oracle call was interrupted. It cannot resume; start a new chat."

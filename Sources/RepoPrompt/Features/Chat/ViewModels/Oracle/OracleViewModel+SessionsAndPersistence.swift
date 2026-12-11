@@ -28,6 +28,7 @@ extension OracleViewModel {
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
+        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
         let admission = OracleHistoryAdmission.shared
         guard admission.close(.session(session.workspaceID, session.id), workspace: workspaceForOracleAdmission(session.workspaceID)) else { return }
         defer { admission.reopen(.session(session.workspaceID, session.id)) }
@@ -59,6 +60,7 @@ extension OracleViewModel {
             return
         }
 
+        OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
         // 2) Remove from in-memory list with animation on the main actor
         #if DEBUG
             await workspaceChatSessionDeletionBeforeCommitForTesting?(session.id)
@@ -571,7 +573,8 @@ extension OracleViewModel {
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
                 $0.agentModeSessionID == agentModeSessionID &&
-                $0.agentModeRunID == agentModeRunID
+                $0.agentModeRunID == agentModeRunID &&
+                OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: $0.id) == nil
         }) {
             let existingID = sessions[existingIndex].id
             if setActiveForTab, let resolvedTabID {

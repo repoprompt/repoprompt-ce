@@ -90,7 +90,11 @@ package final class OracleBackgroundAwareness {
             let open = registry.liveInvocations(for: owner)
             if let first = open.last {
                 let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
-                cachedText = Self.text(open: open.count, ready: ready, groupID: first.reference.groupID.rawValue, turnID: first.reference.turnID.rawValue)
+                if let groupID = first.reference.groupID {
+                    cachedText = Self.text(open: open.count, ready: ready, groupID: groupID.rawValue, turnID: first.reference.turnID.rawValue)
+                } else {
+                    cachedText = "Oracle: \(open.count) open, \(ready) answers ready. Collect without IDs."
+                }
             } else { cachedText = nil }
         }
         guard let text = cachedText, inFlight == nil,
