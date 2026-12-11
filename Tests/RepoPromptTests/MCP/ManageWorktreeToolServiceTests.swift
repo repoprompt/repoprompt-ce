@@ -988,7 +988,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionMultipleBindingsRefuseUnqualifiedAndRelativeCallsBeforeMutation() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime), (fixture.beta, fixture.betaPrime)])
                 let original = fixture.session.worktreeBindings
                 for args: [String: Value] in [
@@ -1518,9 +1518,10 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let vm = driver.window.agentModeViewModel
                 let workspaceID = driver.fixture.workspace.id
                 let workspace = try XCTUnwrap(driver.manager.workspace(withID: workspaceID))
-                if requiresCanonicalMutation {
-                    _ = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
-                }
+                // The first workspace adoption loads roots even for read-only election tests.
+                // Finish it before the fixture unloads and reinstalls those root lifetimes.
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+                XCTAssertTrue(adopted)
                 if adversarialOrder {
                     for root in roots {
                         await driver.files.unloadRootFolderPath(root.path)
