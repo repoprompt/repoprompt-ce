@@ -6,6 +6,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptShared
 import XCTest
 
 @MainActor
@@ -1371,6 +1372,47 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             let next = AgentChatItem.user("next", sequenceIndex: fixture.session.nextSequenceIndex)
             XCTAssertEqual(AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: next), prepared)
         }
+    }
+
+    func testDirectSendActiveACPRejectionAfterTransportWriteReportsSentReceipt() async throws {
+        let fixture = try await makeFixture(failPromptsContaining: "REFUSE_DIRECT_SEND")
+        let model = fixture.viewModel
+        let session = fixture.session
+        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: fixture.candidate.domainEndpoint.sessionID, requiringLoadedState: true))
+        let writer = try XCTUnwrap(model.agentsMapResidentWriter(resident))
+        let endpoint = resident.endpoint
+        let incarnation = try AgentsMapDirectSend.Target(
+            windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+            sessionID: endpoint.sessionID, appEpoch: UUID(),
+            persistentBindingGeneration: XCTUnwrap(endpoint.persistentBindingGeneration),
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration
+        )
+        let requestID = UUID()
+        let metadata = AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Launcher", context: "ref")
+        let reply = await model.agentsMapSubmitResidentTask(
+            resident, incarnation: incarnation, requestID: requestID,
+            text: "REFUSE_DIRECT_SEND", writer: writer, externalInputMetadata: metadata,
+            windowIsCurrent: { true }
+        )
+        guard case let .receipt(replyID, status, accepted, persisted, dispatched, itemID, target, reason) = reply else {
+            return XCTFail("Expected receipt, got \(reply)")
+        }
+        XCTAssertEqual(replyID, requestID)
+        XCTAssertEqual(status, .sent)
+        XCTAssertTrue(accepted)
+        XCTAssertFalse(persisted)
+        XCTAssertTrue(dispatched)
+        XCTAssertEqual(target, incarnation)
+        XCTAssertNil(reason)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+        XCTAssertEqual(itemID, row.id.uuidString)
+        XCTAssertEqual(row.text, "REFUSE_DIRECT_SEND")
+        XCTAssertEqual(row.externalInputMetadata, metadata)
+        XCTAssertEqual(
+            row.dispatchedProviderText,
+            AgentModeViewModel.externalClientMessageFrame("REFUSE_DIRECT_SEND", context: metadata.context)
+        )
     }
 
     func testExistingRoutesAndUnavailableStateStayUnchanged() async throws {

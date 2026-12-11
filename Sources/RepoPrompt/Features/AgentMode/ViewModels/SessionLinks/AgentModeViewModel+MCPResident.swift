@@ -374,7 +374,13 @@ extension AgentModeViewModel {
             switch state {
             case .queuedFollowUp, .queuedInterrupt:
                 return result(.queued, itemID: itemID, admitted: true, accepted: true)
-            case .steered, .runStarted, .deliveredToWaitingInstruction, .providerPromptWritten:
+            case .steered, .runStarted, .deliveredToWaitingInstruction:
+                return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
+            case .providerPromptWritten:
+                // Active ACP steers settle `.providerPromptWritten` on every definite transport
+                // write (uncertain writes settle `.unconfirmed` -> `outcome_unknown`). The frozen v1
+                // direct-send status enum has no `submitted` value, so `.sent` reports that the
+                // frame reached the live provider transport (unlike `.queued` local deferral).
                 return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
             case .persisted, .runStartFailed:
                 return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
