@@ -1576,6 +1576,10 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             }
             window.promptManager.promptText = "Owner draft"
             replica.promptManager.promptText = "Replica draft"
+            window.workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
+            if replicaHoldsTarget {
+                replica.workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
+            }
             // Draft publication is asynchronous. Capture the no-peer-mutation baseline only
             // after fixture setup has reached both workspace projections.
             try await AsyncTestWait.waitUntil("foreground drafts published") {
