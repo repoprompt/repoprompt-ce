@@ -2078,6 +2078,7 @@ import XCTest
 
                 let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
                 let closeCompleted = Signal("pending restore completed by close during recovery")
+                await window.joinDomainWorkspaceBridgeForTesting()
                 manager.replaceWorkspacesFromUnacceptedImport(manager.workspaces)
                 window.applyWindowRestoreEntry(entry) { closeCompleted.fire() }
 
@@ -2085,7 +2086,6 @@ import XCTest
                 hydration.gate.release()
                 try await f.wait(recoveryEntered)
 
-                await window.joinDomainWorkspaceBridgeForTesting()
                 let teardown = f.startOwned { await window.tearDown() }
                 f.markTornDown(window)
                 try await f.wait(closeCompleted)
