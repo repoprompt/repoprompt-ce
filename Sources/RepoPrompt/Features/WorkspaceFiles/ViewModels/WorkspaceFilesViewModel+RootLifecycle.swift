@@ -342,7 +342,7 @@ extension WorkspaceFilesViewModel {
     func detachRootPresentationsIfUnowned(ids rootIDs: [UUID]) async {
         let unownedIDs = rootIDs.filter { !ownsActiveVisibleRootShell(rootID: $0) }
         guard !unownedIDs.isEmpty else { return }
-        await workspaceFileContextStore.detachRootPresentations(ids: unownedIDs)
+        await unloadPresentationRoots(unownedIDs, preservingRetentions: true)
     }
 
     @MainActor
@@ -351,10 +351,12 @@ extension WorkspaceFilesViewModel {
         attached: Bool,
         mayDetach: Bool = true
     ) async {
-        await workspaceFileContextStore.settleRootPresentation(
+        let isCurrentStore = workspaceFileContextStore === presentation.store
+        await presentation.store.settleRootPresentation(
             presentation,
-            attached: attached,
-            detachIfUnowned: mayDetach && !ownsActiveVisibleRootShell(rootID: presentation.root.id)
+            attached: attached && isCurrentStore,
+            detachIfUnowned: !isCurrentStore || (mayDetach && !ownsActiveVisibleRootShell(rootID: presentation.root.id)),
+            viewportID: runtimeViewportID
         )
     }
 
@@ -369,9 +371,9 @@ extension WorkspaceFilesViewModel {
         if unloadStoreRoot {
             invalidateRootLoadToken(forRootKey: rootKey)
             _ = advanceRootReplayIngressGeneration(forRootKey: rootKey)
-            await workspaceFileContextStore.unregisterDeferredReplayRootGeneration(forRootKey: rootKey)
+            await deferredReplay.unregisterActiveRootGeneration(forRootKey: rootKey)
             if let detachedRoot {
-                await workspaceFileContextStore.unloadRoot(id: detachedRoot.id)
+                await unloadPresentationRoots([detachedRoot.id])
             }
         }
         return true
@@ -497,7 +499,7 @@ extension WorkspaceFilesViewModel {
             do {
                 try validateRootLoadToken(loadToken)
                 setCurrentWorkspaceID(workspace.id)
-                await workspaceFileContextStore.clearDeferredReplayRoot(rootKey)
+                await deferredReplay.clearRoot(rootKey)
                 try validateRootLoadToken(loadToken)
 
                 #if DEBUG
@@ -682,7 +684,7 @@ extension WorkspaceFilesViewModel {
                 let canCleanShellState = canCleanSharedRootState
                     && (lifecycleStillMatchesAfterCancel || workspaceFileContextRootsByRootKey[rootKey] == nil)
                 if canCleanShellState {
-                    await workspaceFileContextStore.unregisterDeferredReplayRootGeneration(forRootKey: rootKey)
+                    await deferredReplay.unregisterActiveRootGeneration(forRootKey: rootKey)
                     self.currentSlicesByRoot.removeValue(forKey: stdRootPath)
                     self.requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
                 }
@@ -754,7 +756,7 @@ extension WorkspaceFilesViewModel {
         setCurrentWorkspaceID(workspace.id)
 
         let rootReplayIngressGeneration = advanceRootReplayIngressGeneration(forRootKey: rootKey)
-        await workspaceFileContextStore.registerDeferredReplayRootGeneration(rootReplayIngressGeneration, forRootKey: rootKey)
+        await deferredReplay.registerActiveRootGeneration(rootReplayIngressGeneration, forRootKey: rootKey)
         // A watcher activation failure must still be surfaced to the caller, but it must not
         // skip persisted selection-slice hydration for an otherwise loaded root, so the throw is
         // deferred until the remaining post-catalog work completes.
@@ -795,7 +797,7 @@ extension WorkspaceFilesViewModel {
     func unloadUncommittedPreloadedWorkspaceRoots() async {
         let roots = Array(preloadedWorkspaceFileContextRootsByRootKey.values)
         preloadedWorkspaceFileContextRootsByRootKey.removeAll()
-        await workspaceFileContextStore.unloadRoots(ids: roots.map(\.id))
+        await unloadPresentationRoots(roots.map(\.id))
     }
 
     @MainActor

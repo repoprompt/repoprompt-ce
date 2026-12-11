@@ -147,7 +147,7 @@ private extension WorkspaceRuntime {
             }
 
             if !isSearchKeepingFresh, !retainedByCanonicalPath.isEmpty {
-                await searchService.startKeepingFresh(with: fileContextStore, rootScope: .visibleWorkspace)
+                await searchService.startKeepingFresh(with: fileContextStore, rootScope: .visibleWorkspace, reuseActiveBinding: true)
                 isSearchKeepingFresh = true
             }
             return rootIDs
@@ -202,9 +202,10 @@ private extension WorkspaceRuntime {
             for entry in retained {
                 await fileContextStore.releaseRootRetention(entry.retention)
             }
-            if !retained.isEmpty {
-                await fileContextStore.unloadRoots(ids: retained.map(\.rootID))
-            }
+            // Root presentations and host file leases may also have loaded roots.
+            // Release the runtime's ownership while honoring any outstanding read lease.
+            let rootIDs = await fileContextStore.roots().map(\.id)
+            await fileContextStore.detachRootPresentations(ids: rootIDs)
         }
 
         private func deduplicatedCanonicalPaths(_ paths: [String]) -> [String] {

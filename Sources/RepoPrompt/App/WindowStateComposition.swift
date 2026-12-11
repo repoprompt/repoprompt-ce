@@ -390,8 +390,9 @@ enum WindowStateCompositionFactory {
             workspaceManager: workspaceManager,
             selectionCoordinator: selectionCoordinator,
             windowID: windowID,
-            workspaceSearch: { [store = workspaceFileContextStore, workspaceManager] pattern, mode, isRegex, caseInsensitive, maxPaths, maxMatches, paths, includeExtensions, excludePatterns, contextLines, wholeWord, countOnly, fuzzySpaceMatching, rootScope in
-                try await StoreBackedWorkspaceSearch.search(
+            workspaceSearch: { [workspaceFilesViewModel, workspaceManager] pattern, mode, isRegex, caseInsensitive, maxPaths, maxMatches, paths, includeExtensions, excludePatterns, contextLines, wholeWord, countOnly, fuzzySpaceMatching, rootScope in
+                let store = workspaceFilesViewModel.workspaceFileContextStore
+                let result = try await StoreBackedWorkspaceSearch.search(
                     pattern: pattern,
                     mode: mode,
                     isRegex: isRegex,
@@ -409,6 +410,10 @@ enum WindowStateCompositionFactory {
                     store: store,
                     workspaceManager: workspaceManager
                 )
+                guard store === workspaceFilesViewModel.workspaceFileContextStore else {
+                    throw StoreBackedWorkspaceSearchError.workspaceReadinessSuperseded
+                }
+                return result
             },
             ensureGitDataRootLoaded: { [fileManager = workspaceFilesViewModel] workspace, workspaceManager in
                 try await fileManager.ensureGitDataRootLoaded(
@@ -440,13 +445,25 @@ enum WindowStateCompositionFactory {
 
         let canonicalWorkspaceHostPreparation: AgentModeViewModel.CanonicalWorkspaceHostPreparation? = if agentModeViewModelFactory == nil, let domainRuntime {
             { workspace, owner, activations in
-                try await prepareVisibleAgentHost(
-                    workspace: workspace, owner: owner, activations: activations,
-                    resources: workspaceResources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
-                    runtime: domainRuntime, providerResources: visibleAgentProviderResources,
-                    claudeControllerFactory: visibleClaudeControllerFactory
-                ) { host, roots in
-                    try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
+                let resources = if let workspaceRuntimeRegistry, injectedWorkspaceFileContextStore == nil {
+                    await AgentHostWorkspaceResources.attach(
+                        workspaceID: workspace.id, rootPaths: workspace.repoPaths, registry: workspaceRuntimeRegistry, contexts: domainRuntime.contextStore
+                    )
+                } else {
+                    workspaceResources
+                }
+                do {
+                    return try await prepareVisibleAgentHost(
+                        workspace: workspace, owner: owner, activations: activations,
+                        resources: resources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
+                        runtime: domainRuntime, providerResources: visibleAgentProviderResources,
+                        claudeControllerFactory: visibleClaudeControllerFactory
+                    ) { host, roots in
+                        try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
+                    }
+                } catch {
+                    await resources.releaseRuntimeAttachment()
+                    throw error
                 }
             }
         } else {
