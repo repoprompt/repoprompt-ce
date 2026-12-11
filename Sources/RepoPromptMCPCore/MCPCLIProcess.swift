@@ -2637,6 +2637,8 @@ package enum CLIMode {
     case interactive(InteractiveOptions)
     case exec(ExecOptions)
     case policyAdministration([String])
+    case agentsMapSend(validArguments: Bool)
+    case externalClientSend(validArguments: Bool)
 }
 
 private func parseToolTimeoutSeconds(_ raw: String) -> Double? {
@@ -2649,10 +2651,24 @@ private func parseToolTimeoutSeconds(_ raw: String) -> Double? {
 /// Parses command line arguments to determine CLI mode
 package func parseCLIMode(arguments: [String] = CommandLine.arguments) -> CLIMode {
     let args = arguments.dropFirst() // Skip executable name
-    var hasNonBackendUserArgs = false
+    if args.contains("--external-client-send") {
+        let flags = Array(args)
+        let valid = flags == ["--external-client-send"]
+            || flags == ["--backend", "app", "--external-client-send"]
+            || flags == ["--external-client-send", "--backend", "app"]
+        return .externalClientSend(validArguments: valid)
+    }
+    if args.contains("--agents-map-send") {
+        let flags = Array(args)
+        let valid = flags == ["--agents-map-send"]
+            || flags == ["--backend", "app", "--agents-map-send"]
+            || flags == ["--agents-map-send", "--backend", "app"]
+        return .agentsMapSend(validArguments: valid)
+    }
     if args.first == "policy" {
         return .policyAdministration(Array(args.dropFirst()))
     }
+    var hasNonBackendUserArgs = false
     var interactiveOptions = InteractiveOptions()
     var execOptions = ExecOptions()
     var isInteractive = false

@@ -296,6 +296,8 @@ final class ClaudeIntegratedAgentModeRunner {
             ? initialUserItemID
             : nil
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
+            let dispatchObservation = providerLaunchInput?.dispatchObservation
+            defer { dispatchObservation?.finish() }
             guard let session else { return }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
@@ -414,7 +416,11 @@ final class ClaudeIntegratedAgentModeRunner {
                         routingLease: lease,
                         overflowEvidence: (receipt, { overflowInput = $0 })
                     )
-                    if sendOutcome == .sent { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
+                    if sendOutcome == .sent {
+                        session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+                    } else {
+                        dispatchObservation?.finish()
+                    }
                     if let dedicatedNoteID, sendOutcome != .sent {
                         AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(dedicatedNoteID, session: session) {
                             self.hooks.persistence.scheduleSave(session)

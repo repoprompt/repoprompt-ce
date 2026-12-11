@@ -195,6 +195,18 @@ final actor ServerController: ObservableObject {
             return false
         }
 
+        if clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+            guard let verifiedPeer = await bundledRepoPromptHelperIdentity(connectionID: connectionID),
+                  await networkManager.recordAgentsMapApprovedPeer(
+                      verifiedPeer, connectionID: connectionID, clientName: clientName
+                  )
+            else {
+                return false
+            }
+            await mcpService?.clientConnectedSuccessfully(name: clientName)
+            return true
+        }
+
         // The explicit global bypass applies in both approval modes; strict mode
         // only disables name-based grants (built-in and saved client names).
         if autoApproveAllClients {
@@ -369,15 +381,23 @@ final actor ServerController: ObservableObject {
     #endif
 
     /// Only a kernel-observed peer matching the bundled helper can enter either automatic path.
-    private func bundledRepoPromptHelperPID(connectionID: UUID) async -> Int? {
+    private func bundledRepoPromptHelperIdentity(connectionID: UUID) async -> MCPApprovalProcessIdentity? {
+        guard let peerPID = await networkManager.peerPID(for: connectionID).flatMap(Int32.init(exactly:)) else {
+            return nil
+        }
+        return Self.bundledRepoPromptHelperIdentity(peerPID: peerPID)
+    }
+
+    nonisolated static func bundledRepoPromptHelperIdentity(peerPID: Int32) -> MCPApprovalProcessIdentity? {
         guard let expectedURL = Bundle.main.url(forAuxiliaryExecutable: "repoprompt-mcp"),
-              let peerPID = await networkManager.peerPID(for: connectionID),
-              peerPID > 1,
-              let actualPath = Self.executablePath(forPID: peerPID)
+              let peer = MCPApprovalProcessIdentity.read(pid: peerPID)
         else { return nil }
         let expected = expectedURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let actual = URL(fileURLWithPath: actualPath).resolvingSymlinksInPath().standardizedFileURL.path
-        return actual == expected ? peerPID : nil
+        return peer.executablePath == expected ? peer : nil
+    }
+
+    private func bundledRepoPromptHelperPID(connectionID: UUID) async -> Int? {
+        await bundledRepoPromptHelperIdentity(connectionID: connectionID).map { Int($0.pid) }
     }
 
     private func approvalPeerIdentity(connectionID: UUID) async -> MCPApprovalProcessIdentity? {

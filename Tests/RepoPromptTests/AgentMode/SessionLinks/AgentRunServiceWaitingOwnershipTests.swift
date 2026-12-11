@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -191,16 +192,17 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                     XCTAssertTrue(session.quietLedger.isOpen(owner: owner))
                     let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(host, tabID: tabID)
                     let sink = AgentSessionLinkManagedSteerSink()
-                    let frame = AgentModeViewModel.mcpResidentTaskFrame("next instruction")
-                    let input = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, sink: sink)
-                    XCTAssertTrue(host.submitNoncomposerSteer(tabID: tabID, session: session, displayText: frame, turn: input, route: .waitingInstruction))
+                    let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")
+                    let frame = AgentModeViewModel.externalClientMessageFrame("next instruction", context: metadata.context)
+                    let input = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, externalInputMetadata: metadata, sink: sink)
+                    XCTAssertTrue(host.submitNoncomposerSteer(tabID: tabID, session: session, displayText: "next instruction", turn: input, route: .waitingInstruction))
                     let outcome = await sink.awaitOutcome(timeoutSeconds: 10)
                     guard case .delivered(.deliveredToWaitingInstruction) = outcome else { return XCTFail("\(agent): \(outcome)") }
                     let response = try await waiting.value
                     XCTAssertEqual(response.text, frame)
                     XCTAssertFalse(response.timedOut)
                     XCTAssertEqual(host.draftRuntime.text(for: tabID), "untouched local draft")
-                    XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == frame }), 1)
+                    XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == "next instruction" && $0.externalInputMetadata == metadata && $0.dispatchedProviderText == frame }), 1)
                     XCTAssertNil(session.instructionContinuation)
                     XCTAssertEqual(session.activeRunOwnership, owner)
                 }

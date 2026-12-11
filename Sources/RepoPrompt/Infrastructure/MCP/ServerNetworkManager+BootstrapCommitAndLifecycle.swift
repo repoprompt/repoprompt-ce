@@ -613,6 +613,12 @@ extension ServerNetworkManager {
                     let approved = await approvalHandler(connectionID, clientInfo)
                     guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
                     connectionLog("Approval handler returned \(approved) for \(connectionID)")
+                    if clientInfo.name == AgentsMapDirectSend.clientName || clientInfo.name == ExternalClientSend.clientName {
+                        // This one-shot connection does not bind a window or warm the tool catalog.
+                        self.pendingConnections.removeValue(forKey: connectionID)
+                        return approved && bootstrapClientName == clientInfo.name
+                            && self.agentsMapApprovedPeers[connectionID]?.clientName == clientInfo.name
+                    }
                     if approved {
                         #if DEBUG
                             let diagnosticPolicy = self.oldestPendingPolicyEntry(for: clientInfo.name) { policy in
@@ -843,6 +849,7 @@ extension ServerNetworkManager {
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+            agentsMapApprovedPeers.removeValue(forKey: id)
             automaticAgentAdmissions.removeValue(forKey: id)
             #if DEBUG
                 debugDomainPeerIdentityByConnectionID.removeValue(forKey: id)
@@ -947,6 +954,7 @@ extension ServerNetworkManager {
         preassignedConnections.removeAll()
         policyGenerationByConnectionID.removeAll()
         pendingPoliciesByClient.removeAll()
+        agentsMapApprovedPeers.removeAll()
         expectedAgentPIDsByClient.removeAll()
         expectedAgentPIDsByRunID.removeAll()
         runPolicyStateByRunID.removeAll()

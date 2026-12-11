@@ -174,18 +174,29 @@ extension ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
+            let dispatchObservation = providerLaunchInput?.dispatchObservation
+            let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
+            dispatchObservation?.beginAttempt()
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             do {
                 try await controller.prompt(
-                    oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes,
-                    acknowledgeBeforeTerminal: acknowledge
+                    oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
+                    maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
                 )
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
                 // The successor's acceptance settles the written predecessor even without its own
                 // response. Publish its captured wake placement through the same acceptance seam.
                 acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
+            } catch {
+                if error is ACPAgentSessionController.PromptTextBudgetExceeded || writeReceipt?.mayHaveBeenWritten == false {
+                    dispatchObservation?.confirmNotAttempted()
+                } else {
+                    dispatchObservation?.finish()
+                }
+                throw error
             }
+            dispatchObservation?.confirmDispatch()
             // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)

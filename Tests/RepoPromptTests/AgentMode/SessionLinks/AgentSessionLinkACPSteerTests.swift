@@ -1310,6 +1310,69 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertNotNil(AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: afterLocal))
     }
 
+    func testExternalSteeringWaiterReceivesFramedInputNotDisplayText() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let endpoint = fixture.candidate.domainEndpoint
+        let command = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.admit(endpoint: endpoint))
+        let registration = await AgentRunSessionStore.register(sessionID: endpoint.sessionID)
+        addTeardownBlock { @MainActor in
+            session.mcpControlContext = nil
+            await AgentRunSessionStore.cleanup(registration: registration)
+        }
+        let activationID = UUID()
+        guard case let .accepted(epoch) = await AgentRunSessionStore.beginEpoch(registration: registration, activationID: activationID, expectedCurrentEpoch: nil, transitionKind: .initial) else {
+            return XCTFail("Expected initial waiter epoch")
+        }
+        session.mcpControlContext = .init(sessionID: endpoint.sessionID, activationID: activationID, writerIdentity: command.writer.identity, registration: registration, currentEpoch: epoch, preparedEpoch: nil, pendingEpochTransition: nil, originatingConnectionID: nil, interactionTransport: .mcp(sessionID: endpoint.sessionID, originatingConnectionID: nil), suppressUserNotifications: true, forceAutoEditEnabled: false, autoEditEnabledBeforeOverride: false, taskLabelKind: nil, autoEditOverride: nil)
+        let cursor = AgentRunSessionStore.WaitCursor(registration: registration, epoch: epoch)
+        let waiter = Task { await AgentRunSessionStore.waitUntilInteresting(cursor: cursor, timeoutSeconds: 5) }
+        defer { waiter.cancel() }
+        try await AsyncTestWait.waitUntil("MCP waiter parked") {
+            await AgentRunSessionStore.shared.test_waiterCount(registration: registration) == 1
+        }
+        let message = "a < b"
+        let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "reference & data")
+        let frame = AgentModeViewModel.externalClientMessageFrame(message, context: metadata.context)
+        XCTAssertEqual(AgentModeViewModel.externalClientMessageFrame(message, context: ""), AgentModeViewModel.externalClientMessageFrame(message, context: nil))
+        XCTAssertEqual(frame, """
+        <client_message source="local_client" verified="false">
+        <context>
+        reference &amp; data
+        </context>
+        <message>
+        a &lt; b
+        </message>
+        </client_message>
+        """)
+        let sink = AgentSessionLinkManagedSteerSink()
+        let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, externalInputMetadata: metadata, sink: sink)
+        XCTAssertTrue(fixture.viewModel.submitNoncomposerSteer(tabID: session.tabID, session: session, displayText: message, turn: turn, route: .acpQueued))
+        guard case let .noteworthySnapshot(wake) = await waiter.value else {
+            return XCTFail("Expected a steering wake")
+        }
+        XCTAssertEqual(wake.reason, .steeringRequested)
+        XCTAssertEqual(wake.steeringMessage, frame)
+        XCTAssertEqual(session.items.last { $0.kind == .user }?.text, message)
+        _ = await sink.awaitOutcome(timeoutSeconds: 5)
+    }
+
+    func testExternalInterruptedReplayUsesExactProviderTextOrDrops() async throws {
+        let fixture = try await makeFixture()
+        let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")
+        let exact = AgentModeViewModel.externalClientMessageFrame("raw input", context: metadata.context)
+        for prepared in [nil, exact] as [String?] {
+            fixture.session.appendItem(.user(
+                "raw input",
+                sequenceIndex: fixture.session.nextSequenceIndex,
+                externalInputMetadata: metadata,
+                dispatchedProviderText: prepared
+            ))
+            let next = AgentChatItem.user("next", sequenceIndex: fixture.session.nextSequenceIndex)
+            XCTAssertEqual(AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: next), prepared)
+        }
+    }
+
     func testExistingRoutesAndUnavailableStateStayUnchanged() async throws {
         let fixture = try await makeFixture()
         XCTAssertEqual(fixture.viewModel.agentSessionLinkManagedSteerRoute(for: fixture.session), .acpQueued)

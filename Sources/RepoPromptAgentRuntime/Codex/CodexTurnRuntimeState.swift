@@ -29,6 +29,7 @@ package final class CodexTurnRuntimeState {
         /// Accepted oversight claim from the original dispatch, retained so managed-auth replay can
         /// attach the byte-equivalent supplement without acknowledging it twice.
         package var monitoringClaim: AgentSessionLinkOutboundPromptClaim?
+        package var externalInputFence: AgentDispatchFence?
 
         package init(
             text: String,
@@ -43,7 +44,8 @@ package final class CodexTurnRuntimeState {
             retryAttempted: Bool = false,
             monitoringDispatchID: AgentSessionLinkPromptDispatchID? = nil,
             monitoringDispatchContext: AgentSessionLinkDispatchContext? = nil,
-            monitoringClaim: AgentSessionLinkOutboundPromptClaim? = nil
+            monitoringClaim: AgentSessionLinkOutboundPromptClaim? = nil,
+            externalInputFence: AgentDispatchFence? = nil
         ) {
             self.text = text
             self.attachments = attachments
@@ -58,6 +60,7 @@ package final class CodexTurnRuntimeState {
             self.monitoringDispatchID = monitoringDispatchID
             self.monitoringDispatchContext = monitoringDispatchContext
             self.monitoringClaim = monitoringClaim
+            self.externalInputFence = externalInputFence
         }
     }
 
@@ -96,6 +99,7 @@ package final class CodexTurnRuntimeState {
         package var stopFence: AgentRunStartStopFence?
         /// Explicit composer provenance; absent/internal contexts never inherit companion access.
         package var isLocalUserInput: Bool
+        package var externalInputFence: AgentDispatchFence?
 
         package init(
             queueID: UUID,
@@ -107,7 +111,8 @@ package final class CodexTurnRuntimeState {
             origin: FallbackOrigin,
             dispatchTicket: UInt64?,
             stopFence: AgentRunStartStopFence? = nil,
-            isLocalUserInput: Bool = false
+            isLocalUserInput: Bool = false,
+            externalInputFence: AgentDispatchFence? = nil
         ) {
             self.queueID = queueID
             self.providerText = providerText
@@ -119,6 +124,7 @@ package final class CodexTurnRuntimeState {
             self.dispatchTicket = dispatchTicket
             self.stopFence = stopFence
             self.isLocalUserInput = isLocalUserInput
+            self.externalInputFence = externalInputFence
         }
     }
 
@@ -149,6 +155,7 @@ package final class CodexTurnRuntimeState {
         package var state: FallbackQueueState
         package var monitoringDispatchContext: AgentSessionLinkDispatchContext?
         package var stopFence: AgentRunStartStopFence?
+        package var externalInputFence: AgentDispatchFence?
 
         package init(
             id: UUID,
@@ -172,7 +179,8 @@ package final class CodexTurnRuntimeState {
             blockingTurn: FallbackBlockingTurn? = nil,
             state: FallbackQueueState,
             monitoringDispatchContext: AgentSessionLinkDispatchContext? = nil,
-            stopFence: AgentRunStartStopFence? = nil
+            stopFence: AgentRunStartStopFence? = nil,
+            externalInputFence: AgentDispatchFence? = nil
         ) {
             self.id = id
             self.providerText = providerText
@@ -196,6 +204,7 @@ package final class CodexTurnRuntimeState {
             self.state = state
             self.monitoringDispatchContext = monitoringDispatchContext
             self.stopFence = stopFence
+            self.externalInputFence = externalInputFence
         }
 
         package func rebindingControllerLineage(
@@ -225,7 +234,8 @@ package final class CodexTurnRuntimeState {
                 blockingTurn: blockingTurn,
                 state: state,
                 monitoringDispatchContext: monitoringDispatchContext,
-                stopFence: stopFence
+                stopFence: stopFence,
+                externalInputFence: externalInputFence
             )
         }
     }

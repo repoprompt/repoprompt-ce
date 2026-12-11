@@ -501,10 +501,20 @@ class WindowStatesManager: ObservableObject {
     /// Read-only exact lookup for configuration-only routing. Never falls back to discovery.
     func modelRoutingWindow(withID id: Int) -> WindowState? {
         guard !isTerminating else { return nil }
-        guard let index = modelRoutingWindowIndexes[id],
+        return indexedRegisteredWindow(withID: id)
+    }
+
+    private func indexedRegisteredWindow(withID id: Int) -> WindowState? {
+        guard !isTerminating, let index = modelRoutingWindowIndexes[id],
               allWindows.indices.contains(index), allWindows[index].windowID == id,
               !allWindows[index].isClosing else { return nil }
         return allWindows[index]
+    }
+
+    func agentsMapVisualWindow(withID id: Int) -> WindowState? {
+        guard let window = indexedRegisteredWindow(withID: id),
+              window.nsWindow != nil else { return nil }
+        return window
     }
 
     /// Any incoming URLs that arrived before a window was ready

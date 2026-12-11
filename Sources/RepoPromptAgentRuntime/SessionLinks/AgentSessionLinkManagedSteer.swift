@@ -55,16 +55,18 @@ package final class AgentSessionLinkManagedSteerSink {
         pending?.resume(returning: value)
     }
 
-    package func awaitOutcome(timeoutSeconds: TimeInterval) async -> AgentSessionLinkManagedSteerOutcome {
+    package func awaitOutcome(timeoutSeconds: TimeInterval?) async -> AgentSessionLinkManagedSteerOutcome {
         if let outcome { return outcome }
-        let timeout = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeoutSeconds) * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            self?.resolve(.unconfirmed(
-                message: "RepoPrompt did not observe the provider accept the steer in time."
-            ))
+        let timeout = timeoutSeconds.map { seconds in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.resolve(.unconfirmed(
+                    message: "RepoPrompt did not observe the provider accept the steer in time."
+                ))
+            }
         }
-        defer { timeout.cancel() }
+        defer { timeout?.cancel() }
         return await withCheckedContinuation { continuation in
             if let outcome {
                 continuation.resume(returning: outcome)
@@ -173,17 +175,20 @@ package struct AgentNoncomposerTurn {
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
     package let providerText: String
     package let attribution: AgentCrossSessionAttribution?
+    package let externalInputMetadata: AgentExternalInputMetadata?
     package let sink: AgentSessionLinkManagedSteerSink
 
     package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         providerText: String,
         attribution: AgentCrossSessionAttribution? = nil,
+        externalInputMetadata: AgentExternalInputMetadata? = nil,
         sink: AgentSessionLinkManagedSteerSink
     ) {
         self.endpoint = endpoint
         self.providerText = providerText
         self.attribution = attribution
+        self.externalInputMetadata = externalInputMetadata
         self.sink = sink
     }
 
@@ -191,6 +196,7 @@ package struct AgentNoncomposerTurn {
         endpoint = turn.candidate.domainEndpoint
         providerText = turn.providerText
         attribution = turn.attribution
+        externalInputMetadata = nil
         sink = turn.sink
     }
 }

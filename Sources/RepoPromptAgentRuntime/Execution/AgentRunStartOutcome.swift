@@ -134,6 +134,7 @@ package struct AgentDirectRunStartOptions: Equatable {
 
     /// Captured at producer scheduling time so a prior Stop cannot bless deferred work.
     package var stopFence: AgentRunStartStopFence?
+    package var externalInputFence: AgentDispatchFence?
     /// Positive, exact retained-row candidate; absent for every non-composer producer.
     package var localComposerCandidate: UUID?
     package var autoEffortSelection: AutoEffortTurnSelection?
@@ -151,6 +152,7 @@ package struct AgentDirectRunStartOptions: Equatable {
         providerControlCommand: AgentProviderControlCommand? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         stopFence: AgentRunStartStopFence? = nil,
+        externalInputFence: AgentDispatchFence? = nil,
         localComposerCandidate: UUID? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         initialUserItemID: UUID? = nil,
@@ -163,6 +165,7 @@ package struct AgentDirectRunStartOptions: Equatable {
         self.providerControlCommand = providerControlCommand
         self.selfCompactDispatchID = selfCompactDispatchID
         self.stopFence = stopFence
+        self.externalInputFence = externalInputFence
         self.localComposerCandidate = localComposerCandidate
         self.autoEffortSelection = autoEffortSelection
         self.initialUserItemID = initialUserItemID
@@ -225,6 +228,62 @@ package struct AgentDirectRunStartOptions: Equatable {
 
 // MARK: - Start outcome
 
+@MainActor
+package final class AgentDispatchFence: Equatable {
+    package let isCurrent: @MainActor () -> Bool
+
+    package init(_ isCurrent: @escaping @MainActor () -> Bool) {
+        self.isCurrent = isCurrent
+    }
+
+    package nonisolated static func == (lhs: AgentDispatchFence, rhs: AgentDispatchFence) -> Bool {
+        lhs === rhs
+    }
+}
+
+/// An idle external submission observes the existing provider admission boundary, not
+/// the earlier transfer of a task to the session. Every provider-owned producer settles it.
+@MainActor
+package final class AgentRunDispatchObservation {
+    package enum Outcome: Equatable {
+        case dispatched, queued, notAttempted, unconfirmed
+    }
+
+    private let sink = AgentSessionLinkManagedSteerSink()
+    private var attempted = false
+
+    package init() {}
+
+    package func beginAttempt() {
+        attempted = true
+    }
+
+    package func confirmDispatch() {
+        sink.resolve(.delivered(.runStarted))
+    }
+
+    /// Use only when the transport guarantees that this input did not reach its write boundary.
+    package func confirmNotAttempted() {
+        sink.resolve(.notAccepted(message: "Initial provider dispatch was not attempted."))
+    }
+
+    package func finish() {
+        if attempted {
+            sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
+        } else {
+            confirmNotAttempted()
+        }
+    }
+
+    package func outcome() async -> Outcome {
+        switch await sink.awaitOutcome(timeoutSeconds: nil) {
+        case .delivered: .dispatched
+        case .unconfirmed: .unconfirmed
+        case .notAccepted: .notAttempted
+        }
+    }
+}
+
 /// Provider-neutral record of whether a run reached its provider pipeline.
 ///
 /// Defaults to `.startFailed` on purpose: a path that returns without recording is a path nobody
@@ -247,6 +306,8 @@ package final class AgentRunStartOutcomeRecorder {
     /// evidence of a successful compact, and another run's task must never resume the parked wake.
     package var claudeWakeCompactionTask: Task<Void, Never>?
     package var claudeWakeCompactionVerified = false
+
+    package var dispatchObservation: AgentRunDispatchObservation?
 
     package private(set) var hasRecordedOutcome = false
     package private(set) var outcome: Outcome = .startFailed(message: nil) {

@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 // MARK: - Agent Chat Item Types
 
@@ -266,6 +267,10 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
 
     /// Set on attributed user deliveries and fixed-text system control rows.
     public var crossSessionAttribution: AgentCrossSessionAttribution?
+    public var externalInputMetadata: AgentExternalInputMetadata?
+    public var hasNonLocalProvenance: Bool {
+        crossSessionAttribution != nil || externalInputMetadata != nil
+    }
 
     /// Exact provider payload of an attributed user turn. It is never shown as the bubble text;
     /// ACP interrupted-turn replay uses it instead of impersonating the lane user's own words.
@@ -309,6 +314,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         userInputOrigin: AgentUserInputOrigin? = nil,
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         crossSessionAttribution: AgentCrossSessionAttribution? = nil,
+        externalInputMetadata: AgentExternalInputMetadata? = nil,
         dispatchedProviderText: String? = nil,
         laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil,
         recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil,
@@ -337,6 +343,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         self.userInputOrigin = userInputOrigin
         self.delegationDecisionBatch = delegationDecisionBatch
         self.crossSessionAttribution = crossSessionAttribution
+        self.externalInputMetadata = externalInputMetadata
         self.dispatchedProviderText = dispatchedProviderText
         self.laneUpdateDisplayAttribution = laneUpdateDisplayAttribution?.validated
         self.recoveryDiagnostic = recoveryDiagnostic
@@ -357,6 +364,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         case userInputOrigin
         case delegationDecisionBatch
         case crossSessionAttribution
+        case externalInputMetadata
         case dispatchedProviderText
         case laneUpdateDisplayAttribution
         case recoveryDiagnostic
@@ -391,6 +399,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
             AgentCrossSessionAttribution.self,
             forKey: .crossSessionAttribution
         )
+        externalInputMetadata = AgentExternalInputMetadata.decode(from: c, forKey: .externalInputMetadata)
         dispatchedProviderText = try c.decodeIfPresent(String.self, forKey: .dispatchedProviderText)
         // Lossy on purpose: a malformed local-display blob is dropped, never propagated as a decode
         // failure that would take the whole transcript row with it.
@@ -407,8 +416,8 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
 
     // MARK: - Factory Methods
 
-    public static func user(_ text: String, attachments: [AgentFileAttachment] = [], taggedFileAttachments: [AgentTaggedFileAttachment] = [], sequenceIndex: Int = 0, workflow: AgentWorkflowDefinition? = nil, codexGoalMode: AgentCodexGoalModeMetadata? = nil, isLocalControlPlaneEcho: Bool = false, userInputOrigin: AgentUserInputOrigin? = nil, crossSessionAttribution: AgentCrossSessionAttribution? = nil, dispatchedProviderText: String? = nil) -> AgentChatItem {
-        AgentChatItem(kind: .user, text: text, attachments: attachments, taggedFileAttachments: taggedFileAttachments, sequenceIndex: sequenceIndex, workflow: workflow, codexGoalMode: codexGoalMode, isLocalControlPlaneEcho: isLocalControlPlaneEcho, userInputOrigin: userInputOrigin, crossSessionAttribution: crossSessionAttribution, dispatchedProviderText: dispatchedProviderText)
+    public static func user(_ text: String, attachments: [AgentFileAttachment] = [], taggedFileAttachments: [AgentTaggedFileAttachment] = [], sequenceIndex: Int = 0, workflow: AgentWorkflowDefinition? = nil, codexGoalMode: AgentCodexGoalModeMetadata? = nil, isLocalControlPlaneEcho: Bool = false, userInputOrigin: AgentUserInputOrigin? = nil, crossSessionAttribution: AgentCrossSessionAttribution? = nil, externalInputMetadata: AgentExternalInputMetadata? = nil, dispatchedProviderText: String? = nil) -> AgentChatItem {
+        AgentChatItem(kind: .user, text: text, attachments: attachments, taggedFileAttachments: taggedFileAttachments, sequenceIndex: sequenceIndex, workflow: workflow, codexGoalMode: codexGoalMode, isLocalControlPlaneEcho: isLocalControlPlaneEcho, userInputOrigin: userInputOrigin, crossSessionAttribution: crossSessionAttribution, externalInputMetadata: externalInputMetadata, dispatchedProviderText: dispatchedProviderText)
     }
 
     public static func assistant(_ text: String, reasoning: String? = nil, sequenceIndex: Int = 0, isStreaming: Bool = false) -> AgentChatItem {
@@ -615,6 +624,7 @@ package extension AgentChatItem {
             userInputOrigin: userInputOrigin,
             delegationDecisionBatch: delegationDecisionBatch,
             crossSessionAttribution: crossSessionAttribution,
+            externalInputMetadata: externalInputMetadata,
             dispatchedProviderText: dispatchedProviderText,
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
             quietCheckInWakeID: newID == id ? quietCheckInWakeID : nil
@@ -625,6 +635,40 @@ package extension AgentChatItem {
 /// A positive authorship mark on retained local rows, never an external MCP field.
 public enum AgentUserInputOrigin: String, Codable, Sendable, Equatable {
     case localComposer
+}
+
+/// App-owned provenance for noncomposer local client input. Labels are display data, not caller identity.
+public struct AgentExternalInputMetadata: Codable, Sendable, Equatable, Hashable {
+    public enum Origin: String, Codable, Sendable {
+        case externalClient, agentsMap, mcpResident, unknownExternal
+    }
+
+    public let origin: Origin
+    public let clientLabel: String?
+    public let context: String?
+
+    public init(origin: Origin, clientLabel: String? = nil, context: String? = nil) {
+        self.origin = origin
+        self.clientLabel = clientLabel.flatMap { ExternalClientSend.isValidLabel($0) ? $0 : nil }
+        self.context = context.flatMap { ExternalClientSend.isValidContext($0) ? $0 : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey { case origin, clientLabel, context }
+
+    public init(from decoder: any Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            origin: (try? box.decode(Origin.self, forKey: .origin)) ?? .unknownExternal,
+            clientLabel: try? box.decode(String.self, forKey: .clientLabel),
+            context: try? box.decode(String.self, forKey: .context)
+        )
+    }
+
+    static func decode<Key: CodingKey>(from box: KeyedDecodingContainer<Key>, forKey key: Key) -> Self? {
+        guard box.contains(key) else { return nil }
+        // A present but malformed value (including explicit null) must not erase provenance.
+        return (try? box.decode(Self.self, forKey: key)) ?? Self(origin: .unknownExternal)
+    }
 }
 
 // MARK: - Persistence Model
@@ -668,6 +712,11 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
     public var userInputOrigin: AgentUserInputOrigin?
     public var delegationDecisionBatch: AgentDelegationDecisionBatch?
     public var crossSessionAttribution: AgentCrossSessionAttribution?
+    public var externalInputMetadata: AgentExternalInputMetadata?
+    public var hasNonLocalProvenance: Bool {
+        crossSessionAttribution != nil || externalInputMetadata != nil
+    }
+
     public var dispatchedProviderText: String?
     /// Local-display lane labels for an accepted lane-update row. Persisted with the session file
     /// and nowhere else; see `AgentLaneUpdateDisplayAttribution`.
@@ -699,6 +748,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         userInputOrigin = item.userInputOrigin
         delegationDecisionBatch = item.delegationDecisionBatch
         crossSessionAttribution = item.crossSessionAttribution
+        externalInputMetadata = item.externalInputMetadata
         dispatchedProviderText = item.dispatchedProviderText
         laneUpdateDisplayAttribution = item.laneUpdateDisplayAttribution?.validated
         recoveryDiagnostic = item.recoveryDiagnostic
@@ -779,6 +829,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             userInputOrigin: userInputOrigin,
             delegationDecisionBatch: delegationDecisionBatch,
             crossSessionAttribution: crossSessionAttribution,
+            externalInputMetadata: externalInputMetadata,
             dispatchedProviderText: dispatchedProviderText,
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
             recoveryDiagnostic: recoveryDiagnostic,
@@ -821,6 +872,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         case userInputOrigin
         case delegationDecisionBatch
         case crossSessionAttribution
+        case externalInputMetadata
         case dispatchedProviderText
         case laneUpdateDisplayAttribution
         case recoveryDiagnostic
@@ -855,6 +907,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             AgentCrossSessionAttribution.self,
             forKey: .crossSessionAttribution
         )
+        externalInputMetadata = AgentExternalInputMetadata.decode(from: container, forKey: .externalInputMetadata)
         dispatchedProviderText = try container.decodeIfPresent(String.self, forKey: .dispatchedProviderText)
         laneUpdateDisplayAttribution = try container.decodeIfPresent(
             AgentLaneUpdateDisplayAttribution.self,

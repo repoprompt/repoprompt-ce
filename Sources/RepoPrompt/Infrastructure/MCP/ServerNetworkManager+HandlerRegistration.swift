@@ -23,7 +23,138 @@ import SwiftUI
 private let log = mcpConnectionManagerLog
 
 extension ServerNetworkManager {
+    private enum AgentsMapSendMethod: MCP.Method {
+        static let name = AgentsMapDirectSend.method
+        typealias Parameters = AgentsMapDirectSend.Request
+        typealias Result = AgentsMapDirectSend.Response
+    }
+
+    private enum ExternalClientSendMethod: MCP.Method {
+        static let name = ExternalClientSend.method
+        typealias Parameters = ExternalClientSend.Request
+        typealias Result = ExternalClientSend.Response
+    }
+
+    func recordAgentsMapApprovedPeer(
+        _ peer: MCPApprovalProcessIdentity,
+        connectionID: UUID,
+        clientName: String = AgentsMapDirectSend.clientName
+    ) -> Bool {
+        guard let generation = connectionLifecycleGenerationByID[connectionID],
+              isCurrentConnection(connectionID, lifecycleGeneration: generation),
+              bootstrapObservedPeerPIDByConnectionID[connectionID] == Int(peer.pid),
+              peer.effectiveUID == geteuid(),
+              ServerController.bundledRepoPromptHelperIdentity(peerPID: peer.pid) == peer,
+              isIndependentAgentsMapPeer(peer)
+        else { return false }
+        agentsMapApprovedPeers[connectionID] = DirectClientPeer(identity: peer, clientName: clientName)
+        return true
+    }
+
+    private func isIndependentAgentsMapPeer(_ peer: MCPApprovalProcessIdentity) -> Bool {
+        var pid = peer.pid
+        for _ in 0 ..< 16 {
+            // Provider registrations are server-owned; do not select them by the advertised name.
+            if expectedAgentPIDsByClient.values.contains(where: { $0.contains(pid) })
+                || expectedAgentPIDsByRunID.values.contains(where: { $0.contains(pid) })
+            {
+                return false
+            }
+            guard let parent = parentPID(of: pid), parent >= 0, parent != pid else { return false }
+            if parent <= 1 {
+                return true
+            }
+            pid = parent
+        }
+        return false
+    }
+
+    private struct AgentsMapOrigin: Equatable {
+        let windowID: Int?
+        let runID: UUID?
+        let livePurpose: MCPRunPurpose?
+        let cachedPurpose: MCPRunPurpose?
+        let routeConflict: Bool
+
+        var hasRunEvidence: Bool {
+            routeConflict || livePurpose.map { $0 != .unknown } == true || cachedPurpose.map { $0 != .unknown } == true
+        }
+    }
+
+    private func agentsMapOrigin(_ connectionID: UUID) -> AgentsMapOrigin {
+        let runID = runIDByConnectionID[connectionID]
+        let cached = runID.flatMap { runPolicyStateByRunID[$0] }
+        let routes = Set([
+            presentationWindowByConnection[connectionID],
+            resolvedPresentationWindowByConnection[connectionID],
+            cached?.windowID,
+            runID.flatMap { presentationWindowByRun[$0] }
+        ].compactMap(\.self))
+        return AgentsMapOrigin(
+            windowID: routes.first, runID: runID, livePurpose: runPurposeByConnection[connectionID],
+            cachedPurpose: cached?.purpose, routeConflict: routes.count > 1
+        )
+    }
+
+    private func agentsMapConnectionIsAdmitted(_ connectionID: UUID, clientName: String) async -> Bool {
+        guard isRunningState, let generation = connectionLifecycleGenerationByID[connectionID],
+              isCurrentConnection(connectionID, lifecycleGeneration: generation),
+              let connection = connections[connectionID] as? BootstrapSocketConnectionManager,
+              let approvedPeer = agentsMapApprovedPeers[connectionID], approvedPeer.clientName == clientName,
+              await connection.hasApprovedInitialization()
+        else { return false }
+        let peer = approvedPeer.identity
+        let origin = agentsMapOrigin(connectionID)
+        guard origin.runID == nil, !origin.hasRunEvidence else { return false }
+        let originAllowsExternal = await MainActor.run {
+            guard let windowID = origin.windowID else { return true }
+            // Never substitute the requested target or the current frontmost window for the origin.
+            guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: windowID) else { return false }
+            let resources = window.mcpServer.routeResources
+            guard !resources.isClosing else { return false }
+            let contexts = resources.runRouteBindings
+            // The ordinary tab resolver can release, hand over or install a binding. For this
+            // gate, either an installed run context or an exact pending run mapping is evidence.
+            return contexts.tabContextByConnectionID[connectionID]?.runID == nil
+                && contexts.connectionIDToRunID[connectionID] == nil
+        }
+        return originAllowsExternal && isRunningState
+            && isCurrentConnection(connectionID, lifecycleGeneration: generation)
+            && agentsMapOrigin(connectionID) == origin
+            && agentsMapApprovedPeers[connectionID] == approvedPeer
+            && bootstrapObservedPeerPIDByConnectionID[connectionID] == Int(peer.pid)
+            && ServerController.bundledRepoPromptHelperIdentity(peerPID: peer.pid) == peer
+            && isIndependentAgentsMapPeer(peer)
+    }
+
+    private func directSendService() async -> AgentsMapDirectSendService {
+        if let existing = agentsMapDirectSendService { return existing }
+        let created = await MainActor.run { AgentsMapDirectSendService() }
+        if let existing = agentsMapDirectSendService { return existing }
+        agentsMapDirectSendService = created
+        return created
+    }
+
     func registerHandlers(for server: MCP.Server, connectionID: UUID) async {
+        await server.withMethodHandler(AgentsMapSendMethod.self) { [weak self] request in
+            guard let self, await agentsMapConnectionIsAdmitted(connectionID, clientName: AgentsMapDirectSend.clientName) else {
+                let unknown = if case .receipt = request {
+                    true
+                } else {
+                    false
+                }
+                return AgentsMapDirectSendService.refusal(request, status: .error, code: .unauthorized, unknown: unknown)
+            }
+            return await directSendService().handle(request)
+        }
+        await server.withMethodHandler(ExternalClientSendMethod.self) { [weak self] request in
+            guard let self, await agentsMapConnectionIsAdmitted(connectionID, clientName: ExternalClientSend.clientName) else {
+                let unknown = if case .receipt = request { true } else { false }
+                return AgentsMapDirectSendService.refusal(request.legacyIdentity, status: .error, code: .unauthorized, unknown: unknown)
+            }
+            return await directSendService().handleExternalClient(request)
+        }
+
         // ------------------------------------------------------------------
         //  prompts/list
         // ------------------------------------------------------------------

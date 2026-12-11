@@ -1040,7 +1040,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testManagedSteerStoresExactProviderPayloadInArmedAndUnarmedChats() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        for armed in [true, false] {
+        for (armed, external) in [(true, false), (false, false), (true, true), (false, true)] {
             let fixture = try makeSubmissionFixture()
             let vm = fixture.viewModel
             let session = fixture.session
@@ -1060,17 +1060,32 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 .turnStarted(turnID: "armed-turn"), session: session, sourceController: controller
             )
             let request = computerUseRemoteRequest("continue remotely")
-            let envelope = AgentSessionLinkMessageEnvelope.render(
-                sourceSessionID: request.observerSessionID, sourceName: request.observerDisplayName,
-                linkID: request.linkID, linkGeneration: request.linkGeneration,
-                message: request.message, framing: .management
-            )
+            let metadata: AgentExternalInputMetadata? = external ? .init(origin: .externalClient, context: "ref <x>") : nil
+            let envelope = if external {
+                AgentModeViewModel.externalClientMessageFrame(request.message, context: metadata?.context)
+            } else {
+                AgentSessionLinkMessageEnvelope.render(
+                    sourceSessionID: request.observerSessionID, sourceName: request.observerDisplayName,
+                    linkID: request.linkID, linkGeneration: request.linkGeneration,
+                    message: request.message, framing: .management
+                )
+            }
             let sink = AgentSessionLinkManagedSteerSink()
-            XCTAssertTrue(vm.submitAgentSessionLinkManagedSteer(
-                tabID: session.tabID, session: session, displayText: request.message,
-                turn: .init(candidate: candidate, providerText: envelope, attribution: request.attribution, sink: sink),
-                route: .codex
-            ))
+            if external {
+                XCTAssertTrue(vm.submitNoncomposerSteer(
+                    tabID: session.tabID,
+                    session: session,
+                    displayText: request.message,
+                    turn: .init(endpoint: candidate.domainEndpoint, providerText: envelope, externalInputMetadata: metadata, sink: sink),
+                    route: .codex
+                ))
+            } else {
+                XCTAssertTrue(vm.submitAgentSessionLinkManagedSteer(
+                    tabID: session.tabID, session: session, displayText: request.message,
+                    turn: .init(candidate: candidate, providerText: envelope, attribution: request.attribution, sink: sink),
+                    route: .codex
+                ))
+            }
             let outcome = await sink.awaitOutcome(timeoutSeconds: 4)
             XCTAssertEqual(outcome, .delivered(.steered))
             let expected = armed ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: envelope) : envelope
@@ -1078,6 +1093,10 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             let row = try XCTUnwrap(session.items.last(where: { $0.kind == .user }))
             XCTAssertEqual(row.dispatchedProviderText, controller.steeredTexts.last, "Stored managed payload must equal transport payload (armed: \(armed))")
             XCTAssertEqual(row.dispatchedProviderText, expected)
+            XCTAssertEqual(row.text, request.message)
+            XCTAssertEqual(row.externalInputMetadata, metadata)
+            XCTAssertEqual(row.crossSessionAttribution, external ? nil : request.attribution)
+            XCTAssertNil(row.userInputOrigin)
             XCTAssertEqual(fixture.factory.computerUseEnabledFlags, [armed])
             XCTAssertEqual(session.isCodexComputerUseArmed, armed)
             XCTAssertEqual(controller.startedTurnCount, 1)

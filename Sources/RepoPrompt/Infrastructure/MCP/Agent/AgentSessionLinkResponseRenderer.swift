@@ -386,6 +386,13 @@ enum AgentSessionLinkResponseRenderer {
             // Identity-free by construction: it says whether *you* sent this row, never who else did.
             payload["cross_session_origin"] = .string(origin.rawValue)
         }
+        if let source = item.externalSource {
+            payload["external_source"] = .string(source.rawValue)
+            payload["external_verified"] = .bool(false)
+            if let context = item.externalContext {
+                payload["external_context"] = .string(context)
+            }
+        }
         return .object(payload)
     }
 
