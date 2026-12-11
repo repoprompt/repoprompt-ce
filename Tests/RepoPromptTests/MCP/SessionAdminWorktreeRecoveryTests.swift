@@ -307,7 +307,9 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
 
     func testUnopenedLaneModelAndEffortUseItsWriterDespiteEarlierWorkspaceReplica() async throws {
         for fullAccess in [true, false] {
-            try await withFixture(fullAccess: fullAccess, canonicalHost: true) { fixture in
+            // Keep the replica snapshot stable while testing model and effort ownership.
+            // Folder expansion publishes independently when a repository is mounted.
+            try await withFixture(fullAccess: fullAccess, canonicalHost: true, withoutRepositoryRoots: true) { fixture in
                 let settings = GlobalSettingsStore.shared
                 let originalProfile = settings.globalAgentModelsProfile()
                 defer {
