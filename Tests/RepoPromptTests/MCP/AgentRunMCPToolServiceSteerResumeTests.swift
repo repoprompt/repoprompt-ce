@@ -463,7 +463,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         )
         XCTAssertEqual(resident.endpoint.windowID, model.runtimeHost.routeID)
 
-        let service = AgentsMapDirectSendService()
+        let service = AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
         let lookup = try JSONDecoder().decode(
             AgentsMapDirectSend.Lookup.self,
             from: JSONSerialization.data(withJSONObject: [
@@ -3258,7 +3258,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
     func testDisconnectDoesNotReleaseReservationOrRepeatTheWrite() async throws {
         let gate = Gate()
         var instant = ContinuousClock.now
-        let service = AgentsMapDirectSendService(now: { instant }, submitForTesting: { id, target, _ in
+        let service = AgentsMapDirectSendService(now: { instant }, resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, _, _ in
             await gate.hold()
             return .receipt(
                 id: id, status: .sent, accepted: true, persisted: false, dispatched: true,
@@ -3309,7 +3309,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
     func testFullLedgerDoesNotEvictAndExpiredEntriesArePrunedOnNewSubmit() async throws {
         var instant = ContinuousClock.now
         var calls = 0
-        let service = AgentsMapDirectSendService(now: { instant }, submitForTesting: { id, target, text in
+        let service = AgentsMapDirectSendService(now: { instant }, resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, text, _ in
             calls += 1
             return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .busy, code: .notSendable)
         })
@@ -3333,7 +3333,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
 
     func testExternalClientSharesCapacityButNotReceiptOrIdempotencyDomain() async throws {
         var calls = 0
-        let service = AgentsMapDirectSendService(submitForTesting: { id, target, text in
+        let service = AgentsMapDirectSendService(resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, text, _ in
             calls += 1
             return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .busy, code: .notSendable)
         })
@@ -3363,7 +3363,7 @@ final class AgentsMapDirectSendTests: XCTestCase {
     }
 
     func testPriorEpochCannotAdmitAndLookupCannotDisproveAnEarlierSend() async throws {
-        let service = AgentsMapDirectSendService(submitForTesting: { id, target, text in
+        let service = AgentsMapDirectSendService(resolve: AgentsMapDirectSendRouting.resolve, submit: { id, target, text, _ in
             XCTFail("A prior epoch must not reach submission")
             return AgentsMapDirectSendService.refusal(.submit(id: id, target: target, text: text), status: .error, code: .dispatchFailed)
         })

@@ -129,7 +129,7 @@ extension ServerNetworkManager {
 
     private func directSendService() async -> AgentsMapDirectSendService {
         if let existing = agentsMapDirectSendService { return existing }
-        let created = await MainActor.run { AgentsMapDirectSendService() }
+        let created = await AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
         if let existing = agentsMapDirectSendService { return existing }
         agentsMapDirectSendService = created
         return created

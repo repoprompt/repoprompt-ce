@@ -34,6 +34,11 @@ private enum AppDomainRuntimeMetrics {
 final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
 
+    @MainActor
+    static func makeAgentsMapDirectSendService() -> AgentsMapDirectSendService {
+        AgentsMapDirectSendService(resolve: AgentsMapDirectSendRouting.resolve, submit: AgentsMapDirectSendRouting.submit)
+    }
+
     private static let legacyRuntimeDefaultKeys = [
         "workspace.approvalSettings",
         "agentModeAutoEditEnabled"
