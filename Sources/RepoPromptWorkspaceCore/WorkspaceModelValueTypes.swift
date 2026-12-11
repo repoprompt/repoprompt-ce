@@ -1,5 +1,36 @@
 import Foundation
 
+/// Canonical two-state workspace lifecycle model (#2060 Phase 5).
+///
+/// Collapses overlapping legacy lifecycle flags (`isSystemWorkspace`, `isEphemeral`,
+/// `isSavedWorkspace`, `consolidatedIntoWorkspaceID`) into persisted saved workspaces
+/// (with optional `isHiddenInMenus`) vs. scratch/temporary sessions, while preserving
+/// lossless forward migration from legacy `workspace.json` documents.
+public enum WorkspaceLifecycleKind: String, Codable, Equatable, Hashable, Sendable {
+    /// Persisted user workspace in the workspace library (may optionally be hidden in menus).
+    case saved
+    /// Non-persisted ephemeral scratch session or unmanaged temporary worktree session.
+    case scratch
+
+    public static func classify(
+        isEphemeral: Bool,
+        isSavedWorkspace: Bool?,
+        repoPaths: [String]
+    ) -> WorkspaceLifecycleKind {
+        if isEphemeral { return .scratch }
+        if let isSavedWorkspace { return isSavedWorkspace ? .saved : .scratch }
+        let isManagedTemporaryRoot = !repoPaths.isEmpty && repoPaths.allSatisfy { rawPath in
+            let path = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
+            let components = URL(fileURLWithPath: path).pathComponents
+            return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
+                || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
+                || components.contains(".repoprompt-worktrees")
+                || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
+        }
+        return isManagedTemporaryRoot ? .scratch : .saved
+    }
+}
+
 public struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable, Sendable {
     public struct DuplicateWorkspaceRow: Identifiable, Equatable, Sendable {
         public let id: Int

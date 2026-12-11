@@ -178,6 +178,14 @@ package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
     }
 
     /// Canonical, deduplicated loadable root paths in declaration order.
+    package var lifecycleKind: WorkspaceLifecycleKind {
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        )
+    }
+
     package var canonicalLoadableRepoPaths: [String] {
         StandardizedPath.canonicalWorkspaceRootPaths(loadableRepoPaths)
     }
@@ -447,6 +455,14 @@ package struct DomainWorkspaceCatalogEntry: Codable, Equatable, Sendable, Identi
     package let health: DomainAuthorityHealth
 
     package var id: UUID { workspaceID }
+
+    package var lifecycleKind: WorkspaceLifecycleKind {
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        )
+    }
 
     package var loadableRepoPaths: [String] {
         isSystemWorkspace ? [] : repoPaths

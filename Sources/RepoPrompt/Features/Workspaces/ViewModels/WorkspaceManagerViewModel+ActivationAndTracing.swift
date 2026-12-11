@@ -180,10 +180,6 @@ extension WorkspaceManagerViewModel {
         func setWorkspacePersistenceOutcomeOverrideForTesting(_ outcome: WorkspacePersistenceOutcome?) {
             workspacePersistenceOutcomeOverrideForTesting = outcome
         }
-
-        func setDuplicateCleanupBackupDirectoryForTesting(_ directoryURL: URL?) {
-            duplicateCleanupBackupDirectoryOverrideForTesting = directoryURL
-        }
     #endif
 
     // ------------------------------------------------------------------

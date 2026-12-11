@@ -591,7 +591,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     #if DEBUG
         var workspacePersistenceOutcomeOverrideForTesting: WorkspacePersistenceOutcome?
-        var duplicateCleanupBackupDirectoryOverrideForTesting: URL?
     #endif
 
     func setAgentSessionProjectionReconciler(

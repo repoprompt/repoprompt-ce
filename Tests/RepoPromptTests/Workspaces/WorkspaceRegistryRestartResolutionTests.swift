@@ -420,6 +420,76 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
         await first.shutdown()
     }
 
+    func testCreateDistinctWorkspacesForSharedFolderAndMonorepoSubfolders() async throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+
+        let sharedFolder = fixture.root.appendingPathComponent("monorepo/pkg-a", isDirectory: true)
+        let secondFolder = fixture.root.appendingPathComponent("monorepo/pkg-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedFolder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: true)
+
+        let runtime = fixture.makeRuntime()
+        try await runtime.start()
+        defer { Task { _ = await runtime.shutdown() } }
+
+        let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore)
+        defer { catalogStore.stop() }
+        await catalogStore.awaitLoaded()
+
+        let client = DomainWorkspaceAuthorityClient(
+            store: runtime.workspaceStore,
+            windowID: -950,
+            metadataPathPolicy: runtime.configuration.metadataPathPolicy
+        )
+        let fileURLForWorkspace: (WorkspaceModel) -> URL = { model in
+            fixture.workspacesRoot
+                .appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: model.name, id: model.id), isDirectory: true)
+                .appendingPathComponent("workspace.json")
+        }
+
+        // 1) openMatchingOrCreateFolderWorkspace creates on first open and reuses on second open.
+        let first = try await client.openMatchingOrCreateFolderWorkspace(
+            folderURL: sharedFolder,
+            fileURL: fileURLForWorkspace
+        )
+        XCTAssertEqual(first.provenance, .created)
+        XCTAssertEqual(first.workspace.lifecycleKind, .saved)
+
+        let reopened = try await client.openMatchingOrCreateFolderWorkspace(
+            folderURL: sharedFolder,
+            fileURL: fileURLForWorkspace
+        )
+        XCTAssertEqual(reopened.provenance, .reused)
+        XCTAssertEqual(reopened.workspace.id, first.workspace.id)
+
+        // 2) createDistinctWorkspaceForFolders creates a brand-new distinct workspace over the same folder.
+        let distinct = try await client.createDistinctWorkspaceForFolders(
+            folderURLs: [sharedFolder],
+            name: "Second View",
+            fileURL: fileURLForWorkspace
+        )
+        XCTAssertEqual(distinct.provenance, .created)
+        XCTAssertNotEqual(distinct.workspace.id, first.workspace.id)
+        XCTAssertEqual(distinct.workspace.repoPaths, [sharedFolder.standardizedFileURL.path])
+        XCTAssertEqual(distinct.workspace.lifecycleKind, .saved)
+
+        // 3) Multi-folder monorepo workspace with overlapping roots coexists cleanly.
+        let monorepo = try await client.createDistinctWorkspaceForFolders(
+            folderURLs: [sharedFolder, secondFolder],
+            name: "Monorepo View",
+            fileURL: fileURLForWorkspace
+        )
+        XCTAssertEqual(monorepo.provenance, .created)
+        XCTAssertEqual(monorepo.workspace.repoPaths.count, 2)
+        XCTAssertEqual(monorepo.workspace.lifecycleKind, .saved)
+
+        try await waitUntil { catalogStore.menuEntries().count == 3 }
+        let menuIDs = Set(catalogStore.menuEntries().map(\.id))
+        XCTAssertEqual(menuIDs, [first.workspace.id, distinct.workspace.id, monorepo.workspace.id])
+        XCTAssertTrue(catalogStore.menuEntries().allSatisfy { $0.lifecycleKind == .saved })
+    }
+
     #if DEBUG
         func testTwoWindowsOnSameWorkspaceShareSingleWorkspaceRuntimeAndDetachCleanly() async throws {
             let fixture = try CatalogStoreRuntimeFixture()

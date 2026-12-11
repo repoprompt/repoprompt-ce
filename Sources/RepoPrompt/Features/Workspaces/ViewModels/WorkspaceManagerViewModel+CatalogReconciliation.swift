@@ -1199,5 +1199,62 @@ extension WorkspaceManagerViewModel {
             confirmedDomainReadRegistrationsByWorkspaceID[workspaceID] != nil
                 || pendingDomainReadRegistrationsByWorkspaceID[workspaceID] != nil
         }
+
+        /// Exercises failed-save full-catalog reconciliation admission and fencing.
+        func reconcileDuplicateCleanupAuthorityAfterFailedSaveForTesting() async -> Bool {
+            await reconcileAuthorityAfterFailedSave()
+        }
     #endif
+
+    /// Re-projects the complete catalog after an uncertain failed save so local state never
+    /// teaches the presentation bridge a false model for an authoritative digest.
+    func reconcileAuthorityAfterFailedSave() async -> Bool {
+        guard let domainWorkspaceAuthorityClient else { return false }
+        setRequiresFullCatalogReconciliation(true)
+        for refetchBudget in [1, 0] {
+            let attempt = beginDomainCatalogAttempt()
+            let snapshot = await domainWorkspaceAuthorityClient.snapshot()
+            #if DEBUG
+                beforeFailedSaveCatalogApplicationForTesting?(snapshot)
+            #endif
+            guard !Task.isCancelled, !isPreparingForWindowClose else { return false }
+            guard snapshot.isBootstrapped else {
+                reportDomainCatalogFailure(.notBootstrapped, error: NSError(
+                    domain: "WorkspaceAuthorityReconciliation",
+                    code: 7,
+                    userInfo: [NSLocalizedDescriptionKey: "Runtime workspace catalog is not ready after a failed save."]
+                ), snapshot: snapshot, attempt: attempt)
+                return false
+            }
+            let result: DomainCatalogApplicationResult
+            do {
+                let projectedWorkspaces = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
+                result = applyDomainWorkspaceCatalog(
+                    snapshot,
+                    projection: .full(projectedWorkspaces),
+                    preferredActiveWorkspaceID: activeWorkspaceID,
+                    rootMapPolicy: .decodedModels,
+                    attempt: attempt
+                )
+            } catch {
+                reportDomainCatalogFailure(
+                    .modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt
+                )
+                return false
+            }
+            if result.receipt != nil { return true }
+            guard let reason = result.rejection,
+                  [.stalePublication, .staleCatalogRevision, .reentrant, .superseded].contains(reason),
+                  requiresFullCatalogReconciliation
+            else { return false }
+            if refetchBudget == 0 {
+                reportDomainCatalogFailure(.catalogChangedDuringRefresh, error: NSError(
+                    domain: "WorkspaceAuthorityReconciliation",
+                    code: 8,
+                    userInfo: [NSLocalizedDescriptionKey: "Runtime workspace catalog changed during failed-save reconciliation."]
+                ), snapshot: snapshot, attempt: attempt)
+            }
+        }
+        return false
+    }
 }

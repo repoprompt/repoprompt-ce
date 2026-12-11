@@ -626,18 +626,19 @@ extension WorkspaceManagerViewModel {
             )
         }
 
-        let resolved: PersistentFolderWorkspaceResolver.Resolution
+        let resolved: DomainWorkspaceAuthorityClient.FolderWorkspaceResolution
         do {
-            resolved = try await PersistentFolderWorkspaceResolver.resolve(
-                folderURL: folderURL, client: domainWorkspaceAuthorityClient,
+            resolved = try await domainWorkspaceAuthorityClient.openMatchingOrCreateFolderWorkspace(
+                folderURL: folderURL,
                 fileURL: { self.workspaceFileURL(for: $0) },
                 afterSnapshot: {
                     #if DEBUG
                         await self.persistentFolderOpenDidSnapshotHandlerForTesting?()
                     #endif
-                }, operationID: operationID
+                },
+                operationID: operationID
             )
-        } catch let failure as PersistentFolderWorkspaceResolver.Failure {
+        } catch let failure as DomainWorkspaceAuthorityClient.FolderWorkspaceResolutionFailure {
             switch failure {
             case let .snapshot(error), let .projection(error): reportDomainProjectionFailure(error)
             case let .command(id, error): reportDomainAuthorityFailure(error, workspaceID: id, operation: "open_folder_resolve_or_create")

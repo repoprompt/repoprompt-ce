@@ -4,6 +4,7 @@
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 
 struct DomainWorkspaceSaveOperationIDs {
     let working: UUID
@@ -128,6 +129,218 @@ struct DomainWorkspaceAuthorityClient {
                 canonicalRootPath: canonicalRootPath
             )
         ))
+    }
+
+    // MARK: - Explicit Folder Workspace Commands (#2060 Phase 5)
+
+    struct FolderWorkspaceResolution {
+        let workspace: WorkspaceModel
+        let provenance: PersistentFolderOpenProvenance
+        let outcome: DomainCommandOutcome
+        let snapshot: DomainWorkspaceSnapshot
+    }
+
+    enum FolderWorkspaceResolutionFailure: LocalizedError {
+        case snapshot(Error)
+        case command(UUID, Error)
+        case outcome(UUID, DomainCommandOutcome)
+        case projection(Error)
+
+        var underlying: Error {
+            switch self {
+            case let .snapshot(error), let .command(_, error), let .projection(error): error
+            case let .outcome(_, outcome): DomainWorkspaceAuthorityOperationError(outcome: outcome)
+            }
+        }
+
+        var errorDescription: String? {
+            underlying.localizedDescription
+        }
+    }
+
+    static let openFolderPanelTitle = "Open Folder"
+    static let openFolderPanelMessage = "Choose a folder to open. If it matches an existing workspace root, that workspace will reopen."
+
+    /// Explicit "open matching workspace, or create one if none matches" authority command.
+    /// Replaces `PersistentFolderWorkspaceResolver.resolve(...)` with zero duplicate consolidation.
+    @MainActor
+    func openMatchingOrCreateFolderWorkspace(
+        folderURL: URL,
+        fileURL: (WorkspaceModel) -> URL,
+        afterSnapshot: () async -> Void = {},
+        operationID: UUID = UUID()
+    ) async throws -> FolderWorkspaceResolution {
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &directory), directory.boolValue else {
+            throw PersistentFolderOpenError.invalidFolder
+        }
+        let authoritySnapshot = await snapshot()
+        await afterSnapshot()
+
+        try Task.checkCancellation()
+        let candidates: [WorkspaceModel]
+        do {
+            candidates = try authoritySnapshot.workspaces.map {
+                try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                    documentBytes: $0.document.documentBytes,
+                    fileURL: $0.document.fileURL
+                )
+            }
+        } catch {
+            throw FolderWorkspaceResolutionFailure.snapshot(PersistentFolderOpenError.authoritySnapshotUnavailable)
+        }
+        let workspace = WorkspaceModel(
+            name: Self.uniqueFolderWorkspaceName(baseName: folderURL.lastPathComponent, existingNames: candidates.map(\.name)),
+            repoPaths: [folderURL.path],
+            isSavedWorkspace: true
+        )
+        let targetFileURL = fileURL(workspace)
+        guard let canonicalRootPath = WorkspaceRootSetKey(paths: [folderURL.path])
+            .normalizedPaths.first?.lowercased()
+        else {
+            throw PersistentFolderOpenError.invalidFolder
+        }
+        let outcome: DomainCommandOutcome
+        do {
+            outcome = try await resolveOrCreatePersistentWorkspace(
+                workspace,
+                fileURL: targetFileURL,
+                canonicalRootPath: canonicalRootPath,
+                operationID: operationID
+            )
+        } catch {
+            throw FolderWorkspaceResolutionFailure.command(workspace.id, error)
+        }
+        guard outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated,
+              let outcomeWorkspace = outcome.workspace
+        else {
+            throw FolderWorkspaceResolutionFailure.outcome(workspace.id, outcome)
+        }
+
+        let provenance: PersistentFolderOpenProvenance
+        switch outcome.exactRootResolution {
+        case .created:
+            provenance = .created
+        case .reused:
+            provenance = .reused
+        case .recoveryBlocked, nil:
+            throw FolderWorkspaceResolutionFailure.outcome(workspace.id, outcome)
+        }
+
+        let canonical: WorkspaceModel
+        do {
+            canonical = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: outcomeWorkspace.document.documentBytes,
+                fileURL: outcomeWorkspace.document.fileURL
+            )
+        } catch {
+            throw FolderWorkspaceResolutionFailure.projection(error)
+        }
+        return FolderWorkspaceResolution(
+            workspace: canonical,
+            provenance: provenance,
+            outcome: outcome,
+            snapshot: outcomeWorkspace
+        )
+    }
+
+    /// Explicit "create a new distinct workspace from folder(s)" authority command.
+    /// Allows users to create multiple distinct saved workspaces that share the same folder or
+    /// overlapping monorepo subfolders without auto-consolidating or colliding with existing records.
+    @MainActor
+    func createDistinctWorkspaceForFolders(
+        folderURLs: [URL],
+        name: String? = nil,
+        fileURL: (WorkspaceModel) -> URL,
+        operationID: UUID = UUID()
+    ) async throws -> FolderWorkspaceResolution {
+        guard !folderURLs.isEmpty else {
+            throw PersistentFolderOpenError.invalidFolder
+        }
+        var verifiedPaths: [String] = []
+        for url in folderURLs {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &directory), directory.boolValue else {
+                throw PersistentFolderOpenError.invalidFolder
+            }
+            verifiedPaths.append(url.standardizedFileURL.path)
+        }
+        let summary = await store.catalogSummarySnapshot()
+        try Task.checkCancellation()
+        let baseName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? folderURLs.map(\.lastPathComponent).joined(separator: ", ")
+        let resolvedName = Self.uniqueFolderWorkspaceName(
+            baseName: baseName,
+            existingNames: summary.entries.map(\.name)
+        )
+        let workspace = WorkspaceModel(
+            name: resolvedName,
+            repoPaths: verifiedPaths,
+            isSavedWorkspace: true
+        )
+        let targetFileURL = fileURL(workspace)
+        let outcome: DomainCommandOutcome
+        do {
+            outcome = try await create(workspace, fileURL: targetFileURL, operationID: operationID)
+        } catch {
+            throw FolderWorkspaceResolutionFailure.command(workspace.id, error)
+        }
+        guard outcome.disposition == .applied || outcome.disposition == .deduplicated,
+              let outcomeWorkspace = outcome.workspace
+        else {
+            throw FolderWorkspaceResolutionFailure.outcome(workspace.id, outcome)
+        }
+        let canonical: WorkspaceModel
+        do {
+            canonical = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: outcomeWorkspace.document.documentBytes,
+                fileURL: outcomeWorkspace.document.fileURL
+            )
+        } catch {
+            throw FolderWorkspaceResolutionFailure.projection(error)
+        }
+        return FolderWorkspaceResolution(
+            workspace: canonical,
+            provenance: .created,
+            outcome: outcome,
+            snapshot: outcomeWorkspace
+        )
+    }
+
+    @MainActor
+    static func openMatchingOrCreateFolderWorkspace(folderURL: URL) async throws -> FolderWorkspaceResolution {
+        let runtime = AppDomainRuntimeComposition.shared.runtime
+        let client = DomainWorkspaceAuthorityClient(
+            store: runtime.workspaceStore,
+            windowID: 0,
+            metadataPathPolicy: runtime.configuration.metadataPathPolicy
+        )
+        let root = runtime.configuration.workspaceStorageDirectory
+        let resolution = try await client.openMatchingOrCreateFolderWorkspace(
+            folderURL: folderURL.standardizedFileURL,
+            fileURL: {
+                ($0.customStoragePath ?? root.appendingPathComponent($0.id.uuidString, isDirectory: true))
+                    .appendingPathComponent("workspace.json")
+            }
+        )
+        if resolution.provenance == .created {
+            NotificationCenter.default.post(
+                name: .workspaceDidCreate,
+                object: nil,
+                userInfo: ["workspaceID": resolution.workspace.id]
+            )
+        }
+        return resolution
+    }
+
+    private static func uniqueFolderWorkspaceName(baseName: String, existingNames: [String]) -> String {
+        let existing = Set(existingNames)
+        if !existing.contains(baseName) { return baseName }
+        var counter = 1
+        while existing.contains("\(baseName) (\(counter))") {
+            counter += 1
+        }
+        return "\(baseName) (\(counter))"
     }
 
     func replaceWorking(
