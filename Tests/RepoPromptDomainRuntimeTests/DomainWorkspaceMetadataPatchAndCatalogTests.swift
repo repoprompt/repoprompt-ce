@@ -3,6 +3,77 @@ import Foundation
 import XCTest
 
 final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
+    func testExternalEditPreservesDirtyPinnedTabAndDraftAcrossRestart() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "Original", currentPromptText: "saved")
+        let id = original.workspaceID
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(original)))
+        XCTAssertEqual(created.disposition, .applied)
+        let local = try fixture.document(
+            workspaceID: id, name: "Original", currentPromptText: "local draft",
+            composeTabs: [["id": UUID().uuidString, "name": "Pending tab", "promptText": "Important text", "isPinned": true]]
+        )
+        let edit = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(local)))
+        XCTAssertEqual(edit.disposition, .applied)
+        XCTAssertNotNil(edit.workspace?.revisions.dirtyRevision)
+        let external = try original.patchingMetadata(.init(color: .set("blue")))
+        try external.documentBytes.write(to: original.fileURL, options: .atomic)
+
+        let result = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: id, patch: .init(name: .set("Rename")))
+        ))
+        XCTAssertEqual(result.disposition, .conflict)
+        XCTAssertEqual(result.diagnostic, "external_document_changed_during_metadata_patch")
+        let active = await authority.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(active?.document.documentBytes, local.documentBytes)
+        XCTAssertEqual(active?.revisions, edit.workspace?.revisions)
+        let restarted = fixture.authority()
+        await restarted.bootstrap()
+        let recovered = await restarted.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(recovered?.document.documentBytes, local.documentBytes)
+        XCTAssertEqual(recovered?.revisions, edit.workspace?.revisions)
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), external.documentBytes)
+    }
+
+    func testExternalRenameRechecksPreconditionsBeforeRetryingMetadataPatch() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "Original")
+        let id = original.workspaceID
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(original)))
+        XCTAssertEqual(created.disposition, .applied)
+        let external = try original.patchingMetadata(.init(name: .set("Other client")))
+        try external.documentBytes.write(to: original.fileURL, options: .atomic)
+        let rename = DomainWorkspaceMetadataPatch(name: .set("Stale"), expectedCompatibleNames: ["Original", "Stale"])
+        let result = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: id, patch: rename)
+        ))
+        XCTAssertEqual(result.disposition, .conflict)
+        XCTAssertEqual(result.diagnostic, "metadata_patch_incompatible_name")
+        let active = await authority.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(active?.document.documentBytes, external.documentBytes)
+        XCTAssertNil(active?.revisions.dirtyRevision)
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), external.documentBytes)
+
+        // A compatible edit can still proceed against the fresh document.
+        let colored = try external.patchingMetadata(.init(color: .set("blue")))
+        try colored.documentBytes.write(to: original.fileURL, options: .atomic)
+        let compatible = DomainWorkspaceMetadataPatch(name: .set("Requested"), expectedCompatibleNames: ["Other client"])
+        let accepted = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: id, patch: compatible)
+        ))
+        XCTAssertEqual(accepted.disposition, .applied)
+        XCTAssertEqual(accepted.workspace?.document.metadata.name, "Requested")
+        XCTAssertEqual(accepted.workspace?.document.metadata.color, "blue")
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), accepted.workspace?.document.documentBytes)
+    }
+
     func testMetadataPatchUpdatesTargetedFieldsWhilePreservingTabsAndPrompts() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }

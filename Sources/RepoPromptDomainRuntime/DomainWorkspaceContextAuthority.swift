@@ -1788,13 +1788,15 @@ actor DomainWorkspaceContextAuthority {
     private func reconcileExternalDocument(
         workspaceID: UUID,
         externalDocument: DomainWorkspaceDocument,
-        fileMetadata: DomainFileMetadata
+        fileMetadata: DomainFileMetadata,
+        allowDirtyRebase: Bool = true
     ) async -> DirtyExternalRebaseResult {
         for attempt in 0 ..< Self.maximumCASRecoveryAttempts {
             guard var record = records[workspaceID], record.health.acceptsMutations else {
                 return .failed
             }
             if record.revisions.dirtyRevision != nil {
+                guard allowDirtyRebase else { return .recoveryPending }
                 return await rebaseDirtyWorkingDocument(
                     workspaceID: workspaceID,
                     localDocument: record.document,
@@ -2351,7 +2353,6 @@ actor DomainWorkspaceContextAuthority {
                 )
             }
             if let expected = envelope.expectedWorkspaceRevision,
-               attempt == 0,
                expected != record.revisions.workingRevision
             {
                 return conflictOutcome(envelope, record: record, diagnostic: "workspace_revision_mismatch")
@@ -2451,38 +2452,20 @@ actor DomainWorkspaceContextAuthority {
             do {
                 #if DEBUG
                     await testBeforeWorkingPersistence?(workspaceID)
-                #endif
-                let workingCommit = try await persistence.persistWorking(
-                    document: patchedDocument,
-                    expectedRevision: before.workingRevision,
-                    newRevision: workingRevisions,
-                    contextRevisions: contextUpdate.revisions,
-                    contextTombstones: mergedTombstones,
-                    operations: record.operations,
-                    requiresMatchingConsolidationLifecycle: false,
-                    requiresMatchingSavedDigest: false,
-                    now: now
-                )
-                catalogRevision = max(catalogRevision, workingCommit.catalogRevision)
-                record.document = patchedDocument
-                record.revisions = workingCommit.journal.revisions
-                record.contextRevisions = workingCommit.journal.contextRevisions
-                record.contextTombstones = workingCommit.journal.contextTombstones
-                installRecordPreservingDiagnostics(record)
-
-                #if DEBUG
                     await testBeforeSavedPersistence?(workspaceID)
                 #endif
                 let savedCommit = try await persistence.persistSaved(
                     document: patchedDocument,
-                    expectedWorkingRevision: workingCommit.journal.revisions.workingRevision,
+                    expectedWorkingRevision: before.workingRevision,
+                    metadataBaseDigest: before.dirtyRevision == nil ? record.document.contentDigest : record.savedDigest,
                     operationID: envelope.operationID,
-                    contextRevisions: workingCommit.journal.contextRevisions,
-                    contextTombstones: workingCommit.journal.contextTombstones,
+                    contextRevisions: contextUpdate.revisions,
+                    contextTombstones: mergedTombstones,
                     operations: operations,
                     now: now
                 )
                 catalogRevision = max(catalogRevision, savedCommit.catalogRevision)
+                record.document = patchedDocument
                 record.savedDigest = savedCommit.journal.savedDigest
                 record.revisions = savedCommit.journal.revisions
                 record.contextRevisions = savedCommit.journal.contextRevisions
@@ -2538,20 +2521,21 @@ actor DomainWorkspaceContextAuthority {
                     )
                 }
                 if case .externalDocumentConflict = error {
-                    let external = await persistence.externalDocument(
-                        for: makeSnapshot(record),
-                        savedDigest: record.savedDigest,
-                        knownMetadata: record.fileMetadata
-                    )
-                    if case let .changed(externalDoc, metadata) = external,
-                       let rebasedLocal = try? externalDoc.patchingMetadata(patch),
-                       case .applied = await rebaseDirtyWorkingDocument(
-                           workspaceID: workspaceID,
-                           localDocument: rebasedLocal,
-                           externalDocument: externalDoc,
-                           fileMetadata: metadata
+                    // Never treat the external copy as our dirty document. Without a
+                    // common base we cannot safely combine two divergent edits. A clean
+                    // record may adopt the unmodified file and recheck all preconditions.
+                    if before.dirtyRevision == nil, attempt + 1 < Self.maximumCASRecoveryAttempts,
+                       case let .changed(externalDoc, metadata) = await persistence.externalDocument(
+                           for: makeSnapshot(record),
+                           savedDigest: record.document.contentDigest,
+                           knownMetadata: .missing
                        ),
-                       attempt + 1 < Self.maximumCASRecoveryAttempts
+                       case .applied = await reconcileExternalDocument(
+                           workspaceID: workspaceID,
+                           externalDocument: externalDoc,
+                           fileMetadata: metadata,
+                           allowDirtyRebase: false
+                       )
                     {
                         continue
                     }

@@ -863,6 +863,7 @@ package struct DomainPersistenceCoordinator {
     func persistSaved(
         document: DomainWorkspaceDocument,
         expectedWorkingRevision: UInt64,
+        metadataBaseDigest: String? = nil,
         operationID: UUID,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
@@ -873,6 +874,7 @@ package struct DomainPersistenceCoordinator {
             try blockingWorker(cancellation).persistSavedBlocking(
                 document: document,
                 expectedWorkingRevision: expectedWorkingRevision,
+                metadataBaseDigest: metadataBaseDigest,
                 operationID: operationID,
                 contextRevisions: contextRevisions,
                 contextTombstones: contextTombstones,
@@ -1907,6 +1909,7 @@ package struct DomainPersistenceCoordinator {
     private func persistSavedBlocking(
         document: DomainWorkspaceDocument,
         expectedWorkingRevision: UInt64,
+        metadataBaseDigest: String?,
         operationID: UUID,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
@@ -1937,10 +1940,25 @@ package struct DomainPersistenceCoordinator {
             } else {
                 diskBytes = try? Data(contentsOf: document.fileURL)
             }
-            if let diskBytes {
-                let diskDigest = DomainContentDigest.sha256(diskBytes)
-                guard diskDigest == durable.savedDigest || diskDigest == document.contentDigest else {
+            // Metadata edits advance the working revision and save in the same critical section.
+            // Check the exact base before writing even a pending journal. A rejected patch
+            // must never survive as a local edit or replace an existing dirty document.
+            let pendingRevisions: DomainRevisionState
+            if let metadataBaseDigest {
+                guard let diskBytes, DomainContentDigest.sha256(diskBytes) == metadataBaseDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
+                }
+                let next = expectedWorkingRevision &+ 1
+                pendingRevisions = DomainRevisionState(
+                    workingRevision: next, savedRevision: durable.revisions.savedRevision, dirtyRevision: next
+                )
+            } else {
+                pendingRevisions = durable.revisions
+                if let diskBytes {
+                    let diskDigest = DomainContentDigest.sha256(diskBytes)
+                    guard diskDigest == durable.savedDigest || diskDigest == document.contentDigest else {
+                        throw DomainPersistenceError.externalDocumentConflict
+                    }
                 }
             }
             // Both originals this save discards are protected independently: the working copy the
@@ -1961,14 +1979,14 @@ package struct DomainPersistenceCoordinator {
                 replacement: document.documentBytes
             )
             let cleanRevisions = DomainRevisionState(
-                workingRevision: durable.revisions.workingRevision,
-                savedRevision: durable.revisions.workingRevision,
+                workingRevision: pendingRevisions.workingRevision,
+                savedRevision: pendingRevisions.workingRevision,
                 dirtyRevision: nil
             )
             let pendingJournal = DomainWorkingJournal(
                 workspaceID: document.workspaceID,
                 fileURL: document.fileURL,
-                revisions: durable.revisions,
+                revisions: pendingRevisions,
                 savedDigest: durable.savedDigest,
                 workingDocument: document.documentBytes,
                 contextRevisions: contextRevisions,
