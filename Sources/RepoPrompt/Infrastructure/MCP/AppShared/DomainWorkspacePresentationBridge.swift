@@ -145,6 +145,18 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
+    func updateMetadata(
+        workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await executeStable(.init(
+            operationID: operationID,
+            origin: .appPresentation(windowID: windowID),
+            command: .updateWorkspaceMetadata(workspaceID: workspaceID, patch: patch)
+        ))
+    }
+
     /// Submits the captured document against its adopted revision without replaying its bytes
     /// over an interleaved durable writer.
     func replaceWorkingFailClosed(

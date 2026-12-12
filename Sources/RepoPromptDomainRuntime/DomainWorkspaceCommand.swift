@@ -18,6 +18,70 @@ private extension DomainCommandOrigin {
     }
 }
 
+package enum DomainWorkspaceMetadataPatchField<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    case unchanged
+    case set(Value)
+}
+
+/// Atomic metadata patch applied directly to the latest canonical workspace document under
+/// the authority mutation gate, without touching compose tabs, stashed tabs, prompts, or slices.
+package struct DomainWorkspaceMetadataPatch: Codable, Equatable, Sendable {
+    package var name: DomainWorkspaceMetadataPatchField<String>
+    package var color: DomainWorkspaceMetadataPatchField<String?>
+    package var isHiddenInMenus: DomainWorkspaceMetadataPatchField<Bool>
+    package var isSavedWorkspace: DomainWorkspaceMetadataPatchField<Bool?>
+    package var lastUsed: DomainWorkspaceMetadataPatchField<Date>
+    package var dateModified: DomainWorkspaceMetadataPatchField<Date>
+    package var repoPaths: DomainWorkspaceMetadataPatchField<[String]>
+
+    package var rejectSystemWorkspace: Bool
+    package var rejectConsolidatedRecoveryCopy: Bool
+    package var expectedCompatibleNames: [String]?
+    package var expectedCompatibleColors: [String?]?
+    package var expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?>
+    package var preserveNewerDateModified: Bool
+
+    package init(
+        name: DomainWorkspaceMetadataPatchField<String> = .unchanged,
+        color: DomainWorkspaceMetadataPatchField<String?> = .unchanged,
+        isHiddenInMenus: DomainWorkspaceMetadataPatchField<Bool> = .unchanged,
+        isSavedWorkspace: DomainWorkspaceMetadataPatchField<Bool?> = .unchanged,
+        lastUsed: DomainWorkspaceMetadataPatchField<Date> = .unchanged,
+        dateModified: DomainWorkspaceMetadataPatchField<Date> = .unchanged,
+        repoPaths: DomainWorkspaceMetadataPatchField<[String]> = .unchanged,
+        rejectSystemWorkspace: Bool = false,
+        rejectConsolidatedRecoveryCopy: Bool = false,
+        expectedCompatibleNames: [String]? = nil,
+        expectedCompatibleColors: [String?]? = nil,
+        expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?> = .unchanged,
+        preserveNewerDateModified: Bool = true
+    ) {
+        self.name = name
+        self.color = color
+        self.isHiddenInMenus = isHiddenInMenus
+        self.isSavedWorkspace = isSavedWorkspace
+        self.lastUsed = lastUsed
+        self.dateModified = dateModified
+        self.repoPaths = repoPaths
+        self.rejectSystemWorkspace = rejectSystemWorkspace
+        self.rejectConsolidatedRecoveryCopy = rejectConsolidatedRecoveryCopy
+        self.expectedCompatibleNames = expectedCompatibleNames
+        self.expectedCompatibleColors = expectedCompatibleColors
+        self.expectedConsolidatedIntoWorkspaceID = expectedConsolidatedIntoWorkspaceID
+        self.preserveNewerDateModified = preserveNewerDateModified
+    }
+
+    package var hasMutations: Bool {
+        name != .unchanged
+            || color != .unchanged
+            || isHiddenInMenus != .unchanged
+            || isSavedWorkspace != .unchanged
+            || lastUsed != .unchanged
+            || dateModified != .unchanged
+            || repoPaths != .unchanged
+    }
+}
+
 package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
     case createWorkspace(DomainWorkspaceDocument)
     case resolveOrCreateWorkspaceForExactRoot(
@@ -25,6 +89,7 @@ package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
         canonicalRootPath: String
     )
     case replaceWorkingDocument(DomainWorkspaceDocument)
+    case updateWorkspaceMetadata(workspaceID: UUID, patch: DomainWorkspaceMetadataPatch)
     case saveWorkspaceDocument(workspaceID: UUID)
     case deleteWorkspace(workspaceID: UUID)
     case resolveExternalConflict(
@@ -101,6 +166,9 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
                 document.fileURL.absoluteString,
                 document.contentDigest
             ]
+        case let .updateWorkspaceMetadata(workspaceID, patch):
+            components += ["update-metadata", workspaceID.uuidString]
+            components += Self.metadataPatchFingerprintComponents(patch)
         case let .saveWorkspaceDocument(workspaceID):
             components += ["save", workspaceID.uuidString]
         case let .deleteWorkspace(workspaceID):
@@ -125,6 +193,57 @@ package struct DomainWorkspaceCommandEnvelope: Codable, Equatable, Sendable {
         }
         let canonical = components.map { "\($0.utf8.count):\($0)" }.joined(separator: "|")
         return DomainContentDigest.sha256(Data(canonical.utf8))
+    }
+
+    private static func metadataPatchFingerprintComponents(
+        _ patch: DomainWorkspaceMetadataPatch
+    ) -> [String] {
+        var components: [String] = []
+        switch patch.name {
+        case .unchanged: components.append("name:unchanged")
+        case let .set(value): components += ["name:set", value]
+        }
+        switch patch.color {
+        case .unchanged: components.append("color:unchanged")
+        case let .set(value): components += ["color:set", value ?? "nil"]
+        }
+        switch patch.isHiddenInMenus {
+        case .unchanged: components.append("hidden:unchanged")
+        case let .set(value): components += ["hidden:set", value ? "true" : "false"]
+        }
+        switch patch.isSavedWorkspace {
+        case .unchanged: components.append("saved:unchanged")
+        case let .set(value): components += ["saved:set", value.map { $0 ? "true" : "false" } ?? "nil"]
+        }
+        switch patch.lastUsed {
+        case .unchanged: components.append("lastUsed:unchanged")
+        case let .set(value): components += ["lastUsed:set", String(value.timeIntervalSinceReferenceDate.bitPattern)]
+        }
+        switch patch.dateModified {
+        case .unchanged: components.append("dateModified:unchanged")
+        case let .set(value): components += ["dateModified:set", String(value.timeIntervalSinceReferenceDate.bitPattern)]
+        }
+        switch patch.repoPaths {
+        case .unchanged: components.append("repoPaths:unchanged")
+        case let .set(value): components += ["repoPaths:set"] + value
+        }
+        components += [
+            patch.rejectSystemWorkspace ? "rejectSystem:1" : "rejectSystem:0",
+            patch.rejectConsolidatedRecoveryCopy ? "rejectConsolidated:1" : "rejectConsolidated:0",
+            patch.preserveNewerDateModified ? "preserveNewerDateModified:1" : "preserveNewerDateModified:0"
+        ]
+        if let expectedNames = patch.expectedCompatibleNames {
+            components += ["expectedNames"] + expectedNames.sorted()
+        }
+        if let expectedColors = patch.expectedCompatibleColors {
+            let encodedColors = expectedColors.map { $0 ?? "<nil>" }.sorted()
+            components += ["expectedColors"] + encodedColors
+        }
+        switch patch.expectedConsolidatedIntoWorkspaceID {
+        case .unchanged: components.append("expectedConsolidated:unchanged")
+        case let .set(value): components += ["expectedConsolidated:set", value?.uuidString ?? "nil"]
+        }
+        return components
     }
 }
 

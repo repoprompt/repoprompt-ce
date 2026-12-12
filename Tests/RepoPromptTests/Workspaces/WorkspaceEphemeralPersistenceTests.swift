@@ -2487,7 +2487,7 @@ import XCTest
             let counter = WorkspaceSavePreparationCounter()
             try await withProjectionSaveFixture(configureClient: { client in
                 client.commandWillExecuteForTesting = { envelope in
-                    guard case .replaceWorkingDocument = envelope.command, await counter.increment() == 1 else { return }
+                    guard case .updateWorkspaceMetadata = envelope.command, await counter.increment() == 1 else { return }
                     entered.fulfill()
                     await gate.wait()
                 }
@@ -2533,7 +2533,16 @@ import XCTest
         }
 
         func testFieldSurvivesSameDigestReinstallWhileParked() async throws {
-            try await withProjectionSaveFixture { fixture in
+            let prepared = expectation(description: "snapshot hide metadata patch reached authority")
+            let gate = WorkspaceDeleteSuspensionGate()
+            let counter = WorkspaceSavePreparationCounter()
+            try await withProjectionSaveFixture(configureClient: { client in
+                client.commandWillExecuteForTesting = { envelope in
+                    guard case .updateWorkspaceMetadata = envelope.command, await counter.increment() == 1 else { return }
+                    prepared.fulfill()
+                    await gate.wait()
+                }
+            }) { fixture in
                 await fixture.bridge.stopAndJoinForTesting()
                 let manager = fixture.manager
                 let initial = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
@@ -2542,15 +2551,6 @@ import XCTest
                 let digest = before.document.contentDigest
                 let generation = manager.adoptedFullDocumentGeneration(workspaceID: initial.id, contentDigest: digest)
                 _ = try XCTUnwrap(generation)
-                let prepared = self.expectation(description: "snapshot hide prepared")
-                let gate = WorkspaceDeleteSuspensionGate()
-                let counter = WorkspaceSavePreparationCounter()
-                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, _ in
-                    guard id == initial.id, await counter.increment() == 1 else { return }
-                    prepared.fulfill()
-                    await gate.wait()
-                }
-                defer { manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
                 let hide = Task { try await manager.setWorkspaceHiddenFromSnapshot(initial, hidden: true) }
                 do {
                     try await self.awaitSaveCheckpoint(prepared)
@@ -2591,18 +2591,18 @@ import XCTest
         }
 
         func testParkedRenameDoesNotReplacePeerRename() async throws {
-            try await withProjectionSaveFixture { fixture in
-                let manager = fixture.manager
-                let initial = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
-                let prepared = self.expectation(description: "older rename prepared")
-                let gate = WorkspaceDeleteSuspensionGate()
-                let counter = WorkspaceSavePreparationCounter()
-                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, _ in
-                    guard id == initial.id, await counter.increment() == 1 else { return }
+            let prepared = expectation(description: "older rename metadata patch reached authority")
+            let gate = WorkspaceDeleteSuspensionGate()
+            let counter = WorkspaceSavePreparationCounter()
+            try await withProjectionSaveFixture(configureClient: { client in
+                client.commandWillExecuteForTesting = { envelope in
+                    guard case .updateWorkspaceMetadata = envelope.command, await counter.increment() == 1 else { return }
                     prepared.fulfill()
                     await gate.wait()
                 }
-                defer { manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
+            }) { fixture in
+                let manager = fixture.manager
+                let initial = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
                 manager.renameWorkspace(initial, newName: "Older rename")
 
                 let peer: DomainWorkspaceSnapshot
@@ -2771,24 +2771,25 @@ import XCTest
         func testWorkspaceMetadataSaveRebasesAfterPeerProjection() async throws {
             enum Edit: CaseIterable { case rename, hide, color }
             for edit in Edit.allCases {
-                try await withProjectionSaveFixture { fixture in
-                    let manager = fixture.manager
-                    let initial = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
-                    let prepared = expectation(description: "metadata save prepared")
-                    let finished = expectation(description: "metadata save finished")
-                    let gate = WorkspaceDeleteSuspensionGate()
-                    manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, remaining in
-                        guard id == initial.id, remaining == 1 else { return }
+                let prepared = expectation(description: "metadata patch reached authority")
+                let gate = WorkspaceDeleteSuspensionGate()
+                let commands = WorkspaceSavePreparationCounter()
+                try await withProjectionSaveFixture(configureClient: { client in
+                    client.commandWillExecuteForTesting = { envelope in
+                        guard case .updateWorkspaceMetadata = envelope.command, await commands.increment() == 1 else { return }
                         prepared.fulfill()
                         await gate.wait()
                     }
+                }) { fixture in
+                    let manager = fixture.manager
+                    let initial = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
+                    let finished = expectation(description: "metadata save finished")
                     let notifications = NotificationCenter.default.publisher(for: .workspaceListDidChange)
                         .filter { $0.userInfo?["managerID"] is UUID }
                         .first()
                         .sink { _ in finished.fulfill() }
                     defer {
                         notifications.cancel()
-                        manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
                         Task { await gate.open() }
                     }
                     switch edit {
@@ -2876,15 +2877,17 @@ import XCTest
         }
 
         func testWorkspaceColorSurvivesSameDigestReinstallation() async throws {
-            try await withProjectionSaveFixture { fixture in
-                let manager = fixture.manager
-                let prepared = expectation(description: "colour save prepared")
-                let gate = WorkspaceDeleteSuspensionGate()
-                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, remaining in
-                    guard id == fixture.workspace.id, remaining == 1 else { return }
+            let prepared = expectation(description: "colour metadata patch reached authority")
+            let gate = WorkspaceDeleteSuspensionGate()
+            let commands = WorkspaceSavePreparationCounter()
+            try await withProjectionSaveFixture(configureClient: { client in
+                client.commandWillExecuteForTesting = { envelope in
+                    guard case .updateWorkspaceMetadata = envelope.command, await commands.increment() == 1 else { return }
                     prepared.fulfill()
                     await gate.wait()
                 }
+            }) { fixture in
+                let manager = fixture.manager
                 try manager.setWorkspaceColor(XCTUnwrap(manager.workspace(withID: fixture.workspace.id)), color: .teal)
                 do {
                     try await self.awaitSaveCheckpoint(prepared)
@@ -2915,7 +2918,7 @@ import XCTest
             let commands = WorkspaceSavePreparationCounter()
             try await withProjectionSaveFixture(configureClient: { client in
                 client.commandWillExecuteForTesting = { envelope in
-                    guard case .replaceWorkingDocument = envelope.command, await commands.increment() == 1 else { return }
+                    guard case .updateWorkspaceMetadata = envelope.command, await commands.increment() == 1 else { return }
                     entered.fulfill()
                     await gate.wait()
                 }
@@ -2953,32 +2956,31 @@ import XCTest
         }
 
         func testReselectingColorRetriesAfterFailedWrite() async throws {
-            try await withProjectionSaveFixture { fixture in
-                let manager = fixture.manager
-                let target = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
-                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, _ in
-                    guard id == target.id else { return }
-                    await MainActor.run {
-                        guard let index = manager.workspaces.firstIndex(where: { $0.id == id }) else { return }
-                        manager.workspaces[index].dateModified.addTimeInterval(1)
-                        manager.markWorkspaceDirty(workspaceID: id)
+            let prepared = expectation(description: "same-swatch retry reached authority")
+            let gate = WorkspaceDeleteSuspensionGate()
+            let commands = WorkspaceSavePreparationCounter()
+            try await withProjectionSaveFixture(configureClient: { client in
+                client.commandWillExecuteForTesting = { envelope in
+                    guard case .updateWorkspaceMetadata = envelope.command else { return }
+                    let attempt = await commands.increment()
+                    if attempt == 2 {
+                        prepared.fulfill()
+                        await gate.wait()
                     }
                 }
+            }) { fixture in
+                defer { DomainPersistenceRecoveryFaultsForTesting.arm([]) }
+                let manager = fixture.manager
+                let target = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
+                DomainPersistenceRecoveryFaultsForTesting.arm([.working])
                 manager.setWorkspaceColor(target, color: .teal)
                 try await awaitColorSaveCompletion(manager, workspaceID: target.id)
-                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                DomainPersistenceRecoveryFaultsForTesting.arm([])
                 let before = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(target.id)
                 let unsaved = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(before).document.documentBytes)
                 XCTAssertNil(unsaved.color)
                 XCTAssertEqual(manager.workspace(withID: target.id)?.color, "teal")
 
-                let prepared = expectation(description: "same-swatch retry prepared")
-                let gate = WorkspaceDeleteSuspensionGate()
-                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, remaining in
-                    guard id == target.id, remaining == 1 else { return }
-                    prepared.fulfill()
-                    await gate.wait()
-                }
                 manager.setWorkspaceColor(target, color: .teal)
                 do {
                     try await self.awaitSaveCheckpoint(prepared)
@@ -3015,20 +3017,20 @@ import XCTest
             for rename in [true, false] {
                 let tab = ComposeTabState(name: "Active tab")
                 let other = WorkspaceModel(name: "Active workspace", repoPaths: [], composeTabs: [tab], activeComposeTabID: tab.id)
-                try await withProjectionSaveFixture(additionalWorkspaces: [other]) { fixture in
+                let prepared = expectation(description: "inactive metadata patch reached authority")
+                let gate = WorkspaceDeleteSuspensionGate()
+                let counter = WorkspaceSavePreparationCounter()
+                try await withProjectionSaveFixture(additionalWorkspaces: [other], configureClient: { client in
+                    client.commandWillExecuteForTesting = { envelope in
+                        guard case .updateWorkspaceMetadata = envelope.command, await counter.increment() == 1 else { return }
+                        prepared.fulfill()
+                        await gate.wait()
+                    }
+                }) { fixture in
                     let manager = fixture.manager
                     let initial = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
                     manager.activeWorkspace = try XCTUnwrap(manager.workspace(withID: other.id))
                     XCTAssertEqual(manager.activeWorkspaceID, other.id)
-                    let prepared = self.expectation(description: "inactive metadata save prepared")
-                    let gate = WorkspaceDeleteSuspensionGate()
-                    let counter = WorkspaceSavePreparationCounter()
-                    manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { id, _, _ in
-                        guard id == initial.id, await counter.increment() == 1 else { return }
-                        prepared.fulfill()
-                        await gate.wait()
-                    }
-                    defer { manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
                     if rename {
                         manager.renameWorkspace(initial, newName: "Renamed before close")
                     } else {

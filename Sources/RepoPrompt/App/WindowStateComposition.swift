@@ -69,6 +69,7 @@ struct WindowStateComposition {
     let aiQueriesService: AIQueriesService
     let chatDataService: ChatDataService
     let workspaceManager: WorkspaceManagerViewModel
+    let workspaceCatalogStore: WorkspaceCatalogStore?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
 }
 
@@ -309,7 +310,12 @@ enum WindowStateCompositionFactory {
             perfRecorder: AppAgentModePerfRecorder()
         )
 
-        // 7) The workspace manager projects the domain's workspace authority into this presenter.
+        // 7) The workspace manager projects the domain's workspace authority into this presenter,
+        // while the process-owned WorkspaceCatalogStore serves lightweight metadata across windows.
+        let workspaceCatalogStore = domainRuntime.map {
+            AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: $0)
+        }
+        workspaceCatalogStore?.start()
         let domainWorkspaceClient = domainRuntime.map {
             DomainWorkspaceAuthorityClient(store: $0.workspaceStore, windowID: windowID, metadataPathPolicy: $0.configuration.metadataPathPolicy)
         }
@@ -318,6 +324,7 @@ enum WindowStateCompositionFactory {
             promptViewModel: promptManager,
             workspaceSearchService: workspaceSearchService,
             domainWorkspaceAuthorityClient: domainWorkspaceClient,
+            workspaceCatalogStore: workspaceCatalogStore,
             windowRegistry: WindowStatesManager.shared,
             switchTimingPolicy: workspaceSwitchTimingPolicy,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
@@ -553,6 +560,7 @@ enum WindowStateCompositionFactory {
                 aiQueriesService: aiQueriesService,
                 chatDataService: chatDataService,
                 workspaceManager: workspaceManager,
+                workspaceCatalogStore: workspaceCatalogStore,
                 domainWorkspacePresentationBridge: domainWorkspacePresentationBridge
             )
         #else
@@ -575,6 +583,7 @@ enum WindowStateCompositionFactory {
                 aiQueriesService: aiQueriesService,
                 chatDataService: chatDataService,
                 workspaceManager: workspaceManager,
+                workspaceCatalogStore: workspaceCatalogStore,
                 domainWorkspacePresentationBridge: domainWorkspacePresentationBridge
             )
         #endif

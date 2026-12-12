@@ -1,0 +1,510 @@
+import Foundation
+@testable import RepoPromptDomainRuntime
+import XCTest
+
+final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
+    func testExternalEditPreservesDirtyPinnedTabAndDraftAcrossRestart() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "Original", currentPromptText: "saved")
+        let id = original.workspaceID
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(original)))
+        XCTAssertEqual(created.disposition, .applied)
+        let local = try fixture.document(
+            workspaceID: id, name: "Original", currentPromptText: "local draft",
+            composeTabs: [["id": UUID().uuidString, "name": "Pending tab", "promptText": "Important text", "isPinned": true]]
+        )
+        let edit = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .replaceWorkingDocument(local)))
+        XCTAssertEqual(edit.disposition, .applied)
+        XCTAssertNotNil(edit.workspace?.revisions.dirtyRevision)
+        let external = try original.patchingMetadata(.init(color: .set("blue")))
+        try external.documentBytes.write(to: original.fileURL, options: .atomic)
+
+        let result = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: id, patch: .init(name: .set("Rename")))
+        ))
+        XCTAssertEqual(result.disposition, .conflict)
+        XCTAssertEqual(result.diagnostic, "external_document_changed_during_metadata_patch")
+        let active = await authority.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(active?.document.documentBytes, local.documentBytes)
+        XCTAssertEqual(active?.revisions, edit.workspace?.revisions)
+        let restarted = fixture.authority()
+        await restarted.bootstrap()
+        let recovered = await restarted.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(recovered?.document.documentBytes, local.documentBytes)
+        XCTAssertEqual(recovered?.revisions, edit.workspace?.revisions)
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), external.documentBytes)
+    }
+
+    func testExternalRenameRechecksPreconditionsBeforeRetryingMetadataPatch() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "Original")
+        let id = original.workspaceID
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(original)))
+        XCTAssertEqual(created.disposition, .applied)
+        let external = try original.patchingMetadata(.init(name: .set("Other client")))
+        try external.documentBytes.write(to: original.fileURL, options: .atomic)
+        let rename = DomainWorkspaceMetadataPatch(name: .set("Stale"), expectedCompatibleNames: ["Original", "Stale"])
+        let result = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: id, patch: rename)
+        ))
+        XCTAssertEqual(result.disposition, .conflict)
+        XCTAssertEqual(result.diagnostic, "metadata_patch_incompatible_name")
+        let active = await authority.canonicalWorkspaceSnapshot(id)
+        XCTAssertEqual(active?.document.documentBytes, external.documentBytes)
+        XCTAssertNil(active?.revisions.dirtyRevision)
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), external.documentBytes)
+
+        // A compatible edit can still proceed against the fresh document.
+        let colored = try external.patchingMetadata(.init(color: .set("blue")))
+        try colored.documentBytes.write(to: original.fileURL, options: .atomic)
+        let compatible = DomainWorkspaceMetadataPatch(name: .set("Requested"), expectedCompatibleNames: ["Other client"])
+        let accepted = await authority.execute(.init(
+            operationID: UUID(), origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: id, patch: compatible)
+        ))
+        XCTAssertEqual(accepted.disposition, .applied)
+        XCTAssertEqual(accepted.workspace?.document.metadata.name, "Requested")
+        XCTAssertEqual(accepted.workspace?.document.metadata.color, "blue")
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), accepted.workspace?.document.documentBytes)
+    }
+
+    func testMetadataPatchUpdatesTargetedFieldsWhilePreservingTabsAndPrompts() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let tab1ID = UUID()
+        let tab2ID = UUID()
+        let stashedTabID = UUID()
+        let initialDoc = try fixture.document(
+            name: "Initial Name",
+            repoPaths: ["/tmp/repo-a", "/tmp/repo-b"],
+            color: nil,
+            isHiddenInMenus: false,
+            isSavedWorkspace: false,
+            currentPromptText: "Keep this prompt intact",
+            composeTabs: [
+                [
+                    "id": tab1ID.uuidString,
+                    "name": "Tab One",
+                    "promptText": "Detailed tab 1 prompt",
+                    "selectedPaths": ["/tmp/repo-a/main.swift"],
+                    "isPinned": true
+                ],
+                [
+                    "id": tab2ID.uuidString,
+                    "name": "Tab Two",
+                    "promptText": "Detailed tab 2 prompt",
+                    "selectedPaths": ["/tmp/repo-b/helper.swift"]
+                ]
+            ],
+            stashedTabs: [
+                [
+                    "tab": [
+                        "id": stashedTabID.uuidString,
+                        "name": "Archived Tab",
+                        "promptText": "Archived prompt"
+                    ]
+                ]
+            ]
+        )
+
+        let created = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .appPresentation(windowID: 1),
+            command: .createWorkspace(initialDoc)
+        ))
+        XCTAssertEqual(created.disposition, .applied)
+
+        let updatedLastUsed = Date(timeIntervalSinceReferenceDate: 750_000_000)
+        let updatedModified = Date(timeIntervalSinceReferenceDate: 750_000_123)
+        let patch = DomainWorkspaceMetadataPatch(
+            name: .set("Renamed Workspace"),
+            color: .set("teal"),
+            isHiddenInMenus: .set(true),
+            isSavedWorkspace: .set(true),
+            lastUsed: .set(updatedLastUsed),
+            dateModified: .set(updatedModified),
+            preserveNewerDateModified: false
+        )
+
+        // Verify Codable round-trip of patch including optional fields
+        let encodedPatch = try JSONEncoder().encode(patch)
+        let decodedPatch = try JSONDecoder().decode(DomainWorkspaceMetadataPatch.self, from: encodedPatch)
+        XCTAssertEqual(decodedPatch, patch)
+
+        let outcome = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: initialDoc.workspaceID, patch: patch)
+        ))
+        XCTAssertEqual(outcome.disposition, .applied)
+        let snapshot = try XCTUnwrap(outcome.workspace)
+        XCTAssertNil(snapshot.revisions.dirtyRevision)
+        XCTAssertEqual(snapshot.document.metadata.name, "Renamed Workspace")
+        XCTAssertEqual(snapshot.document.metadata.color, "teal")
+        XCTAssertTrue(snapshot.document.metadata.isHiddenInMenus)
+        XCTAssertEqual(snapshot.document.metadata.isSavedWorkspace, true)
+        XCTAssertEqual(snapshot.document.metadata.lastUsed.timeIntervalSinceReferenceDate, updatedLastUsed.timeIntervalSinceReferenceDate, accuracy: 0.001)
+
+        // Verify tabs, stashed tabs, and prompt text survived intact on disk
+        let diskBytes = try Data(contentsOf: initialDoc.fileURL)
+        let diskObject = try XCTUnwrap(JSONSerialization.jsonObject(with: diskBytes) as? [String: Any])
+        XCTAssertEqual(diskObject["name"] as? String, "Renamed Workspace")
+        XCTAssertEqual(diskObject["color"] as? String, "teal")
+        XCTAssertEqual(diskObject["isHiddenInMenus"] as? Bool, true)
+        XCTAssertEqual(diskObject["isSavedWorkspace"] as? Bool, true)
+        XCTAssertEqual(diskObject["currentPromptText"] as? String, "Keep this prompt intact")
+        let diskTabs = try XCTUnwrap(diskObject["composeTabs"] as? [[String: Any]])
+        XCTAssertEqual(diskTabs.count, 2)
+        XCTAssertEqual(diskTabs[0]["promptText"] as? String, "Detailed tab 1 prompt")
+        XCTAssertEqual(diskTabs[1]["promptText"] as? String, "Detailed tab 2 prompt")
+        let diskStashed = try XCTUnwrap(diskObject["stashedTabs"] as? [[String: Any]])
+        XCTAssertEqual(diskStashed.count, 1)
+
+        // Verify clearing optional color to nil removes the key cleanly
+        let clearColorPatch = DomainWorkspaceMetadataPatch(color: .set(nil))
+        let encodedClear = try JSONEncoder().encode(clearColorPatch)
+        XCTAssertEqual(try JSONDecoder().decode(DomainWorkspaceMetadataPatch.self, from: encodedClear), clearColorPatch)
+
+        let cleared = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(workspaceID: initialDoc.workspaceID, patch: clearColorPatch)
+        ))
+        XCTAssertEqual(cleared.disposition, .applied)
+        XCTAssertNil(cleared.workspace?.document.metadata.color)
+        let clearedDisk = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: initialDoc.fileURL)) as? [String: Any])
+        XCTAssertNil(clearedDisk["color"])
+    }
+
+    func testConcurrentTabMutationAndMetadataPatchProduceZeroRevisionConflicts() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let workspaceID = UUID()
+        let tab1ID = UUID()
+        let tab2ID = UUID()
+
+        let initialDoc = try fixture.document(
+            workspaceID: workspaceID,
+            name: "Shared Workspace",
+            composeTabs: [
+                ["id": tab1ID.uuidString, "name": "Tab 1", "promptText": "Initial prompt"]
+            ]
+        )
+        let created = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .appPresentation(windowID: 1),
+            command: .createWorkspace(initialDoc)
+        ))
+        XCTAssertEqual(created.disposition, .applied)
+
+        // Window 2 commits a tab edit (advancing the workspace working revision)
+        let tabEditedDoc = try fixture.document(
+            workspaceID: workspaceID,
+            name: "Shared Workspace",
+            composeTabs: [
+                ["id": tab1ID.uuidString, "name": "Tab 1", "promptText": "Edited by Window 2"],
+                ["id": tab2ID.uuidString, "name": "Tab 2", "promptText": "Added by Window 2"]
+            ]
+        )
+        let tabMutation = await authority.execute(.init(
+            operationID: UUID(),
+            expectedWorkspaceRevision: created.after?.workingRevision,
+            origin: .appPresentation(windowID: 2),
+            command: .replaceWorkingDocument(tabEditedDoc)
+        ))
+        XCTAssertEqual(tabMutation.disposition, .applied)
+
+        // Window 1 submits a metadata patch without rebasing its stale view of tabs:
+        // must succeed with ZERO revision conflict and preserve Window 2's tabs!
+        let metadataOutcome = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .appPresentation(windowID: 1),
+            command: .updateWorkspaceMetadata(
+                workspaceID: workspaceID,
+                patch: DomainWorkspaceMetadataPatch(
+                    name: .set("Renamed by Window 1"),
+                    color: .set("blue"),
+                    expectedCompatibleNames: ["Shared Workspace", "Renamed by Window 1"],
+                    expectedCompatibleColors: [nil, "blue"]
+                )
+            )
+        ))
+        XCTAssertEqual(metadataOutcome.disposition, .applied)
+        XCTAssertNil(metadataOutcome.errorCode)
+        let saved = try XCTUnwrap(metadataOutcome.workspace)
+        XCTAssertNil(saved.revisions.dirtyRevision)
+        XCTAssertEqual(saved.document.metadata.name, "Renamed by Window 1")
+        XCTAssertEqual(saved.document.metadata.color, "blue")
+        XCTAssertEqual(saved.document.metadata.contexts.count, 2)
+        XCTAssertEqual(Set(saved.document.metadata.contexts.map(\.identity.contextID)), [tab1ID, tab2ID])
+
+        let diskObject = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: initialDoc.fileURL)) as? [String: Any])
+        let diskTabs = try XCTUnwrap(diskObject["composeTabs"] as? [[String: Any]])
+        XCTAssertEqual(diskTabs.count, 2)
+        XCTAssertEqual(diskTabs[0]["promptText"] as? String, "Edited by Window 2")
+        XCTAssertEqual(diskTabs[1]["promptText"] as? String, "Added by Window 2")
+    }
+
+    func testMetadataPatchPreconditionsRejectStaleOrDisallowedTargets() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+
+        let systemDoc = try fixture.document(name: "System", isSystemWorkspace: true)
+        _ = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(systemDoc)))
+
+        let systemColorOutcome = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .updateWorkspaceMetadata(
+                workspaceID: systemDoc.workspaceID,
+                patch: DomainWorkspaceMetadataPatch(color: .set("red"), rejectSystemWorkspace: true)
+            )
+        ))
+        XCTAssertEqual(systemColorOutcome.disposition, .conflict)
+        XCTAssertEqual(systemColorOutcome.diagnostic, "metadata_patch_rejected_system_workspace")
+        let systemSnapshot = await authority.canonicalWorkspaceSnapshot(systemDoc.workspaceID)
+        XCTAssertNil(systemSnapshot?.document.metadata.color)
+
+        let consolidatedTarget = UUID()
+        let consolidatedDoc = try fixture.document(name: "Retired", consolidatedIntoWorkspaceID: consolidatedTarget)
+        _ = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(consolidatedDoc)))
+
+        let consolidatedColorOutcome = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .updateWorkspaceMetadata(
+                workspaceID: consolidatedDoc.workspaceID,
+                patch: DomainWorkspaceMetadataPatch(color: .set("green"), rejectConsolidatedRecoveryCopy: true)
+            )
+        ))
+        XCTAssertEqual(consolidatedColorOutcome.disposition, .conflict)
+        XCTAssertEqual(consolidatedColorOutcome.diagnostic, "metadata_patch_rejected_consolidated_workspace")
+
+        let ordinaryDoc = try fixture.document(name: "Peer Renamed", color: "purple")
+        _ = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(ordinaryDoc)))
+
+        let staleRename = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .updateWorkspaceMetadata(
+                workspaceID: ordinaryDoc.workspaceID,
+                patch: DomainWorkspaceMetadataPatch(
+                    name: .set("Stale Name"),
+                    expectedCompatibleNames: ["Old Name", "Stale Name"]
+                )
+            )
+        ))
+        XCTAssertEqual(staleRename.disposition, .conflict)
+        XCTAssertEqual(staleRename.diagnostic, "metadata_patch_incompatible_name")
+
+        let staleColor = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .updateWorkspaceMetadata(
+                workspaceID: ordinaryDoc.workspaceID,
+                patch: DomainWorkspaceMetadataPatch(
+                    color: .set("teal"),
+                    expectedCompatibleColors: [nil, "teal"]
+                )
+            )
+        ))
+        XCTAssertEqual(staleColor.disposition, .conflict)
+        XCTAssertEqual(staleColor.diagnostic, "metadata_patch_incompatible_color")
+
+        let lifecycleMismatch = await authority.execute(.init(
+            operationID: UUID(),
+            origin: .standalone,
+            command: .updateWorkspaceMetadata(
+                workspaceID: ordinaryDoc.workspaceID,
+                patch: DomainWorkspaceMetadataPatch(
+                    isHiddenInMenus: .set(true),
+                    expectedConsolidatedIntoWorkspaceID: .set(UUID())
+                )
+            )
+        ))
+        XCTAssertEqual(lifecycleMismatch.disposition, .conflict)
+        XCTAssertEqual(lifecycleMismatch.diagnostic, "metadata_patch_consolidation_lifecycle_mismatch")
+    }
+
+    func testFastCatalogSummaryLoads125WorkspacesUnder50MillisecondsAndSelfHealsOnExternalEdit() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let writer = fixture.authority()
+
+        // Create 125 workspaces with substantial multi-tab/prompt payloads (~10+ KB each)
+        let payloadChunk = String(repeating: "Large workspace prompt context payload line.\n", count: 160)
+        var createdIDs: [UUID] = []
+        createdIDs.reserveCapacity(125)
+        var targetID: UUID!
+        var targetURL: URL!
+
+        for index in 0 ..< 125 {
+            let id = UUID()
+            let tabs: [[String: Any]] = (0 ..< 3).map { tabIndex in
+                [
+                    "id": UUID().uuidString,
+                    "name": "Tab \(tabIndex)",
+                    "promptText": "Workspace \(index) tab \(tabIndex)\n\(payloadChunk)",
+                    "selectedPaths": ["/tmp/project-\(index)/Sources/File\(tabIndex).swift"]
+                ]
+            }
+            let doc = try fixture.document(
+                workspaceID: id,
+                name: String(format: "Workspace %03d", index),
+                repoPaths: ["/tmp/project-\(index)"],
+                color: index.isMultiple(of: 2) ? "teal" : "blue",
+                isHiddenInMenus: index == 124,
+                isSavedWorkspace: index < 100,
+                composeTabs: tabs
+            )
+            let created = await writer.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .createWorkspace(doc)
+            ))
+            XCTAssertEqual(created.disposition, .applied)
+            createdIDs.append(id)
+            if index == 42 {
+                targetID = id
+                targetURL = doc.fileURL
+            }
+        }
+
+        // Cold authority reads fast catalog summary WITHOUT bootstrapping full documents
+        let cold = fixture.authority()
+        let clock = ContinuousClock()
+        let start = clock.now
+        let summary = await cold.fastCatalogSummarySnapshot()
+        let elapsed = clock.now - start
+        let elapsedMS = Double(elapsed.components.seconds) * 1000.0
+            + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
+        print("Fast catalog summary load for 125 workspaces: \(String(format: "%.2f", elapsedMS)) ms")
+
+        XCTAssertFalse(summary.isBootstrapped, "Fast summary must not force full-document bootstrap")
+        XCTAssertEqual(summary.entries.count, 125)
+        XCTAssertEqual(Set(summary.entries.map(\.workspaceID)), Set(createdIDs))
+        let entry42 = try XCTUnwrap(summary.entries.first { $0.workspaceID == targetID })
+        XCTAssertEqual(entry42.name, "Workspace 042")
+        XCTAssertEqual(entry42.color, "teal")
+        XCTAssertEqual(entry42.repoPaths, ["/tmp/project-42"])
+        XCTAssertEqual(entry42.isSavedWorkspace, true)
+        XCTAssertLessThan(elapsed, .milliseconds(50), "125-workspace warm catalog load exceeded 50 ms budget (\(elapsedMS) ms)")
+
+        // Externally modify workspace 42 on disk and verify stat() invalidates ONLY the changed entry and self-heals
+        var editedJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: targetURL)) as? [String: Any])
+        editedJSON["name"] = "Externally Renamed 042"
+        editedJSON["color"] = "amber"
+        let editedBytes = try JSONSerialization.data(withJSONObject: editedJSON, options: [.sortedKeys])
+        try editedBytes.write(to: targetURL, options: .atomic)
+
+        let afterExternalEdit = await fixture.authority().fastCatalogSummarySnapshot()
+        XCTAssertEqual(afterExternalEdit.entries.count, 125)
+        let refreshed42 = try XCTUnwrap(afterExternalEdit.entries.first { $0.workspaceID == targetID })
+        XCTAssertEqual(refreshed42.name, "Externally Renamed 042")
+        XCTAssertEqual(refreshed42.color, "amber")
+
+        // Corrupt the cache sidecar and verify automatic self-healing
+        let cacheURL = fixture.root
+            .appendingPathComponent(DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "catalog-patch-tests"))
+            .appendingPathComponent("workspace-catalog-cache.json")
+        try Data("not valid json".utf8).write(to: cacheURL)
+        let healed = await fixture.authority().fastCatalogSummarySnapshot()
+        XCTAssertEqual(healed.entries.count, 125)
+        XCTAssertEqual(healed.entries.first { $0.workspaceID == targetID }?.name, "Externally Renamed 042")
+    }
+}
+
+private struct CatalogFixture {
+    let root: URL
+    let workspacesRoot: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DomainCatalogPatchTests-\(UUID().uuidString)", isDirectory: true)
+        workspacesRoot = root.appendingPathComponent("Workspaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspacesRoot, withIntermediateDirectories: true)
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func authority() -> DomainWorkspaceContextAuthority {
+        let configuration = DomainRuntimeConfiguration(
+            mode: .app,
+            profileIdentifier: "catalog-patch-tests",
+            storageDirectory: root,
+            workspaceStorageDirectory: workspacesRoot,
+            eventDirectory: root.appendingPathComponent("Events", isDirectory: true),
+            temporaryDirectory: root.appendingPathComponent("Tmp", isDirectory: true)
+        )
+        let identity = DomainRuntimeIdentity(
+            runtimeID: UUID(),
+            lifecycleGeneration: 1,
+            processID: ProcessInfo.processInfo.processIdentifier,
+            mode: .app,
+            createdAt: Date()
+        )
+        let persistence = DomainPersistenceCoordinator(configuration: configuration, identity: identity)
+        return DomainWorkspaceContextAuthority(
+            identity: identity,
+            persistence: persistence,
+            metrics: DomainRuntimeMetricsSink { _ in }
+        )
+    }
+
+    func document(
+        workspaceID: UUID = UUID(),
+        name: String,
+        repoPaths: [String] = [],
+        color: String? = nil,
+        isSystemWorkspace: Bool = false,
+        isHiddenInMenus: Bool = false,
+        consolidatedIntoWorkspaceID: UUID? = nil,
+        isSavedWorkspace: Bool? = true,
+        currentPromptText: String = "",
+        composeTabs: [[String: Any]] = [],
+        stashedTabs: [[String: Any]] = []
+    ) throws -> DomainWorkspaceDocument {
+        let dir = workspacesRoot.appendingPathComponent(
+            DomainWorkspaceStoragePath.directoryName(name: name, id: workspaceID),
+            isDirectory: true
+        )
+        let fileURL = dir.appendingPathComponent("workspace.json")
+        let now = Date().timeIntervalSinceReferenceDate
+        var object: [String: Any] = [
+            "id": workspaceID.uuidString,
+            "schemaVersion": 1,
+            "name": name,
+            "repoPaths": repoPaths,
+            "isSystemWorkspace": isSystemWorkspace,
+            "isHiddenInMenus": isHiddenInMenus,
+            "ephemeralFlag": false,
+            "dateModified": now,
+            "lastUsed": now,
+            "currentPromptText": currentPromptText,
+            "composeTabs": composeTabs,
+            "stashedTabs": stashedTabs
+        ]
+        if let color {
+            object["color"] = color
+        }
+        if let consolidatedIntoWorkspaceID {
+            object["consolidatedIntoWorkspaceID"] = consolidatedIntoWorkspaceID.uuidString
+        }
+        if let isSavedWorkspace {
+            object["isSavedWorkspace"] = isSavedWorkspace
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
+    }
+}

@@ -526,18 +526,47 @@ extension WorkspaceManagerViewModel {
 
         let result = await requestWorkspaceSwitch(to: latest, reason: "user")
         if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
-            workspaces[index].lastUsed = Date()
-            bumpStateVersion(for: workspace.id)
-            await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
+            let now = Date()
+            workspaces[index].lastUsed = now
+            if domainWorkspaceAuthorityClient != nil, !workspaces[index].isEphemeral {
+                let patch = DomainWorkspaceMetadataPatch(lastUsed: .set(now))
+                _ = try? await persistWorkspaceMetadataPatchThroughDomainAuthority(
+                    workspaceID: workspace.id,
+                    patch: patch,
+                    source: "libraryOpen"
+                )
+            } else {
+                bumpStateVersion(for: workspace.id)
+                await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
+            }
         }
         return result
     }
 
     func setWorkspaceLibraryMembership(_ workspace: WorkspaceModel, saved: Bool) async {
         guard let index = workspaceIndex(for: workspace.id), !workspaces[index].isEphemeral else { return }
+        let now = Date()
         workspaces[index].isSavedWorkspace = saved
-        bumpStateVersion(for: workspace.id)
-        await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryMembership")
+        workspaces[index].dateModified = now
+        if domainWorkspaceAuthorityClient != nil {
+            let patch = DomainWorkspaceMetadataPatch(
+                isSavedWorkspace: .set(saved),
+                dateModified: .set(now)
+            )
+            _ = try? await persistWorkspaceMetadataPatchThroughDomainAuthority(
+                workspaceID: workspace.id,
+                patch: patch,
+                source: "libraryMembership"
+            )
+            NotificationCenter.default.post(
+                name: .workspaceListDidChange,
+                object: nil,
+                userInfo: ["managerID": instanceID]
+            )
+        } else {
+            bumpStateVersion(for: workspace.id)
+            await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryMembership")
+        }
     }
 
     @MainActor

@@ -1,0 +1,322 @@
+import Combine
+import Foundation
+import RepoPromptDomainRuntime
+import RepoPromptWorkspaceCore
+
+/// Process-owned, lightweight workspace catalog store backed by `DomainWorkspaceStore`.
+///
+/// Serves workspace metadata (name, roots, color, recency, visibility, saved/temporary membership)
+/// from `DomainWorkspaceCatalogEntry` records and the `workspace-catalog-cache.json` sidecar
+/// without decoding monolithic compose-tab/prompt/selection documents.
+///
+/// One store instance is shared across all windows bound to the same `MCPDomainRuntime`.
+@MainActor
+final class WorkspaceCatalogStore: ObservableObject {
+    @Published private(set) var entries: [DomainWorkspaceCatalogEntry] = []
+    @Published private(set) var entriesByID: [UUID: DomainWorkspaceCatalogEntry] = [:]
+    @Published private(set) var unavailableWorkspaceIDs: Set<UUID> = []
+    @Published private(set) var catalogRevision: UInt64 = 0
+    @Published private(set) var publicationSequence: UInt64 = 0
+    @Published private(set) var health: DomainAuthorityHealth = .writable
+    @Published private(set) var isLoaded = false
+    @Published private(set) var isBootstrapped = false
+
+    private let store: DomainWorkspaceStore
+    private var subscriptionTask: Task<Void, Never>?
+    private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var lastAppliedSequence: UInt64 = 0
+    private var activeRunID: UUID?
+
+    init(store: DomainWorkspaceStore) {
+        self.store = store
+    }
+
+    deinit {
+        subscriptionTask?.cancel()
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        guard subscriptionTask == nil else { return }
+        let runID = UUID()
+        activeRunID = runID
+        subscriptionTask = Task { @MainActor [weak self, store] in
+            let subscription = await store.catalogSummarySubscription()
+            guard let self, activeRunID == runID, !Task.isCancelled else { return }
+            apply(subscription.snapshot)
+            finishLoadedWaiters()
+
+            for await event in subscription.events {
+                guard activeRunID == runID, !Task.isCancelled else { return }
+                await consume(event, runID: runID)
+            }
+        }
+    }
+
+    func stop() {
+        activeRunID = nil
+        subscriptionTask?.cancel()
+        subscriptionTask = nil
+        finishLoadedWaiters()
+    }
+
+    func awaitLoaded() async {
+        start()
+        guard !isLoaded, !Task.isCancelled else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !isLoaded, !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                loadedWaiters[waiterID] = continuation
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                self?.loadedWaiters.removeValue(forKey: waiterID)?.resume()
+            }
+        }
+    }
+
+    func refresh() async {
+        let summary = isBootstrapped
+            ? await store.catalogSummarySnapshot()
+            : await store.fastCatalogSummarySnapshot()
+        apply(summary)
+        finishLoadedWaiters()
+    }
+
+    func reloadExternalChanges() async {
+        _ = await store.reloadExternalChanges()
+        let summary = await store.catalogSummarySnapshot()
+        apply(summary)
+        finishLoadedWaiters()
+    }
+
+    // MARK: - Lightweight Queries
+
+    func entry(id: UUID) -> DomainWorkspaceCatalogEntry? {
+        entriesByID[id]
+    }
+
+    func menuEntries(query: WorkspaceMenuQuery = .init()) -> [DomainWorkspaceCatalogEntry] {
+        WorkspaceMenuPolicy.items(in: entries, query: query)
+    }
+
+    func chooserEntries(for query: WorkspaceChooserQuery) -> [DomainWorkspaceCatalogEntry] {
+        switch query {
+        case let .compact(maxRecent):
+            return Array(WorkspaceMenuPolicy.items(in: entries).prefix(maxRecent))
+        case let .expanded(collection, _):
+            let search = query.trimmedSearchText
+            return WorkspaceMenuPolicy.items(in: entries, query: .init(includeTemporary: true)).filter { entry in
+                entry.isTemporaryWorkspace == (collection == .temporary)
+                    && (
+                        search.isEmpty
+                            || entry.name.localizedCaseInsensitiveContains(search)
+                            || entry.repoPaths.contains { $0.localizedCaseInsensitiveContains(search) }
+                    )
+            }
+        }
+    }
+
+    // MARK: - Atomic Metadata Mutations
+
+    @discardableResult
+    func updateMetadata(
+        workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        let envelope = DomainWorkspaceCommandEnvelope(
+            operationID: operationID,
+            origin: origin,
+            command: .updateWorkspaceMetadata(workspaceID: workspaceID, patch: patch)
+        )
+        let outcome = await store.execute(envelope)
+        if let snapshot = outcome.workspace,
+           outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated
+        {
+            upsertEntry(DomainWorkspaceCatalogEntry(from: snapshot), catalogRevision: outcome.catalogRevision)
+        }
+        return outcome
+    }
+
+    @discardableResult
+    func rename(
+        workspaceID: UUID,
+        newName: String,
+        expectedCompatibleNames: [String]? = nil,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        let patch = DomainWorkspaceMetadataPatch(
+            name: .set(newName),
+            dateModified: .set(dateModified),
+            expectedCompatibleNames: expectedCompatibleNames
+        )
+        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+    }
+
+    @discardableResult
+    func setColor(
+        workspaceID: UUID,
+        color: WorkspaceColor?,
+        expectedCompatibleColors: [String?]? = nil,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        let patch = DomainWorkspaceMetadataPatch(
+            color: .set(color?.rawValue),
+            dateModified: .set(dateModified),
+            rejectSystemWorkspace: true,
+            rejectConsolidatedRecoveryCopy: true,
+            expectedCompatibleColors: expectedCompatibleColors
+        )
+        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+    }
+
+    @discardableResult
+    func setHiddenInMenus(
+        workspaceID: UUID,
+        hidden: Bool,
+        expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?> = .unchanged,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        let patch = DomainWorkspaceMetadataPatch(
+            isHiddenInMenus: .set(hidden),
+            dateModified: .set(dateModified),
+            expectedConsolidatedIntoWorkspaceID: expectedConsolidatedIntoWorkspaceID
+        )
+        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+    }
+
+    @discardableResult
+    func setLibraryMembership(
+        workspaceID: UUID,
+        saved: Bool,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        let patch = DomainWorkspaceMetadataPatch(
+            isSavedWorkspace: .set(saved),
+            dateModified: .set(dateModified)
+        )
+        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+    }
+
+    @discardableResult
+    func touchLastUsed(
+        workspaceID: UUID,
+        date: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        let patch = DomainWorkspaceMetadataPatch(
+            lastUsed: .set(date)
+        )
+        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+    }
+
+    // MARK: - Event Application
+
+    private func consume(_ event: DomainWorkspaceEvent, runID: UUID) async {
+        guard event.sequence > lastAppliedSequence else { return }
+        if event.sequence == lastAppliedSequence &+ 1 {
+            switch event.kind {
+            case .operationDeduplicated:
+                lastAppliedSequence = max(lastAppliedSequence, event.sequence)
+                publicationSequence = max(publicationSequence, event.sequence)
+                return
+            case .workspaceDeleted:
+                if let workspaceID = event.workspaceID {
+                    removeEntry(workspaceID: workspaceID, catalogRevision: event.catalogRevision, sequence: event.sequence)
+                    return
+                }
+            case .workingStateCommitted, .savedDocumentCommitted:
+                if let workspaceID = event.workspaceID,
+                   let snapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
+                {
+                    guard activeRunID == runID, !Task.isCancelled else { return }
+                    upsertEntry(
+                        DomainWorkspaceCatalogEntry(from: snapshot),
+                        catalogRevision: event.catalogRevision,
+                        sequence: event.sequence
+                    )
+                    return
+                }
+            case .bootstrapped, .workspaceCreated, .externalReloaded, .externalConflict, .degraded, .routingChanged:
+                break
+            }
+        }
+        let summary = await store.catalogSummarySnapshot()
+        guard activeRunID == runID, !Task.isCancelled else { return }
+        apply(summary)
+    }
+
+    private func apply(_ summary: DomainWorkspaceCatalogSummarySnapshot) {
+        guard summary.publicationSequence >= lastAppliedSequence || !isLoaded else { return }
+        lastAppliedSequence = max(lastAppliedSequence, summary.publicationSequence)
+        publicationSequence = summary.publicationSequence
+        catalogRevision = summary.catalogRevision
+        health = summary.health
+        unavailableWorkspaceIDs = summary.unavailableWorkspaceIDs
+        entries = summary.entries
+        entriesByID = Dictionary(summary.entries.map { ($0.workspaceID, $0) }, uniquingKeysWith: { _, latest in latest })
+        isBootstrapped = isBootstrapped || summary.isBootstrapped
+        isLoaded = true
+    }
+
+    private func upsertEntry(
+        _ entry: DomainWorkspaceCatalogEntry,
+        catalogRevision: UInt64,
+        sequence: UInt64? = nil
+    ) {
+        if let sequence {
+            lastAppliedSequence = max(lastAppliedSequence, sequence)
+            publicationSequence = max(publicationSequence, sequence)
+        }
+        self.catalogRevision = max(self.catalogRevision, catalogRevision)
+        unavailableWorkspaceIDs.remove(entry.workspaceID)
+        entriesByID[entry.workspaceID] = entry
+        entries = Self.sortedEntries(Array(entriesByID.values))
+        isLoaded = true
+    }
+
+    private func removeEntry(
+        workspaceID: UUID,
+        catalogRevision: UInt64,
+        sequence: UInt64
+    ) {
+        lastAppliedSequence = max(lastAppliedSequence, sequence)
+        publicationSequence = max(publicationSequence, sequence)
+        self.catalogRevision = max(self.catalogRevision, catalogRevision)
+        unavailableWorkspaceIDs.remove(workspaceID)
+        entriesByID.removeValue(forKey: workspaceID)
+        entries = Self.sortedEntries(Array(entriesByID.values))
+    }
+
+    private func finishLoadedWaiters() {
+        let waiters = loadedWaiters
+        loadedWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume()
+        }
+    }
+
+    private static func sortedEntries(_ entries: [DomainWorkspaceCatalogEntry]) -> [DomainWorkspaceCatalogEntry] {
+        entries.sorted {
+            let lhs = $0.name.localizedCaseInsensitiveCompare($1.name)
+            if lhs != .orderedSame { return lhs == .orderedAscending }
+            return $0.workspaceID.uuidString < $1.workspaceID.uuidString
+        }
+    }
+}

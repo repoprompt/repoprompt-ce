@@ -408,6 +408,11 @@ extension WorkspaceManagerViewModel {
                   workspaceID: workspaceID,
                   workingRevision: revisions.workingRevision,
                   digest: digest
+              )
+              || pendingMetadataPatchWriteMatches(
+                  operationID: operationID,
+                  workspaceID: workspaceID,
+                  workingRevision: revisions.workingRevision
               ),
               admitsDomainSelfEcho(baselineGeneration: baselineGeneration),
               !Task.isCancelled,
@@ -432,6 +437,14 @@ extension WorkspaceManagerViewModel {
         {
             adoptFullDocumentBaseline(workspaceID: workspaceID, revisions: revisions, digest: digest, fileURL: pending.baseline.fileURL)
             acknowledgeComposeTabEdits(pending)
+        } else if let operationID, let pending = pendingMetadataPatchWrites[operationID],
+                  pendingMetadataPatchWriteMatches(
+                      operationID: operationID,
+                      workspaceID: workspaceID,
+                      workingRevision: revisions.workingRevision
+                  )
+        {
+            adoptFullDocumentBaseline(workspaceID: workspaceID, revisions: revisions, digest: digest, fileURL: pending.baseline.fileURL)
         }
         lastDomainProjectionSequence = publicationSequence
         return true
