@@ -94,6 +94,7 @@ extension CodexAgentModeCoordinator {
     ) async -> NativeSendOutcome {
         let inputResourcesAreCurrent: @MainActor () -> Bool = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
+                && fallbackContext?.externalInputFence?.isCurrent() != false
         }
         guard inputResourcesAreCurrent() else { return .preDispatchRejected(message: "The input resource generation changed before Codex dispatch.") }
         if let refusal = codexEarlySendRefusal(
@@ -141,7 +142,10 @@ extension CodexAgentModeCoordinator {
             ?? session.pendingTurnRuntimeAnchors.first?.userItemID
         let wasRunAlreadyActive = session.runState.isActive
         var attemptedPhysicalSend = false {
-            didSet { inputAttemptChanged?(attemptedPhysicalSend) }
+            didSet {
+                inputAttemptChanged?(attemptedPhysicalSend)
+                if attemptedPhysicalSend { providerLaunchInput?.dispatchObservation?.beginAttempt() }
+            }
         }
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?
@@ -278,7 +282,8 @@ extension CodexAgentModeCoordinator {
                 ? session.codexAuthoritativeActiveTurn?.turnID
                 : nil,
             auditTurnID: auditTurnID,
-            autoEffortApplied: initialSelection.isAuto
+            autoEffortApplied: initialSelection.isAuto,
+            externalInputFence: fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         ) }
 
         await ensureCodexNativeSession(
@@ -431,7 +436,8 @@ extension CodexAgentModeCoordinator {
                 attachmentReservationID: attachmentReservationID,
                 reason: decision,
                 controller: controller,
-                stopFence: effectiveStopFence
+                stopFence: effectiveStopFence,
+                launchFence: providerLaunchInput?.dispatchFence
             )
         }
 
@@ -1089,7 +1095,8 @@ extension CodexAgentModeCoordinator {
                 attachmentReservationID: attachmentReservationID,
                 reason: decision,
                 controller: controller,
-                stopFence: effectiveStopFence
+                stopFence: effectiveStopFence,
+                launchFence: providerLaunchInput?.dispatchFence
             )
         } catch {
             // A final input proof can suspend after this send's preparation. The same object,

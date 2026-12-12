@@ -1,8 +1,10 @@
 import Foundation
 import MCP
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 /// An exact resident binding, not a control registration or a session-link grant.
 struct MCPResidentTarget {
@@ -23,8 +25,14 @@ extension AgentModeViewModel {
         session.parentSessionID == nil && !session.isMCPOriginated && session.mcpControlContext == nil
     }
 
-    func mcpResidentTarget(sessionID: UUID, requiringLoadedState: Bool = false) throws -> MCPResidentTarget? {
-        guard let session = try authoritativeLiveSession(for: sessionID), Self.isMCPResidentAppOwned(session)
+    func mcpResidentTarget(
+        sessionID: UUID,
+        requiringLoadedState: Bool = false,
+        exactVisualWindow: WindowState? = nil,
+        knownSession: TabSession? = nil
+    ) throws -> MCPResidentTarget? {
+        guard let session = try knownSession ?? authoritativeLiveSession(for: sessionID),
+              Self.isMCPResidentAppOwned(session)
         else {
             return nil
         }
@@ -44,7 +52,7 @@ extension AgentModeViewModel {
         return MCPResidentTarget(
             session: session,
             endpoint: endpoint,
-            window: WindowStatesManager.shared.window(withID: windowID)
+            window: exactVisualWindow ?? WindowStatesManager.shared.window(withID: windowID)
         )
     }
 
@@ -219,6 +227,80 @@ extension AgentModeViewModel {
         AgentMCPResidentTaskEnvelope.displayText(text, origin: origin, attribution: attribution)
     }
 
+    nonisolated static func externalClientMessageFrame(_ text: String, context: String?) -> String {
+        let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
+        let contextFrame = if let context, !context.isEmpty {
+            "<context>\n\(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(context)))\n</context>\n"
+        } else { "" }
+        return "<client_message source=\"local_client\" verified=\"false\">\n\(contextFrame)<message>\n\(body)\n</message>\n</client_message>"
+    }
+
+    func agentsMapResidentWriter(_ target: MCPResidentTarget) -> AgentSessionRuntimeStore.Command? {
+        guard let command = linkExecutionRuntime.admit(endpoint: target.endpoint),
+              command.writer.session === target.session, command.isCurrent else { return nil }
+        return command
+    }
+
+    private enum ResidentTaskOutcome {
+        case refused(AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code, legacy: String)
+        case active(AgentSessionLinkManagedSteerRoute, AgentSessionLinkManagedSteerOutcome, itemID: UUID?)
+        case idle(AgentSessionLinkSendTransactionOutcome, itemID: UUID?)
+    }
+
+    private static let residentPersistenceError = "Client task input was not dispatched because its transcript could not be saved. Check the session in the app before retrying."
+
+    private func hasProtectedResidentPrompt(_ session: TabSession) -> Bool {
+        session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil
+            || mcpRuntime.mcpPendingInteraction(for: session).map { $0.kind != .instruction } == true
+    }
+
+    private func hasAgentsMapProtectedPrompt(_ session: TabSession, includesHookGateOperation: Bool = true) -> Bool {
+        hasProtectedResidentPrompt(session)
+            || (includesHookGateOperation && session.hasActiveCodexHookGateOperation)
+            || !session.queuedUserInputRequests.isEmpty
+            || !session.queuedMCPElicitationRequests.isEmpty
+            || (session.runState == .waitingForUser && session.instructionContinuation == nil)
+    }
+
+    static func agentsMapProviderRefusal(
+        _ provider: AgentProviderKind?
+    ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
+        guard let provider,
+              provider == .codexExec || provider.usesClaudeNativeRuntime || provider.acpProviderID != nil
+        else { return (.busy, .notSendable) }
+        return nil
+    }
+
+    func agentsMapResidentRefusal(
+        _ target: MCPResidentTarget
+    ) -> (AgentsMapDirectSend.Status, AgentsMapDirectSend.Reason.Code)? {
+        let session = target.session
+        if hasAgentsMapProtectedPrompt(session) {
+            return (.needsApproval, .protectedPrompt)
+        }
+        if session.isAwaitingWorkspaceAdoption {
+            return (.closedOrMissing, .targetUnavailable)
+        }
+        if session.subscriptionAccountBinding.blocksProviderOperations {
+            return (.busy, .notSendable)
+        }
+        if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
+        switch AgentSessionLinkSteerAdmission.evaluate(
+            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                session: session, endpointMatchesGrant: true, isClosing: false
+            ),
+            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
+            route: agentSessionLinkManagedSteerRoute(for: session)
+        ) {
+        case .blocked(.providerSwitchUnconfirmed), .blocked(.providerHandoverNeedsReview):
+            return (.needsApproval, .providerReview)
+        case .blocked:
+            return (.busy, .notSendable)
+        default:
+            return nil
+        }
+    }
+
     /// No capture or borrowed link authority. Existing submission paths retain their save ordering.
     func mcpSubmitResidentTask(
         _ target: MCPResidentTarget, text: String, workflow: AgentWorkflowDefinition?,
@@ -226,8 +308,10 @@ extension AgentModeViewModel {
         windowIsAvailable: @escaping @MainActor () -> Bool
     ) async throws -> MCPInstructionDispatch {
         try await submitBoundTaskInput(
-            session: target.session, endpoint: target.endpoint, text: text, workflow: workflow,
-            attachments: remoteAttachments
+            session: target.session, endpoint: target.endpoint, displayText: text,
+            frame: AgentMCPResidentTaskEnvelope.frame(text), workflow: workflow,
+            attachments: remoteAttachments,
+            externalInputMetadata: .init(origin: .mcpResident, clientLabel: "MCP client")
         ) {
             windowIsAvailable() && self.mcpResidentTargetIsCurrent(target)
         }
@@ -242,64 +326,121 @@ extension AgentModeViewModel {
         guard let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
               endpoint.sessionID == sessionID, endpoint.workspaceID == workspaceID
         else { throw MCPError.invalidParams(Self.mcpResidentTargetError) }
+        let frame = AgentMCPResidentTaskEnvelope.frame(text)
         return try await submitBoundTaskInput(
-            session: session, endpoint: endpoint, text: text, workflow: nil, attachments: attachments
+            session: session, endpoint: endpoint, displayText: frame, frame: frame,
+            workflow: nil, attachments: attachments, externalInputMetadata: nil
         ) {
             (try? validateDispatch()) != nil && self.linkExecutionRuntime.admit(endpoint: endpoint)?.writer.session === session
         }
     }
 
+    func agentsMapSubmitResidentTask(
+        _ target: MCPResidentTarget, incarnation: AgentsMapDirectSend.Target, requestID: UUID, text: String,
+        writer: AgentSessionRuntimeStore.Command,
+        externalInputMetadata: AgentExternalInputMetadata = .init(origin: .agentsMap, clientLabel: "Agents Map"),
+        windowIsCurrent: @escaping @MainActor () -> Bool
+    ) async -> AgentsMapDirectSend.Response {
+        let frame = Self.externalClientMessageFrame(text, context: externalInputMetadata.context)
+        guard let receipt = AgentSessionRuntimeStore.WriterReceipt(writer) else {
+            return AgentsMapDirectSendService.refusal(
+                .submit(id: requestID, target: incarnation, text: text), status: .closedOrMissing, code: .targetChanged
+            )
+        }
+        let outcome = await submitResidentTask(
+            session: target.session, endpoint: target.endpoint, displayText: text, frame: frame,
+            workflow: nil, attachments: [], externalInputMetadata: externalInputMetadata,
+            originatingCommand: writer,
+            targetIsCurrent: { [weak session = target.session] in
+                guard let session else { return false }
+                return windowIsCurrent() && receipt.disposition(for: session) == .current
+            }
+        )
+
+        func result(
+            _ status: AgentsMapDirectSend.Status, reason: AgentsMapDirectSend.Reason? = nil,
+            itemID: UUID? = nil, admitted: Bool = false, accepted: Bool = false, persisted: Bool = false, dispatched: Bool = false
+        ) -> AgentsMapDirectSend.Response {
+            .receipt(
+                id: requestID, status: status, accepted: accepted, persisted: persisted, dispatched: dispatched,
+                transcriptItemID: itemID?.uuidString, target: admitted ? incarnation : nil, reason: reason
+            )
+        }
+
+        switch outcome {
+        case let .refused(status, code, _):
+            return result(status, reason: .init(code))
+        case let .active(_, .delivered(state), itemID):
+            switch state {
+            case .queuedFollowUp, .queuedInterrupt:
+                return result(.queued, itemID: itemID, admitted: true, accepted: true)
+            case .steered, .runStarted, .deliveredToWaitingInstruction:
+                return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
+            case .providerPromptWritten:
+                // Active ACP steers settle `.providerPromptWritten` on every definite transport
+                // write (uncertain writes settle `.unconfirmed` -> `outcome_unknown`). The frozen v1
+                // direct-send status enum has no `submitted` value, so `.sent` reports that the
+                // frame reached the live provider transport (unlike `.queued` local deferral),
+                // not that the provider accepted it. Idle ACP startup observes a different
+                // boundary and may report `outcome_unknown` after a provider rejection.
+                return result(.sent, itemID: itemID, admitted: true, accepted: true, dispatched: true)
+            case .persisted, .runStartFailed:
+                return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
+            }
+        case .active(_, .notAccepted, nil):
+            return result(.busy, reason: .init(.notSendable))
+        case let .active(_, _, itemID):
+            // Every active route schedules the initial save. A withdrawal that only schedules
+            // its compensating save cannot prove the row never became durable.
+            return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
+        case let .idle(.delivered(delivery), _):
+            let status: AgentsMapDirectSend.Status
+            let reason: AgentsMapDirectSend.Reason?
+            switch delivery.physicalDispatch {
+            case .dispatched: (status, reason) = (.sent, nil)
+            case .queued: (status, reason) = (.queued, nil)
+            case .unconfirmed: (status, reason) = (.error, .init(.outcomeUnknown, acceptanceUnknown: true))
+            case .notAttempted, nil: (status, reason) = (.error, .init(.dispatchFailed))
+            }
+            return result(
+                status, reason: reason, itemID: delivery.targetItemID, admitted: true, accepted: true,
+                persisted: true, dispatched: status == .sent
+            )
+        case let .idle(.blocked(failure), itemID):
+            switch failure {
+            case .persistenceFailed: return result(.error, reason: .init(.persistenceFailed), admitted: true)
+            case .persistenceIndeterminate:
+                return result(.error, reason: .init(.outcomeUnknown, acceptanceUnknown: true), itemID: itemID, admitted: true)
+            case .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
+                return result(.needsApproval, reason: .init(.providerReview))
+            default:
+                if !windowIsCurrent() || !writer.isCurrent {
+                    return result(.closedOrMissing, reason: .init(.targetChanged))
+                }
+                if hasAgentsMapProtectedPrompt(target.session) {
+                    return result(.needsApproval, reason: .init(.protectedPrompt))
+                }
+                return result(.busy, reason: .init(.notSendable))
+            }
+        }
+    }
+
     private func submitBoundTaskInput(
-        session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, text: String,
-        workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
+        session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, displayText: String,
+        frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
+        externalInputMetadata: AgentExternalInputMetadata?,
         targetIsCurrent: @escaping @MainActor () -> Bool
     ) async throws -> MCPInstructionDispatch {
         try Task.checkCancellation()
-        guard !session.isAwaitingWorkspaceAdoption else {
-            throw MCPError.invalidParams(Self.mcpResidentBusyError)
-        }
-        if let failure = session.restorationAdmissionFailureMessage {
-            throw MCPError.invalidParams(failure)
-        }
-        guard targetIsCurrent() else {
-            throw MCPError.invalidParams(Self.mcpResidentTargetError)
-        }
-        try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
-        let protectedPrompt = session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil
-            || mcpRuntime.mcpPendingInteraction(for: session).map { $0.kind != .instruction } == true
-        guard !protectedPrompt else { throw MCPError.invalidParams(Self.mcpResidentProtectedError) }
-        let admission = AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
-                session: session, endpointMatchesGrant: true, isClosing: false
-            ),
-            runStateIsActive: session.runState.isActive, pendingPromptExists: protectedPrompt,
-            route: agentSessionLinkManagedSteerRoute(for: session)
+        let result = await submitResidentTask(
+            session: session, endpoint: endpoint, displayText: displayText, frame: frame,
+            workflow: workflow, attachments: attachments, externalInputMetadata: externalInputMetadata,
+            originatingCommand: nil, targetIsCurrent: targetIsCurrent
         )
-        let frame = AgentMCPResidentTaskEnvelope.frame(text)
-        if !attachments.isEmpty {
-            guard case .idleTurn = admission else {
-                throw MCPError.invalidParams("Wait for the current run to finish before sending attachments.")
-            }
-            _ = attachmentRuntime
-        }
-        switch admission {
-        case let .blocked(failure):
-            // Provider-switch refusals are non-retryable and need user review in the app; surface
-            // the definite reason rather than a busy hint a client would poll past forever.
-            switch failure {
-            case .providerSwitchUnconfirmed, .providerHandoverNeedsReview:
-                throw MCPError.invalidParams("Task input not submitted: provider switch pending. \(failure.message)")
-            default:
-                throw MCPError.invalidParams(Self.mcpResidentBusyError)
-            }
-        case let .steer(route):
-            let sink = AgentSessionLinkManagedSteerSink()
-            let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, sink: sink)
-            guard submitNoncomposerSteer(
-                tabID: session.tabID, session: session, displayText: frame,
-                turn: turn, route: route, workflow: workflow
-            ) else { throw MCPError.invalidParams(Self.mcpResidentBusyError) }
-            let outcome = await sink.awaitOutcome(timeoutSeconds: AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds)
+        switch result {
+        case let .refused(_, _, message):
+            throw MCPError.invalidParams(message)
+        case let .active(route, outcome, _):
             switch outcome {
             case let .delivered(state):
                 switch state {
@@ -311,45 +452,130 @@ extension AgentModeViewModel {
             case .notAccepted: throw MCPError.invalidParams(Self.mcpResidentBusyError)
             case .unconfirmed: throw MCPError.invalidParams(Self.mcpResidentUnconfirmedError)
             }
+        case let .idle(outcome, _):
+            switch outcome {
+            case let .delivered(delivery) where delivery.deliveryState == .runStarted: return .startedRun
+            case .blocked(.persistenceFailed): throw MCPError.invalidParams(Self.residentPersistenceError)
+            case let .blocked(failure) where failure == .providerSwitchUnconfirmed
+                || failure == .providerHandoverDoesNotFit || failure == .providerHandoverNeedsReview:
+                throw MCPError.invalidParams("Task input not submitted: provider switch pending. \(failure.message)")
+            default: throw MCPError.invalidParams(Self.mcpResidentUnconfirmedError)
+            }
+        }
+    }
+
+    private func submitResidentTask(
+        session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, displayText: String,
+        frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
+        externalInputMetadata: AgentExternalInputMetadata?,
+        originatingCommand: AgentSessionRuntimeStore.Command?,
+        targetIsCurrent: @escaping @MainActor () -> Bool
+    ) async -> ResidentTaskOutcome {
+        let busy = ResidentTaskOutcome.refused(.busy, .notSendable, legacy: Self.mcpResidentBusyError)
+        guard !session.isAwaitingWorkspaceAdoption else { return busy }
+        if let failure = session.restorationAdmissionFailureMessage {
+            return .refused(.closedOrMissing, .targetUnavailable, legacy: failure)
+        }
+        guard targetIsCurrent() else {
+            return .refused(.closedOrMissing, .targetChanged, legacy: Self.mcpResidentTargetError)
+        }
+        do {
+            try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+        } catch let error as MCPError {
+            return .refused(.busy, .notSendable, legacy: error.localizedDescription)
+        } catch {
+            return busy
+        }
+        let protectedPrompt = originatingCommand == nil
+            ? hasProtectedResidentPrompt(session) : hasAgentsMapProtectedPrompt(session)
+        guard !protectedPrompt else {
+            return .refused(.needsApproval, .protectedPrompt, legacy: Self.mcpResidentProtectedError)
+        }
+        if originatingCommand != nil, let (status, code) = Self.agentsMapProviderRefusal(session.selectedAgent) {
+            return .refused(status, code, legacy: Self.mcpResidentBusyError)
+        }
+        let admission = AgentSessionLinkSteerAdmission.evaluate(
+            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                session: session, endpointMatchesGrant: true, isClosing: false
+            ),
+            runStateIsActive: session.runState.isActive, pendingPromptExists: false,
+            route: agentSessionLinkManagedSteerRoute(for: session)
+        )
+        if !attachments.isEmpty {
+            guard case .idleTurn = admission else {
+                return .refused(.busy, .notSendable, legacy: "Wait for the current run to finish before sending attachments.")
+            }
+            _ = attachmentRuntime
+        }
+        let mapFence: (@MainActor () -> Bool)? = if originatingCommand != nil {
+            { @MainActor [weak self, weak session] in
+                guard let self, let session else { return false }
+                // A first-turn launch installs its own hook gate even when there is no review.
+                // Actual pending reviews are always protected, including this launch's own review.
+                return targetIsCurrent() && !hasAgentsMapProtectedPrompt(session, includesHookGateOperation: false)
+            }
+        } else {
+            nil
+        }
+        switch admission {
+        case let .blocked(failure):
+            switch failure {
+            case .providerSwitchUnconfirmed, .providerHandoverNeedsReview:
+                return .refused(
+                    .needsApproval, .providerReview,
+                    legacy: "Task input not submitted: provider switch pending. \(failure.message)"
+                )
+            default: return busy
+            }
+        case let .steer(route):
+            let sink = AgentSessionLinkManagedSteerSink()
+            let turn = AgentNoncomposerTurn(
+                endpoint: endpoint, providerText: frame, externalInputMetadata: externalInputMetadata, sink: sink
+            )
+            guard submitNoncomposerSteer(
+                tabID: session.tabID, session: session, displayText: displayText,
+                turn: turn, route: route, workflow: workflow,
+                originatingCommand: originatingCommand, routeIsCurrent: mapFence
+            ) else { return busy }
+            // A CLI timeout ends response waiting, not the app's in-flight reservation.
+            let outcome = await sink.awaitOutcome(
+                timeoutSeconds: originatingCommand == nil
+                    ? AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds : nil
+            )
+            return .active(route, outcome, itemID: sink.appendedItemID)
         case .idleTurn:
             guard let submitTarget = makeComposerSubmitTarget(tabID: session.tabID, session: session),
                   submitTarget.route == .existingAgentSession,
                   submitTarget.expectedSourceAgentSessionID == endpoint.sessionID
-            else { throw MCPError.invalidParams(Self.mcpResidentBusyError) }
+            else { return busy }
             let attempt = AgentComposerSubmitAttempt(
                 id: UUID(), target: submitTarget, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
             )
             guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else {
-                throw MCPError.invalidParams(Self.mcpResidentBusyError)
+                return busy
             }
             let stopFence = AgentRunStartStopFence(session: session)
             let payload = AgentSessionLinkMessageEnvelope.providerPayload(
                 envelope: frame, workflow: workflow,
                 housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance())
             )
+            var itemID: UUID?
             let outcome = await linkExecutionRuntime.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,
-                claim: claim, displayText: frame, providerMessage: payload, workflow: workflow,
-                attribution: nil, stopFence: stopFence, attachments: attachments
+                claim: claim, displayText: displayText, providerMessage: payload, workflow: workflow,
+                attribution: nil, externalInputMetadata: externalInputMetadata, stopFence: stopFence,
+                attachments: attachments, prePersistIsCurrent: mapFence,
+                noteAppended: { itemID = $0 }
             ) {
-                targetIsCurrent() && self.composerSubmitRuntime.isCurrent(claim) && stopFence.permitsStart(of: session)
+                targetIsCurrent() && (mapFence?() ?? true)
+                    && self.composerSubmitRuntime.isCurrent(claim) && stopFence.permitsStart(of: session)
                     && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
                         session: session, endpointMatchesGrant: true, isClosing: false,
                         ignoresComposerSubmissionInFlight: true,
                         ignoresProviderSwitchStalenessAfterAcceptance: true
                     )) == nil
             }
-            switch outcome {
-            case let .delivered(delivery) where delivery.deliveryState == .runStarted: return .startedRun
-            case .blocked(.persistenceFailed):
-                throw MCPError.invalidParams("Client task input was not dispatched because its transcript could not be saved. Check the session in the app before retrying.")
-            case let .blocked(failure) where failure == .providerSwitchUnconfirmed
-                || failure == .providerHandoverDoesNotFit || failure == .providerHandoverNeedsReview:
-                // Refused before the row was persisted; the "input was recorded" fallback would
-                // misreport the outcome and hide that only the user can resolve the handover.
-                throw MCPError.invalidParams("Task input not submitted: provider switch pending. \(failure.message)")
-            default: throw MCPError.invalidParams(Self.mcpResidentUnconfirmedError)
-            }
+            return .idle(outcome, itemID: itemID)
         }
     }
 }

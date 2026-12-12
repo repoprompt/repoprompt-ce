@@ -1499,6 +1499,7 @@ extension CodexAgentModeCoordinator {
         guard let runID = session.runID,
               var pendingTurn = session.codexPendingAuthRetryTurn,
               !pendingTurn.retryAttempted,
+              pendingTurn.externalInputFence?.isCurrent() != false,
               codexAuthRecoveryAttemptedRunIDs.insert(runID).inserted
         else {
             return false
@@ -1758,6 +1759,7 @@ extension CodexAgentModeCoordinator {
                 }
                 guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else { throw CancellationError() }
                 guard ownsReplayInput(),
+                      replayTurn.externalInputFence?.isCurrent() != false,
                       computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID
                 else { throw CancellationError() }
                 var finalReplayText = replayText
@@ -1771,6 +1773,7 @@ extension CodexAgentModeCoordinator {
                 }
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
                 defer { session.oracleBackgroundAwareness.release(oracle) }
+                guard replayTurn.externalInputFence?.isCurrent() != false else { throw CancellationError() }
                 let receipt = try await controller.startUserTurnWithPreparedPermissions(
                     text: oracle?.decorating(finalReplayText) ?? finalReplayText,
                     attachments: replayTurn.attachments,

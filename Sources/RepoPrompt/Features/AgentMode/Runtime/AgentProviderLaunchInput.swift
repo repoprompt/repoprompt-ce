@@ -5,6 +5,8 @@ import RepoPromptAgentRuntime
 /// a workspace, or authorize a send; native owners retain their own Stop/attempt/controller fences.
 @MainActor
 struct AgentProviderLaunchInput {
+    typealias DispatchFence = AgentDispatchFence
+
     let origin: AgentSessionRuntimeStore.Command
     private let stopFence: AgentRunStartStopFence
     private let codex: Result<CodexRuntimeWorkspacePaths, Error>
@@ -13,7 +15,9 @@ struct AgentProviderLaunchInput {
     private let bindings: [AgentSessionWorktreeBinding]
     private let resourcesAreCurrent: @MainActor () -> Bool
     private let validateResources: (@MainActor () async -> Bool)?
-    private let inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
+    private(set) var dispatchObservation: AgentRunDispatchObservation?
+    private(set) var dispatchFence: DispatchFence?
+    private var inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource]
 
     init(
         origin: AgentSessionRuntimeStore.Command,
@@ -42,7 +46,7 @@ struct AgentProviderLaunchInput {
     func isCurrent(for session: AgentTabSession) -> Bool {
         origin.writer.session === session && !Task.isCancelled && stopFence.permitsStart(of: session)
             && (try? origin.requireCurrent()) != nil && resourcesAreCurrent()
-            && inputSources.allSatisfy { $0.isCurrent() }
+            && dispatchFence?.isCurrent() != false && inputSources.allSatisfy { $0.isCurrent() }
     }
 
     func validate(for session: AgentTabSession) async -> Bool {
@@ -53,6 +57,19 @@ struct AgentProviderLaunchInput {
             guard await source.validate(), isCurrent(for: session) else { return false }
         }
         return isCurrent(for: session)
+    }
+
+    func retainingInputSources(_ sources: [AgentSessionProviderInputRuntime.WorkspaceSource]) -> Self {
+        var captured = self
+        captured.inputSources.append(contentsOf: sources)
+        return captured
+    }
+
+    func retainingDispatchAuthority(_ fence: DispatchFence?, observation: AgentRunDispatchObservation?) -> Self {
+        var captured = self
+        captured.dispatchFence = fence
+        captured.dispatchObservation = observation
+        return captured
     }
 
     func codexWorkspacePaths(for session: AgentTabSession) throws -> CodexRuntimeWorkspacePaths {

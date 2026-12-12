@@ -353,6 +353,10 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         state
     }
 
+    package func hasApprovedInitialization() -> Bool {
+        handshakeComplete && !isClosing && state == .ready
+    }
+
     package func isViableForRetention() -> Bool {
         !isClosing && (state == .ready || state == .connecting)
     }

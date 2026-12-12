@@ -518,6 +518,7 @@ actor InteractiveMCPClientSession {
 
     private var client: MCP.Client?
     private var transport: (any Transport)?
+    private var agentsMapTransport: BootstrapSocketMCPTransport?
     private var requestSendBarrier: MCPRequestSendBarrier?
     private var pendingToolCallResponseTasks: [UUID: Task<Void, Never>] = [:]
     private var cachedTools: [MCP.Tool] = []
@@ -631,12 +632,14 @@ actor InteractiveMCPClientSession {
     // MARK: - Connection
 
     /// Connects to the RepoPrompt app via bootstrap socket and initializes MCP.
-    func connect(fetchInitialTools: Bool = true) async throws {
+    func connect(fetchInitialTools: Bool = true, deadline: ContinuousClock.Instant? = nil) async throws {
         logger.debug("InteractiveMCPClientSession connecting...")
         resetToolCatalogForConnectionBoundary()
 
         // Perform bootstrap handshake and get connected FD
-        let connectedFD = try await performBootstrapHandshake()
+        let connectedFD = try await performBootstrapHandshake(
+            socketURL: MCPFilesystemConstants.bootstrapSocketURL(), afterConnect: nil, deadline: deadline
+        )
         logger.debug("Bootstrap handshake complete, FD=\(connectedFD)")
 
         // Create transport with the connected FD and observe completed request writes.
@@ -645,6 +648,10 @@ actor InteractiveMCPClientSession {
             socketTransport = try BootstrapSocketMCPTransport(connectedFD: connectedFD, logger: logger)
         } catch let error as POSIXDescriptorConfigurationError {
             throw InteractiveSessionError.descriptorConfigurationFailed(errno: error.errnoValue)
+        }
+        if let deadline, clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+            await socketTransport.setWriteDeadline(deadline)
+            agentsMapTransport = socketTransport
         }
         let requestSendBarrier = MCPRequestSendBarrier()
         let transport = OrderedMCPTransport(
@@ -689,11 +696,33 @@ actor InteractiveMCPClientSession {
             // Connect and initialize. Avoid returning Initialize.Result through a
             // throwing task group: Swift 6.2 release builds can abort in
             // swift_task_dealloc when that timeout race tears down a child task.
+            let timeoutNanoseconds: UInt64
+            if let deadline {
+                let remaining = ContinuousClock.now.duration(to: deadline).components
+                guard remaining.seconds >= 0, remaining.attoseconds >= 0,
+                      remaining.seconds > 0 || remaining.attoseconds > 0
+                else { throw InteractiveSessionError.bootstrapResponseTimeout }
+                timeoutNanoseconds = Self.nanoseconds(
+                    forTimeoutSeconds: Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+                )
+            } else {
+                timeoutNanoseconds = 10_000_000_000
+            }
             let initResult = try await Self.awaitInitialization(
-                timeoutNanoseconds: 10_000_000_000,
-                timeoutSleep: timeoutSleep
+                timeoutNanoseconds: timeoutNanoseconds,
+                timeoutSleep: timeoutSleep,
+                interrupt: {
+                    guard deadline != nil else { return }
+                    // The SDK await is a pending-response continuation, not a cancellable read.
+                    await socketTransport.disconnect()
+                    await client.disconnect()
+                }
             ) {
-                try await client.connect(transport: transport)
+                try Task.checkCancellation()
+                return try await client.connect(transport: transport)
+            }
+            if let deadline, ContinuousClock.now >= deadline {
+                throw InteractiveSessionError.bootstrapResponseTimeout
             }
             logger.debug("MCP client connected successfully")
 
@@ -713,6 +742,7 @@ actor InteractiveMCPClientSession {
             await transport.disconnect()
             self.client = nil
             self.transport = nil
+            agentsMapTransport = nil
             self.requestSendBarrier = nil
             resetToolCatalogForConnectionBoundary()
             serverName = nil
@@ -724,6 +754,7 @@ actor InteractiveMCPClientSession {
     private static func awaitInitialization(
         timeoutNanoseconds: UInt64,
         timeoutSleep: @escaping TimeoutSleep,
+        interrupt: @escaping @Sendable () async -> Void = {},
         operation: @escaping @Sendable () async throws -> Initialize.Result
     ) async throws -> Initialize.Result {
         let settlement = MCPInitializationSettlementState()
@@ -738,6 +769,7 @@ actor InteractiveMCPClientSession {
             }
             if settlement.claim(.timedOut) {
                 connectionTask.cancel()
+                await interrupt()
             }
         }
 
@@ -766,6 +798,7 @@ actor InteractiveMCPClientSession {
         } onCancel: {
             if settlement.claim(.callerCancelled) {
                 connectionTask.cancel()
+                Task { await interrupt() }
             }
             timeoutTask.cancel()
         }
@@ -797,6 +830,7 @@ actor InteractiveMCPClientSession {
         }
         client = nil
         transport = nil
+        agentsMapTransport = nil
         requestSendBarrier = nil
         resetToolCatalogForConnectionBoundary()
         logger.debug("Disconnected from MCP server")
@@ -810,6 +844,45 @@ actor InteractiveMCPClientSession {
         toolListFetched = false
         toolsDirty = false
         toolsChangeNoticePending = false
+    }
+
+    func sendAgentsMapRequest(_ params: AgentsMapDirectSend.Request) async throws -> AgentsMapDirectSend.Response {
+        try await sendDirectClientRequest { try await $0.send(AgentsMapSendMethod.request(params)) }
+    }
+
+    func sendExternalClientRequest(_ params: ExternalClientSend.Request) async throws -> ExternalClientSend.Response {
+        try await sendDirectClientRequest { try await $0.send(ExternalClientSendMethod.request(params)) }
+    }
+
+    private func sendDirectClientRequest(
+        _ send: (MCP.Client) async throws -> RequestContext<AgentsMapDirectSend.Response>
+    ) async throws -> AgentsMapDirectSend.Response {
+        guard let client, let agentsMapTransport, !Task.isCancelled else {
+            throw AgentsMapDirectSendCLI.CallFailure.notSent
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(35))
+        await agentsMapTransport.setWriteDeadline(deadline)
+        guard !Task.isCancelled, ContinuousClock.now < deadline else {
+            throw AgentsMapDirectSendCLI.CallFailure.notSent
+        }
+        let context: RequestContext<AgentsMapDirectSend.Response>
+        do {
+            context = try await send(client)
+        } catch {
+            throw AgentsMapDirectSendCLI.CallFailure.notSent
+        }
+        let response = ToolCatalogSharedTask { try await context.value }
+        defer { response.cancel() }
+        return try await withThrowingTaskGroup(of: AgentsMapDirectSend.Response.self) { group in
+            group.addTask { try await response.value() }
+            group.addTask {
+                try await ContinuousClock().sleep(until: deadline)
+                throw AgentsMapDirectSendCLI.CallFailure.outcomeUnknown
+            }
+            defer { group.cancelAll() }
+            guard let value = try await group.next() else { throw AgentsMapDirectSendCLI.CallFailure.outcomeUnknown }
+            return value
+        }
     }
 
     // MARK: - Tools
@@ -2235,19 +2308,15 @@ actor InteractiveMCPClientSession {
 
     // MARK: - Bootstrap Handshake
 
-    /// Performs the bootstrap socket handshake and returns the connected FD.
-    private func performBootstrapHandshake() async throws -> Int32 {
-        try await performBootstrapHandshake(socketURL: MCPFilesystemConstants.bootstrapSocketURL(), afterConnect: nil)
-    }
-
     #if DEBUG
         /// Test seam: drives the real handshake classification against a private directory,
         /// optionally mutating the socket between `connect()` and the post-connect validation.
         func test_performBootstrapHandshake(
             socketURL: URL,
-            afterConnect: (@Sendable () -> Void)? = nil
+            afterConnect: (@Sendable () -> Void)? = nil,
+            deadline: ContinuousClock.Instant? = nil
         ) async throws -> Int32 {
-            try await performBootstrapHandshake(socketURL: socketURL, afterConnect: afterConnect)
+            try await performBootstrapHandshake(socketURL: socketURL, afterConnect: afterConnect, deadline: deadline)
         }
     #endif
 
@@ -2263,7 +2332,8 @@ actor InteractiveMCPClientSession {
     /// wrong ownership or permissions, and replaced directories stay hard failures.
     private func performBootstrapHandshake(
         socketURL: URL,
-        afterConnect: (@Sendable () -> Void)?
+        afterConnect: (@Sendable () -> Void)?,
+        deadline: ContinuousClock.Instant? = nil
     ) async throws -> Int32 {
         let directory: MCPBootstrapDirectory
         do {
@@ -2311,7 +2381,12 @@ actor InteractiveMCPClientSession {
             }
         }
 
-        // Connect
+        if let deadline {
+            guard ContinuousClock.now < deadline else { throw InteractiveSessionError.bootstrapResponseTimeout }
+            try NonBlockingFDWriter.setNonBlocking(fd: fd)
+        }
+
+        // A dedicated one-shot attempt never waits in a blocking connect or retries a full backlog.
         let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
         let connectResult = withUnsafePointer(to: &addr) { addrPtr in
             addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
@@ -2341,16 +2416,25 @@ actor InteractiveMCPClientSession {
         logger.debug("Connected to bootstrap socket")
 
         // Send handshake request
-        try sendHandshakeRequest(fd: fd)
+        try sendHandshakeRequest(fd: fd, deadline: deadline)
 
         // Read handshake response
         let response = try await readHandshakeResponse(
             fd: fd,
-            timeout: MCPBootstrapTiming.initialResponseTimeout
+            deadline: deadline ?? ContinuousClock.now.advanced(
+                by: .seconds(MCPBootstrapTiming.initialResponseTimeout)
+            )
         )
 
         switch response.type {
         case "accepted":
+            if (clientName == AgentsMapDirectSend.clientName && response.agentsMapDirectSendVersion != 1)
+                || (clientName == ExternalClientSend.clientName && response.externalClientSendVersion != 1)
+            {
+                // Older apps can otherwise display their generic client approval before the
+                // private method has a chance to return method-not-found.
+                throw AgentsMapDirectSendCLI.CallFailure.unsupportedMethod
+            }
             logger.debug("Bootstrap handshake accepted")
             shouldCloseFD = false
             return fd
@@ -2366,7 +2450,7 @@ actor InteractiveMCPClientSession {
         }
     }
 
-    private func sendHandshakeRequest(fd: Int32) throws {
+    private func sendHandshakeRequest(fd: Int32, deadline: ContinuousClock.Instant?) throws {
         let request = MCPBootstrapRequest(
             sessionToken: sessionToken,
             clientPid: Int(getpid()),
@@ -2385,7 +2469,8 @@ actor InteractiveMCPClientSession {
             try NonBlockingFDWriter.writeAll(
                 payload,
                 to: fd,
-                stallTimeout: MCPBootstrapTiming.initialRequestWriteTimeout
+                stallTimeout: MCPBootstrapTiming.initialRequestWriteTimeout,
+                absoluteDeadline: deadline
             )
         } catch let error as NonBlockingFDWriteError {
             switch error {
@@ -2407,22 +2492,22 @@ actor InteractiveMCPClientSession {
 
     private func readHandshakeResponse(
         fd: Int32,
-        timeout: TimeInterval
+        deadline: ContinuousClock.Instant
     ) async throws -> MCPBootstrapResponse {
         var buffer = Data()
         let readBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
         defer { readBuffer.deallocate() }
 
-        let deadline = Date().addingTimeInterval(timeout)
-
-        while Date() < deadline {
+        while ContinuousClock.now < deadline {
             if Task.isCancelled {
                 throw InteractiveSessionError.cancelled
             }
 
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let remaining = Int32(deadline.timeIntervalSinceNow * 1000)
-            let pollResult = poll(&pfd, 1, min(100, max(1, remaining)))
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let milliseconds = remaining.seconds > 0
+                ? 100 : Int32(clamping: remaining.attoseconds / 1_000_000_000_000_000)
+            let pollResult = poll(&pfd, 1, min(100, max(1, milliseconds)))
 
             if pollResult < 0 {
                 if errno == EINTR { continue }

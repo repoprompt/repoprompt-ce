@@ -22,6 +22,7 @@ final class AgentSessionRunStartRuntime {
         let initialThreadInput: (AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
         let composition: () -> AgentModeRunComposition
         var hostResources: AgentSessionHostStartupResources?
+        var captureVisualProviderLaunchInput: ((AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput)?
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .beforeSkillExpansion
         #if DEBUG
             var test_startOverride: ((AgentTabSession, String, String) async -> Bool)?
@@ -304,16 +305,32 @@ final class AgentSessionRunStartRuntime {
                 return nil
             }
         }
+        let visualLaunchInput: AgentProviderLaunchInput?
+        do {
+            if environment.hostResources == nil, directStartOptions.externalInputFence != nil {
+                guard let captured = try environment.captureVisualProviderLaunchInput?(command) else {
+                    throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+                }
+                visualLaunchInput = captured
+            } else {
+                visualLaunchInput = nil
+            }
+        } catch {
+            startOutcome?.recordStartFailure(message: "The originating provider launch resources are no longer available.")
+            return nil
+        }
         var inputSources = providerSwitchPreparation?.inputSources ?? []
         func inputIsCurrent() -> Bool {
             startOutcome?.allowsStartup() != false && command.isCurrent && resourcesAreCurrent()
                 && stopFence.permitsStart(of: session) && periodicStartIsCurrent()
+                && directStartOptions.externalInputFence?.isCurrent() != false && visualLaunchInput?.isCurrent(for: session) != false
                 && inputSources.allSatisfy { $0.isCurrent() }
         }
         func runInputIsCurrent() -> Bool {
             startOutcome?.allowsStartup() != false
                 && directStartOptions.providerControlCommand?.claudeWakeCompaction?.isCurrent(for: session) != false
                 && periodicStartIsCurrent() && stopFence.permitsStart(of: session) && command.isCurrent && resourcesAreCurrent()
+                && directStartOptions.externalInputFence?.isCurrent() != false && visualLaunchInput?.isCurrent(for: session) != false
                 && session.operationAdmissionFailureMessage == nil && inputSources.allSatisfy { $0.isCurrent() }
         }
         guard await owner.mcp.prepareWaitTrackingForRunStart(session: session, stopFence: stopFence) else { return nil }
@@ -387,7 +404,8 @@ final class AgentSessionRunStartRuntime {
                 origin: context.origin,
                 dispatchTicket: context.dispatchTicket,
                 stopFence: context.stopFence ?? stopFence,
-                isLocalUserInput: context.isLocalUserInput
+                isLocalUserInput: context.isLocalUserInput,
+                externalInputFence: context.externalInputFence ?? directStartOptions.externalInputFence
             )
         }
 
@@ -402,7 +420,17 @@ final class AgentSessionRunStartRuntime {
         guard runInputIsCurrent() else { return nil }
         let providerLaunchInput: AgentProviderLaunchInput?
         do {
-            providerLaunchInput = try await environment.hostResources?.captureProviderLaunchInput(for: command, inputSources: inputSources)
+            let captured: AgentProviderLaunchInput? = if let resources = environment.hostResources {
+                try await resources.captureProviderLaunchInput(for: command, inputSources: inputSources)
+            } else {
+                visualLaunchInput?.retainingInputSources(inputSources)
+            }
+            providerLaunchInput = captured?.retainingDispatchAuthority(
+                directStartOptions.externalInputFence, observation: startOutcome?.dispatchObservation
+            )
+            if directStartOptions.externalInputFence != nil, providerLaunchInput == nil {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
         } catch {
             startOutcome?.recordStartFailure(message: "The originating provider launch resources are no longer available.")
             return nil

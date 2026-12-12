@@ -90,7 +90,8 @@ enum NonBlockingFDWriter {
         to fd: Int32,
         stallTimeout: TimeInterval = MCPTimeoutPolicy.transportWriteStallTimeoutSeconds,
         pollIntervalMilliseconds: Int32 = 250,
-        setNonBlocking: Bool = true
+        setNonBlocking: Bool = true,
+        absoluteDeadline: ContinuousClock.Instant? = nil
     ) throws {
         if setNonBlocking {
             try self.setNonBlocking(fd: fd)
@@ -104,7 +105,9 @@ enum NonBlockingFDWriter {
                 throw NonBlockingFDWriteError.cancelled(bytesWritten: totalWritten, totalBytes: data.count)
             }
 
-            if Date().timeIntervalSince(lastProgressAt) >= stallTimeout {
+            if Date().timeIntervalSince(lastProgressAt) >= stallTimeout
+                || absoluteDeadline.map({ ContinuousClock.now >= $0 }) == true
+            {
                 throw NonBlockingFDWriteError.localTimeout(
                     stallTimeout: stallTimeout,
                     bytesWritten: totalWritten,
@@ -138,6 +141,7 @@ enum NonBlockingFDWriter {
                     stallTimeout: stallTimeout,
                     pollIntervalMilliseconds: pollIntervalMilliseconds,
                     lastProgressAt: lastProgressAt,
+                    absoluteDeadline: absoluteDeadline,
                     bytesWritten: totalWritten,
                     totalBytes: data.count
                 )
@@ -157,6 +161,7 @@ enum NonBlockingFDWriter {
         stallTimeout: TimeInterval,
         pollIntervalMilliseconds: Int32,
         lastProgressAt: Date,
+        absoluteDeadline: ContinuousClock.Instant?,
         bytesWritten: Int,
         totalBytes: Int
     ) throws {
@@ -166,7 +171,14 @@ enum NonBlockingFDWriter {
             }
 
             let remainingStallSeconds = stallTimeout - Date().timeIntervalSince(lastProgressAt)
-            if remainingStallSeconds <= 0 {
+            let timeoutSeconds: TimeInterval
+            if let absoluteDeadline {
+                let parts = ContinuousClock.now.duration(to: absoluteDeadline).components
+                timeoutSeconds = min(remainingStallSeconds, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+            } else {
+                timeoutSeconds = remainingStallSeconds
+            }
+            if timeoutSeconds <= 0 {
                 throw NonBlockingFDWriteError.localTimeout(
                     stallTimeout: stallTimeout,
                     bytesWritten: bytesWritten,
@@ -175,7 +187,7 @@ enum NonBlockingFDWriter {
             }
 
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let remainingMs = max(1, Int32(remainingStallSeconds * 1000))
+            let remainingMs = max(1, Int32(timeoutSeconds * 1000))
             let timeoutMs = min(sanitizedPollIntervalMilliseconds(pollIntervalMilliseconds), remainingMs)
             let result = poll(&pfd, 1, timeoutMs)
 

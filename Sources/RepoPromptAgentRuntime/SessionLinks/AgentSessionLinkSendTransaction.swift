@@ -418,19 +418,23 @@ package struct AgentSessionLinkSendDelivery: Equatable {
     /// compacting in the background after its prompt turn completes — a next prompt can cancel
     /// it. False for send, steer, and the native Codex/Claude compaction paths.
     package var compactionRunsInBackground = false
+    /// A local run-start recorder can settle before a provider acknowledges the first prompt.
+    package var physicalDispatch: AgentRunDispatchObservation.Outcome?
 
     package init(
         targetItemID: UUID,
         acceptedAt: Date,
         deliveryState: DomainAgentSessionLinkDeliveryState,
         resultingRunState: String,
-        compactionRunsInBackground: Bool = false
+        compactionRunsInBackground: Bool = false,
+        physicalDispatch: AgentRunDispatchObservation.Outcome? = nil
     ) {
         self.targetItemID = targetItemID
         self.acceptedAt = acceptedAt
         self.deliveryState = deliveryState
         self.resultingRunState = resultingRunState
         self.compactionRunsInBackground = compactionRunsInBackground
+        self.physicalDispatch = physicalDispatch
     }
 }
 

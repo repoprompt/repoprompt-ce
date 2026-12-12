@@ -180,7 +180,7 @@ package final class AgentSessionDraftRuntime {
               session.items[(index + 1)...].allSatisfy({ $0.kind == .error }),
               !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               item.attachments.isEmpty, item.taggedFileAttachments.isEmpty,
-              item.workflow == nil, item.crossSessionAttribution == nil,
+              item.workflow == nil, !item.hasNonLocalProvenance,
               session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return false }
         guard session.removeItem(at: index) != nil else { return false }

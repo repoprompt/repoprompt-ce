@@ -897,7 +897,7 @@ extension ServerNetworkManager {
         return chain.joined(separator: "<-")
     }
 
-    private nonisolated func parentPID(of pid: pid_t) -> pid_t? {
+    nonisolated func parentPID(of pid: pid_t) -> pid_t? {
         var info = kinfo_proc()
         var size = MemoryLayout.stride(ofValue: info)
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]

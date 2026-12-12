@@ -199,11 +199,15 @@ extension AgentModeViewModel {
         displayText: String,
         turn: AgentNoncomposerTurn,
         route: AgentSessionLinkManagedSteerRoute,
-        workflow: AgentWorkflowDefinition? = nil
+        workflow: AgentWorkflowDefinition? = nil,
+        originatingCommand: AgentSessionRuntimeStore.Command? = nil,
+        routeIsCurrent: (@MainActor () -> Bool)? = nil
     ) -> Bool {
         linkExecutionRuntime.submitNoncomposerSteer(
             tabID: tabID, session: session, displayText: displayText,
-            turn: turn, route: route, workflow: workflow, environment: managedInputEnvironment()
+            turn: turn, route: route, workflow: workflow,
+            environment: routeIsCurrent.map { managedInputEnvironment().requiring($0) } ?? managedInputEnvironment(),
+            originatingCommand: originatingCommand
         )
     }
 
@@ -550,12 +554,17 @@ extension AgentModeViewModel {
             sequenceIndex: session.nextSequenceIndex,
             workflow: activeWorkflow,
             crossSessionAttribution: managedTurn?.attribution,
+            externalInputMetadata: managedTurn?.externalInputMetadata,
             dispatchedProviderText: managedTurn != nil || repromptedText != nil ? unexpandedWrappedText : nil
         )
         userItem.delegationDecisionBatch = delegationDecisionBatch
         let registersLocalComposerOrigin = composerOrigin == .localComposer && isLocalComposerInput
             && managedTurn == nil && codexAttemptID == nil && !trimmedText.isEmpty
-        let steeringMessage = trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        let steeringMessage: String? = if let managedTurn, managedTurn.externalInputMetadata != nil {
+            managedTurn.providerText
+        } else {
+            trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        }
         if canonicalLocalDispatch, let originalHost = canonicalHost, let claim = providerSwitchClaim {
             let afterRestartStop: (@MainActor () async -> Void)?
             let attachmentRestartFinished: (@MainActor () -> Void)?

@@ -57,7 +57,7 @@ package enum AgentRepromptHistory {
             if item.kind == .user {
                 complete()
                 // Bubble text is the approved text, without the provider's workflow envelope.
-                user = !item.isLocalControlPlaneEcho && item.codexGoalMode == nil && item.crossSessionAttribution == nil
+                user = !item.isLocalControlPlaneEcho && item.codexGoalMode == nil && !item.hasNonLocalProvenance
                     && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") ? item.text : nil
                 userID = item.id
                 attachments = AgentRepromptAttachment.list(files: item.attachments, tagged: item.taggedFileAttachments)

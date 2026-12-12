@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPCore
+import RepoPromptShared
 import XCTest
 
 final class DirectHeadlessContextBuilderContractTests: XCTestCase {
@@ -28,6 +29,32 @@ final class DirectHeadlessContextBuilderContractTests: XCTestCase {
         XCTAssertTrue(tool.description?.contains("does not discover files") == true)
         XCTAssertTrue(tool.description?.contains("does not export") == true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.callLog.path))
+    }
+
+    func testAgentsMapRPCIsAbsentFromStandaloneHeadless() async throws {
+        let fixture = try await makeFixture()
+        let context = try await fixture.client.send(
+            AgentsMapSendMethod.request(.receipt(id: UUID(), appEpoch: UUID()))
+        )
+        do {
+            _ = try await context.value
+            XCTFail("Standalone headless must not serve app-only receipts")
+        } catch MCPError.methodNotFound {
+            // The same typed response is the CLI's proof that an older app did not submit.
+        }
+    }
+
+    func testExternalClientRPCIsAbsentFromStandaloneHeadless() async throws {
+        let fixture = try await makeFixture()
+        let context = try await fixture.client.send(
+            ExternalClientSendMethod.request(.receipt(id: UUID(), appEpoch: UUID()))
+        )
+        do {
+            _ = try await context.value
+            XCTFail("Standalone headless must not serve app-only receipts")
+        } catch MCPError.methodNotFound {
+            // Dedicated method is app-only; it is not a catalog tool.
+        }
     }
 
     func testGroupedRawInstructionsHaveActionableWireErrorWithoutProviderWork() async throws {

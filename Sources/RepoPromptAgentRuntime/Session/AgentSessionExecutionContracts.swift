@@ -50,13 +50,16 @@ package enum AgentSessionRemovalReason: Equatable {
 package final class AgentProviderInputAdmission: Equatable {
     package let isCurrent: @MainActor () -> Bool
     package let ownsCleanup: @MainActor () -> Bool
+    package let externalInputFence: AgentDispatchFence?
 
     package init(
         isCurrent: @escaping @MainActor () -> Bool,
-        ownsCleanup: @escaping @MainActor () -> Bool
+        ownsCleanup: @escaping @MainActor () -> Bool,
+        externalInputFence: AgentDispatchFence? = nil
     ) {
         self.isCurrent = isCurrent
         self.ownsCleanup = ownsCleanup
+        self.externalInputFence = externalInputFence
     }
 
     package nonisolated static func == (lhs: AgentProviderInputAdmission, rhs: AgentProviderInputAdmission) -> Bool {
