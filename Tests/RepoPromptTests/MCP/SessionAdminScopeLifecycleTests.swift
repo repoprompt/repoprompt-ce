@@ -10118,6 +10118,16 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let selectedBefore = targetFixture.window.promptManager.activeComposeTabID
             let bridge = AgentSessionLinkRuntimeBridge.shared
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
+            // The production test launch can suppress continuity persistence. Use the fixture's
+            // directory so this journey can assert that the real store retains the pair.
+            let previousIntentStore = bridge.intentStore
+            let continuityDirectory = observerFixture.directory.appendingPathComponent("continuity")
+            let intentStore = AgentSessionOversightIntentStore(
+                fileURL: continuityDirectory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+                backupsDirectoryURL: continuityDirectory.appendingPathComponent("Backups"), mode: .enabled
+            )
+            bridge.installIntentStore(intentStore)
+            defer { bridge.installIntentStore(previousIntentStore) }
             let previousWatchClock = bridge.overseeWatchNow
             var watchClockReads = 0
             if longWatch {

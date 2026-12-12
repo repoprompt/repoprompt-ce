@@ -304,14 +304,10 @@ extension AgentModeViewModel {
                     "workspaceID": restorePerfRecorder.shortID(workspace?.id),
                     "hasWorkspace": "\(workspace != nil)",
                     "sessionsBefore": "\(workspaceSwitchInitialSessions)",
-                    "activeTabID": restorePerfRecorder.shortID(workspaceSwitchInitialActiveTabID),
-                    "isSystemWorkspace": "\(workspace?.isSystemWorkspace ?? false)"
+                    "activeTabID": restorePerfRecorder.shortID(workspaceSwitchInitialActiveTabID)
                 ]
             )
         #endif
-        if workspace?.isSystemWorkspace == false {
-            finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: false)
-        }
         let initialActiveTabID = workspace?.activeComposeTabID
         workspaceSwitchInFlight = workspace != nil
         activeSessionLoadInProgressTabID = initialActiveTabID
@@ -683,13 +679,6 @@ extension AgentModeViewModel {
             .filter { !activeTabIDs.contains($0.id) }
     }
 
-    nonisolated static func shouldSkipSessionListCacheRefresh(
-        for workspace: WorkspaceModel,
-        isInitialSystemWorkspaceRefreshDeferred: Bool
-    ) -> Bool {
-        workspace.isSystemWorkspace && isInitialSystemWorkspaceRefreshDeferred
-    }
-
     func refreshSessionListCache(
         for workspace: WorkspaceModel,
         owner explicitOwner: SessionIndexOwner? = nil
@@ -746,9 +735,7 @@ extension AgentModeViewModel {
                     "boundSessions": "\(boundSessionIDByTabID.count)",
                     "baselineTabs": "\(ownerValidatedSidebarRestoreBaseline?.entries.count ?? 0)",
                     "hasPrioritizedTab": "\(prioritizedTabID != nil)",
-                    "prioritizedTabID": restorePerfRecorder.shortID(prioritizedTabID),
-                    "isSystemWorkspace": "\(workspace.isSystemWorkspace)",
-                    "deferralArmed": "\(initialSystemWorkspaceSessionListRefreshDeferralReason != nil)"
+                    "prioritizedTabID": restorePerfRecorder.shortID(prioritizedTabID)
                 ]
             )
         #endif
@@ -767,18 +754,6 @@ extension AgentModeViewModel {
         activeSessionIndexRefreshFullEntries.removeAll()
         activeSessionIndexRefreshHasPublishedFullBatch = false
         sessionIndexStore.setSessionListCacheReady(false, for: owner)
-
-        if Self.shouldSkipSessionListCacheRefresh(
-            for: workspace,
-            isInitialSystemWorkspaceRefreshDeferred: initialSystemWorkspaceSessionListRefreshDeferralReason != nil
-        ) {
-            completeSkippedSessionListCacheRefresh(
-                for: workspace,
-                token: token,
-                reason: initialSystemWorkspaceSessionListRefreshDeferralReason ?? "initialSystemWorkspaceDeferred"
-            )
-            return
-        }
 
         let prioritizedBuilder = sidebarPrioritizedIndexBuilder
         let streamBuilder = sidebarIndexStreamBuilder
@@ -892,44 +867,6 @@ extension AgentModeViewModel {
                 await applySidebarIndexFailure(token: token)
             }
         }
-    }
-
-    private func completeSkippedSessionListCacheRefresh(
-        for workspace: WorkspaceModel,
-        token: SessionIndexRefreshToken,
-        reason: String
-    ) {
-        guard activeSessionIndexRefreshToken == token,
-              sessionIndexStore.isOwnerCurrent(token.owner),
-              workspace.id == token.owner.workspaceID
-        else {
-            return
-        }
-        activeSessionIndexRefreshBaselineEntries.removeAll()
-        activeSessionIndexRefreshPrioritizedEntries.removeAll()
-        activeSessionIndexRefreshFullEntries.removeAll()
-        let joinIsActive = sessionIndexStore.ownerValidatedSidebarRestoreJoin != nil
-        if joinIsActive {
-            // Deliberate launch deferral, not a terminal skip: the scheduled real refresh adopts the
-            // join; a declined deferral settles it explicitly (§5.5).
-            sessionIndexStore.deferSidebarRestoreIndex(.initialSystemDeferral, owner: token.owner)
-        } else {
-            publishSessionIndexReplacement([:], token: token)
-        }
-        sessionListCacheTask = nil
-        activeSessionIndexRefreshToken = nil
-        activeSessionIndexRefreshWorkspace = nil
-        activeSessionIndexRefreshValidTabIDs.removeAll()
-        activeSessionIndexRefreshBoundSessionIDByTabID.removeAll()
-        activeSessionIndexRefreshHasPublishedFullBatch = false
-        if !joinIsActive {
-            sessionIndexStore.setSessionListCacheReady(true, for: token.owner)
-        }
-        #if DEBUG
-            restorePerfRecorder.log(
-                "agentSessionIndex.refreshSkipped windowID=\(windowID) workspaceID=\(restorePerfRecorder.shortID(workspace.id)) activationEpoch=\(token.owner.activationEpoch) generation=\(token.generation) reason=\(reason) managerInitialized=\(workspaceManager?.isInitialized == true) managerSwitching=\(workspaceManager?.isSwitchingWorkspace == true)"
-            )
-        #endif
     }
 
     func shouldAcceptSidebarIndexEntry(_ entry: AgentSessionIndexEntry) -> Bool {

@@ -375,7 +375,7 @@ extension AgentModeViewModel {
             primaryRoot = root
             visibleRoots = try await admission.resources.logicalRoots()
         } else {
-            guard let workspace = workspaceManager?.activeWorkspace, !workspace.isSystemWorkspace,
+            guard let workspace = workspaceManager?.activeWorkspace,
                   let root = workspace.repoPaths.first, let promptManager
             else {
                 throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")

@@ -33,7 +33,6 @@ import XCTest
             try await Fixture.run { f in
                 let window = f.makeWindow()
                 let workspaceManager = window.workspaceManager
-                let initialResolution = f.holdInitialResolution(workspaceManager)
                 await window.joinDomainWorkspaceBridgeForTesting()
 
                 let windowStates = WindowStatesManager.makeForTesting(
@@ -67,7 +66,6 @@ import XCTest
                 try await f.wait(routeWaiting)
                 XCTAssertEqual(opened, 0)
                 XCTAssertTrue(focused.isEmpty)
-                initialResolution.gate.release()
                 await workspaceManager.awaitInitialized()
                 window.restartDomainWorkspaceProjectionForTesting()
                 try await f.awaitCatalogProjection(window)
@@ -100,7 +98,6 @@ import XCTest
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
                 await manager.awaitInitialized()
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
                 let work = ActiveWork()
                 manager.registerSwitchSessionProvider(work)
@@ -108,7 +105,7 @@ import XCTest
                     to: workspace, reason: "workspaceDeepLink", silent: true
                 )
                 XCTAssertFalse(blocked.didSwitch)
-                XCTAssertEqual(manager.activeWorkspaceID, defaultWorkspace.id)
+                XCTAssertNil(manager.activeWorkspaceID)
                 XCTAssertFalse(manager.hasPendingSwitchConfirmation)
                 XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
                 XCTAssertEqual(work.cancellations, 0)
@@ -180,6 +177,7 @@ import XCTest
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
                 await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
                 let switched = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
                 XCTAssertTrue(switched.didSwitch)
                 let active = try XCTUnwrap(manager.activeWorkspace)
@@ -231,6 +229,7 @@ import XCTest
                     let window = fixture.makeWindow()
                     let manager = WindowStatesManager.shared
                     await window.workspaceManager.awaitInitialized()
+                    try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                     let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                     XCTAssertTrue(switched.didSwitch)
                     let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
@@ -348,6 +347,7 @@ import XCTest
                     let window = fixture.makeWindow()
                     let manager = WindowStatesManager.shared
                     await window.workspaceManager.awaitInitialized()
+                    try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                     let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                     XCTAssertTrue(switched.didSwitch)
                     let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
@@ -405,6 +405,7 @@ import XCTest
                     let first = fixture.makeWindow(), latest = fixture.makeWindow()
                     for window in [first, latest] {
                         await window.workspaceManager.awaitInitialized()
+                        try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                         let result = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                         XCTAssertTrue(result.didSwitch)
                         window.agentModeViewModel.preparedSessionRuntimes = manager
@@ -533,7 +534,7 @@ import XCTest
                 }
                 try await f.wait(entered)
                 await manager.awaitInitialized()
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.activeWorkspaceID)
                 XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
 
                 let route = f.startOwned {
@@ -1152,71 +1153,34 @@ import XCTest
             }
         }
 
-        // MARK: 1. Decisive production-composition regression
+        // MARK: 1. Empty-window startup & bridge checkpoint lifecycle
 
-        func testUntouchedWindowNeverPublishesMainWhileInitialDefaultIsGated() async throws {
-            // Aardvark sorts before Default in the runtime catalog: the discriminating order.
+        func testUntouchedWindowStartsEmptyWithoutDefaultSwitch() async throws {
+            // Aardvark sorts before legacy Default in the runtime catalog: neither is auto-selected.
             try await Fixture.run { f in
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
                 let projectionObserver = f.projectionObserver(for: window)
-                let defaultGate = f.makeGate()
-                let defaultEntered = Signal("initial Default reached its publication gate")
-                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { workspaceID in
-                    guard workspaceID == Fixture.defaultID else { return }
-                    defaultEntered.fire()
-                    await defaultGate.wait()
-                }
                 let (route, recorder) = f.makeRecordedRoute(for: window)
                 let routeStart = recorder.routes.count
                 route.evaluateInitialRouteIfNeeded()
                 XCTAssertEqual(route.rootRoute, .workspaceEntry)
+                XCTAssertTrue(manager.isInitialized)
+                XCTAssertNil(manager.activeWorkspaceID)
+                XCTAssertNil(manager.activeWorkspaceSwitch)
 
                 let zeroCheckpoint = await projectionObserver.waitForProjection(afterGeneration: 0, through: 0)
                 XCTAssertNotNil(zeroCheckpoint, "Sequence zero must still require a real bridge application")
                 try await f.awaitCaughtUpWithCatalogBaseline(window)
                 XCTAssertTrue(Fixture.standardIDs.isSubset(of: Set(manager.workspaces.map(\.id))))
                 try await f.acknowledgeRouteConsumption(recorder)
-                guard f.assertNoUnsolicitedSelection(
-                    recorder,
-                    routeStart: routeStart,
-                    context: "while Default is gated"
-                ) else { return }
-
-                try await f.wait(defaultEntered)
-                XCTAssertEqual(manager.activeWorkspaceSwitch?.targetWorkspaceID, Fixture.defaultID)
                 XCTAssertNil(manager.activeWorkspaceID)
                 XCTAssertEqual(route.rootRoute, .workspaceEntry)
-
-                defaultGate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                try await f.acknowledgeRouteConsumption(recorder)
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "after Default published")
-            }
-
-            // Control: Default sorts first; no publication gate is required for this order.
-            try await Fixture.run(seeds: Fixture.defaultFirstSeeds) { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let projectionObserver = f.projectionObserver(for: window)
-                let (route, recorder) = f.makeRecordedRoute(for: window)
-                let routeStart = recorder.routes.count
-                route.evaluateInitialRouteIfNeeded()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                try await f.acknowledgeRouteConsumption(recorder)
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "Default-first control")
+                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "after catalog projection")
 
                 // Bridge checkpoint journeys: timeout, caller cancellation, stop, and restart.
                 let applied = try XCTUnwrap(f.projectionState(for: window).checkpoint)
                 XCTAssertEqual(applied.generation, f.projectionState(for: window).generation)
-                // An unsatisfiable generation isolates the timeout path from unrelated self-echoes.
                 let unsatisfiable = UInt64.max - 1
                 let timedOut = await projectionObserver.waitForProjection(
                     afterGeneration: unsatisfiable, timeout: .milliseconds(50)
@@ -1248,178 +1212,21 @@ import XCTest
                 let restarted = try XCTUnwrap(restartedCheckpoint)
                 XCTAssertNotEqual(restarted.runID, applied.runID, "A restarted incarnation is not credited to the old run")
                 XCTAssertGreaterThan(restarted.generation, generation, "Generation stays monotonic across stop/start")
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.activeWorkspaceID)
             }
         }
 
-        // MARK: 2. Explicit intent supersedes startup
+        // MARK: 2. Explicit intent retires pending restore
 
-        func testExplicitOpenSupersedesLateInitialDefault() async throws {
-            // Pre-resolution hold: requested and direct opens complete without waiting for lookup.
-            for useDirectSwitch in [false, true] {
-                try await Fixture.run { f in
-                    let window = f.makeWindow()
-                    let manager = window.workspaceManager
-                    let hold = f.holdInitialResolution(manager)
-                    let recorder = f.makeRecorder(manager: manager)
-                    try await f.wait(hold.entered)
-                    try await f.awaitCaughtUpWithCatalogBaseline(window)
-                    let target = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
-                    // Owned + bounded: a regression that joins unresolved startup must fail, not hang.
-                    let finished = Signal("explicit open finished while startup lookup is held")
-                    let open = f.startOwned { () -> WorkspaceSwitchResult in
-                        let result: WorkspaceSwitchResult = if useDirectSwitch {
-                            await manager.switchWorkspace(to: target, saveState: false, reason: "test direct open")
-                        } else {
-                            await manager.requestWorkspaceSwitch(to: target)
-                        }
-                        finished.fire()
-                        return result
-                    }
-                    try await f.wait(finished)
-                    let result = await open.value
-                    XCTAssertTrue(result.didSwitch, "\(result)")
-                    let assignedAt = recorder.emittedIDs.count
-                    hold.gate.release()
-                    await manager.awaitInitialWorkspaceActivationCompletion()
-                    await manager.awaitInitialized()
-                    XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
-                    XCTAssertFalse(recorder.emittedIDs[assignedAt...].contains(Fixture.defaultID))
-                }
-            }
-
-            // Rejected explicit request still revokes startup; only later System projection recovers.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                manager.setActiveConsolidatedRestoreProtectionForTesting(Fixture.requestedID, isProtected: true)
-                let target = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
-                let result = await manager.requestWorkspaceSwitch(to: target)
-                guard case .blocked = result else { return XCTFail("Expected blocked result, got \(result)") }
-                manager.setActiveConsolidatedRestoreProtectionForTesting(Fixture.requestedID, isProtected: false)
-                hold.gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                XCTAssertNil(manager.activeWorkspaceID, "Failed explicit intent never revives startup")
-                XCTAssertFalse(manager.hasEstablishedWorkspaceSelectionForTesting)
-                _ = try await f.commitWorkspace(named: "Later user record", window: window)
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID, "Later System projection recovers")
-            }
-
-            // Admitted startup held before publication: the explicit open joins it, then wins.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdPublication(manager, of: Fixture.defaultID)
-                let recovery = f.countRecoveryBegins(manager)
-                let recorder = f.makeRecorder(manager: manager)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                let superseded = f.observeSupersession(manager)
-                let target = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
-                let open = f.startOwned { await manager.requestWorkspaceSwitch(to: target) }
-                try await f.wait(superseded)
-                hold.gate.release()
-                let result = await open.value
-                XCTAssertTrue(result.didSwitch, "\(result)")
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
-                XCTAssertFalse(recorder.emittedIDs.contains(Fixture.defaultID))
-                XCTAssertEqual(recovery.count, 0)
-            }
-
-            // Cancelling the explicit caller while it joins admitted startup: no activation, no revival.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdPublication(manager, of: Fixture.defaultID)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                let superseded = f.observeSupersession(manager)
-                let target = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
-                let open = f.startOwned { await manager.requestWorkspaceSwitch(to: target) }
-                try await f.wait(superseded)
-                open.cancel()
-                hold.gate.release()
-                let result = await open.value
-                guard case .cancelled = result else { return XCTFail("Expected cancellation, got \(result)") }
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                XCTAssertNil(manager.activeWorkspaceID)
-                XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
-            }
-
-            // Synchronous setter while startup is held before publication.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdPublication(manager, of: Fixture.defaultID)
-                let recovery = f.countRecoveryBegins(manager)
-                let recorder = f.makeRecorder(manager: manager)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                manager.activeWorkspace = manager.workspace(withID: Fixture.requestedID)
-                let assignedAt = recorder.emittedIDs.count
-                hold.gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
-                XCTAssertTrue(
-                    recorder.emittedIDs[assignedAt...].allSatisfy { $0 == Fixture.requestedID },
-                    "No different ID emitted after the setter"
-                )
-                XCTAssertEqual(recovery.count, 0)
-            }
-
-            // Published startup held at hydration spawn: explicit open joins hydration, then publishes.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdHydrationSpawn(manager, of: Fixture.defaultID)
-                let recovery = f.countRecoveryBegins(manager)
-                let recorder = f.makeRecorder(manager: manager)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                let superseded = f.observeSupersession(manager)
-                let target = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
-                let open = f.startOwned { await manager.requestWorkspaceSwitch(to: target) }
-                try await f.wait(superseded)
-                hold.gate.release()
-                let result = await open.value
-                XCTAssertTrue(result.didSwitch, "\(result)")
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
-                XCTAssertEqual(recorder.emittedIDs.count(where: { $0 == Fixture.defaultID }), 1)
-                XCTAssertEqual(recovery.count, 0)
-            }
-
-            // Same-ID reactivation of published startup joins instead of returning concurrent-blocked.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdHydrationSpawn(manager, of: Fixture.defaultID)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                let superseded = f.observeSupersession(manager)
-                let target = try XCTUnwrap(manager.workspace(withID: Fixture.defaultID))
-                let reactivate = f.startOwned { await manager.reactivateWorkspaceAfterReplacement(target) }
-                try await f.wait(superseded)
-                hold.gate.release()
-                let result = await reactivate.value
-                XCTAssertTrue(result.didSwitch, "\(result)")
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-            }
-
+        func testExplicitOpenRetiresQueuedRestoreWhileCatalogIsHeld() async throws {
             // Explicit intent retires a queued, not-yet-dispatched restore (successful and rejected).
             for rejectsExplicitTarget in [false, true] {
                 try await Fixture.run { f in
-                    let window = f.makeWindow()
-                    let manager = window.workspaceManager
-                    let hold = f.holdInitialResolution(manager)
+                    let (window, manager, _, _) = await f.makeWindowWithHeldInitialProjection()
+                    let snapshot = await f.runtime.workspaceStore.snapshot()
+                    let models = try f.decoded(snapshot)
+                    manager.workspaces = models
                     let recorder = f.makeRecorder(manager: manager)
-                    try await f.wait(hold.entered)
-                    try await f.awaitCaughtUpWithCatalogBaseline(window)
                     let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
                     var completions = 0
                     window.applyWindowRestoreEntry(entry) { completions += 1 }
@@ -1432,9 +1239,8 @@ import XCTest
                     XCTAssertEqual(completions, 1, "Pending restore completes once without dispatch")
                     XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
                     manager.setActiveConsolidatedRestoreProtectionForTesting(Fixture.aardvarkID, isProtected: false)
-                    hold.gate.release()
-                    await manager.awaitInitialWorkspaceActivationCompletion()
-                    await manager.awaitInitialized()
+                    window.restartDomainWorkspaceProjectionForTesting()
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
                     try await f.acknowledgeWindowObservers(window)
                     XCTAssertEqual(completions, 1)
                     XCTAssertFalse(recorder.emittedIDs.contains(Fixture.requestedID), "Restore never dispatched")
@@ -1463,7 +1269,6 @@ import XCTest
                     let manager = window.workspaceManager
                     let files = window.workspaceFilesViewModel
                     let store = files.workspaceFileContextStore
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     await manager.awaitInitialized()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                     let targets = try [Fixture.requestedID, Fixture.aardvarkID].prefix(loadCount).map {
@@ -1519,187 +1324,24 @@ import XCTest
             }
         }
 
-        // MARK: 3. Failed startup converges only on later System projection
+        // MARK: 3. Never-established projection policy
 
-        func testFailedInitialDefaultWaitsForLaterSystemProjection() async throws {
-            // Existing System: a later real canonical update selects only System.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                // Fail only after the first projection applied while startup still owned activation.
-                let gate = f.makeGate()
-                let entered = Signal("startup reached resolution")
-                manager.setInitialDefaultResolutionHandlerForTesting {
-                    entered.fire()
-                    await gate.wait()
-                    return .fail
-                }
-                let (route, recorder) = f.makeRecordedRoute(for: window)
-                let routeStart = recorder.routes.count
-                route.evaluateInitialRouteIfNeeded()
-                try await f.wait(entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                try await f.acknowledgeRouteConsumption(recorder)
-                XCTAssertNil(manager.activeWorkspaceID)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-
-                _ = try await f.commitWorkspace(named: "Later user record", window: window)
-                try await f.acknowledgeRouteConsumption(recorder)
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "failed startup recovery")
-            }
-
-            // No System: user-record updates stay nil; later System creation converges.
-            try await Fixture.run(seeds: Fixture.userOnlySeeds) { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                manager.setInitialDefaultResolutionHandlerForTesting { .fail }
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                // No System exists, so projection order relative to startup does not matter here.
-                XCTAssertNil(manager.activeWorkspaceID)
-                _ = try await f.commitWorkspace(named: "Another user record", window: window)
-                XCTAssertNil(manager.activeWorkspaceID)
-                let system = try await f.commitWorkspace(named: "Recovered System", isSystem: true, window: window)
-                XCTAssertEqual(manager.activeWorkspaceID, system.id)
-            }
-
-            // Unchanged-digest publication through the real bridge: a never-established manager
-            // converges on System via the metadata-only projection path, never on a user record.
-            try await Fixture.run { f in
-                // Dirty a user record before the window exists so its later save changes revisions
-                // without changing any document digest.
-                let author = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -11281)
-                let seeded = await f.runtime.workspaceStore.workspaceSnapshot(Fixture.aardvarkID)
-                let before = try XCTUnwrap(seeded)
-                var edited = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
-                edited.lastUsed = edited.lastUsed.addingTimeInterval(60)
-                let working = try await author.replaceWorking(
-                    edited,
-                    fileURL: f.workspaceURL(for: edited),
-                    expectedWorkspaceRevision: before.revisions.workingRevision
-                )
-                XCTAssertEqual(working.disposition, .applied, "\(working)")
-
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let gate = f.makeGate()
-                let entered = Signal("startup reached resolution")
-                manager.setInitialDefaultResolutionHandlerForTesting {
-                    entered.fire()
-                    await gate.wait()
-                    return .fail
-                }
-                let (route, recorder) = f.makeRecordedRoute(for: window)
-                let routeStart = recorder.routes.count
-                route.evaluateInitialRouteIfNeeded()
-                try await f.wait(entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                try await f.acknowledgeRouteConsumption(recorder)
-                XCTAssertNil(manager.activeWorkspaceID)
-                XCTAssertFalse(manager.hasEstablishedWorkspaceSelectionForTesting)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-
-                let catalogBefore = await f.runtime.workspaceStore.snapshot()
-                let dirty = try XCTUnwrap(catalogBefore.workspaces.first { $0.document.workspaceID == Fixture.aardvarkID })
-                XCTAssertNotNil(dirty.revisions.dirtyRevision)
-                let saved = await author.saveCommittedWorkingRevision(
-                    workspaceID: Fixture.aardvarkID,
-                    expectedWorkspaceRevision: dirty.revisions.workingRevision
-                )
-                XCTAssertEqual(saved.disposition, .applied, "\(saved)")
-                let catalogAfter = await f.runtime.workspaceStore.snapshot()
-                func digests(_ snapshot: DomainWorkspaceCatalogSnapshot) -> [UUID: String] {
-                    Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
-                        ($0.document.workspaceID, $0.document.contentDigest)
-                    })
-                }
-                XCTAssertGreaterThan(catalogAfter.publicationSequence, catalogBefore.publicationSequence)
-                XCTAssertEqual(digests(catalogAfter), digests(catalogBefore), "Publication must be metadata-only")
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                try await f.acknowledgeRouteConsumption(recorder)
-
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-                XCTAssertTrue(manager.hasEstablishedWorkspaceSelectionForTesting)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "metadata-only recovery")
-            }
-        }
-
-        // MARK: 4. Never-established projection policy
-
-        func testNeverEstablishedProjectionAdoptsOnlyEligibleCanonicalSystemWorkspace() async throws {
+        func testNeverEstablishedProjectionNeverAutoSelectsWorkspace() async throws {
             try await Fixture.run(seeds: []) { f in
                 let aardvark = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
                 let requested = Fixture.model(id: Fixture.requestedID, name: "Z requested")
                 let system = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
-                let otherSystemID = UUID(uuidString: "5A000000-0000-0000-0000-000000000005")!
-                let otherSystem = Fixture.model(id: otherSystemID, name: "Other System", isSystem: true)
 
-                struct Row {
-                    let name: String
-                    let models: [WorkspaceModel]
-                    var dirty: Set<UUID> = []
-                    var preferred: UUID?
-                    var pendingRestore: UUID?
-                    var denyActivation: UUID?
-                    let expected: UUID?
-                }
-                var consolidatedSystem = system
-                consolidatedSystem.consolidatedIntoWorkspaceID = Fixture.aardvarkID
-                var hiddenSystem = system
-                hiddenSystem.isHiddenInMenus = true
-                let rows: [Row] = [
-                    Row(name: "no System", models: [aardvark, requested], expected: nil),
-                    Row(name: "non-System preferred without System", models: [aardvark, requested], preferred: aardvark.id, expected: nil),
-                    Row(name: "System after user records ignores preferred", models: [aardvark, system, requested], preferred: aardvark.id, expected: system.id),
-                    Row(name: "dirty System", models: [aardvark, system], dirty: [system.id], expected: nil),
-                    Row(name: "consolidated System", models: [aardvark, consolidatedSystem], expected: nil),
-                    Row(name: "pending-restore System", models: [aardvark, system], pendingRestore: system.id, expected: nil),
-                    Row(name: "hidden System stays eligible", models: [aardvark, hiddenSystem], expected: system.id),
-                    Row(name: "multiple Systems keep supplied order", models: [aardvark, otherSystem, system], expected: otherSystemID),
-                    Row(name: "System lease denial", models: [aardvark, system], denyActivation: system.id, expected: nil)
-                ]
-                for row in rows {
-                    let coordinator = WorkspaceActivityCoordinator()
-                    let manager = f.makeManager(coordinator: coordinator)
-                    if let pendingRestore = row.pendingRestore {
-                        manager.setActiveConsolidatedRestoreProtectionForTesting(pendingRestore, isProtected: true)
-                    }
-                    let claim = row.denyActivation.map { coordinator.claimDeletion(workspaceIDs: [$0]) }
-                    f.project(manager, row.models, dirty: row.dirty, preferred: row.preferred)
-                    XCTAssertEqual(manager.activeWorkspaceID, row.expected, row.name)
-                    XCTAssertEqual(Set(manager.workspaces.map(\.id)), Set(row.models.map(\.id)), "\(row.name): catalog applied")
-                    XCTAssertEqual(manager.hasEstablishedWorkspaceSelectionForTesting, row.expected != nil, row.name)
-                    if let claim {
-                        coordinator.releaseDeletion(claim.lease)
-                        f.project(manager, row.models)
-                        XCTAssertEqual(manager.activeWorkspaceID, system.id, "\(row.name): later projection recovers")
-                    }
-                    if let pendingRestore = row.pendingRestore {
-                        manager.setActiveConsolidatedRestoreProtectionForTesting(pendingRestore, isProtected: false)
-                    }
-                }
-
-                // Metadata entry point: canonical evidence must match a reconciled System model.
                 let manager = f.makeManager()
-                f.project(manager, [aardvark, system], dirty: [system.id])
-                f.projectMetadata(manager, [aardvark, system], canonicalSystemIDs: [])
-                XCTAssertNil(manager.activeWorkspaceID, "Empty canonical evidence fails closed")
-                f.projectMetadata(manager, [aardvark, system], canonicalSystemIDs: [aardvark.id])
-                XCTAssertNil(manager.activeWorkspaceID, "Canonical/reconciled classification mismatch")
-                f.projectMetadata(manager, [aardvark, system], canonicalSystemIDs: [system.id])
-                XCTAssertEqual(manager.activeWorkspaceID, system.id)
+                f.project(manager, [aardvark, system, requested], preferred: aardvark.id)
+                XCTAssertNil(manager.activeWorkspaceID, "Never-established projection stays empty")
+                XCTAssertFalse(manager.hasEstablishedWorkspaceSelectionForTesting)
+                XCTAssertEqual(Set(manager.workspaces.map(\.id)), Set([aardvark.id, system.id, requested.id]))
 
-                // A closing manager never adopts.
+                f.projectMetadata(manager, [aardvark, system, requested])
+                XCTAssertNil(manager.activeWorkspaceID, "Metadata projection never invents a first selection")
+                XCTAssertFalse(manager.hasEstablishedWorkspaceSelectionForTesting)
+
                 let closing = f.makeManager()
                 closing.prepareForWindowClose()
                 f.project(closing, [aardvark, system])
@@ -1707,9 +1349,9 @@ import XCTest
             }
         }
 
-        // MARK: 5. Established-selection recovery is unchanged
+        // MARK: 4. Established-selection loss returns to empty window
 
-        func testProjectionRecoversAfterEstablishedSelectionLoss() async throws {
+        func testProjectionClearsEstablishedSelectionLossToEmptyWindow() async throws {
             try await Fixture.run(seeds: []) { f in
                 let aardvark = Fixture.model(id: Fixture.aardvarkID, name: "Aardvark")
                 let requested = Fixture.model(id: Fixture.requestedID, name: "Z requested")
@@ -1717,11 +1359,9 @@ import XCTest
                 var consolidatedRequested = requested
                 consolidatedRequested.consolidatedIntoWorkspaceID = Fixture.aardvarkID
 
-                /// Establishes `requested` through the writable setter after a first projection.
                 @MainActor
                 func establishedManager(coordinator: WorkspaceActivityCoordinator? = nil) -> WorkspaceManagerViewModel {
                     let manager = f.makeManager(coordinator: coordinator)
-                    // No System yet, so only the setter can establish history.
                     f.project(manager, [requested, aardvark])
                     XCTAssertNil(manager.activeWorkspaceID)
                     XCTAssertFalse(manager.hasEstablishedWorkspaceSelectionForTesting)
@@ -1731,52 +1371,25 @@ import XCTest
                     return manager
                 }
 
-                // Established via actual activation (no authority): omission recovers to first eligible.
-                do {
-                    let manager = f.makeManager(withAuthority: false)
-                    f.project(manager, [requested, aardvark])
-                    XCTAssertFalse(manager.hasEstablishedWorkspaceSelectionForTesting)
-                    let target = try XCTUnwrap(manager.workspace(withID: requested.id))
-                    let result = await manager.switchWorkspace(to: target, saveState: false)
-                    XCTAssertTrue(result.didSwitch, "\(result)")
-                    f.project(manager, [aardvark, system])
-                    XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "First eligible fallback even though System follows")
-                }
-
                 var manager = establishedManager()
                 f.project(manager, [aardvark, system])
-                XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "omitted established ID")
+                XCTAssertNil(manager.activeWorkspaceID, "omitted established ID clears to empty window")
 
                 manager = establishedManager()
                 manager.activeWorkspace = nil
                 XCTAssertTrue(manager.hasEstablishedWorkspaceSelectionForTesting, "nil never erases history")
                 f.project(manager, [aardvark, system])
-                XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "cleared established ID")
+                XCTAssertNil(manager.activeWorkspaceID, "explicitly cleared selection stays empty")
 
                 manager = establishedManager()
                 f.project(manager, [consolidatedRequested, aardvark, system])
-                XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "consolidated active record")
+                XCTAssertNil(manager.activeWorkspaceID, "consolidated active record clears to empty window")
 
                 manager = establishedManager()
                 manager.setActiveConsolidatedRestoreProtectionForTesting(requested.id, isProtected: true)
                 f.project(manager, [requested, aardvark, system])
-                XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "pending-restore active record")
+                XCTAssertNil(manager.activeWorkspaceID, "pending-restore active record clears to empty window")
                 manager.setActiveConsolidatedRestoreProtectionForTesting(requested.id, isProtected: false)
-
-                manager = establishedManager()
-                f.project(manager, [])
-                XCTAssertNil(manager.activeWorkspaceID, "empty catalog")
-                f.project(manager, [aardvark, system])
-                XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "history survives the gap")
-
-                let coordinator = WorkspaceActivityCoordinator()
-                manager = establishedManager(coordinator: coordinator)
-                let claim = coordinator.claimDeletion(workspaceIDs: [aardvark.id])
-                f.project(manager, [aardvark, system])
-                XCTAssertNil(manager.activeWorkspaceID, "denied first fallback clears; no skip-ahead")
-                coordinator.releaseDeletion(claim.lease)
-                f.project(manager, [aardvark, system])
-                XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "later projection recovers")
 
                 manager = establishedManager()
                 f.project(manager, [aardvark, requested], dirty: [requested.id], preferred: requested.id)
@@ -1791,13 +1404,8 @@ import XCTest
                 XCTAssertEqual(manager.activeWorkspaceID, aardvark.id, "clean preferred adopted")
 
                 manager = establishedManager()
-                f.project(manager, [aardvark, system], dirty: [aardvark.id])
-                XCTAssertEqual(manager.activeWorkspaceID, system.id, "dirty persistent first candidate skipped")
-
-                manager = establishedManager()
-                let ephemeral = manager.createEphemeralWorkspace(name: "Temporary fallback", repoPaths: [])
-                f.project(manager, [aardvark], dirty: [aardvark.id])
-                XCTAssertEqual(manager.activeWorkspaceID, ephemeral.id, "ephemeral fallback exception")
+                f.project(manager, [aardvark, system], preferred: system.id)
+                XCTAssertNil(manager.activeWorkspaceID, "legacy System workspace is never adopted")
             }
         }
 
@@ -1878,7 +1486,6 @@ import XCTest
                 try f.writeLegacyIndex([system, recovery])
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
                 await window.joinDomainWorkspaceBridgeForTesting()
                 XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
                 XCTAssertNil(manager.workspace(withID: recovery.id), "authority-backed init skips stale legacy index")
@@ -1886,8 +1493,6 @@ import XCTest
                 let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
                 let restored = Signal("catalog-gated restore completion")
                 window.applyWindowRestoreEntry(entry) { restored.fire() }
-                hold.gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 await manager.awaitInitialized()
                 try await f.acknowledgeWindowObservers(window)
                 XCTAssertTrue(manager.isInitialized)
@@ -1916,13 +1521,9 @@ import XCTest
             try await Fixture.run { f in
                 let failed = f.makeWindow()
                 let failedManager = failed.workspaceManager
-                let hold = f.holdInitialResolution(failedManager)
                 let healthy = f.makeWindow()
                 await failed.joinDomainWorkspaceBridgeForTesting()
-                hold.gate.release()
-                await failedManager.awaitInitialWorkspaceActivationCompletion()
                 await failedManager.awaitInitialized()
-                await healthy.workspaceManager.awaitInitialWorkspaceActivationCompletion()
                 await healthy.workspaceManager.awaitInitialized()
                 try await f.awaitCatalogProjection(healthy)
                 XCTAssertFalse(failedManager.hasAcceptedDomainCatalogForRestoration)
@@ -1984,7 +1585,6 @@ import XCTest
             try await Fixture.run { f in
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 await manager.awaitInitialized()
                 try await f.awaitCatalogProjection(window)
                 XCTAssertTrue(manager.hasAcceptedDomainCatalogForRestoration)
@@ -2025,7 +1625,6 @@ import XCTest
                     await window.joinDomainWorkspaceBridgeForTesting()
                     window.restartDomainWorkspaceProjectionForTesting()
                     try await f.awaitCatalogProjection(window)
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     await manager.awaitInitialized()
                     var completions = 0
                     window.applyWindowRestoreEntry(f.restoreEntry(for: Fixture.requestedID, window: window)) {
@@ -2066,7 +1665,6 @@ import XCTest
                     }) { f in
                         let window = f.makeWindow()
                         let manager = window.workspaceManager
-                        await manager.awaitInitialWorkspaceActivationCompletion()
                         await manager.awaitInitialized()
                         try await f.awaitCatalogProjection(window)
                         XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
@@ -2083,7 +1681,7 @@ import XCTest
                         try await f.acknowledgeWindowObservers(window)
 
                         XCTAssertEqual(restored.count, 1)
-                        XCTAssertEqual(manager.activeWorkspaceID, system.id)
+                        XCTAssertNil(manager.activeWorkspaceID)
                         XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
                         XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, entry.workspaceID)
                         let captured = try XCTUnwrap(window.sessionCaptureCandidate().entry)
@@ -2106,7 +1704,6 @@ import XCTest
             try await Fixture.run(unavailableSeedIDs: [Fixture.requestedID]) { f in
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 await manager.awaitInitialized()
                 try await f.awaitCatalogProjection(window)
                 XCTAssertTrue(manager.hasAcceptedDomainCatalogForRestoration)
@@ -2118,7 +1715,7 @@ import XCTest
                 try await f.acknowledgeWindowObservers(window)
 
                 XCTAssertEqual(restored.count, 1)
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.activeWorkspaceID)
                 XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, Fixture.requestedID)
                 XCTAssertEqual(window.sessionCaptureCandidate().entry?.workspaceID, Fixture.requestedID)
                 XCTAssertEqual(manager.domainWorkspaceAuthorityIssue?.operation, "window_restore")
@@ -2128,36 +1725,27 @@ import XCTest
             }
         }
 
-        func testSystemRestorePreservesMissingIdentityAndReleasesSuccessfulIdentity() async throws {
+        func testLegacySystemRestoreEntryIsSkippedCleanly() async throws {
             for exists in [false, true] {
                 try await Fixture.run { f in
                     let window = f.makeWindow()
                     let manager = window.workspaceManager
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     await manager.awaitInitialized()
                     try await f.awaitCatalogProjection(window)
                     let systemID = exists ? Fixture.defaultID : UUID()
                     let entry = f.restoreEntry(
                         for: systemID, window: window, workspaceName: "Default", isSystemWorkspace: true
                     )
-                    let restored = Signal("System identity restore completion")
+                    let restored = Signal("legacy system restore skipped")
                     window.applyWindowRestoreEntry(entry) { restored.fire() }
-                    XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, systemID)
                     try await f.wait(restored)
                     try await f.acknowledgeWindowObservers(window)
 
                     XCTAssertEqual(restored.count, 1)
-                    XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-                    XCTAssertEqual(window.sessionCaptureCandidate().entry?.workspaceID, systemID)
-                    if exists {
-                        XCTAssertNil(window.protectedRestoreEntryForTesting)
-                        XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
-                    } else {
-                        XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, systemID)
-                        XCTAssertEqual(manager.domainWorkspaceAuthorityIssue?.operation, "window_restore")
-                        let notice = try XCTUnwrap(manager.pendingWorkspaceSwitchBlockedNotice)
-                        XCTAssertTrue(notice.message.contains(systemID.uuidString))
-                    }
+                    XCTAssertNil(manager.activeWorkspaceID)
+                    XCTAssertNil(window.protectedRestoreEntryForTesting)
+                    XCTAssertNil(window.sessionCaptureCandidate().entry)
+                    XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
                 }
             }
         }
@@ -2188,7 +1776,6 @@ import XCTest
                 }) { f in
                     let window = f.makeWindow()
                     let manager = window.workspaceManager
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     await manager.awaitInitialized()
                     try await f.awaitCatalogProjection(window)
                     let entry = f.restoreEntry(
@@ -2207,7 +1794,7 @@ import XCTest
                         XCTAssertNil(window.protectedRestoreEntryForTesting)
                         XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
                     } else {
-                        XCTAssertEqual(manager.activeWorkspaceID, system.id)
+                        XCTAssertNil(manager.activeWorkspaceID)
                         let protected = try XCTUnwrap(window.protectedRestoreEntryForTesting)
                         XCTAssertEqual(protected.workspaceID, entry.workspaceID)
                         XCTAssertEqual(protected.workspaceName, entry.workspaceName)
@@ -2229,57 +1816,47 @@ import XCTest
             }
         }
 
-        func testQueuedRestoreRunsAfterInitialSelectionAttemptCompletes() async throws {
-            for failsStartup in [false, true] {
-                try await Fixture.run { f in
-                    let window = f.makeWindow()
-                    let manager = window.workspaceManager
-                    let gate = f.makeGate()
-                    let entered = Signal("startup reached resolution")
-                    manager.setInitialDefaultResolutionHandlerForTesting {
-                        entered.fire()
-                        await gate.wait()
-                        return failsStartup ? .fail : .proceed
-                    }
-                    let (route, routeRecorder) = f.makeRecordedRoute(for: window)
-                    route.evaluateInitialRouteIfNeeded()
-                    try await f.wait(entered)
-                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+        func testQueuedRestoreRunsAfterInitialCatalogProjectionCompletes() async throws {
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await window.joinDomainWorkspaceBridgeForTesting()
+                let (route, routeRecorder) = f.makeRecordedRoute(for: window)
+                route.evaluateInitialRouteIfNeeded()
 
-                    let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
-                    let restored = Signal("restore completion")
-                    window.applyWindowRestoreEntry(entry) { restored.fire() }
-                    XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, Fixture.requestedID, "armed at acceptance")
-                    XCTAssertEqual(
-                        window.sessionCaptureCandidate().entry?.workspaceID,
-                        Fixture.requestedID,
-                        "nil-active capture re-emits the protected entry"
-                    )
-                    XCTAssertEqual(restored.count, 0, "No restore before initialization")
-                    XCTAssertTrue(window.hasPendingRestoreEntryForTesting)
+                let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
+                let restored = Signal("restore completion")
+                window.applyWindowRestoreEntry(entry) { restored.fire() }
+                XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, Fixture.requestedID, "armed at acceptance")
+                XCTAssertEqual(
+                    window.sessionCaptureCandidate().entry?.workspaceID,
+                    Fixture.requestedID,
+                    "nil-active capture re-emits the protected entry"
+                )
+                XCTAssertEqual(restored.count, 0, "No restore before accepted catalog")
+                XCTAssertTrue(window.hasPendingRestoreEntryForTesting)
 
-                    gate.release()
-                    await manager.awaitInitialWorkspaceActivationCompletion()
-                    try await f.wait(restored)
-                    try await f.acknowledgeRouteConsumption(routeRecorder)
-                    try await f.acknowledgeWindowObservers(window)
-                    XCTAssertEqual(restored.count, 1)
-                    XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
-                    XCTAssertEqual(route.rootRoute, .main)
-                    XCTAssertNil(window.protectedRestoreEntryForTesting)
-                    // This composition fixture deliberately never registers a window manager.
-                    // Durable capture needs a qualified assignment; selection alone cannot invent it.
-                    XCTAssertNil(window.sessionCaptureCandidate().entry)
-                    window.setWorkspaceInstanceAssignment(.init(workspaceID: Fixture.requestedID, number: 1))
-                    XCTAssertEqual(
-                        window.sessionCaptureCandidate().entry?.workspaceID,
-                        Fixture.requestedID,
-                        "successful selection captures its target"
-                    )
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCatalogProjection(window)
+                try await f.wait(restored)
+                try await f.acknowledgeRouteConsumption(routeRecorder)
+                try await f.acknowledgeWindowObservers(window)
+                XCTAssertEqual(restored.count, 1)
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
+                XCTAssertEqual(route.rootRoute, .main)
+                XCTAssertNil(window.protectedRestoreEntryForTesting)
+                // This composition fixture deliberately never registers a window manager.
+                // Durable capture needs a qualified assignment; selection alone cannot invent it.
+                XCTAssertNil(window.sessionCaptureCandidate().entry)
+                window.setWorkspaceInstanceAssignment(.init(workspaceID: Fixture.requestedID, number: 1))
+                XCTAssertEqual(
+                    window.sessionCaptureCandidate().entry?.workspaceID,
+                    Fixture.requestedID,
+                    "successful selection captures its target"
+                )
 
-                    _ = try await f.commitWorkspace(named: "Later user record", window: window)
-                    XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID, "Projection cannot restore Default over it")
-                }
+                _ = try await f.commitWorkspace(named: "Later user record", window: window)
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID, "Projection preserves active selection")
             }
         }
 
@@ -2289,9 +1866,12 @@ import XCTest
             try await Fixture.run { f in
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                try await f.awaitCatalogProjection(window)
+                let base = await f.runtime.workspaceStore.snapshot()
+                let models = try f.decoded(base)
+                // Hold restore dispatch behind an unaccepted import fence while models are present.
+                manager.replaceWorkspacesFromUnacceptedImport(models)
+                XCTAssertFalse(manager.hasAcceptedDomainCatalogForRestoration)
 
                 // Publish a real selection and accept a restore in the same MainActor turn, so the
                 // observer's RunLoop delivery lands after the acceptance. The setter publishes
@@ -2316,8 +1896,9 @@ import XCTest
                     "Protection never overrides a real live selection"
                 )
 
-                hold.gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
+                XCTAssertNotNil(manager.applyDomainWorkspaceCatalog(
+                    base, projection: .full(models), preferredActiveWorkspaceID: nil, rootMapPolicy: .snapshotMetadata
+                ).receipt)
                 try await f.wait(restored)
                 try await f.acknowledgeWindowObservers(window)
                 XCTAssertEqual(restored.count, 1)
@@ -2336,10 +1917,7 @@ import XCTest
             for reentrantClose in [false, true] {
                 try await Fixture.run { f in
                     let window = f.makeWindow()
-                    let manager = window.workspaceManager
-                    let hold = f.holdInitialResolution(manager)
-                    try await f.wait(hold.entered)
-                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    await window.joinDomainWorkspaceBridgeForTesting()
 
                     var log: [String] = []
                     let reentrantID = UUID()
@@ -2370,100 +1948,44 @@ import XCTest
                         "Retirement by close keeps protection; reentrant acceptance replaces it"
                     )
 
-                    await window.joinDomainWorkspaceBridgeForTesting()
                     let teardown = f.startOwned { await window.tearDown() }
                     f.markTornDown(window)
-                    hold.gate.release()
                     await teardown.value
                     XCTAssertEqual(log, reentrantClose ? ["A", "C"] : ["A", "C", "B"], "Each acceptance completes exactly once")
                 }
             }
         }
 
-        // MARK: 7. Missing Default is created, then activated
+        // MARK: 7. Empty and user-only catalogs stay empty without creating synthetic Default
 
-        func testStartupJoinsBridgeOwnedDefaultCreationBeforeFinishingInitialization() async throws {
-            try await Fixture.run(seeds: []) { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let startup = f.holdInitialResolution(manager)
-                await window.joinDomainWorkspaceBridgeForTesting()
-                try await f.wait(startup.entered)
+        func testEmptyAndUserOnlyCatalogsStayEmptyWithoutCreatingDefault() async throws {
+            for seeds in [[], Fixture.userOnlySeeds] {
+                try await Fixture.run(seeds: seeds) { f in
+                    let window = f.makeWindow()
+                    let manager = window.workspaceManager
+                    let (route, recorder) = f.makeRecordedRoute(for: window)
+                    let routeStart = recorder.routes.count
+                    route.evaluateInitialRouteIfNeeded()
+                    await manager.awaitInitialized()
+                    try await f.awaitCatalogProjection(window)
+                    try await f.acknowledgeRouteConsumption(recorder)
 
-                let publication = f.makeGate()
-                let entered = Signal("bridge has claimed Default creation")
-                manager.systemWorkspaceCreationWillPublishHandlerForTesting = { _ in
-                    await entered.fire()
-                    await publication.wait()
+                    XCTAssertNil(manager.activeWorkspaceID)
+                    XCTAssertEqual(route.rootRoute, .workspaceEntry)
+                    f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "empty or user-only startup")
+                    let canonical = await f.runtime.workspaceStore.snapshot()
+                    XCTAssertFalse(
+                        canonical.workspaces.contains { $0.document.metadata.isSystemWorkspace },
+                        "Startup must not create a synthetic Default workspace"
+                    )
+                    XCTAssertEqual(Set(canonical.workspaces.map(\.document.workspaceID)), Set(seeds.map(\.id)))
                 }
-                defer { manager.systemWorkspaceCreationWillPublishHandlerForTesting = nil }
-                window.restartDomainWorkspaceProjectionForTesting()
-                try await f.wait(entered)
-                let workspaceID = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace)?.id)
-                startup.gate.release()
-                try await AsyncTestWait.waitUntil("startup waits for the exact Default creation") {
-                    manager.systemWorkspaceCreationWaiters[workspaceID]?.isEmpty == false
-                }
-                XCTAssertFalse(manager.isInitialized)
-                XCTAssertNil(manager.activeWorkspaceID)
-                let provisional = await f.runtime.workspaceStore.snapshot()
-                XCTAssertTrue(provisional.workspaces.isEmpty)
-
-                publication.release()
-                await manager.awaitInitialized()
-                XCTAssertEqual(manager.activeWorkspaceID, workspaceID)
-                let published = await f.runtime.workspaceStore.snapshot()
-                XCTAssertEqual(published.workspaces.map(\.document.workspaceID), [workspaceID])
-                XCTAssertEqual(published.workspaces.first?.document.metadata.isSystemWorkspace, true)
-                XCTAssertNil(manager.systemWorkspaceCreationWaiters[workspaceID])
-            }
-        }
-
-        func testMissingDefaultIsCreatedBeforeInitialActivation() async throws {
-            try await Fixture.run(seeds: Fixture.userOnlySeeds) { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let gate = f.makeGate()
-                let entered = Signal("created System reached publication")
-                var gatedID: UUID?
-                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { workspaceID in
-                    guard gatedID == nil else { return }
-                    gatedID = workspaceID
-                    entered.fire()
-                    await gate.wait()
-                }
-                let (route, recorder) = f.makeRecordedRoute(for: window)
-                let routeStart = recorder.routes.count
-                route.evaluateInitialRouteIfNeeded()
-                try await f.wait(entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                try await f.acknowledgeRouteConsumption(recorder)
-                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "while created Default is gated")
-
-                let createdID = try XCTUnwrap(gatedID)
-                let canonical = await f.runtime.workspaceStore.snapshot()
-                let created = try XCTUnwrap(canonical.workspaces.first { $0.document.workspaceID == createdID })
-                XCTAssertTrue(created.document.metadata.isSystemWorkspace, "Canonical System exists before publication")
-                for seed in Fixture.userOnlySeeds {
-                    let record = canonical.workspaces.first { $0.document.workspaceID == seed.id }
-                    XCTAssertEqual(record?.document.metadata.isSystemWorkspace, false)
-                }
-
-                gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                try await f.acknowledgeRouteConsumption(recorder)
-                XCTAssertEqual(manager.activeWorkspaceID, createdID)
-                XCTAssertEqual(manager.activeWorkspace?.isSystemWorkspace, true)
-                XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                f.assertNoUnsolicitedSelection(recorder, routeStart: routeStart, context: "after created Default published")
             }
         }
 
         // MARK: 8. Non-System namesake is never automatically activated
 
-        func testInitialDefaultUsesSystemIdentityInsteadOfNamesake() async throws {
-            // Cover both creation beside a user namesake and reuse of a differently named System.
+        func testNamesakeDefaultWorkspaceIsNeverAutoActivatedAndRemainsSelectable() async throws {
             for seeds in [
                 Fixture.namesakeSeeds,
                 Fixture.namesakeSeeds + [Fixture.model(id: Fixture.defaultID, name: "System", isSystem: true)]
@@ -2471,19 +1993,11 @@ import XCTest
                 try await Fixture.run(seeds: seeds) { f in
                     let window = f.makeWindow()
                     let manager = window.workspaceManager
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     await manager.awaitInitialized()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
-                    let system = try XCTUnwrap(manager.activeWorkspace)
-                    XCTAssertTrue(system.isSystemWorkspace)
-                    XCTAssertNotEqual(system.id, Fixture.namesakeID)
+                    XCTAssertNil(manager.activeWorkspaceID, "Neither namesake nor legacy System auto-activates on startup")
                     XCTAssertNil(manager.domainWorkspaceAuthorityIssue, "A user namesake is not an authority failure")
-                    if seeds.contains(where: \.isSystemWorkspace) {
-                        XCTAssertEqual(system.id, Fixture.defaultID, "Reuse System regardless of its display name")
-                        XCTAssertEqual(manager.workspaces.count, seeds.count, "Do not create a duplicate System")
-                    } else {
-                        XCTAssertEqual(manager.workspaces.count, seeds.count + 1, "Create System without replacing the user namesake")
-                    }
+                    XCTAssertEqual(manager.workspaces.count, seeds.count, "No synthetic System workspace is created")
                     let namesake = try XCTUnwrap(manager.workspace(withID: Fixture.namesakeID))
                     XCTAssertFalse(namesake.isSystemWorkspace, "Namesake is not reclassified")
                     XCTAssertEqual(namesake.name, "Default")
@@ -2496,156 +2010,92 @@ import XCTest
                     XCTAssertTrue(result.didSwitch, "Explicit activation of the user namesake stays allowed: \(result)")
                 }
             }
-
-            // The bridge's initial catalog candidate uses the same identity rule and supplied order.
-            try await Fixture.run(seeds: []) { f in
-                let namesake = Fixture.model(id: Fixture.namesakeID, name: "Default")
-                let system = Fixture.model(id: Fixture.defaultID, name: "System", isSystem: true)
-                for hasSystem in [false, true] {
-                    let manager = f.makeManager()
-                    manager.workspaces = hasSystem ? [namesake, system] : [namesake]
-                    let candidate = try XCTUnwrap(manager.runtimeOwnedDefaultWorkspaceCandidate())
-                    XCTAssertTrue(candidate.isSystemWorkspace)
-                    XCTAssertNotEqual(candidate.id, namesake.id)
-                    XCTAssertEqual(manager.workspaces.count, 2)
-                    XCTAssertEqual(manager.workspace(withID: namesake.id), namesake, "User namesake stays unchanged")
-                    if hasSystem {
-                        XCTAssertEqual(candidate.id, system.id)
-                    }
-                }
-            }
-
-            // A gate-time classification change is caught by the publication recheck.
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdPublication(manager, of: Fixture.defaultID)
-                try await f.wait(hold.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == Fixture.defaultID })
-                manager.workspaces[index].isSystemWorkspace = false
-                hold.gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
-                await manager.awaitInitialized()
-                XCTAssertNil(manager.activeWorkspaceID)
-                XCTAssertEqual(manager.domainWorkspaceAuthorityIssue?.operation, "initial_default_selection")
-            }
         }
 
         // MARK: 9. Close finishes pending restore without activation
 
         func testWindowCloseFinishesPendingRestoreWithoutActivation() async throws {
-            enum Stage: CaseIterable { case preResolution, prePublication, postPublication }
-            for stage in Stage.allCases {
-                try await Fixture.run { f in
-                    let window = f.makeWindow()
-                    let manager = window.workspaceManager
-                    let hold: Hold = switch stage {
-                    case .preResolution: f.holdInitialResolution(manager)
-                    case .prePublication: f.holdPublication(manager, of: Fixture.defaultID)
-                    case .postPublication: f.holdHydrationSpawn(manager, of: Fixture.defaultID)
-                    }
-                    let recovery = f.countRecoveryBegins(manager)
-                    let recorder = f.makeRecorder(manager: manager)
-                    try await f.wait(hold.entered)
-                    try await f.awaitCaughtUpWithCatalogBaseline(window)
-
-                    let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
-                    let closeCompleted = Signal("pending restore completed by close")
-                    window.applyWindowRestoreEntry(entry) { closeCompleted.fire() }
-                    XCTAssertEqual(
-                        window.sessionCaptureCandidate().entry?.workspaceID,
-                        Fixture.requestedID,
-                        "\(stage): nil/System capture keeps the protected entry before close"
-                    )
-
-                    await window.joinDomainWorkspaceBridgeForTesting()
-                    let teardown = f.startOwned { await window.tearDown() }
-                    f.markTornDown(window)
-                    try await f.wait(closeCompleted)
-                    hold.gate.release()
-                    await teardown.value
-                    await manager.awaitInitialWorkspaceActivationCompletion()
-                    await manager.awaitInitialized()
-
-                    XCTAssertEqual(closeCompleted.count, 1, "\(stage): pending completion fires exactly once")
-                    XCTAssertFalse(recorder.emittedIDs.contains(Fixture.requestedID), "\(stage): restore never dispatched")
-                    XCTAssertEqual(recovery.count, 0, "\(stage): no recovery during close")
-                    XCTAssertFalse(manager.test_isPollTimerActive, "\(stage): timers stay stopped")
-                    if stage != .postPublication {
-                        XCTAssertNil(manager.activeWorkspaceID, "\(stage): no late initial selection")
-                    }
-                    XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, Fixture.requestedID)
-                    let candidate = window.sessionCaptureCandidate()
-                    XCTAssertEqual(candidate.entry?.workspaceID, Fixture.requestedID, "\(stage): protected entry survives close")
-                    let snapshot = WindowSessionSnapshotBuilder.build(
-                        version: 4,
-                        candidates: [candidate],
-                        excludedWindowIDs: [window.windowID]
-                    )
-                    XCTAssertTrue(snapshot.windows.isEmpty, "\(stage): explicitly closed windows stay excluded")
-
-                    var lateCompletions = 0
-                    window.applyWindowRestoreEntry(entry) { lateCompletions += 1 }
-                    XCTAssertEqual(lateCompletions, 1, "\(stage): restore ingress after close completes immediately")
-                    XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
-                }
-            }
-
-            // Close while published startup is suspended in recovery: the recovery target is a
-            // different System, so only the closing fence prevents a late fallback publication.
-            try await Fixture.run(seeds: Fixture.twoSystemSeeds) { f in
+            try await Fixture.run { f in
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                let resolution = f.holdInitialResolution(manager)
-                let hydration = f.holdHydrationSpawn(manager, of: Fixture.defaultID)
+                await window.joinDomainWorkspaceBridgeForTesting()
+                let recovery = f.countRecoveryBegins(manager)
+                let recorder = f.makeRecorder(manager: manager)
+
+                let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
+                let closeCompleted = Signal("pending restore completed by close")
+                window.applyWindowRestoreEntry(entry) { closeCompleted.fire() }
+                XCTAssertEqual(
+                    window.sessionCaptureCandidate().entry?.workspaceID,
+                    Fixture.requestedID,
+                    "nil-active capture keeps the protected entry before close"
+                )
+
+                let teardown = f.startOwned { await window.tearDown() }
+                f.markTornDown(window)
+                try await f.wait(closeCompleted)
+                await teardown.value
+                await manager.awaitInitialized()
+
+                XCTAssertEqual(closeCompleted.count, 1, "pending completion fires exactly once")
+                XCTAssertFalse(recorder.emittedIDs.contains(Fixture.requestedID), "restore never dispatched")
+                XCTAssertEqual(recovery.count, 0, "no recovery during close")
+                XCTAssertFalse(manager.test_isPollTimerActive, "timers stay stopped")
+                XCTAssertNil(manager.activeWorkspaceID, "no late initial selection")
+                XCTAssertEqual(window.protectedRestoreEntryForTesting?.workspaceID, Fixture.requestedID)
+                let candidate = window.sessionCaptureCandidate()
+                XCTAssertEqual(candidate.entry?.workspaceID, Fixture.requestedID, "protected entry survives close")
+                let snapshot = WindowSessionSnapshotBuilder.build(
+                    version: 4,
+                    candidates: [candidate],
+                    excludedWindowIDs: [window.windowID]
+                )
+                XCTAssertTrue(snapshot.windows.isEmpty, "explicitly closed windows stay excluded")
+
+                var lateCompletions = 0
+                window.applyWindowRestoreEntry(entry) { lateCompletions += 1 }
+                XCTAssertEqual(lateCompletions, 1, "restore ingress after close completes immediately")
+                XCTAssertFalse(window.hasPendingRestoreEntryForTesting)
+            }
+
+            // Close while an explicit switch is suspended in recovery after cancellation.
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                try await f.awaitCatalogProjection(window)
+                let hydration = f.holdHydrationSpawn(manager, of: Fixture.aardvarkID)
                 let recoveryGate = f.makeGate()
-                let recoveryEntered = Signal("startup recovery began")
+                let recoveryEntered = Signal("switch recovery began")
                 manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting {
                     recoveryEntered.fire()
                     await recoveryGate.wait()
                 }
                 let recorder = f.makeRecorder(manager: manager)
-                try await f.wait(resolution.entered)
-                try await f.awaitCatalogProjection(window)
-                // Startup now uses the first System, not the name "Default". Supply Default first
-                // for startup, then move the other System first to keep recovery discriminating.
-                let defaultIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == Fixture.defaultID })
-                let startupSystem = manager.workspaces.remove(at: defaultIndex)
-                manager.workspaces.insert(startupSystem, at: 0)
-                resolution.gate.release()
+                let aardvark = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                let switchTask = f.startOwned { await manager.requestWorkspaceSwitch(to: aardvark) }
                 try await f.wait(hydration.entered)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID, "startup published before recovery")
-                let otherIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == Fixture.earlierSystemID })
-                let recoverySystem = manager.workspaces.remove(at: otherIndex)
-                manager.workspaces.insert(recoverySystem, at: 0)
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.aardvarkID, "switch published before recovery")
 
                 let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
                 let closeCompleted = Signal("pending restore completed by close during recovery")
+                await window.joinDomainWorkspaceBridgeForTesting()
+                manager.replaceWorkspacesFromUnacceptedImport(manager.workspaces)
                 window.applyWindowRestoreEntry(entry) { closeCompleted.fire() }
 
-                // A user cancel of the published, uncommitted startup switch requests recovery.
-                await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+                await manager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
                 hydration.gate.release()
                 try await f.wait(recoveryEntered)
 
-                await window.joinDomainWorkspaceBridgeForTesting()
                 let teardown = f.startOwned { await window.tearDown() }
                 f.markTornDown(window)
                 try await f.wait(closeCompleted)
                 recoveryGate.release()
+                _ = await switchTask.value
                 await teardown.value
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 await manager.awaitInitialized()
 
                 XCTAssertEqual(closeCompleted.count, 1)
-                XCTAssertFalse(
-                    recorder.emittedIDs.contains(Fixture.earlierSystemID),
-                    "Recovery must not publish a fallback after close"
-                )
                 XCTAssertFalse(recorder.emittedIDs.contains(Fixture.requestedID), "Restore never dispatched")
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
                 XCTAssertNil(manager.activeWorkspaceSwitch)
                 XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice, "No blocked notice on close")
                 XCTAssertFalse(manager.test_isPollTimerActive)
@@ -2746,7 +2196,7 @@ import XCTest
 
         // MARK: #1142 Actual chooser consumption (warm first application, not cold bootstrap)
 
-        func testUnsuccessfulDefaultRereadAcceptsTrueEmptyAndRemovesLegacyGhostAndCandidate() async throws {
+        func testTrueEmptyAuthorityAcceptsEmptyChooserAndRemovesLegacyGhostWithoutCreatingDefault() async throws {
             let ghost = Fixture.model(id: Fixture.requestedID, name: "Deleted sole ghost")
             try await Fixture.run(seeds: [ghost]) { f in
                 try await f.deleteAndRestoreLegacyGhost(ghost)
@@ -2756,43 +2206,23 @@ import XCTest
                 XCTAssertTrue(before.unavailableWorkspaceIDs.isEmpty)
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
                 let chooser = f.makeChooserRecorder(manager: manager)
-                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
                 XCTAssertNil(manager.workspace(withID: ghost.id), "authority-backed init skips legacy ghost")
                 manager.workspaces = [ghost]
-                let failure = DomainCommandOutcome(
-                    operationID: UUID(), disposition: .failed, before: nil, after: nil,
-                    catalogRevision: before.catalogRevision, resultingDigest: nil
-                )
-                var candidateID: UUID?
-                XCTAssertTrue(bridge.setInitialDefaultCreateOutcomeForTesting(failure) { candidate in
-                    candidateID = candidate.id
-                    XCTAssertTrue(candidate.isSystemWorkspace)
-                    XCTAssertNotNil(manager.workspace(withID: candidate.id), "Proposed candidate actually entered the local array")
-                })
-                for disposition in [DomainCommandDisposition.applied, .unchanged, .deduplicated] {
-                    XCTAssertFalse(bridge.setInitialDefaultCreateOutcomeForTesting(.init(
-                        operationID: UUID(), disposition: disposition, before: nil, after: nil,
-                        catalogRevision: before.catalogRevision, resultingDigest: nil
-                    )), "Successful overrides must be rejected without replacing the unsuccessful override")
-                }
                 await window.joinDomainWorkspaceBridgeForTesting()
                 window.restartDomainWorkspaceProjectionForTesting()
                 let checkpoint = try await f.awaitCatalogProjection(window)
                 let receipt = try XCTUnwrap(checkpoint.catalogReceipt)
                 let reread = await f.runtime.workspaceStore.snapshot()
                 XCTAssertEqual(reread.health, .writable)
-                XCTAssertTrue(reread.workspaces.isEmpty)
+                XCTAssertTrue(reread.workspaces.isEmpty, "Empty catalog stays empty without creating Default")
                 XCTAssertTrue(reread.unavailableWorkspaceIDs.isEmpty)
-                XCTAssertEqual(reread.catalogRevision, before.catalogRevision, "Override must not mutate authority")
+                XCTAssertEqual(reread.catalogRevision, before.catalogRevision, "Projection must not mutate empty authority")
                 XCTAssertEqual(reread.publicationSequence, before.publicationSequence)
                 XCTAssertEqual(receipt.kind, .full)
                 XCTAssertEqual(receipt.completeness, .complete)
                 XCTAssertEqual(receipt.catalogRevision, reread.catalogRevision)
                 XCTAssertEqual(receipt.publicationSequence, reread.publicationSequence)
-                let proposed = try XCTUnwrap(candidateID)
-                XCTAssertNil(manager.workspace(withID: proposed), "Unowned proposed Default is not a pending creation")
                 XCTAssertNil(manager.workspace(withID: ghost.id))
                 XCTAssertTrue(manager.workspaces.isEmpty)
                 guard case let .ready(catalog, refresh) = try XCTUnwrap(chooser.emitted.last) else {
@@ -2814,56 +2244,7 @@ import XCTest
                     if case let .ready(catalog, _) = $0 { return !catalog.workspaces.isEmpty }
                     return false
                 })
-                // Startup Default resolution is a separate owner and remains held throughout projection.
-                try await f.wait(hold.entered)
                 XCTAssertNil(manager.activeWorkspaceID)
-            }
-        }
-
-        func testSuccessfulBridgeDefaultProducesSystemOnlyAuthorityAndVisibleEmptyChooser() async throws {
-            try await Fixture.run(seeds: []) { f in
-                let before = await f.runtime.workspaceStore.snapshot()
-                XCTAssertEqual(before.health, .writable)
-                XCTAssertTrue(before.workspaces.isEmpty)
-                XCTAssertTrue(before.unavailableWorkspaceIDs.isEmpty)
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
-                let chooser = f.makeChooserRecorder(manager: manager)
-                await window.joinDomainWorkspaceBridgeForTesting()
-                window.restartDomainWorkspaceProjectionForTesting()
-                let checkpoint = try await f.awaitCatalogProjection(window)
-                let receipt = try XCTUnwrap(checkpoint.catalogReceipt)
-                let reread = await f.runtime.workspaceStore.snapshot()
-                XCTAssertEqual(reread.health, .writable)
-                XCTAssertTrue(reread.unavailableWorkspaceIDs.isEmpty)
-                XCTAssertEqual(reread.workspaces.count, 1, "Visible empty is NOT true empty authority")
-                let system = try XCTUnwrap(reread.workspaces.first)
-                XCTAssertTrue(system.document.metadata.isSystemWorkspace)
-                XCTAssertEqual(system.document.metadata.name, "Default")
-                XCTAssertGreaterThan(reread.catalogRevision, before.catalogRevision, "Default must be a real successful mutation")
-                XCTAssertEqual(receipt.kind, .full)
-                XCTAssertEqual(receipt.completeness, .complete)
-                XCTAssertEqual(receipt.catalogRevision, reread.catalogRevision)
-                XCTAssertEqual(receipt.publicationSequence, reread.publicationSequence)
-                XCTAssertEqual(manager.workspaces.map(\.id), [system.document.workspaceID])
-                guard case let .ready(catalog, refresh) = try XCTUnwrap(chooser.emitted.last) else {
-                    return XCTFail("System-only authority must emit ready")
-                }
-                XCTAssertEqual(catalog.workspaces.map(\.id), [system.document.workspaceID])
-                XCTAssertEqual(refresh, .current)
-                for query in [WorkspaceChooserQuery.compact(maxRecent: 5), .expanded(collection: .saved, searchText: "")] {
-                    let value = try chooser.consume(query)
-                    XCTAssertEqual(value.kind, .ready)
-                    XCTAssertEqual(value.orderedIDs, [])
-                    XCTAssertNil(value.failureID)
-                    XCTAssertEqual(value.source, .authority(.init(
-                        publicationSequence: receipt.publicationSequence, catalogRevision: receipt.catalogRevision,
-                        reconciliationGeneration: receipt.reconciliationGeneration, isComplete: true
-                    )))
-                }
-                try await f.wait(hold.entered)
-                XCTAssertNil(manager.activeWorkspaceID, "Separate startup owner is still held")
             }
         }
 
@@ -2881,7 +2262,6 @@ import XCTest
                 let cold = await f.holdColdBootstrap()
                 let windows = [f.makeWindow(), f.makeWindow()]
                 let choosers = windows.map { f.makeChooserRecorder(manager: $0.workspaceManager) }
-                let holds = windows.map { f.holdInitialResolution($0.workspaceManager) }
                 f.startRuntime()
                 guard await XCTWaiter.fulfillment(of: [cold.entered], timeout: 15) == .completed else {
                     throw Fixture.Failure.timedOut("cold bootstrap entry")
@@ -2925,9 +2305,6 @@ import XCTest
                 }
                 let completedEntries = await cold.gate.entries
                 XCTAssertEqual(completedEntries, 1, "Runtime, both subscriptions and snapshots share one bootstrap task")
-                for hold in holds {
-                    try await f.wait(hold.entered)
-                }
             }
         }
 
@@ -2935,15 +2312,12 @@ import XCTest
             try await Fixture.run(deferredStart: true) { f in
                 let cold = await f.holdColdBootstrap()
                 let closing = f.makeWindow()
-                _ = f.holdInitialResolution(closing.workspaceManager)
                 let closedChooser = f.makeChooserRecorder(manager: closing.workspaceManager)
-                // Only this Window's Bridge can enter bootstrap: startup resolution is separately held
-                // and the runtime-start task has not yet been created.
+                // Only this Window's Bridge can enter bootstrap: the runtime-start task has not yet been created.
                 guard await XCTWaiter.fulfillment(of: [cold.entered], timeout: 15) == .completed else {
                     throw Fixture.Failure.timedOut("cold bootstrap entry")
                 }
                 let survivor = f.makeWindow()
-                let hold = f.holdInitialResolution(survivor.workspaceManager)
                 let chooser = f.makeChooserRecorder(manager: survivor.workspaceManager)
                 f.startRuntime()
                 closing.beginClose()
@@ -2969,7 +2343,6 @@ import XCTest
                 XCTAssertEqual(entries, 1)
                 let sharedTaskWasCancelled = await cold.gate.wasCancelled
                 XCTAssertFalse(sharedTaskWasCancelled, "Closing a subscriber must not cancel the shared bootstrap hook")
-                try await f.wait(hold.entered)
             }
         }
 
@@ -2981,8 +2354,7 @@ import XCTest
                     try await Fixture.run(deferredStart: true) { f in
                         storage = f.base
                         let cold = await f.holdColdBootstrap()
-                        let window = f.makeWindow()
-                        _ = f.holdInitialResolution(window.workspaceManager)
+                        _ = f.makeWindow()
                         f.startRuntime()
                         guard await XCTWaiter.fulfillment(of: [cold.entered], timeout: 15) == .completed else {
                             throw Fixture.Failure.timedOut("cold bootstrap entry")
@@ -3017,7 +2389,6 @@ import XCTest
 
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
                 let (route, selection) = f.makeRecordedRoute(for: window)
                 route.evaluateInitialRouteIfNeeded()
                 let routeStart = selection.routes.count
@@ -3054,7 +2425,6 @@ import XCTest
                 try await f.acknowledgeRouteConsumption(selection)
                 f.assertNoUnsolicitedSelection(selection, routeStart: routeStart, context: "authority-only chooser")
                 XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                hold.gate.release()
             }
         }
 
@@ -3064,7 +2434,6 @@ import XCTest
                 try await f.deleteAndRestoreLegacyGhost(ghost)
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                let hold = f.holdInitialResolution(manager)
                 let (route, selection) = f.makeRecordedRoute(for: window)
                 route.evaluateInitialRouteIfNeeded()
                 let routeStart = selection.routes.count
@@ -3092,7 +2461,6 @@ import XCTest
                 try await f.acknowledgeRouteConsumption(selection)
                 f.assertNoUnsolicitedSelection(selection, routeStart: routeStart, context: "deleted ghost chooser")
                 XCTAssertEqual(route.rootRoute, .workspaceEntry)
-                hold.gate.release()
             }
         }
 
@@ -3506,7 +2874,6 @@ import XCTest
             try await Fixture.run { f in
                 let window = f.makeWindow()
                 let manager = window.workspaceManager
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 await manager.awaitInitialized()
                 // Startup may have advanced the current checkpoint with an owned self-echo.
                 // Require current catch-up AND the accepted catalog baseline, not a new catalog
@@ -3737,7 +3104,7 @@ import XCTest
                 XCTAssertEqual(deleted.disposition, .applied)
                 try await f.awaitCatalogProjection(window)
                 XCTAssertNil(manager.workspace(withID: retained.id), "a real authority deletion still removes the established model")
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.activeWorkspaceID)
                 for query in [WorkspaceChooserQuery.compact(maxRecent: 5), .expanded(collection: .saved, searchText: "")] {
                     let value = try chooser.consume(query)
                     XCTAssertFalse(value.orderedIDs.contains(retained.id))
@@ -3830,7 +3197,7 @@ import XCTest
                     rootMapPolicy: .snapshotMetadata
                 ).receipt)
                 XCTAssertNil(manager.workspace(withID: retained.id))
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.activeWorkspaceID)
                 XCTAssertEqual(repairBaselines[retained.id], .absent)
                 XCTAssertNil(manager.debugDomainAuthorityBaseline(for: retained.id).revisions)
                 XCTAssertNotNil(manager.workspace(withID: Fixture.requestedID), "only the still-authoritative unknown member is retained")
@@ -4073,14 +3440,13 @@ import XCTest
                     let ownerSubscription = manager.$workspaces.dropFirst().sink { _ in ownerPublishes += 1 }
                     defer { ownerSubscription.cancel() }
                     await manager.awaitInitialized()
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     await manager.debugDrainScheduledSaves()
                     let cold = await f.runtime.workspaceStore.snapshot()
                     try await catchUpPeers(through: cold.publicationSequence)
                     let coldOwner = try await f.awaitCaughtUpWithCatalogBaseline(owner)
                     let coldSaves = seeds.reduce(0) { $0 + manager.workspaceSaveDiagnosticsForTesting(workspaceID: $1.id).attemptCount }
                     print("LINK_OPEN_BASELINE phase=initialWindow saveAttempts=\(coldSaves) ownerProjection=\(coldOwner.generation) peerProjection=\(peerGenerations() - coldPeerGenerations) ownerPublishes=\(ownerPublishes) peerPublishes=\(peerPublishes) authorityEvents=\(cold.publicationSequence - baseline.publicationSequence) elapsed=\(start.duration(to: clock.now))")
-                    XCTAssertEqual(manager.activeWorkspaceID, defaultWorkspace.id)
+                    XCTAssertNil(manager.activeWorkspaceID)
 
                     @MainActor func activate(_ tab: ComposeTabState) async throws {
                         let workspace = try XCTUnwrap(manager.activeWorkspace)
@@ -4130,19 +3496,6 @@ import XCTest
                         return after
                     }
 
-                    let chatPresented = Signal("Default's presentation creates its initial Chat")
-                    let chatSubscription = owner.oracleViewModel.$currentSessionID.compactMap(\.self).first().sink { _ in
-                        chatPresented.fire()
-                    }
-                    defer { chatSubscription.cancel() }
-                    try await f.wait(chatPresented)
-                    let defaultTabID = try XCTUnwrap(defaultWorkspace.activeComposeTabID)
-                    let chatID = try XCTUnwrap(manager.activeChatSessionID(forTabID: defaultTabID))
-                    XCTAssertEqual(chatID, owner.oracleViewModel.currentSessionID)
-                    guard chatID == owner.oracleViewModel.currentSessionID,
-                          owner.oracleViewModel.isUnusedImplicitDefaultChat(chatID)
-                    else { throw Fixture.Failure.seedMismatch("Default's initial Chat must be an unused implicit binding") }
-
                     // The real WindowState entry point would activate AppKit even without an NSWindow.
                     // Run its production model calls in order, without the focus or URL side effects.
                     _ = try await measure("defaultToSaved", sample: 1) {
@@ -4179,7 +3532,7 @@ import XCTest
             }
         }
 
-        func testAgentDeepLinkDepartureSavesDefaultDraftFlushedByBeforeSaveListener() async throws {
+        func testAgentDeepLinkDepartureSavesActiveDraftFlushedByBeforeSaveListener() async throws {
             try await Fixture.run { f in
                 let owner = f.makeWindow()
                 let peer = f.makeWindow()
@@ -4188,16 +3541,20 @@ import XCTest
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                 }
                 let manager = owner.workspaceManager
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
-                let draft = "Edited Default draft"
+                let origin = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                let openedOrigin = await manager.requestWorkspaceSwitch(to: origin, silent: true)
+                XCTAssertTrue(openedOrigin.didSwitch)
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.aardvarkID)
+                try await f.awaitCaughtUpWithCatalogBaseline(peer)
+                let draft = "Edited active workspace draft"
                 let listener = manager.addBeforeSaveListener { workspace in
-                    if workspace.id == Fixture.defaultID { owner.promptManager.promptText = draft }
+                    if workspace.id == Fixture.aardvarkID { owner.promptManager.promptText = draft }
                 }
                 defer { manager.removeBeforeSaveListener(listener) }
                 let before = f.projectionState(for: peer).generation
                 var observedDrafts: [String] = []
                 let subscription = peer.workspaceManager.$workspaces.dropFirst().sink { workspaces in
-                    if let text = workspaces.first(where: { $0.id == Fixture.defaultID })?.composeTabs.first?.promptText {
+                    if let text = workspaces.first(where: { $0.id == Fixture.aardvarkID })?.composeTabs.first?.promptText {
                         observedDrafts.append(text)
                     }
                 }
@@ -4208,7 +3565,7 @@ import XCTest
                 let projected = try await f.awaitCaughtUpWithCatalogBaseline(peer)
                 XCTAssertGreaterThan(projected.generation, before)
                 XCTAssertTrue(observedDrafts.contains(draft))
-                let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: f.workspaceURL(for: XCTUnwrap(peer.workspaceManager.workspace(withID: Fixture.defaultID)))))
+                let saved = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: f.workspaceURL(for: XCTUnwrap(peer.workspaceManager.workspace(withID: Fixture.aardvarkID)))))
                 XCTAssertEqual(saved.composeTabs.first?.promptText, draft)
             }
         }
@@ -5007,7 +4364,7 @@ import XCTest
                 ).receipt)
                 XCTAssertNil(manager.workspace(withID: Fixture.aardvarkID), "a disk row is not an accepted model")
                 XCTAssertNil(manager.workspace(withID: unknownID))
-                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID, "only decoded canonical System evidence can recover startup")
+                XCTAssertNil(manager.activeWorkspaceID, "unavailable startup target stays empty without inventing rows")
                 let chooser = f.makeChooserRecorder(manager: manager)
                 for query in [WorkspaceChooserQuery.compact(maxRecent: 5), .expanded(collection: .saved, searchText: "")] {
                     let value = try chooser.consume(query)
@@ -5040,12 +4397,6 @@ import XCTest
         func testAllModelDecodesFailAsIncompleteEmptyWithoutCreatingDefault() async throws {
             try await Fixture.run { f in
                 let (window, manager, chooser, _) = await f.makeWindowWithHeldInitialProjection()
-                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
-                var defaultCreations = 0
-                XCTAssertTrue(bridge.setInitialDefaultCreateOutcomeForTesting(.init(
-                    operationID: UUID(), disposition: .failed, before: nil, after: nil,
-                    catalogRevision: 0, resultingDigest: nil
-                )) { _ in defaultCreations += 1 })
                 manager.setCatalogRecordDecodeFailureForTesting { _ in InjectedDecodeFailure() }
                 window.restartDomainWorkspaceProjectionForTesting()
                 let checkpoint = try await f.awaitCatalogProjection(window)
@@ -5054,7 +4405,6 @@ import XCTest
                 XCTAssertEqual(value.kind, .ready)
                 XCTAssertEqual(value.orderedIDs, [])
                 XCTAssertEqual(value.failure?.kind, .unavailableMembers(Fixture.standardIDs))
-                XCTAssertEqual(defaultCreations, 0)
                 let durable = await f.runtime.workspaceStore.snapshot()
                 XCTAssertEqual(Set(durable.workspaces.map(\.document.workspaceID)), Fixture.standardIDs)
             }
@@ -6186,8 +5536,7 @@ import XCTest
                 ))
                 XCTAssertFalse(manager.applyDomainAuthorityMetadataProjection(
                     revisionsByWorkspaceID: [:], digestsByWorkspaceID: [:], healthByWorkspaceID: [:],
-                    catalogRevision: snapshot.catalogRevision, publicationSequence: snapshot.publicationSequence,
-                    canonicalSystemWorkspaceIDs: [Fixture.defaultID]
+                    catalogRevision: snapshot.catalogRevision, publicationSequence: snapshot.publicationSequence
                 ))
                 manager.reportDomainCatalogFailure(.catalogChangedDuringRefresh, snapshot: snapshot, attempt: manager.beginDomainCatalogAttempt())
                 manager.retryWorkspaceChooser()
@@ -6285,37 +5634,6 @@ import XCTest
             }
         }
 
-        func testCloseDuringInitialDefaultResultFencesReturningRunBeforeErrorPublication() async throws {
-            try await Fixture.run(seeds: []) { f in
-                let (window, manager, chooser, events) = await f.makeWindowWithHeldInitialProjection()
-                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
-                let snapshot = await f.runtime.workspaceStore.snapshot()
-                let closed = Signal("close during initial Default outcome")
-                var issuesAfterClose = 0
-                let observation = manager.$domainWorkspaceAuthorityIssue.sink { issue in
-                    if manager.isPreparingForWindowClose, issue != nil { issuesAfterClose += 1 }
-                }
-                defer { observation.cancel() }
-                XCTAssertTrue(bridge.setInitialDefaultCreateOutcomeForTesting(.init(
-                    operationID: UUID(), disposition: .failed, before: nil, after: nil,
-                    catalogRevision: snapshot.catalogRevision, resultingDigest: nil
-                )) { _ in
-                    window.beginClose()
-                    closed.fire()
-                })
-                window.restartDomainWorkspaceProjectionForTesting()
-                try await f.wait(closed)
-                await window.joinDomainWorkspaceBridgeForTesting()
-                XCTAssertEqual(issuesAfterClose, 0, "the returning run must check close before reporting command failure")
-                XCTAssertNil(manager.domainWorkspaceAuthorityIssue)
-                XCTAssertEqual(manager.workspaceChooserPresentation, .loading)
-                XCTAssertTrue(chooser.emitted.allSatisfy { $0 == .loading })
-                XCTAssertTrue(events.catalogCheckpoints.isEmpty)
-                XCTAssertNil(manager.activeWorkspaceID)
-                XCTAssertFalse(manager.test_isPollTimerActive)
-            }
-        }
-
         // MARK: #1142 Slice 6 — production mutations and chooser policy
 
         func testRealAuthorityMembershipAndLibraryOpenUpdateBothChooserQueries() async throws {
@@ -6334,7 +5652,6 @@ import XCTest
                     XCTAssertEqual(try chooser.consume(query).orderedIDs, [Fixture.aardvarkID, inserted.id, Fixture.requestedID])
                 }
                 f.releaseAllGates()
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 let requested = try XCTUnwrap(manager.workspace(withID: Fixture.requestedID))
                 let oldRecency = requested.lastUsed
                 let opened = await manager.openWorkspaceFromLibrary(requested)
@@ -6557,7 +5874,6 @@ import XCTest
                 let mirror = f.makeWindow()
                 for window in [owner, mirror] {
                     await window.workspaceManager.awaitInitialized()
-                    await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                 }
                 let selected = try XCTUnwrap(owner.workspaceManager.workspace(withID: Fixture.aardvarkID))
@@ -6664,7 +5980,6 @@ import XCTest
                 let workspaceManager = window.workspaceManager
                 let vm = window.agentModeViewModel
                 await workspaceManager.awaitInitialized()
-                await workspaceManager.awaitInitialWorkspaceActivationCompletion()
                 try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                 let workspace = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
                 let payload = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name)
@@ -6751,7 +6066,6 @@ import XCTest
                 let workspaceManager = window.workspaceManager
                 let vm = window.agentModeViewModel
                 await workspaceManager.awaitInitialized()
-                await workspaceManager.awaitInitialWorkspaceActivationCompletion()
                 try await fixture.awaitCaughtUpWithCatalogBaseline(window)
 
                 let workspace = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
@@ -6799,7 +6113,6 @@ import XCTest
                 let workspaceManager = window.workspaceManager
                 let vm = window.agentModeViewModel
                 await workspaceManager.awaitInitialized()
-                await workspaceManager.awaitInitialWorkspaceActivationCompletion()
                 try await fixture.awaitCaughtUpWithCatalogBaseline(window)
 
                 let workspace = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
@@ -6983,7 +6296,6 @@ import XCTest
                     let window = f.makeWindow()
                     let manager = window.workspaceManager
                     await manager.awaitInitialized()
-                    await manager.awaitInitialWorkspaceActivationCompletion()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                     let workspace = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
                     let vm = window.agentModeViewModel
@@ -7341,67 +6653,6 @@ import XCTest
                 XCTAssertEqual(canonical.composeTabs.first { $0.id == target.id }?.name, restoredTitle)
                 XCTAssertEqual(disk.composeTabs.first { $0.id == target.id }?.name, restoredTitle)
                 XCTAssertNil(saved.revisions.dirtyRevision)
-            }
-        }
-
-        func testPointDefaultAdoptionPreventsCachedOverlayReturningOnUnrelatedCatalogChange() async throws {
-            try await Fixture.run { f in
-                let window = f.makeWindow()
-                let manager = window.workspaceManager
-                let resolution = f.holdInitialResolution(manager)
-                let publication = f.holdPublication(manager, of: Fixture.defaultID)
-                try await f.wait(resolution.entered)
-                try await f.awaitCatalogProjection(window)
-                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
-                let subscription = await f.runtime.workspaceStore.subscribe()
-                var events = subscription.events.makeAsyncIterator()
-                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == Fixture.defaultID })
-                manager.workspaces[index].currentPromptText = "Canonical Default prompt"
-                _ = try await manager.saveWorkspaceToFileAsync(manager.workspaces[index])
-                let workingEvent = await events.next()
-                XCTAssertEqual(workingEvent?.kind, .workingStateCommitted)
-                let savedEvent = await events.next()
-                let ownEvent = try XCTUnwrap(savedEvent)
-                XCTAssertEqual(ownEvent.workspaceID, Fixture.defaultID)
-                XCTAssertEqual(ownEvent.kind, .savedDocumentCommitted)
-                try await f.awaitCaughtUpWithCatalogBaseline(window)
-                let canonicalRecord = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(Fixture.defaultID)
-                let canonical = try XCTUnwrap(canonicalRecord)
-                let canonicalModel = try manager.decodeDomainWorkspaceCatalogRecord(canonical)
-
-                manager.workspaces[index].currentPromptText = "Local edit discarded by Default adoption"
-                // Replay the exact accepted event through the shortcut after a newer local edit.
-                // This isolates the legitimate overlay-cache state without adding a production hook.
-                let cachedOverlay = await bridge.suppressSelfEchoForTesting(ownEvent)
-                XCTAssertTrue(cachedOverlay)
-                let catalogGeneration = manager.domainCatalogReconciliationGeneration
-                let cachedGeneration = try XCTUnwrap(manager.adoptedFullDocumentGeneration(
-                    workspaceID: Fixture.defaultID, contentDigest: canonical.document.contentDigest
-                ))
-
-                resolution.gate.release()
-                try await f.wait(publication.entered)
-                XCTAssertEqual(manager.workspace(withID: Fixture.defaultID)?.currentPromptText, canonicalModel.currentPromptText)
-                XCTAssertEqual(
-                    manager.domainCatalogReconciliationGeneration,
-                    catalogGeneration,
-                    "Default resolution adopts one document without reconciling the catalog"
-                )
-                let adoptedGeneration = try XCTUnwrap(manager.adoptedFullDocumentGeneration(
-                    workspaceID: Fixture.defaultID, contentDigest: canonical.document.contentDigest
-                ))
-                XCTAssertGreaterThan(adoptedGeneration, cachedGeneration)
-                var defaultDecodes = 0
-                manager.setCatalogRecordDecodeFailureForTesting { id in
-                    if id == Fixture.defaultID { defaultDecodes += 1 }
-                    return nil
-                }
-                defer { manager.setCatalogRecordDecodeFailureForTesting(nil) }
-                _ = try await f.commitWorkspace(named: "Unrelated record after point adoption", window: window)
-                XCTAssertEqual(defaultDecodes, 1, "the discarded overlay must be replaced by a fresh record decode")
-                XCTAssertEqual(manager.workspace(withID: Fixture.defaultID)?.currentPromptText, canonicalModel.currentPromptText)
-                publication.gate.release()
-                await manager.awaitInitialWorkspaceActivationCompletion()
             }
         }
 
@@ -8080,13 +7331,12 @@ import XCTest
             return (route, recorder)
         }
 
-        /// Real Window with startup Default resolution held and its sole Bridge stopped/joined, so DEBUG
-        /// seams are installed before the restarted Bridge's first projection.
+        /// Real Window with its sole Bridge stopped/joined, so DEBUG seams are installed
+        /// before the restarted Bridge's first projection.
         func makeWindowWithHeldInitialProjection(configureOracle: (@MainActor (OracleViewModel) -> Void)? = nil) async -> (
             WindowState, WorkspaceManagerViewModel, ChooserRecorder, ProjectionEventRecorder
         ) {
             let window = makeWindow(configureOracle: configureOracle)
-            _ = holdInitialResolution(window.workspaceManager)
             let chooser = makeChooserRecorder(manager: window.workspaceManager)
             await window.joinDomainWorkspaceBridgeForTesting()
             return (window, window.workspaceManager, chooser, recordProjectionEvents(window))
@@ -8199,18 +7449,8 @@ import XCTest
 
         // MARK: Hooks
 
-        func holdInitialResolution(_ manager: WorkspaceManagerViewModel) -> Hold {
-            let hold = Hold(gate: makeGate(), entered: Signal("startup reached Default resolution"))
-            manager.setInitialDefaultResolutionHandlerForTesting {
-                hold.entered.fire()
-                await hold.gate.wait()
-                return .proceed
-            }
-            return hold
-        }
-
         func holdPublication(_ manager: WorkspaceManagerViewModel, of workspaceID: UUID) -> Hold {
-            let hold = Hold(gate: makeGate(), entered: Signal("startup reached publication"))
+            let hold = Hold(gate: makeGate(), entered: Signal("switch reached publication"))
             manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
                 guard id == workspaceID, hold.entered.count == 0 else { return }
                 hold.entered.fire()
@@ -8220,19 +7460,13 @@ import XCTest
         }
 
         func holdHydrationSpawn(_ manager: WorkspaceManagerViewModel, of workspaceID: UUID) -> Hold {
-            let hold = Hold(gate: makeGate(), entered: Signal("published startup reached hydration spawn"))
+            let hold = Hold(gate: makeGate(), entered: Signal("published switch reached hydration spawn"))
             manager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
                 guard id == workspaceID, hold.entered.count == 0 else { return }
                 hold.entered.fire()
                 await hold.gate.wait()
             }
             return hold
-        }
-
-        func observeSupersession(_ manager: WorkspaceManagerViewModel) -> Signal {
-            let signal = Signal("explicit intent superseded startup")
-            manager.setInitialDefaultActivationDidSupersedeHandlerForTesting { signal.fire() }
-            return signal
         }
 
         func countRecoveryBegins(_ manager: WorkspaceManagerViewModel) -> Counter {
@@ -8435,12 +7669,11 @@ import XCTest
             )
         }
 
-        /// Metadata-only projection with unchanged digests and explicit canonical System evidence.
+        /// Metadata-only projection with unchanged digests.
         func projectMetadata(
             _ manager: WorkspaceManagerViewModel,
             _ models: [WorkspaceModel],
-            dirty: Set<UUID> = [],
-            canonicalSystemIDs: Set<UUID>
+            dirty: Set<UUID> = []
         ) {
             let sequence = nextSequence()
             let revisions = revisions(models, dirty: dirty, sequence: sequence)
@@ -8448,8 +7681,7 @@ import XCTest
             let health = Dictionary(uniqueKeysWithValues: models.map { ($0.id, DomainAuthorityHealth.writable) })
             manager.applyDomainAuthorityMetadataProjection(
                 revisionsByWorkspaceID: revisions, digestsByWorkspaceID: digests, healthByWorkspaceID: health,
-                catalogRevision: sequence, publicationSequence: sequence,
-                canonicalSystemWorkspaceIDs: canonicalSystemIDs
+                catalogRevision: sequence, publicationSequence: sequence
             )
         }
 
@@ -8472,8 +7704,6 @@ import XCTest
             await bootstrapGate?.release()
             if let runtime { await runtime.workspaceStore.testSetBeforeBootstrapPersistence(nil) }
             for manager in windows.map(\.workspaceManager) + managers {
-                manager.setInitialDefaultResolutionHandlerForTesting(nil)
-                manager.setInitialDefaultActivationDidSupersedeHandlerForTesting(nil)
                 manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
                 manager.setWorkspaceRootHydrationWillSpawnHandlerForTesting(nil)
                 manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting(nil)
@@ -8504,7 +7734,6 @@ import XCTest
             }
             ownedJoins.removeAll()
             for window in windows {
-                await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
                 await window.workspaceManager.awaitInitialized()
             }
             chooserRecorders.forEach { $0.detach() }
@@ -8520,7 +7749,6 @@ import XCTest
             for window in windows {
                 let manager = window.workspaceManager
                 await window.joinDomainWorkspaceBridgeForTesting()
-                window.domainWorkspacePresentationBridgeForTesting?.setInitialDefaultCreateOutcomeForTesting(nil)
                 if !tornDownWindowIDs.contains(window.windowID) {
                     await window.tearDown()
                 }
@@ -8676,10 +7904,6 @@ final class WindowRestoreLifetimeTests: XCTestCase {
         XCTAssertEqual(lifetime.protectedEntry?.workspaceID, newer.workspaceID, "Installed before the caller runs displaced")
         displaced?()
         XCTAssertEqual(log, ["displaced"])
-
-        let system = entry(isSystem: true)
-        _ = lifetime.accept(system, completion: nil)
-        XCTAssertEqual(lifetime.protectedEntry?.workspaceID, system.workspaceID, "A saved System identity stays protected until it is restored")
     }
 
     func testSelectionPublishedBeforeAcceptanceCannotReleaseIt() {
@@ -8701,33 +7925,16 @@ final class WindowRestoreLifetimeTests: XCTestCase {
         XCTAssertNil(lifetime.protectedEntry, "A selection published after acceptance releases it")
     }
 
-    func testSystemResolutionReleasesOnlyItsOwnAcceptance() throws {
-        var lifetime = WindowRestoreLifetime()
-        _ = lifetime.accept(entry(), completion: nil)
-        let dispatch = try XCTUnwrap(lifetime.takePendingForDispatch())
-        let newer = entry()
-        _ = lifetime.accept(newer, completion: nil)
-
-        lifetime.releaseProtection(forDispatchedAcceptance: dispatch.acceptanceSequence)
-        XCTAssertEqual(lifetime.protectedEntry?.workspaceID, newer.workspaceID)
-
-        let newerDispatch = try XCTUnwrap(lifetime.takePendingForDispatch())
-        lifetime.releaseProtection(forDispatchedAcceptance: newerDispatch.acceptanceSequence)
-        XCTAssertNil(lifetime.protectedEntry)
-    }
-
     func testCaptureDispositionPrecedence() {
         var lifetime = WindowRestoreLifetime()
         XCTAssertTrue(isOmit(lifetime.captureDisposition(for: .none)), "No selection, no protection: omit")
         XCTAssertTrue(isOmit(lifetime.captureDisposition(for: .ephemeral)))
-        XCTAssertTrue(isCaptureLive(lifetime.captureDisposition(for: .system)))
         XCTAssertTrue(isCaptureLive(lifetime.captureDisposition(for: .persistent)))
 
         let requested = entry()
         _ = lifetime.accept(requested, completion: nil)
         XCTAssertEqual(preservedID(lifetime.captureDisposition(for: .none)), requested.workspaceID)
         XCTAssertTrue(isOmit(lifetime.captureDisposition(for: .ephemeral)), "Ephemeral exclusion wins over protection")
-        XCTAssertEqual(preservedID(lifetime.captureDisposition(for: .system)), requested.workspaceID)
         XCTAssertTrue(
             isCaptureLive(lifetime.captureDisposition(for: .persistent)),
             "Protection never overrides a real live selection"

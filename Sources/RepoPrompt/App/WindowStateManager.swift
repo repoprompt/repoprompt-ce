@@ -65,7 +65,7 @@ struct WindowSessionEntry: Codable, Equatable {
         windowKind: WindowKind,
         workspaceID: UUID?,
         workspaceName: String?,
-        isSystemWorkspace: Bool,
+        isSystemWorkspace: Bool = false,
         isEphemeral: Bool,
         primaryRepoPath: String?,
         lastFocused: Bool,
@@ -95,12 +95,6 @@ struct WindowSessionEntry: Codable, Equatable {
 struct WindowSessionCaptureCandidate {
     let windowID: Int
     let entry: WindowSessionEntry?
-}
-
-struct WindowInitialRefreshDeferral: Equatable {
-    let id: UUID
-    let waiterID: UUID
-    let requestID: UUID
 }
 
 enum WindowSessionSnapshotBuilder {
@@ -598,18 +592,12 @@ class WindowStatesManager: ObservableObject {
         let id: UUID
         let intentRequestID: UUID
         let excludeWindowIDs: Set<Int>
-        let expectedInitialRefreshDeferralID: UUID?
         let restoreWorkspaceID: UUID?
         let timeoutTask: Task<Void, Never>?
         let continuation: CheckedContinuation<WindowState, Error>
-
-        var defersInitialAgentSystemWorkspaceRefresh: Bool {
-            expectedInitialRefreshDeferralID != nil
-        }
     }
 
     private var windowOpenWaiters: [WindowOpenWaiter] = []
-    private var pendingInitialRefreshDeferrals: [WindowInitialRefreshDeferral] = []
 
     private let windowSessionWriter: WindowSessionDiskWriter
     private let restoreCoordinator: WindowRestoreCoordinator
@@ -876,27 +864,6 @@ class WindowStatesManager: ObservableObject {
         updateWindowRestoreConsumers()
     }
 
-    func claimInitialRefreshDeferralForNewWindow(intent: MainWindowOpenIntent?) -> WindowInitialRefreshDeferral? {
-        guard case let .mcp(requestID) = intent,
-              let index = pendingInitialRefreshDeferrals.firstIndex(where: { $0.requestID == requestID })
-        else { return nil }
-        return pendingInitialRefreshDeferrals.remove(at: index)
-    }
-
-    private func clearPendingInitialRefreshDeferral(waiterID: UUID) {
-        pendingInitialRefreshDeferrals.removeAll { $0.waiterID == waiterID }
-    }
-
-    nonisolated static func initialAgentSystemWorkspaceRefreshDeferralClaimMatches(
-        waiterID: UUID,
-        expectedDeferralID: UUID?,
-        claimedWaiterID: UUID?,
-        claimedDeferralID: UUID?
-    ) -> Bool {
-        guard let expectedDeferralID else { return true }
-        return claimedWaiterID == waiterID && claimedDeferralID == expectedDeferralID
-    }
-
     /// Returns the *most recently added* window if it exists
     var latestWindowState: WindowState? {
         allWindows.last
@@ -1023,7 +990,6 @@ class WindowStatesManager: ObservableObject {
     /// - Returns: The newly created `WindowState`
     /// - Throws: `WindowOpenError.openerUnavailable` if no opener is installed
     func openNewMainWindow(
-        deferringInitialAgentSystemWorkspaceRefresh: Bool = false,
         matchingRestoreWorkspaceID: UUID? = nil
     ) async throws -> WindowState {
         try Task.checkCancellation()
@@ -1032,12 +998,6 @@ class WindowStatesManager: ObservableObject {
         let waiterID = UUID()
         let requestID = UUID()
         let intent = MainWindowOpenIntent.mcp(requestID: requestID)
-        let refreshDeferral = deferringInitialAgentSystemWorkspaceRefresh
-            ? WindowInitialRefreshDeferral(id: UUID(), waiterID: waiterID, requestID: requestID)
-            : nil
-        if let refreshDeferral {
-            pendingInitialRefreshDeferrals.append(refreshDeferral)
-        }
 
         // Wait for the new window to be registered
         return try await withTaskCancellationHandler {
@@ -1054,7 +1014,6 @@ class WindowStatesManager: ObservableObject {
                     id: waiterID,
                     intentRequestID: requestID,
                     excludeWindowIDs: excludeWindowIDs,
-                    expectedInitialRefreshDeferralID: refreshDeferral?.id,
                     restoreWorkspaceID: matchingRestoreWorkspaceID,
                     timeoutTask: timeoutTask,
                     continuation: continuation
@@ -1077,31 +1036,12 @@ class WindowStatesManager: ObservableObject {
 
     private func cancelWindowOpenWaiter(id waiterID: UUID, error: Error) {
         guard let index = windowOpenWaiters.firstIndex(where: { $0.id == waiterID }) else {
-            // If the waiter is already gone, it may have been fulfilled and resumed; do not clear a
-            // routed window's claimed deferral from a late cancellation handler.
-            clearPendingInitialRefreshDeferral(waiterID: waiterID)
             return
         }
         let waiter = windowOpenWaiters.remove(at: index)
         waiter.timeoutTask?.cancel()
         discardMainWindowOpenIntent(.mcp(requestID: waiter.intentRequestID))
-        if waiter.defersInitialAgentSystemWorkspaceRefresh {
-            cleanupInitialRefreshDeferral(waiterID: waiter.id, reason: "waiterCancelled")
-        }
         waiter.continuation.resume(throwing: error)
-    }
-
-    private func cleanupInitialRefreshDeferral(waiterID: UUID, reason: String) {
-        clearPendingInitialRefreshDeferral(waiterID: waiterID)
-        let claimedWindows = allWindows.filter { $0.claimedInitialRefreshDeferralWaiterID == waiterID }
-        for window in claimedWindows {
-            #if DEBUG
-                WorkspaceRestorePerfLog.log(
-                    "agentSessionIndex.initialSystemRefreshDeferral cleanup windowID=\(window.windowID) waiterID=\(waiterID.uuidString.prefix(8)) deferralID=\(window.claimedInitialRefreshDeferralID?.uuidString.prefix(8).description ?? "nil") reason=\(reason)"
-                )
-            #endif
-            window.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: true)
-        }
     }
 
     // MARK: - Programmatic Window Close
@@ -1123,54 +1063,15 @@ class WindowStatesManager: ObservableObject {
 
         let waiter = windowOpenWaiters.remove(at: index)
         waiter.timeoutTask?.cancel()
-        if waiter.defersInitialAgentSystemWorkspaceRefresh {
-            verifyInitialRefreshDeferralClaim(waiter: waiter, newState: newState)
-        }
         waiter.continuation.resume(returning: newState)
         return waiter.restoreWorkspaceID
     }
 
     private func windowOpenWaiterIndex(for newState: WindowState) -> Int? {
         guard case let .mcp(requestID) = newState.openIntent else { return nil }
-        let index = windowOpenWaiters.firstIndex { waiter in
+        return windowOpenWaiters.firstIndex { waiter in
             waiter.intentRequestID == requestID && !waiter.excludeWindowIDs.contains(newState.windowID)
         }
-        if index == nil {
-            cleanupClaimedInitialRefreshDeferral(for: newState, reason: "noMatchingIntentWindowOpenWaiter")
-        }
-        return index
-    }
-
-    private func verifyInitialRefreshDeferralClaim(waiter: WindowOpenWaiter, newState: WindowState) {
-        clearPendingInitialRefreshDeferral(waiterID: waiter.id)
-        let matches = Self.initialAgentSystemWorkspaceRefreshDeferralClaimMatches(
-            waiterID: waiter.id,
-            expectedDeferralID: waiter.expectedInitialRefreshDeferralID,
-            claimedWaiterID: newState.claimedInitialRefreshDeferralWaiterID,
-            claimedDeferralID: newState.claimedInitialRefreshDeferralID
-        )
-        guard !matches else { return }
-
-        #if DEBUG
-            WorkspaceRestorePerfLog.log(
-                "agentSessionIndex.initialSystemRefreshDeferral attributionMismatch routedWindowID=\(newState.windowID) waiterID=\(waiter.id.uuidString.prefix(8)) expectedDeferralID=\(waiter.expectedInitialRefreshDeferralID?.uuidString.prefix(8).description ?? "nil") claimedWaiterID=\(newState.claimedInitialRefreshDeferralWaiterID?.uuidString.prefix(8).description ?? "nil") claimedDeferralID=\(newState.claimedInitialRefreshDeferralID?.uuidString.prefix(8).description ?? "nil")"
-            )
-            assertionFailure("Programmatic new-window Agent refresh deferral was claimed by a different window than the routed waiter.")
-        #endif
-
-        for window in allWindows where window !== newState && window.claimedInitialRefreshDeferralWaiterID == waiter.id {
-            window.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: true)
-        }
-    }
-
-    private func cleanupClaimedInitialRefreshDeferral(for state: WindowState, reason: String) {
-        guard let waiterID = state.claimedInitialRefreshDeferralWaiterID else { return }
-        #if DEBUG
-            WorkspaceRestorePerfLog.log(
-                "agentSessionIndex.initialSystemRefreshDeferral unmatchedClaim windowID=\(state.windowID) waiterID=\(waiterID.uuidString.prefix(8)) deferralID=\(state.claimedInitialRefreshDeferralID?.uuidString.prefix(8).description ?? "nil") reason=\(reason)"
-            )
-        #endif
-        state.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: true)
     }
 
     func registerWindowState(_ state: WindowState) {
@@ -1884,11 +1785,6 @@ class WindowStatesManager: ObservableObject {
     /// Computes a display name for the specified window, appending " (N)" when N ≥ 2.
     func displayName(for window: WindowState) -> String {
         guard let ws = window.workspaceManager.activeWorkspace else {
-            return WindowTitleFormatter.defaultTitle
-        }
-
-        // Default/system workspace: always show the app name and never append the number
-        if ws.isSystemWorkspace {
             return WindowTitleFormatter.defaultTitle
         }
 

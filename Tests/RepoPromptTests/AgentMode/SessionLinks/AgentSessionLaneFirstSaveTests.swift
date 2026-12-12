@@ -786,8 +786,14 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             ], for: .claudeCode, generation: AgentModelCatalogRuntime.shared.productionGeneration(for: .claudeCode))
             defer { AgentModelCatalogRuntime.shared.invalidate(.claudeCode) }
             try await withSecondRegisteredWindow { destinationWindow in
+                // Wait for initial stored-data load so it cannot overwrite the simulated CLI flag.
+                try await AsyncTestWait.waitUntil("fixture destination stored data load") {
+                    destinationWindow.apiSettingsViewModel.hasLoadedStoredData
+                        && !destinationWindow.apiSettingsViewModel.isLoadingStoredData
+                }
                 // Simulate only the destination's published CLI-availability input; never run a provider.
                 destinationWindow.apiSettingsViewModel.isClaudeCodeConnected = true
+                destinationWindow.apiSettingsViewModel.refreshAgentAvailability()
                 try await AsyncTestWait.waitUntil("fixture destination model availability") {
                     destinationWindow.apiSettingsViewModel.agentAvailability.claudeCodeAvailable
                 }
@@ -2178,7 +2184,20 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                         child.runState = .completed
                         try sessions.insert(XCTUnwrap(child.activeAgentSessionID))
                     }
-                    for window in [fixture.window, second, third] {
+                    for (windowOffset, window) in [fixture.window, second, third].enumerated() {
+                        if window.workspaceManager.activeWorkspaceID == nil {
+                            var peerWorkspace = WorkspaceModel(
+                                name: "Census peer \(windowOffset)",
+                                repoPaths: [fixture.root.path]
+                            )
+                            peerWorkspace.isEphemeral = true
+                            window.workspaceManager.workspaces.append(peerWorkspace)
+                            await window.workspaceManager.switchWorkspace(
+                                to: peerWorkspace,
+                                saveState: false,
+                                reason: "retireBindingCensusTest"
+                            )
+                        }
                         let activeID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
                         let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == activeID })
                         let tabs = (0 ..< 100).map { _ in
@@ -2228,7 +2247,15 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let uniquelyBound = { WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID) == 1 }
             XCTAssertTrue(uniquelyBound())
             try await withSecondRegisteredWindow { second in
-                let originalWorkspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
+                var originalWorkspace = WorkspaceModel(
+                    name: "Peer Original",
+                    repoPaths: [fixture.root.path]
+                )
+                originalWorkspace.isEphemeral = true
+                second.workspaceManager.workspaces.append(originalWorkspace)
+                await second.workspaceManager.switchWorkspace(
+                    to: originalWorkspace, saveState: false, reason: "retireBindingCountTest"
+                )
                 let copy = try XCTUnwrap(second.workspaceManager.workspace(withID: fixture.workspaceID))
                 XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, fixture.workspaceID)
                 XCTAssertEqual(
@@ -2285,7 +2312,15 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             }
             let endpoint = try XCTUnwrap(fixture.window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
             try await withSecondRegisteredWindow { second in
-                let originalWorkspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
+                var originalWorkspace = WorkspaceModel(
+                    name: "Peer Original",
+                    repoPaths: [fixture.root.path]
+                )
+                originalWorkspace.isEphemeral = true
+                second.workspaceManager.workspaces.append(originalWorkspace)
+                await second.workspaceManager.switchWorkspace(
+                    to: originalWorkspace, saveState: false, reason: "retirementActivationFenceTest"
+                )
                 let copy = try XCTUnwrap(second.workspaceManager.workspace(withID: fixture.workspaceID))
                 let activationLoaded = expectation(description: "peer loaded workspace before publication")
                 var releaseActivation: CheckedContinuation<Void, Never>?

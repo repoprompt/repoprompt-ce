@@ -169,15 +169,13 @@ extension WorkspaceManagerViewModel {
 
         if active.repoPaths.isEmpty {
             Task {
-                // Switch teardown also unloads roots; a delayed publication must not replace
-                // a workspace the user activated while the fallback was being prepared.
-                guard let fallback = await findOrCreatePublishedDefaultWorkspace(),
-                      activeWorkspaceID == active.id,
+                // Switch teardown also unloads roots; a delayed task must not replace
+                // a workspace the user activated in the meantime.
+                guard activeWorkspaceID == active.id,
                       activeWorkspace?.repoPaths.isEmpty == true,
-                      !isSwitchingWorkspace,
-                      fallback.id != active.id
+                      !isSwitchingWorkspace
                 else { return }
-                await switchWorkspace(to: fallback, saveState: false)
+                await exitToEmptyWorkspace(saveState: false, reason: "allFoldersUnloaded")
             }
         }
     }
@@ -350,20 +348,15 @@ extension WorkspaceManagerViewModel {
     }
 
     private func removeFinalFolder(_ folderPath: String, from workspace: WorkspaceModel) async {
-        guard activeWorkspaceID == workspace.id else { return }
-        let activationGeneration = rootActivationGeneration
-        guard let fallback = await findOrCreatePublishedDefaultWorkspace(),
-              !Task.isCancelled, activeWorkspaceID == workspace.id,
-              rootActivationGeneration == activationGeneration,
+        guard activeWorkspaceID == workspace.id,
+              !Task.isCancelled,
               let current = self.workspace(withID: workspace.id),
               let target = fileManager.workspaceRootIdentity(for: folderPath) else { return }
         let remainingPaths = current.repoPaths.filter { fileManager.workspaceRootIdentity(for: $0) != target }
         guard remainingPaths.count != current.repoPaths.count else { return }
         if remainingPaths.isEmpty {
-            await switchWorkspace(to: fallback)
+            await exitToEmptyWorkspace(saveState: true, reason: "removeFinalFolder")
         } else {
-            // Publishing Default can suspend while a root edit changes this workspace.
-            // Re-enter the normal removal path so capture and persistence use that new state.
             await removeFolder(folderPath, from: current)
         }
     }
@@ -457,9 +450,7 @@ extension WorkspaceManagerViewModel {
 
     @MainActor
     func addFolder(_ folderURL: URL) async throws {
-        if activeWorkspace == nil ||
-            (activeWorkspace?.name == "Default" && activeWorkspace?.repoPaths.isEmpty == true)
-        {
+        if activeWorkspace == nil {
             let folderName = folderURL.lastPathComponent
             let finalName = uniqueWorkspaceName(baseName: folderName)
             let normalizedPath = (folderURL.path as NSString).standardizingPath
@@ -682,11 +673,11 @@ extension WorkspaceManagerViewModel {
         fromFolderURL url: URL,
         behavior: WorkspaceOpenBehavior
     ) async throws {
-        let isFallback = (activeWorkspace == nil || activeWorkspace?.isSystemWorkspace == true)
+        let isEmptyWindow = (activeWorkspace == nil)
 
         switch behavior {
         case .addToActiveOrCreateNew:
-            if isFallback {
+            if isEmptyWindow {
                 let resolution = try await resolveOrCreatePersistentWorkspaceWithProvenance(
                     fromFolderURL: url
                 )
@@ -706,7 +697,7 @@ extension WorkspaceManagerViewModel {
                 folderPath: url.path
             )
         case .addToActiveOnly:
-            guard !isFallback else { throw WorkspaceOpenError.noActiveWorkspace }
+            guard !isEmptyWindow else { throw WorkspaceOpenError.noActiveWorkspace }
             try await addFolder(url)
         }
     }
@@ -802,241 +793,6 @@ extension WorkspaceManagerViewModel {
             attempt = "\(baseName) (\(counter))"
         }
         return attempt
-    }
-
-    func finishSystemWorkspaceCreation(workspaceID: UUID) {
-        guard let waiters = systemWorkspaceCreationWaiters.removeValue(forKey: workspaceID) else { return }
-        for waiter in waiters.values {
-            waiter.resume()
-        }
-    }
-
-    func waitForSystemWorkspaceCreation(workspaceID: UUID) async throws {
-        if systemWorkspaceCreationWaiters[workspaceID] != nil {
-            let waiterID = UUID()
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    guard !Task.isCancelled, !isPreparingForWindowClose, systemWorkspaceCreationWaiters[workspaceID] != nil else {
-                        continuation.resume()
-                        return
-                    }
-                    systemWorkspaceCreationWaiters[workspaceID]?[waiterID] = continuation
-                }
-            } onCancel: {
-                Task { @MainActor [weak self] in
-                    self?.systemWorkspaceCreationWaiters[workspaceID]?.removeValue(forKey: waiterID)?.resume()
-                }
-            }
-        }
-        try Task.checkCancellation()
-        guard !isPreparingForWindowClose else { throw CancellationError() }
-    }
-
-    func systemWorkspaceActivationSnapshot(
-        for workspace: WorkspaceModel, using client: DomainWorkspaceAuthorityClient
-    ) async throws -> DomainWorkspaceActivationSnapshot {
-        try await waitForSystemWorkspaceCreation(workspaceID: workspace.id)
-        return await client.activationSnapshot(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspace))
-    }
-
-    func findOrCreatePublishedDefaultWorkspace() async -> WorkspaceModel? {
-        guard let domainWorkspaceAuthorityClient else {
-            return getOrCreateSystemWorkspace()
-        }
-        let authorityWaitSpan = StartupPhaseLog.begin(
-            .authorityBootstrapWait,
-            window: domainWorkspaceAuthorityClient.windowID
-        )
-        defer { authorityWaitSpan.end() }
-
-        let fallback: WorkspaceModel
-        if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
-            fallback = existing
-        } else {
-            // Authority-backed windows skip synchronous legacy corpus traversal during init.
-            // Try a point-read activation for any indexed System workspace off MainActor first so
-            // cold launch activates Default without forcing whole-catalog bootstrap.
-            let indexURL = workspaceIndexFileURL
-            let baseRoot = currentBaseRoot
-            let indexedSystemEntry = await Task.detached(priority: .userInitiated) {
-                Self.loadWorkspaceIndex(from: indexURL).first(where: \.isSystemWorkspace)
-            }.value
-            guard !isPreparingForWindowClose else { return nil }
-
-            if let projected = workspaces.first(where: { $0.isSystemWorkspace }) {
-                fallback = projected
-            } else if let indexedSystemEntry {
-                let fileURL: URL = if let customURL = indexedSystemEntry.customStoragePath {
-                    customURL.appendingPathComponent("workspace.json")
-                } else {
-                    baseRoot
-                        .appendingPathComponent(
-                            DomainWorkspaceStoragePath.directoryName(
-                                name: indexedSystemEntry.name,
-                                id: indexedSystemEntry.id
-                            )
-                        )
-                        .appendingPathComponent("workspace.json")
-                }
-                let activation = await domainWorkspaceAuthorityClient.activationSnapshot(
-                    workspaceID: indexedSystemEntry.id,
-                    fileURL: fileURL
-                )
-                guard !isPreparingForWindowClose else { return nil }
-                if let authoritative = activation.workspace,
-                   authoritative.document.metadata.isSystemWorkspace
-                {
-                    return adoptAuthoritativeSystemWorkspace(
-                        authoritative,
-                        catalogRevision: activation.catalogRevision
-                    )
-                }
-                let catalog = await domainWorkspaceAuthorityClient.snapshot()
-                guard !isPreparingForWindowClose else { return nil }
-                if let projected = workspaces.first(where: { $0.isSystemWorkspace }) {
-                    fallback = projected
-                } else if let authoritative = catalog.workspaces.first(where: {
-                    $0.document.metadata.isSystemWorkspace && $0.health.acceptsMutations
-                }) {
-                    return adoptAuthoritativeSystemWorkspace(
-                        authoritative,
-                        catalogRevision: catalog.catalogRevision
-                    )
-                } else if catalog.isBootstrapped,
-                          catalog.unavailableWorkspaceIDs.isEmpty,
-                          !catalog.workspaces.contains(where: \.document.metadata.isSystemWorkspace)
-                {
-                    fallback = getOrCreateSystemWorkspace()
-                } else {
-                    return nil
-                }
-            } else {
-                let catalog = await domainWorkspaceAuthorityClient.snapshot()
-                guard !isPreparingForWindowClose else { return nil }
-                if let projected = workspaces.first(where: { $0.isSystemWorkspace }) {
-                    fallback = projected
-                } else if let authoritative = catalog.workspaces.first(where: {
-                    $0.document.metadata.isSystemWorkspace && $0.health.acceptsMutations
-                }) {
-                    return adoptAuthoritativeSystemWorkspace(
-                        authoritative,
-                        catalogRevision: catalog.catalogRevision
-                    )
-                } else if catalog.isBootstrapped,
-                          catalog.unavailableWorkspaceIDs.isEmpty,
-                          !catalog.workspaces.contains(where: \.document.metadata.isSystemWorkspace)
-                {
-                    fallback = getOrCreateSystemWorkspace()
-                } else {
-                    return nil
-                }
-            }
-        }
-
-        guard let snapshot = try? await systemWorkspaceActivationSnapshot(for: fallback, using: domainWorkspaceAuthorityClient),
-              let authoritative = snapshot.workspace,
-              workspace(withID: fallback.id)?.isSystemWorkspace == true
-        else { return nil }
-        return adoptAuthoritativeSystemWorkspace(
-            authoritative,
-            catalogRevision: snapshot.catalogRevision,
-            requireExistingIndex: true
-        )
-    }
-
-    private func adoptAuthoritativeSystemWorkspace(
-        _ authoritative: DomainWorkspaceSnapshot,
-        catalogRevision: UInt64,
-        requireExistingIndex: Bool = false
-    ) -> WorkspaceModel? {
-        let canonical: WorkspaceModel
-        do {
-            canonical = try Self.decodeDomainWorkspaceProjection(
-                documentBytes: authoritative.document.documentBytes,
-                fileURL: authoritative.document.fileURL
-            )
-        } catch {
-            reportDomainProjectionFailure(error)
-            return nil
-        }
-        applyDomainAuthorityBaseline(
-            workspaceID: canonical.id,
-            revisions: authoritative.revisions,
-            digest: authoritative.document.contentDigest,
-            health: authoritative.health,
-            catalogRevision: catalogRevision
-        )
-        domainWorkspaceFileURLsByID[canonical.id] = authoritative.document.fileURL
-        if let index = workspaceIndex(for: canonical.id) {
-            workspaces[index] = canonical
-        } else if requireExistingIndex {
-            return nil
-        } else {
-            workspaces.append(canonical)
-        }
-        invalidateFullDocumentAdoption(workspaceID: canonical.id)
-        adoptFullDocumentBaseline(
-            workspaceID: canonical.id,
-            revisions: authoritative.revisions,
-            digest: authoritative.document.contentDigest,
-            fileURL: authoritative.document.fileURL
-        )
-        return canonical
-    }
-
-    @MainActor
-    func getOrCreateSystemWorkspace() -> WorkspaceModel {
-        if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
-            return existing
-        }
-        var ws = WorkspaceModel(name: "Default", repoPaths: [])
-        ws.isSystemWorkspace = true
-        workspaces.append(ws)
-
-        if let domainWorkspaceAuthorityClient {
-            let fileURL = workspaceFileURL(for: ws)
-            let operationID = UUID()
-            systemWorkspaceCreationWaiters[ws.id] = [:]
-            Task { @MainActor [self] in
-                defer { finishSystemWorkspaceCreation(workspaceID: ws.id) }
-                do {
-                    #if DEBUG
-                        await systemWorkspaceCreationWillPublishHandlerForTesting?(ws.id)
-                    #endif
-                    let outcome = try await domainWorkspaceAuthorityClient.create(
-                        ws,
-                        fileURL: fileURL,
-                        operationID: operationID
-                    )
-                    guard !isPreparingForWindowClose else { return }
-                    applyDomainAuthorityOutcome(outcome, workspaceID: ws.id)
-                    if Self.isSuccessfulDomainOutcome(outcome) { return }
-                    reportDomainAuthorityIssue(outcome, operation: "create_default")
-                } catch {
-                    guard !isPreparingForWindowClose else { return }
-                    reportDomainAuthorityFailure(
-                        error,
-                        workspaceID: ws.id,
-                        operation: "create_default"
-                    )
-                }
-                // A failed command may still have a canonical record from the presentation bridge.
-                if await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(ws.id) == nil {
-                    guard !isPreparingForWindowClose else { return }
-                    workspaces.removeAll { $0.id == ws.id }
-                }
-            }
-            return ws
-        }
-
-        do {
-            _ = try ensureWorkspaceDirectoryExists(for: ws)
-            _ = try saveWorkspaceToFile(ws, source: .createDefaultWorkspace)
-        } catch {
-            Self.logger.error("Error while creating default workspace: \(error.localizedDescription, privacy: .public)")
-        }
-        rebuildAndSaveIndex()
-        return ws
     }
 
     // MARK: - Preset Operations
@@ -1318,8 +1074,7 @@ extension WorkspaceManagerViewModel {
         let signpost = WorkspaceManagerExitPerf.begin("saveAndExitToFallback")
         defer { WorkspaceManagerExitPerf.end("saveAndExitToFallback", signpost) }
         guard !isPreparingForWindowClose else { return .cancelled("The window is closing.") }
-        let fallback = getOrCreateSystemWorkspace()
-        return await requestWorkspaceSwitch(to: fallback, reason: "saveAndExitToFallback")
+        return await requestExitToEmptyWorkspace(saveState: true, reason: "saveAndExitToFallback")
     }
 
     func performCheckIfActivePresetIsDirty(with newSelection: [FileViewModel]) {
@@ -1665,47 +1420,67 @@ extension WorkspaceManagerViewModel {
             userInfo: ["managerID": instanceID]
         )
 
-        // 6) Restore a usable active workspace. Replacing the active model with the same
-        // ID must still unload and hydrate its restored root/model state.
-        let workspaceToActivate: WorkspaceModel
+        // 6) Restore a usable active workspace, or exit to the empty chooser when no user
+        // workspace was restored. Replacing the active model with the same ID must still
+        // unload and hydrate its restored root/model state.
+        let workspaceToActivate: WorkspaceModel?
         let shouldReloadSameID: Bool
         if let oldID = oldActiveID,
-           let restoredActive = workspaces.first(where: { $0.id == oldID })
+           let restoredActive = workspaces.first(where: { $0.id == oldID && !$0.isSystemWorkspace })
         {
             workspaceToActivate = restoredActive
             shouldReloadSameID = activeWorkspaceID == restoredActive.id
-        } else if let firstWorkspace = workspaces.first {
+        } else if let firstWorkspace = workspaces.first(where: { !$0.isSystemWorkspace }) {
             workspaceToActivate = firstWorkspace
             shouldReloadSameID = activeWorkspaceID == firstWorkspace.id
         } else {
-            let fallback = getOrCreateSystemWorkspace()
-            workspaceToActivate = fallback
-            shouldReloadSameID = activeWorkspaceID == fallback.id
+            workspaceToActivate = nil
+            shouldReloadSameID = false
         }
 
-        let activationResult = if shouldReloadSameID {
-            await reactivateWorkspaceAfterReplacement(
-                workspaceToActivate,
-                reason: "backupRestoreSameIDReload"
-            )
+        let activationResult: WorkspaceSwitchResult
+        if let workspaceToActivate {
+            activationResult = if shouldReloadSameID {
+                await reactivateWorkspaceAfterReplacement(
+                    workspaceToActivate,
+                    reason: "backupRestoreSameIDReload"
+                )
+            } else {
+                await switchWorkspace(
+                    to: workspaceToActivate,
+                    saveState: false,
+                    reason: "backupRestoreActivation"
+                )
+            }
+            guard activationResult.didSwitch,
+                  activeWorkspaceID == workspaceToActivate.id
+            else {
+                throw NSError(
+                    domain: "WorkspaceManager.BackupRestore",
+                    code: 3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: activationResult.message
+                            ?? "The restored workspace could not be activated."
+                    ]
+                )
+            }
         } else {
-            await switchWorkspace(
-                to: workspaceToActivate,
+            activationResult = await exitToEmptyWorkspace(
                 saveState: false,
-                reason: "backupRestoreActivation"
+                reason: "backupRestoreEmpty"
             )
-        }
-        guard activationResult.didSwitch,
-              activeWorkspaceID == workspaceToActivate.id
-        else {
-            throw NSError(
-                domain: "WorkspaceManager.BackupRestore",
-                code: 3,
-                userInfo: [
-                    NSLocalizedDescriptionKey: activationResult.message
-                        ?? "The restored workspace could not be activated."
-                ]
-            )
+            guard activationResult.didSwitch,
+                  activeWorkspaceID == nil
+            else {
+                throw NSError(
+                    domain: "WorkspaceManager.BackupRestore",
+                    code: 3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: activationResult.message
+                            ?? "The window could not return to the workspace chooser."
+                    ]
+                )
+            }
         }
 
         // 7) If you have chat sessions you want to restore, do it now per workspace

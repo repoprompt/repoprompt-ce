@@ -1962,8 +1962,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
         let composition = WindowStateCompositionFactory.make(
             windowID: Self.allocateFixtureWindowID(),
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
 
@@ -1971,15 +1972,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             .appendingPathComponent("AgentOraclePillRoutingTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Pill Test", repoPaths: [], customStoragePath: storageRoot)
         let tabID = UUID()
         let otherTabID = UUID()
-        workspace.customStoragePath = storageRoot
         workspace.composeTabs = [ComposeTabState(id: tabID), ComposeTabState(id: otherTabID)]
         workspace.activeComposeTabID = tabID
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         await composition.oracleViewModel.loadSessionsFromWorkspace()

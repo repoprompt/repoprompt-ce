@@ -356,13 +356,8 @@ package extension AgentSessionDataService {
     /// states to idle on restore and cannot prove that a descendant's work has settled.
     func persistedChildRetirementRecords(workspace: some AgentSessionWorkspaceTarget) throws -> [AgentSessionLaneChildRetirementRecord] {
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
-        let files: [URL]
-        do {
-            files = try agentSessionFiles(in: folder)
-        } catch {
-            guard Self.isMissingDirectoryError(error), try Self.isConfirmedAbsentDirectory(at: folder)
-            else { throw error }
-            return []
+        let files = try Self.retirementDirectoryContents(at: folder) {
+            try agentSessionFiles(in: folder)
         }
         return try files.map { file in
             let header = try decoder.decode(AgentSessionHeader.self, from: Data(contentsOf: file, options: .mappedIfSafe))
@@ -382,21 +377,20 @@ package extension AgentSessionDataService {
             || (error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
     }
 
-    /// An ENOENT from the leaf is insufficient: an unreadable ancestor may hide a real child.
-    /// Confirm absence by enumerating the nearest readable parent, propagating access errors.
-    private static func isConfirmedAbsentDirectory(at folder: URL) throws -> Bool {
-        let parent = folder.deletingLastPathComponent()
-        guard parent.path != folder.path else { return false }
-        let siblings: [URL]
+    /// A missing path is empty only when a readable ancestor confirms the missing entry.
+    /// If a peer creates the directory during that check, scan it for children before retiring.
+    internal static func retirementDirectoryContents(at folder: URL, read: () throws -> [URL]) throws -> [URL] {
         do {
-            siblings = try FileManager.default.contentsOfDirectory(
-                at: parent, includingPropertiesForKeys: nil
-            )
+            return try read()
         } catch {
-            guard isMissingDirectoryError(error) else { throw error }
-            return try isConfirmedAbsentDirectory(at: parent)
+            let parent = folder.deletingLastPathComponent()
+            guard isMissingDirectoryError(error), parent.path != folder.path else { throw error }
+            let siblings = try retirementDirectoryContents(at: parent) {
+                try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)
+            }
+            guard siblings.contains(where: { $0.lastPathComponent == folder.lastPathComponent }) else { return [] }
+            return try read()
         }
-        return !siblings.contains { $0.lastPathComponent == folder.lastPathComponent }
     }
 
     private func metadataIndexNeedsFilenameReconciliation(_ index: AgentSessionMetadataIndex, folder: URL) throws -> Bool {

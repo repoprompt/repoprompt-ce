@@ -576,17 +576,11 @@ extension WindowRoutingService {
                         // Open a new window
                         let newWindow: WindowState
                         do {
-                            newWindow = try await routingService.openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+                            newWindow = try await routingService.openRoutingWindow()
                         } catch let error as WindowOpenError {
                             throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
                         } catch {
                             throw MCPError.internalError("Failed to open new window: \(error)")
-                        }
-
-                        defer {
-                            Task { @MainActor [newWindow] in
-                                newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-                            }
                         }
 
                         // Wait for the target's catalog projection before switching.
@@ -732,16 +726,11 @@ extension WindowRoutingService {
                         // Open a new window for the workspace
                         let newWindow: WindowState
                         do {
-                            newWindow = try await routingService.openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: switchToCreated)
+                            newWindow = try await routingService.openRoutingWindow()
                         } catch let error as WindowOpenError {
                             throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
                         } catch {
                             throw MCPError.internalError("Failed to open new window: \(error)")
-                        }
-                        defer {
-                            Task { @MainActor [newWindow] in
-                                newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-                            }
                         }
 
                         // Wait for initial workspace setup before creating
@@ -924,10 +913,11 @@ extension WindowRoutingService {
                     }
 
                     if closeWindow {
-                        let fallback = await MainActor.run {
-                            targetWindow.workspaceManager.getOrCreateSystemWorkspace()
-                        }
-                        let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: fallback, saveState: false)
+                        let switchResult = await targetWindow.workspaceManager.requestExitToEmptyWorkspace(
+                            saveState: false,
+                            reason: "mcpDeleteCloseWindow",
+                            silent: true
+                        )
                         if !switchResult.didSwitch {
                             throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
                         }

@@ -516,45 +516,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
-        func testActivatedTwoLaneContractWithoutSelectingWorkspaceUsesProductionAdmissionAndReturnedCalls() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { _ in
-                // Earlier journeys can update the process-wide Default document on disk.
-                // This case still goes through ordinary startup, but starts with its own ledger.
-                let sandbox = try WorkspaceTestProcessSandbox.validate()
-                let directory = sandbox.appendingPathComponent("startup-lane-\(UUID())", isDirectory: true)
-                let storage = AppProfileLocations.current.customWorkspaceDirectory(
-                    selectedDirectory: directory.appendingPathComponent("Workspaces", isDirectory: true)
-                )
-                let storageKey = "GlobalCustomStorageURL"
-                let previousStorage = UserDefaults.standard.object(forKey: storageKey)
-                UserDefaults.standard.set(storage.path, forKey: storageKey)
-                defer {
-                    if let previousStorage {
-                        UserDefaults.standard.set(previousStorage, forKey: storageKey)
-                    } else {
-                        UserDefaults.standard.removeObject(forKey: storageKey)
-                    }
-                    try? FileManager.default.removeItem(at: directory)
-                }
-                let runtime = MCPDomainRuntime(configuration: .init(
-                    mode: .app, profileIdentifier: "startup-lane-\(UUID())",
-                    storageDirectory: directory.appendingPathComponent("runtime"), workspaceStorageDirectory: storage,
-                    eventDirectory: directory.appendingPathComponent("events"), temporaryDirectory: directory.appendingPathComponent("tmp"),
-                    externalReloadInterval: nil
-                ))
-                try await runtime.start()
-                do {
-                    try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
-                        try await self.exerciseLiveDiscovery(activate: true, contractJourney: true, withoutSelectingWorkspace: true)
-                    }
-                } catch {
-                    _ = await runtime.shutdown()
-                    throw error
-                }
-                _ = await runtime.shutdown()
-            }
-        }
-
         func testBecomeOverseerRefreshesExactAgentRouteWithoutGrantDuringHeldTurn() async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await self.exerciseLiveDiscovery(activate: true)
@@ -1207,10 +1168,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 var workspace: WorkspaceModel
                 let client = DomainWorkspaceAuthorityClient(store: AppDomainRuntimeComposition.shared.runtime.workspaceStore, windowID: window.windowID)
                 if withoutSelectingWorkspace {
-                    // Use the workspace chosen by ordinary app initialization. No fixture create,
-                    // switch, activeWorkspace assignment, or workspace argument on lane creation.
-                    // Observer/chat placement is fixture-seeded in that ordinary owner.
-                    await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
                     await window.workspaceManager.waitUntilPostSwitchGitDataLoadComplete()
                     let selectedID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
                     let snapshotValue = await client.canonicalWorkspaceSnapshot(selectedID)

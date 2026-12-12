@@ -10,11 +10,10 @@ import Foundation
 ///   it early and abandon the entry while retaining it for a later accepted catalog. Abandoned entries
 ///   leave session absence unproven while allowing unrelated saved links to restore. Each completion
 ///   runs at most once.
-/// - **Protection** — the entry session capture preserves instead of a nil/System fallback. It is
-///   armed at acceptance and released only by a real selection *published after* that acceptance,
-///   by a newer acceptance, or by its own dispatch successfully selecting a System workspace. Retiring
-///   execution never releases it: explicit intent wins over dispatch, not over the preserved
-///   session identity.
+/// - **Protection** — the entry session capture preserves instead of an empty (`nil`) live selection.
+///   It is armed at acceptance and released only by a real selection *published after* that
+///   acceptance, or by a newer acceptance. Retiring execution never releases it: explicit intent
+///   wins over dispatch, not over the preserved session identity.
 ///
 /// Mutators return completions instead of invoking them so the owner installs the new state
 /// before any reentrant caller observes it. Global persistence gating and explicit-close
@@ -36,7 +35,6 @@ struct WindowRestoreLifetime {
     enum LiveSelection {
         case none
         case ephemeral
-        case system
         case persistent
     }
 
@@ -84,13 +82,11 @@ struct WindowRestoreLifetime {
     /// Accepts a non-ephemeral entry for execution and protection. Returns the displaced pending
     /// completion, which the caller must invoke after this returns; it is never dropped.
     mutating func accept(_ entry: WindowSessionEntry, completion: (() -> Void)?) -> (() -> Void)? {
-        assert(!entry.isEphemeral, "Ephemeral entries are completed by the owner, never accepted")
+        assert(!entry.isEphemeral && !entry.isSystemWorkspace, "Ephemeral and legacy system entries are completed by the owner, never accepted")
         acceptanceSequence &+= 1
         let displaced = pending?.completion
         pending = Dispatch(entry: entry, completion: completion, acceptanceSequence: acceptanceSequence)
         pendingIsAbandoned = false
-        // Even a System entry can name an unavailable UUID. Protect it until the exact
-        // identity is selected, rather than assuming the provisional Default is equivalent.
         protection = Protection(entry: entry, acceptanceSequence: acceptanceSequence)
         return displaced
     }
@@ -128,30 +124,21 @@ struct WindowRestoreLifetime {
         inFlightAcceptances.remove(acceptanceSequence)
     }
 
-    /// A real (non-System) selection was published. Releases protection only for acceptances
+    /// A real workspace selection was published. Releases protection only for acceptances
     /// that the selection's publication followed.
     mutating func noteRealSelectionPublished(_ witness: SelectionWitness) {
         guard let protection, protection.acceptanceSequence <= witness.acceptanceSequence else { return }
         self.protection = nil
     }
 
-    /// The dispatched acceptance successfully selected its System workspace.
-    /// Never releases a newer acceptance's protection.
-    mutating func releaseProtection(forDispatchedAcceptance sequence: UInt64) {
-        guard protection?.acceptanceSequence == sequence else { return }
-        protection = nil
-    }
-
     /// Session capture policy. Ephemeral exclusion wins over protection; protection overrides
-    /// only a missing or System live selection; a real persistent selection always captures live.
+    /// only an empty live selection; a real persistent selection always captures live.
     func captureDisposition(for selection: LiveSelection) -> CaptureDisposition {
         switch selection {
         case .none:
             protection.map { .preserve($0.entry) } ?? .omit
         case .ephemeral:
             .omit
-        case .system:
-            protection.map { .preserve($0.entry) } ?? .captureLive
         case .persistent:
             .captureLive
         }

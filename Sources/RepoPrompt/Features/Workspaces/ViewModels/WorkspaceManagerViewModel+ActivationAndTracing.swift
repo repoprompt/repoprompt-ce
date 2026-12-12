@@ -15,172 +15,24 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceManagerViewModel {
-    // MARK: - Initial Default activation ownership
+    // MARK: - Workspace activation ownership
 
-    @MainActor
-    final class InitialDefaultActivationAttempt {
-        /// Monotonic: explicit intent or close revokes startup permission for good.
-        var isSuperseded = false
-        /// Linked only after actual switch admission.
-        var switchOperationID: UUID?
-        /// Set in the same MainActor turn as the startup-owned active-ID assignment.
-        var didPublishSelection = false
-    }
-
-    private func initialDefaultActivationMayProceed(_ attempt: InitialDefaultActivationAttempt) -> Bool {
-        !attempt.isSuperseded
-            && !Task.isCancelled
-            && !isPreparingForWindowClose
-            && !hasEstablishedWorkspaceSelection
-    }
-
-    func initialDefaultAttempt(owning operationID: UUID) -> InitialDefaultActivationAttempt? {
-        guard let attempt = initialDefaultActivationAttempt,
-              attempt.switchOperationID == operationID
-        else { return nil }
-        return attempt
-    }
-
-    func markInitialDefaultActivationSuperseded() {
-        guard let attempt = initialDefaultActivationAttempt, !attempt.isSuperseded else { return }
-        attempt.isSuperseded = true
-        #if DEBUG
-            initialDefaultActivationDidSupersedeHandlerForTesting?()
-        #endif
-    }
-
-    /// Explicit (non-startup) activation entry: revoke startup first, then let Window retire any
-    /// not-yet-dispatched restore. Harmless when repeated by wrapper entry points.
+    /// Explicit (non-startup) activation entry: let Window retire any not-yet-dispatched restore.
+    /// Harmless when repeated by wrapper entry points.
     func noteNonStartupWorkspaceActivationRequested() {
-        markInitialDefaultActivationSuperseded()
         onNonStartupWorkspaceActivationRequested?()
     }
 
-    /// Joins startup only when its recorded operation currently owns the switch. An unresolved
-    /// Default lookup never delays explicit activation.
-    func joinAdmittedInitialDefaultActivationIfNeeded() async {
-        guard let attempt = initialDefaultActivationAttempt,
-              let task = initialDefaultActivationTask,
-              let operationID = attempt.switchOperationID,
-              activeWorkspaceSwitch?.operationID == operationID
-        else { return }
-        await task.value
+    func explicitActivationCancellation(for workspace: WorkspaceModel) -> WorkspaceSwitchResult? {
+        explicitActivationCancellation(targetName: workspace.name)
     }
 
-    func explicitActivationCancellation(for workspace: WorkspaceModel) -> WorkspaceSwitchResult? {
+    func explicitActivationCancellation(targetName: String) -> WorkspaceSwitchResult? {
         if isPreparingForWindowClose {
-            return .cancelled("Workspace switch to \"\(workspace.name)\" was cancelled because the window is closing.")
+            return .cancelled("Workspace switch to \"\(targetName)\" was cancelled because the window is closing.")
         }
         guard Task.isCancelled else { return nil }
-        return .cancelled("Workspace switch to \"\(workspace.name)\" was cancelled before admission.")
-    }
-
-    func preAdmissionInterruption(
-        for workspace: WorkspaceModel,
-        initialDefaultAttempt: InitialDefaultActivationAttempt?
-    ) -> WorkspaceSwitchResult? {
-        if let initialDefaultAttempt {
-            guard initialDefaultActivationMayProceed(initialDefaultAttempt) else {
-                return .cancelled("Initial workspace activation was superseded before admission.")
-            }
-            return nil
-        }
-        return explicitActivationCancellation(for: workspace)
-    }
-
-    func runInitialDefaultActivation(attempt: InitialDefaultActivationAttempt) async {
-        let initialSwitchSpan = StartupPhaseLog.begin(.initialDefaultSwitch, window: promptViewModel.windowID)
-        defer {
-            initialSwitchSpan.end()
-            finishInitialDefaultActivation()
-        }
-        guard initialDefaultActivationMayProceed(attempt) else { return }
-        #if DEBUG
-            if let initialDefaultResolutionHandlerForTesting {
-                guard await initialDefaultResolutionHandlerForTesting() == .proceed else { return }
-                guard initialDefaultActivationMayProceed(attempt) else { return }
-            }
-        #endif
-        guard let candidate = await findOrCreatePublishedDefaultWorkspace(),
-              initialDefaultActivationMayProceed(attempt)
-        else { return }
-        // Recheck System identity after the awaited authority lookup before activation.
-        guard candidate.isSystemWorkspace,
-              workspace(withID: candidate.id)?.isSystemWorkspace == true
-        else {
-            reportInitialDefaultNonSystemCandidate(workspaceID: candidate.id)
-            return
-        }
-        _ = await performDirectWorkspaceSwitch(
-            to: candidate,
-            saveState: false,
-            reason: "internal",
-            deletionToken: nil,
-            initialDefaultAttempt: attempt
-        )
-    }
-
-    /// Clears one-shot startup ownership before initialization callbacks, with no suspension between,
-    /// so a queued restore released here never mistakes finished startup for an admitted switch.
-    private func finishInitialDefaultActivation() {
-        initialDefaultActivationAttempt = nil
-        initialDefaultActivationTask = nil
-        completeInitialization()
-    }
-
-    private func reportInitialDefaultNonSystemCandidate(workspaceID: UUID) {
-        reportDomainAuthorityFailure(
-            InitialDefaultSelectionError.nonSystemCandidate(workspaceID: workspaceID),
-            workspaceID: workspaceID,
-            operation: "initial_default_selection"
-        )
-    }
-
-    /// Startup-only publication fence, evaluated after the existing authority checks and DEBUG
-    /// gate. Marks publication in the same MainActor turn as the caller's assignment.
-    func initialDefaultPublicationRejection(
-        operationID: UUID,
-        workspaceID: UUID
-    ) -> WorkspaceSwitchResult? {
-        guard let attempt = initialDefaultAttempt(owning: operationID) else { return nil }
-        // Closing fences startup recovery too; supersession does not (recovery is not a new
-        // startup publication).
-        if isPreparingForWindowClose {
-            return .cancelled("Initial workspace activation was cancelled because the window is closing.")
-        }
-        guard recoveringWorkspaceSwitchOperationID != operationID else { return nil }
-        guard ownsWorkspaceSwitchOperation(operationID),
-              initialDefaultActivationMayProceed(attempt)
-        else {
-            return .cancelled("Initial workspace activation was superseded before publication.")
-        }
-        guard workspace(withID: workspaceID)?.isSystemWorkspace == true else {
-            reportInitialDefaultNonSystemCandidate(workspaceID: workspaceID)
-            return .cancelled("Initial workspace activation rejected a non-System candidate.")
-        }
-        attempt.didPublishSelection = true
-        if let model = workspace(withID: workspaceID), Self.isSyntheticFallbackWorkspace(model),
-           !model.normalizationRequiresSave, !model.composeTabsDecodeWasLossy,
-           model.composeTabs.count == 1, model.stashedTabs.isEmpty,
-           let tab = model.composeTabs.first, tab.id == model.activeComposeTabID,
-           tab.activeAgentSessionID == nil, tab.activeChatSessionID == nil,
-           model.currentPromptText?.isEmpty != false, tab.promptText.isEmpty,
-           tab.selection == .init(), tab.expandedFolders.isEmpty, tab.selectedMetaPromptIDs.isEmpty,
-           stateVersionByWorkspaceID[workspaceID, default: 0] == 0,
-           !hasUnsavedWorkingPublication(workspaceID: workspaceID),
-           let revisions = domainWorkspaceRevisionsByID[workspaceID], revisions.dirtyRevision == nil,
-           let digest = domainWorkspaceDigestsByID[workspaceID]
-        {
-            startupDefaultDeparture = (model, digest)
-        }
-        return nil
-    }
-
-    /// Lifecycle join of owned startup work; never mutates selection or retries.
-    func awaitInitialWorkspaceActivationCompletion() async {
-        if let initialDefaultActivationTask {
-            await initialDefaultActivationTask.value
-        }
+        return .cancelled("Workspace switch to \"\(targetName)\" was cancelled before admission.")
     }
 
     /// Returns the workspace with the given identifier, if loaded.
@@ -581,9 +433,8 @@ extension WorkspaceManagerViewModel {
         currentBaseRoot.appendingPathComponent("workspacesIndex.json")
     }
 
-    func shouldShowWorkspaceSwitchOverlay(for workspace: WorkspaceModel) -> Bool {
-        guard isInitialized else { return false }
-        return !workspace.isSystemWorkspace
+    func shouldShowWorkspaceSwitchOverlay(for _: WorkspaceModel) -> Bool {
+        isInitialized
     }
 
     func showWorkspaceSwitchOverlay(for workspace: WorkspaceModel) {

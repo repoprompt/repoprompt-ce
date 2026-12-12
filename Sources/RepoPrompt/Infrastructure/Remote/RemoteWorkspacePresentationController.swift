@@ -143,7 +143,7 @@ final class RemoteWorkspacePresentationController {
         _ workspaceID: UUID, manager: WindowStatesManager, authorizeDispatch: RemoteDispatchAuthorization
     ) async throws {
         let window = try await manager.openNewMainWindow(
-            deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: workspaceID
+            matchingRestoreWorkspaceID: workspaceID
         )
         defer {
             if !manager.isTerminating, window.nsWindow != nil, isIdle(window), isWelcomeWindow(window),
@@ -151,7 +151,6 @@ final class RemoteWorkspacePresentationController {
             {
                 window.requestClose()
             }
-            window.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: !window.isClosing)
         }
         await window.awaitWorkspaceRoutingReadiness()
         await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID, openedWindowID: window.windowID)
@@ -182,11 +181,12 @@ final class RemoteWorkspacePresentationController {
             throw RemoteAgentControlServiceError.commandRejected("The Mac window could not be closed.")
         }
 
-        let fallback = window.workspaceManager.getOrCreateSystemWorkspace()
-        guard fallback.id != workspaceID, fallback.repoPaths.isEmpty else {
-            throw RemoteAgentControlServiceError.commandRejected("The Mac could not return to its welcome workspace.")
+        let result = await window.workspaceManager.requestExitToEmptyWorkspace(
+            saveState: true, reason: "remote_workspace_presentation", silent: true
+        )
+        guard !window.isClosing, window.workspaceManager.activeWorkspaceID == nil else {
+            throw RemoteAgentControlServiceError.commandRejected(result.message ?? "The Mac could not return to its welcome workspace.")
         }
-        try await switchWorkspace(in: window, to: fallback)
     }
 
     private func switchWorkspace(in window: WindowState, to workspace: WorkspaceModel) async throws {
@@ -199,10 +199,7 @@ final class RemoteWorkspacePresentationController {
     }
 
     private func isWelcomeWindow(_ window: WindowState) -> Bool {
-        let manager = window.workspaceManager
-        if manager.activeWorkspaceID == nil { return true }
-        guard let workspace = manager.activeWorkspace else { return false }
-        return workspace.isSystemWorkspace && workspace.repoPaths.isEmpty
+        window.workspaceManager.activeWorkspaceID == nil
     }
 
     private func isIdle(_ window: WindowState) -> Bool {

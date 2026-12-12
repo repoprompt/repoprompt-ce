@@ -119,7 +119,7 @@ import XCTest
                 loadStoredAPISettingsDataOnInit: false
             )
             WindowStatesManager.shared.registerWindowState(window)
-            await manager.awaitInitialized()
+            await window.awaitWorkspaceRoutingReadiness(for: fixture.workspace.id)
             let workspace = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
             _ = await manager.switchWorkspace(to: workspace, saveState: false, reason: "isolated discovery fixture")
             XCTAssertEqual(manager.activeWorkspaceID, workspace.id)

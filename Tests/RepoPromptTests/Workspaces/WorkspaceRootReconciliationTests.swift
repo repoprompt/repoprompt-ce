@@ -342,8 +342,7 @@ import XCTest
                     digestsByWorkspaceID: [fixture.workspace.id: before.canonical.document.contentDigest],
                     healthByWorkspaceID: [fixture.workspace.id: before.canonical.health],
                     catalogRevision: oldCatalog.catalogRevision,
-                    publicationSequence: oldCatalog.publicationSequence,
-                    canonicalSystemWorkspaceIDs: []
+                    publicationSequence: oldCatalog.publicationSequence
                 )
                 XCTAssertEqual(fixture.manager.debugDomainAuthorityBaseline(for: fixture.workspace.id).revisions, newer?.revisions)
             }

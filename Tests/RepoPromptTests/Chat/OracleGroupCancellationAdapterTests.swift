@@ -539,7 +539,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
         let windows = [-9330, -9331].map { id in
             WindowStateCompositionFactory.make(
-                windowID: id, deferredInitialAgentSystemWorkspaceRefresh: true, sharedMCPService: MCPService(),
+                windowID: id, sharedMCPService: MCPService(),
                 domainRuntime: runtime, loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
             )
         }
@@ -620,7 +620,6 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     func testBackgroundRegistrySharesProcessIdentityAcrossProductionAccessPaths() async {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9326,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService(),
             loadStoredAPISettingsDataOnInit: false,
             automaticProviderModelDiscoveryEnabled: false
@@ -644,8 +643,9 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
     func testStreamedPrimaryProgressSuppliesCancellationPartialAfterAuxiliarySettles() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9325,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -658,14 +658,11 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Cancellation Group Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -1436,7 +1433,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let generation = oracle.workspaceChatSessionLoadGenerationForTesting
         if change == .otherWindowWithoutChat || change == .otherWindowWithChat {
             let departing = WindowStateCompositionFactory.make(
-                windowID: -9327, deferredInitialAgentSystemWorkspaceRefresh: true,
+                windowID: -9327,
                 sharedMCPService: MCPService(), loadStoredAPISettingsDataOnInit: false,
                 automaticProviderModelDiscoveryEnabled: false
             )

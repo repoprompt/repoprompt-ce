@@ -27,8 +27,8 @@ struct AgentModeView: View {
         promptManager.activeComposeTabID
     }
 
-    private var isSystemWorkspaceMode: Bool {
-        workspaceManager.activeWorkspace?.isSystemWorkspace ?? true
+    private var hasNoActiveWorkspace: Bool {
+        workspaceManager.activeWorkspace == nil
     }
 
     init(
@@ -41,8 +41,7 @@ struct AgentModeView: View {
         self.promptManager = promptManager
         _workspaceManager = ObservedObject(wrappedValue: windowState.workspaceManager)
 
-        let isSystem = windowState.workspaceManager.activeWorkspace?.isSystemWorkspace ?? true
-        _navigationController = StateObject(wrappedValue: AgentModeNavigationController(isSystemWorkspaceMode: isSystem))
+        _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
             rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
             rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
@@ -154,7 +153,7 @@ struct AgentModeView: View {
         }
         .onAppear {
             navigationController.onAppear(
-                isSystem: isSystemWorkspaceMode,
+                isEmptyWorkspace: hasNoActiveWorkspace,
                 windowState: windowState,
                 agentModeVM: agentModeVM
             )
@@ -165,9 +164,9 @@ struct AgentModeView: View {
         .onChange(of: navigationController.columnVisibility, initial: true) { _, visibility in
             windowState.setAgentSidebarCollapsed(visibility == .detailOnly)
         }
-        .onChange(of: isSystemWorkspaceMode) { _, isSystem in
+        .onChange(of: hasNoActiveWorkspace) { _, isEmpty in
             navigationController.onWorkspaceModeChanged(
-                isSystem: isSystem,
+                isEmptyWorkspace: isEmpty,
                 windowState: windowState,
                 agentModeVM: agentModeVM
             )
@@ -177,7 +176,7 @@ struct AgentModeView: View {
         ) { note in
             if let id = note.userInfo?["windowID"] as? Int,
                id == windowState.windowID,
-               !isSystemWorkspaceMode
+               !hasNoActiveWorkspace
             {
                 toggleAgentSessionSidebar()
             }

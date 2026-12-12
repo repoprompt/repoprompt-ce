@@ -149,7 +149,6 @@ struct AgentSidebarRestoreJoin: Equatable {
 
     enum DeferralReason: Equatable {
         case agentModeInactive
-        case initialSystemDeferral
     }
 
     enum IndexSide: Equatable {

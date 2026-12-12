@@ -704,7 +704,7 @@ import SwiftUI
                         windowID: selectedWindowID,
                         tabID: nil,
                         workspaceID: workspace?.id,
-                        workspaceName: workspace?.isSystemWorkspace == true ? "Default (no workspace loaded)" : workspace?.name,
+                        workspaceName: workspace?.name,
                         tabName: nil,
                         repoPaths: workspace.map { WorkspaceManagerViewModel.loadableRepoPaths(for: $0) } ?? [],
                         explicitlyBound: false,
@@ -744,11 +744,7 @@ import SwiftUI
                         let workspace = window.workspaceManager.activeWorkspace
                         let activeTabID = window.promptManager.activeComposeTabID
                         let workspaceID: Any = workspace?.id.uuidString ?? NSNull()
-                        let workspaceName: Any = if workspace?.isSystemWorkspace == true {
-                            "Default (no workspace loaded)"
-                        } else {
-                            workspace?.name ?? NSNull()
-                        }
+                        let workspaceName: Any = workspace?.name ?? NSNull()
                         let workspaceInstanceNumber: Any = workspace.flatMap {
                             window.workspaceInstanceNumber(for: $0.id)
                         } ?? NSNull()

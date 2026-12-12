@@ -55,7 +55,7 @@ struct ContentRootShellView: View {
 
             if showWorkspaceSwitchOverlay {
                 WorkspaceSwitchLoadingOverlay {
-                    await viewModel.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+                    await viewModel.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
                 }
                 .zIndex(999)
             }

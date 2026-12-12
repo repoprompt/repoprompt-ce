@@ -506,8 +506,6 @@ extension AgentModeViewModel {
                     }
                 }
                 if activity == nil {
-                    // A deferral declined while the switch held the owner non-current settles now.
-                    settleDeclinedSystemDeferralJoin()
                     // Re-evaluate again after the manager finishes the switch operation (§3/§4.5).
                     Task { @MainActor [weak self] in
                         guard let self, !isActiveUISyncSuppressed else { return }
@@ -1232,76 +1230,6 @@ extension AgentModeViewModel {
         if didUpdateCurrentTab {
             ui.statusPills.update(makeStatusPillsSnapshot())
         }
-    }
-
-    func deferInitialSystemWorkspaceSessionListRefresh(reason: String) {
-        initialSystemWorkspaceSessionListRefreshDeferralReason = reason
-        initialSystemWorkspaceSessionListRefreshDeferralFallbackTask?.cancel()
-        initialSystemWorkspaceSessionListRefreshDeferralFallbackTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 10_000_000_000)
-            } catch {
-                return
-            }
-            self?.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: true)
-        }
-        #if DEBUG
-            restorePerfRecorder.log(
-                "agentSessionIndex.initialSystemRefreshDeferral armed windowID=\(windowID) reason=\(reason) fallbackMS=10000"
-            )
-        #endif
-    }
-
-    func finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: Bool = true) {
-        guard let reason = initialSystemWorkspaceSessionListRefreshDeferralReason else { return }
-        initialSystemWorkspaceSessionListRefreshDeferralFallbackTask?.cancel()
-        initialSystemWorkspaceSessionListRefreshDeferralFallbackTask = nil
-        initialSystemWorkspaceSessionListRefreshDeferralReason = nil
-        #if DEBUG
-            restorePerfRecorder.log(
-                "agentSessionIndex.initialSystemRefreshDeferral cleared windowID=\(windowID) reason=\(reason) refreshIfStillSystem=\(refreshIfStillSystem)"
-            )
-        #endif
-        guard refreshIfStillSystem,
-              isAgentModeActive,
-              workspaceManager?.isSwitchingWorkspace != true,
-              let workspace = workspaceManager?.activeWorkspace,
-              workspace.isSystemWorkspace
-        else {
-            settleDeclinedSystemDeferralJoin()
-            return
-        }
-        guard let owner = sessionIndexOwner,
-              sessionIndexStore.isOwnerCurrent(owner)
-        else {
-            return
-        }
-        sessionIndexStore.setSessionListCacheReady(false, for: owner)
-        refreshSessionListCache(for: workspace, owner: owner)
-    }
-
-    /// A cleared System deferral that starts no refresh must not leave a join pending on it (§5.5):
-    /// a scheduled switch/adoption replaces the owner, Agent Mode off retains deferred-inactive, and
-    /// otherwise the abandoned deferral settles with the existing skip policy (empty base, ready).
-    private func settleDeclinedSystemDeferralJoin() {
-        // An in-flight switch is not relied on to settle it: an aborted switch keeps this owner, and a
-        // completed one installs a successor that discards this join anyway.
-        guard initialSystemWorkspaceSessionListRefreshDeferralReason == nil,
-              let owner = currentPaneOwner,
-              let join = sessionIndexStore.ownerValidatedSidebarRestoreJoin,
-              join.index == .deferred(.initialSystemDeferral)
-        else { return }
-        if !isAgentModeActive {
-            sessionIndexStore.deferSidebarRestoreIndex(.agentModeInactive, owner: owner)
-            return
-        }
-        sessionIndexStore.recordSidebarRestoreIndexTerminal(
-            generation: nil,
-            owner: owner,
-            outcome: .skipped,
-            entries: [:],
-            ready: true
-        )
     }
 
     func toggleContextComposerIfActive() {

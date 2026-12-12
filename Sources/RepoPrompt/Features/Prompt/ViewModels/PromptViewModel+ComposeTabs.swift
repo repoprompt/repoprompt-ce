@@ -227,6 +227,21 @@ extension PromptViewModel {
     }
 
     @MainActor
+    func clearComposeTabsForEmptyWorkspace() {
+        activeTabApplyTask?.cancel()
+        activeTabApplyTask = nil
+        activeTabApplyTaskTabID = nil
+        activeTabApplyTaskGeneration = nil
+        setCurrentComposeTabs([])
+        setCurrentStashedTabs([])
+        setSidebarWorkspaceSnapshot(nil)
+        setActiveComposeTabID(nil)
+        setDirtyTabIDs([])
+        updateActiveTabDirtyState()
+        promptText = ""
+    }
+
+    @MainActor
     func prepareProvisionalAgentAdmissionProjectionRemoval(
         _ identity: AgentProvisionalAdmissionIdentity
     ) -> ProvisionalAgentAdmissionProjectionRemoval? {
