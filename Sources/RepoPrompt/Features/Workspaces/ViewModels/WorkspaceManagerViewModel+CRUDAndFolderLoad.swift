@@ -825,7 +825,7 @@ extension WorkspaceManagerViewModel {
             return updated
         } catch {
             if domainWorkspaceAuthorityClient != nil {
-                let reconciled = await reconcileDuplicateCleanupAuthorityAfterFailedSave()
+                let reconciled = await reconcileAuthorityAfterFailedSave()
                 if reconciled {
                     _ = await refreshAuthorityConsolidatedRestoreClassification(
                         workspaceID: original.id

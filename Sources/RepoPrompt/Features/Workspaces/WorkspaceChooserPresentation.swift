@@ -37,16 +37,11 @@ extension DomainWorkspaceCatalogEntry: WorkspaceMenuItem {
 
 enum WorkspaceLibraryClassification {
     static func isTemporary(isEphemeral: Bool, isSavedWorkspace: Bool?, repoPaths: [String]) -> Bool {
-        if isEphemeral { return true }
-        if let isSavedWorkspace { return !isSavedWorkspace }
-        return !repoPaths.isEmpty && repoPaths.allSatisfy { rawPath in
-            let path = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
-            let components = URL(fileURLWithPath: path).pathComponents
-            return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-                || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
-                || components.contains(".repoprompt-worktrees")
-                || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
-        }
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        ) == .scratch
     }
 }
 

@@ -163,9 +163,12 @@ final class CommandCenterComposerModel: ObservableObject {
     }
 
     func openFolder(pick: @escaping () async -> URL? = {
-        await OpenPanelService.shared.pickFolder(title: PersistentFolderWorkspaceResolver.panelTitle, message: PersistentFolderWorkspaceResolver.panelMessage)
+        await OpenPanelService.shared.pickFolder(
+            title: DomainWorkspaceAuthorityClient.openFolderPanelTitle,
+            message: DomainWorkspaceAuthorityClient.openFolderPanelMessage
+        )
     }, resolve: @escaping (URL) async throws -> WorkspaceModel = {
-        try await PersistentFolderWorkspaceResolver.resolve(folderURL: $0).workspace
+        try await DomainWorkspaceAuthorityClient.openMatchingOrCreateFolderWorkspace(folderURL: $0).workspace
     }) {
         guard !isOpeningFolder, !isSending else { return }
         isOpeningFolder = true

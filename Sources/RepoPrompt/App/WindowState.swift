@@ -1168,11 +1168,6 @@ class WindowState: ObservableObject {
 }
 
 extension WindowState: WorkspaceWindowHost {
-    func hasActiveWorkPreventingDuplicateCleanup() -> Bool {
-        let impact = makeCloseImpactSnapshot()
-        return impact.activeItems.contains { $0.count > 0 } || impact.mcp.activeExecutionCount > 0
-    }
-
     func drainTrackedAutosaves(for workspaceID: UUID) async {
         await oracleViewModel.drainTrackedAutosaves(for: workspaceID)
     }
