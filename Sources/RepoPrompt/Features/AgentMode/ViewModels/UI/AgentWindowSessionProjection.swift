@@ -2,21 +2,13 @@ import Combine
 import Foundation
 import RepoPromptAgentRuntime
 
-extension AgentSessionCarrierResolver.RuntimeOwner {
-    /// Entry shared by Command Center and sibling windows. The existing composer
-    /// transaction performs admission and owns the claim through acknowledgement.
-    func submitHumanTurn(_ text: String) async -> AgentModeViewModel.UserTurnSubmissionResult {
-        let vm = location.window.agentModeViewModel
-        guard !Task.isCancelled, SessionAdminWindows.isCurrent(self),
-              let target = vm.makeComposerSubmitTarget(tabID: session.tabID, session: session),
-              target.route == .existingAgentSession
-        else {
-            return .blocked(message: "The session changed before Send.")
-        }
-        return await vm.submitUserTurnCreatingSessionIfNeeded(
-            text: text, target: target, draftOrigin: .separateEditor, createAndActivateSessionTab: { nil }
-        )
-    }
+/// App composition resolves these actions for a fresh writer identity on each
+/// invocation. The reader never caches a window or keeps its presenter alive.
+@MainActor
+struct AgentWindowSessionActions {
+    typealias Resolver = @MainActor (AgentSessionRuntimeStore.WriterIdentity, UUID) -> AgentWindowSessionActions?
+    let submit: @MainActor (String) async -> AgentModeViewModel.UserTurnSubmissionResult
+    let reveal: @MainActor () async -> Void
 }
 
 /// A window can follow an exact writer without acquiring its mutable session,
@@ -38,10 +30,8 @@ final class AgentWindowSessionProjection: Identifiable {
               case let .unique(writer) = destination.runtimeSessionStore.resolveWriter(
                   sessionID: sessionID, expectedWorkspaceID: workspaceID
               ), writer.scope !== destination.runtimeSessionStore, writer.binding.tabID == tabID,
-              writer.isCurrent,
               !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
-              let host = writer.scope.executableHost,
-              AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host),
+              let host = writer.currentCanonicalHost,
               host.workspaceActivation?.retainedCarrierSessionID == nil
         else { return nil }
         self.destination = destination
@@ -67,9 +57,7 @@ final class AgentWindowSessionProjection: Identifiable {
               !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: identity.sessionID),
               case let .unique(writer) = destination.runtimeSessionStore.resolveWriter(
                   sessionID: identity.sessionID, expectedWorkspaceID: identity.workspaceID
-              ), writer.identity == identity, writer.isCurrent,
-              let host = writer.scope.executableHost,
-              AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
+              ), writer.identity == identity, writer.currentCanonicalHost != nil
         else { return nil }
         return writer
     }
@@ -78,38 +66,25 @@ final class AgentWindowSessionProjection: Identifiable {
         currentWriter != nil
     }
 
-    private func presenter() -> AgentSessionCarrierResolver.RuntimeOwner? {
-        guard currentWriter != nil else { return nil }
-        let evidence = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.allWindows, sessionIDs: [identity.sessionID], includeRuntimeOwners: true
-        )
-        guard let owner = evidence.presenter(
-            sessionID: identity.sessionID, workspaceID: identity.workspaceID, tabID: tabID
-        ), owner.writer.identity == identity else { return nil }
-        return owner
-    }
-
     func send(_ text: String) async -> AgentModeViewModel.UserTurnSubmissionResult {
-        guard let owner = presenter(), owner.session.hasLoadedPersistedState,
-              !owner.session.terminalCommitInProgress
+        guard let writer = currentWriter, writer.session.hasLoadedPersistedState,
+              !writer.session.terminalCommitInProgress,
+              let actions = destination?.ui.sharedSession.resolveActions?(identity, tabID)
         else {
             return .blocked(message: "Session ownership changed. Reopen the chat before sending.")
         }
-        return await owner.submitHumanTurn(text)
+        return await actions.submit(text)
     }
 
     func reveal() async {
-        guard let owner = presenter() else { return }
-        _ = await AppDeepLinkRouter.shared.route(agentSession: .init(
-            windowID: owner.location.window.windowID, workspaceID: identity.workspaceID,
-            tabID: tabID, sessionID: identity.sessionID
-        ))
+        guard currentWriter != nil, let actions = destination?.ui.sharedSession.resolveActions?(identity, tabID) else { return }
+        await actions.reveal()
     }
 
     /// An explicit visit to a detached writer reuses the adoption transaction.
     /// It validates the owner again after every suspension before installing the host.
     func resumeHere() async {
-        guard let writer = currentWriter, AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+        guard let writer = currentWriter, writer.hasDetachedCanonicalHost,
               let destination, var workspace = destination.workspaceManager?.activeWorkspace,
               workspace.composeTabs.contains(where: { $0.id == tabID && $0.activeAgentSessionID == identity.sessionID })
         else { return }
@@ -135,6 +110,7 @@ final class AgentWindowSessionDraft: ObservableObject {
 
 @MainActor
 final class AgentWindowSessionStore: ObservableObject {
+    var resolveActions: AgentWindowSessionActions.Resolver?
     private var drafts: [UUID: (AgentSessionRuntimeStore.WriterIdentity, AgentWindowSessionDraft)] = [:]
 
     func draft(for identity: AgentSessionRuntimeStore.WriterIdentity) -> AgentWindowSessionDraft {

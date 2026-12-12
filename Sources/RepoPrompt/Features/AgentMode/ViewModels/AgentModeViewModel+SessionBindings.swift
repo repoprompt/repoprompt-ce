@@ -76,9 +76,10 @@ extension AgentModeViewModel {
             return
         }
         guard isAgentModeActive else {
-            // The host has settled. Inactive UI defers hydration only. Keeping the
-            // switch fence here indefinitely blocks a later human or remote send.
-            if allowDuringWorkspaceSwitch, !isAwaitingWorkspaceAdoption {
+            // Only a committed canonical host has settled independently of the
+            // UI. The legacy path still needs activation before a passive editor
+            // refresh may allocate a session in the selected tab.
+            if allowDuringWorkspaceSwitch, runtimeHost.workspaceActivation != nil, !isAwaitingWorkspaceAdoption {
                 workspaceSwitchInFlight = false
                 activeSessionLoadInProgressTabID = nil
             }

@@ -21,7 +21,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
 
     init(writer: AgentSessionRuntimeStore.Writer, title: String) {
         self.title = title
-        isDetached = AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
+        isDetached = writer.hasDetachedCanonicalHost
         isLoading = !writer.session.hasLoadedPersistedState || writer.session.terminalCommitInProgress
         snapshot = isLoading ? nil : Self.makeSnapshot(writer.session)
         let identity = writer.identity
@@ -39,7 +39,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                     observation?.cancel()
                     return
                 }
-                let detached = AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(current)
+                let detached = current.hasDetachedCanonicalHost
                 if isDetached != detached { isDetached = detached }
                 // The terminal barrier publishes a new invalidation when it releases the committed view.
                 guard !session.terminalCommitInProgress else { return }
