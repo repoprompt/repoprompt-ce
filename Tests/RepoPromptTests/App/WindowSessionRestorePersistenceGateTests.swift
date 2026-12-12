@@ -556,6 +556,68 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         )
     }
 
+    func testConcurrentNavigationRechecksTheFirstDestinationAndIgnoresCancelledRequests() async {
+        let navigation = WorkspaceWindowNavigation()
+        let first = UUID()
+        let other = UUID()
+        var openCount = 0
+        var existing = false
+        func focusOrOpen() async {
+            guard await navigation.begin(first) else { return }
+            defer { navigation.end(first) }
+            if !existing {
+                openCount += 1
+                await Task.yield()
+                existing = true
+            }
+        }
+        let acquired = await navigation.begin(first)
+        XCTAssertTrue(acquired)
+        let second = Task { @MainActor in await focusOrOpen() }
+        let third = Task { @MainActor in await focusOrOpen() }
+        let cancelled = Task { @MainActor in await navigation.begin(first) }
+        let independent = await navigation.begin(other)
+        XCTAssertTrue(independent)
+        navigation.end(other)
+        cancelled.cancel()
+        let granted = await cancelled.value
+        XCTAssertFalse(granted)
+        XCTAssertEqual(openCount, 0)
+        navigation.end(first)
+        await second.value
+        await third.value
+        XCTAssertEqual(openCount, 1)
+    }
+
+    func testSupersededNavigationWaitsForAttachmentAndNeverDiscardsRestoredOrExplicitWindows() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: file)
+        let request = UUID()
+        let provisional = WindowState(openIntentOverride: .some(.mcp(requestID: request)), windowStatesManager: manager)
+        let manual = WindowState(openIntentOverride: .some(.empty), windowStatesManager: manager)
+        for window in [provisional, manual] {
+            manager.registerWindowState(window)
+            await window.workspaceManager.awaitInitialized()
+            window.discardUnusedNavigationWindow()
+        }
+        XCTAssertNil(manual.unusedNavigationRequest)
+        XCTAssertEqual(provisional.unusedNavigationRequest, request)
+        XCTAssertFalse(manual.takeNavigationCloseIfReady(attached: true))
+        XCTAssertTrue(provisional.takeNavigationCloseIfReady(attached: true))
+        XCTAssertFalse(provisional.takeNavigationCloseIfReady(attached: true))
+        provisional.discardUnusedNavigationWindow()
+        _ = provisional.restoreLifetime.accept(makeEntry(name: "Intentional restore"), completion: nil)
+        XCTAssertFalse(provisional.takeNavigationCloseIfReady(attached: true))
+        XCTAssertNil(provisional.unusedNavigationRequest)
+        XCTAssertTrue(provisional.restoreLifetime.hasPendingEntry)
+        for window in [provisional, manual] {
+            window.beginClose()
+            await window.tearDown()
+            manager.unregisterWindowState(window)
+        }
+    }
+
     func testScopedWorkspaceDeepLinkCanClaimOnlyExactMatchingSlot() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .milliseconds(80)))
         var appliedByWindow: [Int: UUID] = [:]

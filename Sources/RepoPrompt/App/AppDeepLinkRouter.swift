@@ -20,7 +20,6 @@ final class AppDeepLinkRouter {
     static let shared = AppDeepLinkRouter()
 
     private let windowStatesManager: WindowStatesManager
-    private var workspaceRoutesInFlight: Set<UUID> = []
     private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
     private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
@@ -359,8 +358,8 @@ final class AppDeepLinkRouter {
             windowStatesManager.pendingURLs.append(sourceURL)
             return
         }
-        guard workspaceRoutesInFlight.insert(id).inserted else { return }
-        defer { workspaceRoutesInFlight.remove(id) }
+        guard await windowStatesManager.workspaceNavigation.begin(id) else { return }
+        defer { windowStatesManager.workspaceNavigation.end(id) }
         await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: id)
         guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
 
@@ -375,6 +374,16 @@ final class AppDeepLinkRouter {
             for (index, window) in ordered.enumerated() {
                 let key = ObjectIdentifier(window.sheetParent ?? window)
                 if positions[key] == nil { positions[key] = index }
+            }
+            if let sessionID = route.sessionID, let tabID = route.tabID {
+                let census = AgentSessionCarrierResolver.capture(
+                    windows: windowStatesManager.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                )
+                if let owner = census.presenter(sessionID: sessionID, workspaceID: id, tabID: tabID),
+                   isShowing(owner.location.window), !owner.location.window.hasUnfinishedRestoreExecution
+                {
+                    return owner.location.window
+                }
             }
             return Self.preferredWorkspaceWindow(windowStatesManager.allWindows) { window in
                 guard isShowing(window), !window.hasUnfinishedRestoreExecution, let native = window.nsWindow else { return nil }
@@ -402,11 +411,16 @@ final class AppDeepLinkRouter {
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
                 matchingRestoreWorkspaceID: id
             ) else { return nil }
+            var claimed = false
+            defer { if !claimed { opened.discardUnusedNavigationWindow() } }
             await opened.awaitWorkspaceRoutingReadiness()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
                   windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
-            if let existing = matchingWindow() { return existing }
+            if let existing = matchingWindow() {
+                claimed = existing === opened
+                return existing
+            }
             if !isShowing(opened) {
                 if opened.workspaceManager.activeWorkspace != nil {
                     return nil
@@ -415,6 +429,7 @@ final class AppDeepLinkRouter {
                     to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true
                 )).didSwitch else { return nil }
             }
+            claimed = true
             return opened
         }, show: { target in
             guard isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }
@@ -465,6 +480,8 @@ final class AppDeepLinkRouter {
     private func routeAgentSession(
         _ route: AgentSessionDeepLinkRoute, sourceURL: URL?, canReadRunningTranscript: Bool = false
     ) async -> AgentSessionRouteResult {
+        guard await windowStatesManager.workspaceNavigation.begin(route.workspaceID) else { return .workspaceUnavailable }
+        defer { windowStatesManager.workspaceNavigation.end(route.workspaceID) }
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
         guard !liveWindows.isEmpty else {
             if let sourceURL {

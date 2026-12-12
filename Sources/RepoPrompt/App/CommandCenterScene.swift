@@ -274,6 +274,8 @@ enum CommandCenterConversationHost {
 
 @MainActor
 enum CommandCenterNavigation {
+    private enum NavigationFailure: Error { case unavailable(String) }
+
     /// Explicit Open & Send only. This creates a NEW visible window; it never switches an
     /// existing window, follows a first-window fallback, or allocates a hidden runtime owner.
     static func openNewDestination(workspaceID: UUID) async throws -> WindowState {
@@ -289,6 +291,52 @@ enum CommandCenterNavigation {
         return target
     }
 
+    private static func selectTarget(workspaceID: UUID, session: CommandCenterSessionRow?) async throws -> WindowState {
+        let manager = WindowStatesManager.shared
+        guard await manager.workspaceNavigation.begin(workspaceID) else { throw CancellationError() }
+        defer { manager.workspaceNavigation.end(workspaceID) }
+        await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
+        func destination() throws -> WindowState? {
+            guard !Task.isCancelled, !manager.isTerminating, GlobalSettingsStore.shared.experimentalCommandCenter() else {
+                throw CancellationError()
+            }
+            if let session, let owner = CommandCenterSubmissionHost.owner(session.id),
+               owner.location.window.workspaceManager.activeWorkspaceID == workspaceID,
+               manager.window(withID: owner.location.window.windowID) === owner.location.window
+            {
+                return owner.location.window
+            }
+            let windows = CommandCenterSubmissionHost.destinations(projectID: workspaceID)
+            guard windows.count < 2 else { throw NavigationFailure.unavailable("More than one window has this project open. Choose a workspace window.") }
+            return windows.first
+        }
+        let target: WindowState
+        if let current = try destination() {
+            target = current
+        } else {
+            let opened = try await manager.openNewMainWindow(matchingRestoreWorkspaceID: workspaceID)
+            var claimed = false
+            defer { if !claimed { opened.discardUnusedNavigationWindow() } }
+            await opened.awaitWorkspaceRoutingReadiness()
+            await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID, openedWindowID: opened.windowID)
+            if let current = try destination() {
+                target = current
+            } else {
+                guard !opened.isClosing, !opened.hasUnfinishedRestoreExecution,
+                      opened.workspaceManager.activeWorkspaceID == nil,
+                      let workspace = opened.workspaceManager.workspace(withID: workspaceID)
+                else {
+                    throw NavigationFailure.unavailable("Workspace could not be loaded.")
+                }
+                let result = await opened.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
+                guard result.didSwitch else { throw NavigationFailure.unavailable(result.message ?? "Workspace switch refused") }
+                target = opened
+            }
+            claimed = target === opened
+        }
+        return target
+    }
+
     static func open(workspaceID: UUID, session: CommandCenterSessionRow? = nil) async -> String? {
         let manager = WindowStatesManager.shared
         guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
@@ -299,30 +347,10 @@ enum CommandCenterNavigation {
               !catalog.unavailableWorkspaceIDs.contains(workspaceID)
         else { return "Workspace is unavailable" }
         do {
-            let target: WindowState
-            let exactOwner = (session.flatMap { CommandCenterSubmissionHost.owner($0.id) }?.location.window).flatMap { window in
-                manager.allWindows.contains(where: { $0 === window }) && !window.isClosing
-                    && window.workspaceManager.activeWorkspaceID == workspaceID ? window : nil
-            }
-            let destinations = CommandCenterSubmissionHost.destinations(projectID: workspaceID)
-            if let exactOwner {
-                target = exactOwner
-            } else if destinations.count == 1 {
-                target = destinations[0]
-            } else if destinations.count > 1 {
-                return "More than one window has this project open. Open the desired workspace window explicitly; no window was selected."
-            } else {
-                target = try await manager.openNewMainWindow()
-                await target.awaitWorkspaceRoutingReadiness()
-                guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
-                guard !target.isClosing, let workspace = target.workspaceManager.workspace(withID: workspaceID) else {
-                    return "Workspace could not be loaded; no other workspace was selected"
-                }
-                let result = await target.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
-                guard result.didSwitch else { return result.message ?? "Workspace switch refused" }
-            }
+            let target = try await selectTarget(workspaceID: workspaceID, session: session)
             guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
-            guard !target.isClosing else { return "Workspace window closed" }
+            guard !target.isClosing, !target.hasUnfinishedRestoreExecution, !target.workspaceManager.isSwitchingWorkspace,
+                  target.workspaceManager.activeWorkspaceID == workspaceID else { return "Workspace is no longer available." }
             if let session {
                 guard let tabID = session.tabID else { return "Session has no saved context; open it from workspace history" }
                 let result = await AppDeepLinkRouter.shared.route(agentSession: AgentSessionDeepLinkRoute(
@@ -333,6 +361,8 @@ enum CommandCenterNavigation {
             target.focusWindowIfPossible()
             NSApp?.activate(ignoringOtherApps: true)
             return nil
+        } catch let NavigationFailure.unavailable(message) {
+            return message
         } catch {
             return "Could not open workspace: \(error.localizedDescription)"
         }

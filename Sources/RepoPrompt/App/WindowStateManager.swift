@@ -586,6 +586,8 @@ class WindowStatesManager: ObservableObject {
     /// different window finishes activation first.
     private var restoredInstanceClaimsByWindowID: [Int: WorkspaceInstanceAssignment] = [:]
 
+    let workspaceNavigation = WorkspaceWindowNavigation()
+
     /// Waiters for programmatic window creation.
     /// Each waiter is waiting for a new window to be registered that wasn't in the excluded set.
     private struct WindowOpenWaiter {
