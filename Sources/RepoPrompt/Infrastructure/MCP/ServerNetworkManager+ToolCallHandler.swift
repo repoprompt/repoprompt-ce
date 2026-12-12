@@ -338,9 +338,9 @@ extension ServerNetworkManager {
                                 )
                         )
                     }
-                    // The chooser is a valid presentation target before it owns its first tab.
-                    guard toolName == MCPGlobalToolName.manageWorkspaces,
-                          cleanedArguments["action"]?.stringValue?.lowercased() == "switch",
+                    // The chooser is a valid presentation target before it owns its first tab
+                    // for workspace-catalog actions (list, switch, create, hide, unhide, delete).
+                    guard Self.allowsEmptyChooserTargetWindow(toolName: toolName, args: cleanedArguments),
                           routePolicy.purpose == .unknown, extractedContextID == nil, extractedTabID == nil,
                           let windowID = extractedWindowID, await MainActor.run(body: {
                               guard let window = WindowStatesManager.shared.mcpEnabledWindow(withID: windowID) else { return false }

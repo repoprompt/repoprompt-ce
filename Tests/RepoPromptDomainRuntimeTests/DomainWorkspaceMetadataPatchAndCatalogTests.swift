@@ -421,6 +421,66 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertEqual(healed.entries.count, 125)
         XCTAssertEqual(healed.entries.first { $0.workspaceID == targetID }?.name, "Externally Renamed 042")
     }
+
+    func testDomainWorkspaceStoreHeadlessMetadataHelpersAndRuntimeShutdownHooks() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+
+        let runtime = MCPDomainRuntime(
+            configuration: DomainRuntimeConfiguration(
+                mode: .standalone,
+                profileIdentifier: "headless-metadata-hook-tests",
+                storageDirectory: fixture.root,
+                workspaceStorageDirectory: fixture.workspacesRoot,
+                eventDirectory: fixture.root.appendingPathComponent("Events", isDirectory: true),
+                temporaryDirectory: fixture.root.appendingPathComponent("Tmp", isDirectory: true)
+            )
+        )
+        try await runtime.start()
+
+        let doc = try fixture.document(name: "Headless Project", isSavedWorkspace: false)
+        let created = await runtime.workspaceStore.execute(
+            DomainWorkspaceCommandEnvelope(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .createWorkspace(doc)
+            )
+        )
+        XCTAssertEqual(created.disposition, .applied)
+
+        let renamed = await runtime.workspaceStore.renameWorkspace(workspaceID: doc.workspaceID, newName: "Headless Renamed")
+        XCTAssertEqual(renamed.disposition, .applied)
+        let colored = await runtime.workspaceStore.setWorkspaceColor(workspaceID: doc.workspaceID, colorRawValue: "teal")
+        XCTAssertEqual(colored.disposition, .applied)
+        let saved = await runtime.workspaceStore.setWorkspaceLibraryMembership(workspaceID: doc.workspaceID, saved: true)
+        XCTAssertEqual(saved.disposition, .applied)
+        let hidden = await runtime.workspaceStore.setWorkspaceHiddenInMenus(workspaceID: doc.workspaceID, hidden: true)
+        XCTAssertEqual(hidden.disposition, .applied)
+        let touchedAt = Date(timeIntervalSince1970: 1_750_000_000)
+        let touched = await runtime.workspaceStore.touchWorkspaceLastUsed(workspaceID: doc.workspaceID, date: touchedAt)
+        XCTAssertEqual(touched.disposition, .applied)
+
+        let summary = await runtime.workspaceStore.catalogSummarySnapshot()
+        let entry = try XCTUnwrap(summary.entries.first { $0.workspaceID == doc.workspaceID })
+        XCTAssertEqual(entry.name, "Headless Renamed")
+        XCTAssertEqual(entry.color, "teal")
+        XCTAssertEqual(entry.isSavedWorkspace, true)
+        XCTAssertTrue(entry.isHiddenInMenus)
+        XCTAssertEqual(entry.lastUsed.timeIntervalSince1970, touchedAt.timeIntervalSince1970, accuracy: 1.0)
+
+        actor HookRecorder {
+            var events: [String] = []
+            func record(_ label: String) { events.append(label) }
+        }
+        let recorder = HookRecorder()
+        _ = runtime.registerShutdownHook { await recorder.record("active") }
+        let removedID = runtime.registerShutdownHook { await recorder.record("unregistered") }
+        runtime.unregisterShutdownHook(removedID)
+
+        _ = await runtime.shutdown()
+        let recorded = await recorder.events
+        XCTAssertEqual(recorded, ["active"])
+    }
 }
 
 private struct CatalogFixture {

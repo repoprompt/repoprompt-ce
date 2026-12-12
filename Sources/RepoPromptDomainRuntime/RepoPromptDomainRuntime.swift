@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptShared
 
 package enum DomainRuntimeMode: String, CaseIterable, Sendable {
@@ -137,6 +138,12 @@ package actor MCPDomainRuntime {
     package nonisolated let credentialEnvelopeStore: DomainCredentialEnvelopeStore
     package nonisolated let longRunningToolProvider: MCPDomainLongRunningToolProvider
 
+    private struct ShutdownHookState {
+        var stopped = false
+        var hooks: [UUID: @Sendable () async -> Void] = [:]
+    }
+
+    private nonisolated let shutdownHooksLock = OSAllocatedUnfairLock(initialState: ShutdownHookState())
     private let workspaceAuthority: DomainWorkspaceContextAuthority
     private var lifecycle: DomainRuntimeLifecycle = .created
     private var publicationSequence: UInt64 = 0
@@ -285,6 +292,30 @@ package actor MCPDomainRuntime {
         startExternalReloadPollingIfNeeded()
     }
 
+    /// Registers a runtime-scoped cleanup hook invoked automatically when `shutdown()` runs
+    /// (for example, to tear down process-owned `WorkspaceRuntimeRegistry` or catalog caches).
+    @discardableResult
+    package nonisolated func registerShutdownHook(
+        _ hook: @escaping @Sendable () async -> Void
+    ) -> UUID {
+        let id = UUID()
+        let alreadyStopped = shutdownHooksLock.withLock { state -> Bool in
+            if state.stopped { return true }
+            state.hooks[id] = hook
+            return false
+        }
+        if alreadyStopped {
+            Task { await hook() }
+        }
+        return id
+    }
+
+    package nonisolated func unregisterShutdownHook(_ id: UUID) {
+        shutdownHooksLock.withLock { state in
+            _ = state.hooks.removeValue(forKey: id)
+        }
+    }
+
     package func shutdown() async -> DomainShutdownResult {
         let previousLifecycle = lifecycle
         guard lifecycle != .stopped else {
@@ -314,6 +345,15 @@ package actor MCPDomainRuntime {
         await credentialEnvelopeStore.shutdown()
         await readSideEffectCoordinator.shutdown()
         await routingCoordinator.shutdown()
+        let hooks = shutdownHooksLock.withLock { state -> [@Sendable () async -> Void] in
+            state.stopped = true
+            let registered = Array(state.hooks.values)
+            state.hooks.removeAll()
+            return registered
+        }
+        for hook in hooks {
+            await hook()
+        }
         await workspaceRuntimeRegistry.shutdown()
         lifecycle = .stopped
         publishSnapshot()

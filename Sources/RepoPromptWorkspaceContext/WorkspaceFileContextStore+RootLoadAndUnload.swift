@@ -438,7 +438,7 @@ extension WorkspaceFileContextStore {
         _ handoff: RootPresentationHandoff,
         attached: Bool,
         detachIfUnowned: Bool,
-        viewportID: Int? = nil
+        viewportID: DomainWorkspaceViewportID? = nil
     ) async {
         let lifetime = RetainedRootLifetime(rootID: handoff.root.id, lifetimeID: handoff.lifetimeID)
         guard rootStatesByID[lifetime.rootID]?.lifetimeID == lifetime.lifetimeID,
@@ -1082,8 +1082,18 @@ extension WorkspaceFileContextStore {
     }
 
     /// Ordinary presentation loss leaves only exact retained lifetimes loaded.
-    package func detachRootPresentations(ids rootIDs: [UUID], viewportID: Int? = nil) async {
-        if let viewportID {
+    package func detachRootPresentations(
+        ids rootIDs: [UUID],
+        viewportID: DomainWorkspaceViewportID? = nil,
+        clearAllViewports: Bool = false
+    ) async {
+        if clearAllViewports {
+            for rootID in rootIDs {
+                guard let state = rootStatesByID[rootID] else { continue }
+                let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+                rootPresentations[lifetime]?.attachedViewports.removeAll()
+            }
+        } else if let viewportID {
             for rootID in rootIDs {
                 guard let state = rootStatesByID[rootID] else { continue }
                 let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
@@ -1093,7 +1103,7 @@ extension WorkspaceFileContextStore {
         await unloadRoots(ids: rootIDs, preservingRetainedLifetimes: true)
     }
 
-    package func detachAllRootPresentations(viewportID: Int) async {
+    package func detachAllRootPresentations(viewportID: DomainWorkspaceViewportID) async {
         let ids = rootPresentations.compactMap { lifetime, presentation in
             presentation.attachedViewports.contains(viewportID) ? lifetime.rootID : nil
         }

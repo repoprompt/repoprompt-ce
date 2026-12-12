@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -32,16 +33,33 @@ struct AgentHostWorkspaceResources {
     final class RuntimeAttachment {
         let registry: WorkspaceRuntimeRegistry
         let lease: WorkspaceRuntimeLease
-        private var isReleased = false
+        private nonisolated let releasedLock = OSAllocatedUnfairLock(initialState: false)
 
         init(registry: WorkspaceRuntimeRegistry, lease: WorkspaceRuntimeLease) {
             self.registry = registry
             self.lease = lease
         }
 
+        deinit {
+            let shouldRelease = releasedLock.withLock { released in
+                guard !released else { return false }
+                released = true
+                return true
+            }
+            if shouldRelease {
+                let registry = registry
+                let viewportID = lease.viewportID
+                Task { _ = await registry.release(viewportID: viewportID) }
+            }
+        }
+
         func release() async {
-            guard !isReleased else { return }
-            isReleased = true
+            let shouldRelease = releasedLock.withLock { released in
+                guard !released else { return false }
+                released = true
+                return true
+            }
+            guard shouldRelease else { return }
             _ = await registry.release(viewportID: lease.viewportID)
         }
     }
