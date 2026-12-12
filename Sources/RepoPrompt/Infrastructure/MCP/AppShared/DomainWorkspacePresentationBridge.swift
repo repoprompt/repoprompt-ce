@@ -174,23 +174,11 @@ struct DomainWorkspaceAuthorityClient {
         guard FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &directory), directory.boolValue else {
             throw PersistentFolderOpenError.invalidFolder
         }
-        let authoritySnapshot = await snapshot()
+        let summary = await store.catalogSummarySnapshot()
         await afterSnapshot()
-
         try Task.checkCancellation()
-        let candidates: [WorkspaceModel]
-        do {
-            candidates = try authoritySnapshot.workspaces.map {
-                try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                    documentBytes: $0.document.documentBytes,
-                    fileURL: $0.document.fileURL
-                )
-            }
-        } catch {
-            throw FolderWorkspaceResolutionFailure.snapshot(PersistentFolderOpenError.authoritySnapshotUnavailable)
-        }
         let workspace = WorkspaceModel(
-            name: Self.uniqueFolderWorkspaceName(baseName: folderURL.lastPathComponent, existingNames: candidates.map(\.name)),
+            name: Self.uniqueFolderWorkspaceName(baseName: folderURL.lastPathComponent, existingNames: summary.entries.map(\.name)),
             repoPaths: [folderURL.path],
             isSavedWorkspace: true
         )
