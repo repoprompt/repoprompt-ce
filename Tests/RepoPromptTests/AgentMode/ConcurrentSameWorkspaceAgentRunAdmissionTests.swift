@@ -1121,6 +1121,51 @@ import XCTest
             return (liveWindow, observation.tabID, observation.sessionID, replicaWorkspace)
         }
 
+        func testSharedSessionRoutesToExactOwnerDespiteEarlierReplicaOrStaleHint() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            fixture.window.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            let original = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
+            for hint in [nil, fixture.window.windowID, shared.writer.windowID] {
+                let result = await AppDeepLinkRouter.shared.route(agentSession: .init(
+                    windowID: hint, workspaceID: fixture.workspaceID, tabID: shared.tab, sessionID: shared.session
+                ))
+                XCTAssertEqual(result, .routed)
+                XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, shared.tab)
+                XCTAssertNil(fixture.window.agentModeViewModel.sessions[shared.tab])
+                XCTAssertTrue(shared.writer.agentModeViewModel.sessions[shared.tab] === original)
+            }
+        }
+
+        func testCommandCenterReadsUniqueWriterWithAgreeingWorkspaceReplicas() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let row = CommandCenterSessionRow(
+                sessionID: shared.session, workspaceID: fixture.workspaceID, tabID: shared.tab,
+                name: "Saved conversation", provider: nil, attention: .saved, detail: nil,
+                provenance: .saved(recordedAt: Date())
+            )
+            let census = AgentSessionCarrierResolver.capture(
+                windows: WindowStatesManager.shared.allWindows, sessionIDs: [shared.session], includeRuntimeOwners: true
+            )
+            XCTAssertTrue(census.replicatedSessionIDs.contains(shared.session))
+            XCTAssertFalse(census.ambiguousSessionIDs.contains(shared.session))
+            let owner = try XCTUnwrap(CommandCenterSubmissionHost.owner(row.id))
+            XCTAssertTrue(owner.location.window === shared.writer)
+            XCTAssertNil(CommandCenterSubmissionHost.owner(.init(workspaceID: UUID(), sessionID: shared.session)))
+            let result = await CommandCenterConversationHost.load(
+                row, isEnabled: { true }, workspaceStore: fixture.runtime.workspaceStore
+            )
+            guard case let .ready(source) = result else { return XCTFail("Expected the live session") }
+            XCTAssertEqual(source.snapshot(20)?.windowID, shared.writer.windowID)
+            fixture.window.beginClose()
+            XCTAssertTrue(source.isCurrent())
+            shared.writer.beginClose()
+            XCTAssertFalse(source.isCurrent())
+        }
+
         func testTwoWindowsReadRootsForSharedAgentTabAndRejectStaleWorkspace() async throws {
             let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
             let first = base.appendingPathComponent("first")
