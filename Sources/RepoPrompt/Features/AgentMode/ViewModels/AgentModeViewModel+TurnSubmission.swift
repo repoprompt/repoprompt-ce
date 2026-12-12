@@ -58,6 +58,7 @@ extension AgentModeViewModel {
     func submitUserTurnCreatingSessionIfNeeded(
         text: String,
         target: AgentComposerSubmitTarget,
+        draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
         let attempt = AgentComposerSubmitAttempt(
@@ -65,7 +66,7 @@ extension AgentModeViewModel {
             target: target,
             inputRevision: 0,
             noticeRevision: 0,
-            rawDraftSnapshot: text
+            rawDraftSnapshot: text, draftOrigin: draftOrigin
         )
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):

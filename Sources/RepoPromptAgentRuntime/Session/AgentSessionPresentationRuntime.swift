@@ -313,10 +313,12 @@ package final class AgentSessionPresentationRuntime {
 
     package func hydrationProjected(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
         sink(for: session)?.hydration?(session, event)
+        transcriptSnapshotChanged(session)
     }
 
     package func sessionSaveCommitted(_ session: AgentTabSession, receipt: AgentSessionSaveRuntime.Receipt, canonicalItemCount: Int) {
         sink(for: session)?.saveCommitted?(session, receipt, canonicalItemCount)
+        transcriptSnapshotChanged(session)
     }
 
     package func permissionsChanged(_ session: AgentTabSession) {

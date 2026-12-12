@@ -401,6 +401,7 @@ extension AgentModeViewModel {
     }
 
     func clearComposerDraftIfUnchanged(for claim: AgentComposerSubmitClaim) {
+        guard claim.attempt.draftOrigin == .session else { return }
         if claim.scope.executableHost?.workspaceActivation != nil {
             claim.scope.submissions.clearSubmittedDraft(claim)
             return

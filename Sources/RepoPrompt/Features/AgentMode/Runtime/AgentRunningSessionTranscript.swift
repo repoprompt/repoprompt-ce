@@ -14,12 +14,16 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
 
     let id = UUID()
     let title: String
+    @Published private(set) var isLoading = false
+    @Published private(set) var isDetached = false
     @Published private(set) var snapshot: Snapshot?
     private var observation: AnyCancellable?
 
-    fileprivate init(writer: AgentSessionRuntimeStore.Writer, title: String) {
+    init(writer: AgentSessionRuntimeStore.Writer, title: String) {
         self.title = title
-        snapshot = Self.makeSnapshot(writer.session)
+        isDetached = AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
+        isLoading = !writer.session.hasLoadedPersistedState || writer.session.terminalCommitInProgress
+        snapshot = isLoading ? nil : Self.makeSnapshot(writer.session)
         let identity = writer.identity
         observation = writer.scope.presentation.transcriptChanges(for: writer.session)
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
@@ -27,15 +31,24 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                 guard let self else { return }
                 guard let scope, let session,
                       case let .unique(current) = scope.resolveWriter(workspaceID: identity.workspaceID, sessionID: identity.sessionID),
-                      current.identity == identity, current.session === session, session.hasLoadedPersistedState,
+                      current.identity == identity, current.session === session,
                       !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: identity.sessionID)
                 else {
+                    isLoading = false
                     snapshot = nil
                     observation?.cancel()
                     return
                 }
+                let detached = AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(current)
+                if isDetached != detached { isDetached = detached }
                 // The terminal barrier publishes a new invalidation when it releases the committed view.
                 guard !session.terminalCommitInProgress else { return }
+                guard session.hasLoadedPersistedState else {
+                    isLoading = true
+                    snapshot = nil
+                    return
+                }
+                if isLoading { isLoading = false }
                 let updated = Self.makeSnapshot(session)
                 if snapshot != updated { snapshot = updated }
             }
