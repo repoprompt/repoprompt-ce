@@ -58,6 +58,11 @@ struct WindowRestoreLifetime {
     private var inFlightAcceptances: Set<UInt64> = []
     private var protection: Protection?
 
+    /// Even a completed or abandoned restore belongs to its saved window.
+    var hasAcceptedRestore: Bool {
+        acceptanceSequence != 0
+    }
+
     var hasPendingEntry: Bool {
         pending != nil
     }

@@ -59,6 +59,21 @@ writer. The Overseer can open a running historical session even when its carrier
 different chat. The reader observes streaming and settled transcript values without attaching a
 command presenter, switching carriers, or requesting retirement. Routes that require the
 interactive binding can still defer a handoff until the current runtime settles.
+
+Two windows may open the same workspace. A saved tab is evidence of a session binding.
+Only the current writer for that binding can own provider dispatch, persistence, approvals and
+oversight. Agreeing workspace copies count as one identity. Conflicts fail closed. Command
+Center and session links resolve the live presenter by workspace, tab and session, including
+after asynchronous restore. An explicitly scoped MCP request keeps its window boundary.
+
+A second window can display an idle or streaming chat through an independent value projection.
+Its editor keeps a separate draft and submits through the exact writer’s composer claim.
+Switching tabs or workspaces, closing the reader, or replacing the writer invalidates that
+capability. After the original presenter closes, Continue Here adopts the retained host through
+the workspace adoption transaction. Other tabs remain usable throughout. Only focus-or-open
+navigation waits for another navigation to the same workspace. New Window and each saved
+restore slot retain their own identity.
+
 Scoped exact-target saved intents restore through targeted preparation before missing-target
 classification; ordinary unscoped links do not eagerly construct background window compositions.
 The reconciliation pass holds temporary ownership through establishment's actor hops and releases
