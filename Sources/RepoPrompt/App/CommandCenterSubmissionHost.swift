@@ -37,9 +37,8 @@ enum CommandCenterSubmissionHost {
         let census = AgentSessionCarrierResolver.capture(
             windows: WindowStatesManager.shared.allWindows, sessionIDs: [id.sessionID], includeRuntimeOwners: true
         )
-        guard !census.ambiguousSessionIDs.contains(id.sessionID), !census.replicatedSessionIDs.contains(id.sessionID),
-              census.isCurrent(), let owner = census.uniqueRuntimeOwners[id.sessionID],
-              owner.location.workspaceID == id.workspaceID, SessionAdminWindows.isCurrent(owner) else { return nil }
+        guard let owner = census.presenter(sessionID: id.sessionID, workspaceID: id.workspaceID),
+              SessionAdminWindows.isCurrent(owner) else { return nil }
         return owner
     }
 

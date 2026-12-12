@@ -74,10 +74,10 @@ enum CommandCenterConversationHost {
         let census = AgentSessionCarrierResolver.capture(
             windows: manager.allWindows, sessionIDs: [row.sessionID], includeRuntimeOwners: true
         )
-        guard !census.ambiguousSessionIDs.contains(row.sessionID), !census.replicatedSessionIDs.contains(row.sessionID) else {
+        guard census.agrees(sessionID: row.sessionID, workspaceID: row.workspaceID) else {
             return .unavailable("This session has ambiguous owners. Open its workspace to resolve the duplicate.")
         }
-        if let owner = census.uniqueRuntimeOwners[row.sessionID], owner.location.workspaceID == row.workspaceID {
+        if let owner = census.presenter(sessionID: row.sessionID, workspaceID: row.workspaceID, tabID: row.tabID) {
             return .ready(source(for: owner, isEnabled: isEnabled))
         }
         guard census.uniqueRuntimeOwners[row.sessionID] == nil else {
@@ -121,10 +121,10 @@ enum CommandCenterConversationHost {
                 windows: WindowStatesManager.shared.allWindows,
                 sessionIDs: [row.sessionID], includeRuntimeOwners: true
             )
-            guard !census.ambiguousSessionIDs.contains(row.sessionID), !census.replicatedSessionIDs.contains(row.sessionID) else {
+            guard census.agrees(sessionID: row.sessionID, workspaceID: row.workspaceID) else {
                 return .unavailable("This session has ambiguous owners. Open its workspace to resolve the duplicate.")
             }
-            if let owner = census.uniqueRuntimeOwners[row.sessionID], owner.location.workspaceID == row.workspaceID {
+            if let owner = census.presenter(sessionID: row.sessionID, workspaceID: row.workspaceID, tabID: row.tabID) {
                 return .ready(source(for: owner, isEnabled: isEnabled))
             }
             guard census.uniqueRuntimeOwners[row.sessionID] == nil else {
@@ -151,8 +151,7 @@ enum CommandCenterConversationHost {
                 }
                 return !manager.hasPreparedRuntime(row.sessionID)
                     && current.uniqueRuntimeOwners[row.sessionID] == nil
-                    && !current.ambiguousSessionIDs.contains(row.sessionID)
-                    && !current.replicatedSessionIDs.contains(row.sessionID)
+                    && current.agrees(sessionID: row.sessionID, workspaceID: row.workspaceID)
             })
         } catch is CancellationError {
             return .unavailable("Conversation loading cancelled.")
@@ -245,9 +244,7 @@ enum CommandCenterConversationHost {
             let census = AgentSessionCarrierResolver.capture(
                 windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID]
             )
-            return !census.ambiguousSessionIDs.contains(sessionID)
-                && !census.replicatedSessionIDs.contains(sessionID)
-                && census.affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
+            return census.agrees(sessionID: sessionID, workspaceID: workspaceID)
         }
         return CommandCenterConversationModel.Source(
             isCurrent: isCurrent,

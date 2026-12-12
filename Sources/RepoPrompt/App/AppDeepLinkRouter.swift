@@ -484,6 +484,24 @@ final class AppDeepLinkRouter {
         return await Self.routeAgentSessionTarget(route, candidates: { () -> [AgentSessionCandidate<WindowState>] in
             guard !self.windowStatesManager.isTerminating else { return [] }
             let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }
+            // A notification's window is a hint. Resolve the exact live binding
+            // before focusing or switching anything, including after a catalog await.
+            if let sessionID = route.sessionID {
+                let evidence = AgentSessionCarrierResolver.capture(
+                    windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                )
+                guard evidence.agrees(sessionID: sessionID, workspaceID: route.workspaceID) else { return [] }
+                if let owner = evidence.presenter(
+                    sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
+                ) {
+                    let window = owner.location.window
+                    let manager = window.workspaceManager
+                    guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
+                          !window.hasUnfinishedRestoreExecution, let workspace = manager.activeWorkspace
+                    else { return [.unready] }
+                    return [.showing(window, workspace)]
+                }
+            }
             let preferred = windows.first { $0.windowID == route.windowID }
             let ordered = preferred.map { [$0] } ?? []
             return (ordered + windows.filter { $0 !== preferred }).compactMap { window in
