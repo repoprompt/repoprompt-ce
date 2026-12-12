@@ -56,6 +56,18 @@ extension AgentModeViewModel {
         forAgentSessionIDs sessionIDs: Set<UUID>
     ) -> [UUID: AgentSessionWorktreeBindingState] {
         guard !sessionIDs.isEmpty else { return [:] }
+        if refusedWorkspaceActivationOwner != nil {
+            return Dictionary(uniqueKeysWithValues: sessionIDs.map { sessionID in
+                (
+                    sessionID,
+                    sharedLiveOwnerWorktreeBindingState(
+                        forAgentSessionID: sessionID,
+                        tabID: nil,
+                        requireExplicitTabID: false
+                    ) ?? .unavailable
+                )
+            })
+        }
         let snapshot = makePersistentBindingResolutionSnapshot()
         return Dictionary(uniqueKeysWithValues: sessionIDs.map { sessionID in
             (
@@ -72,22 +84,52 @@ extension AgentModeViewModel {
     /// A second presentation of the same workspace can read its shared file store while
     /// the original host retains the Agent writer. Observe that exact writer's bindings
     /// without attempting to adopt the host or hydrating a session in the second window.
-    func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
-        guard let owner = refusedWorkspaceActivationOwner else {
-            return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+    private func sharedLiveOwnerWorktreeBindingState(
+        forAgentSessionID sessionID: UUID,
+        tabID: UUID?,
+        requireExplicitTabID: Bool
+    ) -> AgentSessionWorktreeBindingState? {
+        guard let owner = refusedWorkspaceActivationOwner else { return nil }
+        guard let workspaceID = owner.workspaceID,
+              let manager = workspaceManager,
+              manager.activeWorkspaceID == workspaceID,
+              case let .unique(writer) = runtimeSessionStore.resolveWriter(
+                  sessionID: sessionID,
+                  expectedWorkspaceID: workspaceID
+              )
+        else { return .unavailable }
+        let resolvedTabID: UUID
+        if let tabID {
+            resolvedTabID = tabID
+        } else if !requireExplicitTabID {
+            resolvedTabID = writer.binding.tabID
+        } else {
+            return .unavailable
         }
-        guard let workspaceID = owner.workspaceID, let tabID,
-              let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
-              manager.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))?.activeAgentSessionID == sessionID,
-              case let .unique(writer) = runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID),
-              writer.binding.tabID == tabID, let query = writer.query(), query.commandRejection == nil,
+        guard writer.binding.tabID == resolvedTabID,
+              manager.composeTab(for: .init(workspaceID: workspaceID, tabID: resolvedTabID))?.activeAgentSessionID == sessionID,
+              let query = writer.query(),
+              query.commandRejection == nil,
               !writer.session.worktreeBindingTransitionInProgress,
-              let host = writer.scope.executableHost, let activation = host.workspaceActivation,
+              let host = writer.scope.executableHost,
+              let activation = host.workspaceActivation,
               activation.owns(scope: writer.scope, route: host.route),
-              let lease = activation.catalogFileLease, lease.rootsAreCurrent,
+              let lease = activation.catalogFileLease,
+              lease.rootsAreCurrent,
               lease.resources.files === promptManager?.workspaceFileContextStore
         else { return .unavailable }
         return .hydrated(writer.session.worktreeBindings)
+    }
+
+    func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
+        if let shared = sharedLiveOwnerWorktreeBindingState(
+            forAgentSessionID: sessionID,
+            tabID: tabID,
+            requireExplicitTabID: true
+        ) {
+            return shared
+        }
+        return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
     }
 
     func worktreeBindings(forAgentSessionID sessionID: UUID, tabID: UUID? = nil) -> [AgentSessionWorktreeBinding] {
@@ -103,6 +145,13 @@ extension AgentModeViewModel {
         sessionID: UUID,
         tabID: UUID?
     ) async -> AgentSessionWorktreeBindingState {
+        if let shared = sharedLiveOwnerWorktreeBindingState(
+            forAgentSessionID: sessionID,
+            tabID: tabID,
+            requireExplicitTabID: true
+        ) {
+            return shared
+        }
         guard let tabID else { return .unavailable }
         let session = await ensureSessionReady(tabID: tabID)
         guard session.activeAgentSessionID == sessionID,

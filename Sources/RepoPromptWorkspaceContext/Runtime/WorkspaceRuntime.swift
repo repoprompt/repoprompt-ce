@@ -75,6 +75,12 @@ package final class WorkspaceRuntime: Sendable {
         await rootCoordinator.primaryRootLoadCount()
     }
 
+    /// Detaches any root presentations held by `viewportID` without disturbing peer viewports
+    /// or explicit root retentions.
+    package func detachViewport(_ viewportID: DomainWorkspaceViewportID) async {
+        await fileContextStore.detachAllRootPresentations(viewportID: viewportID)
+    }
+
     /// Releases every retained root and resets the shared search service.
     /// Invoked by `WorkspaceRuntimeRegistry` only after the last viewport detaches.
     func tearDown() async {
@@ -170,7 +176,7 @@ private extension WorkspaceRuntime {
                 }
             }
             if !removedRootIDs.isEmpty {
-                await fileContextStore.unloadRoots(ids: removedRootIDs)
+                await fileContextStore.detachRootPresentations(ids: removedRootIDs)
             }
             orderedCanonicalPaths = orderedCanonicalPaths.filter { targetSet.contains($0) }
 
@@ -203,9 +209,10 @@ private extension WorkspaceRuntime {
                 await fileContextStore.releaseRootRetention(entry.retention)
             }
             // Root presentations and host file leases may also have loaded roots.
-            // Release the runtime's ownership while honoring any outstanding read lease.
+            // Teardown runs only after the last viewport detaches from the registry, so clear
+            // any lingering viewport markers while still honoring outstanding explicit read leases.
             let rootIDs = await fileContextStore.roots().map(\.id)
-            await fileContextStore.detachRootPresentations(ids: rootIDs)
+            await fileContextStore.detachRootPresentations(ids: rootIDs, clearAllViewports: true)
         }
 
         private func deduplicatedCanonicalPaths(_ paths: [String]) -> [String] {

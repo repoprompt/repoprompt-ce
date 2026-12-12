@@ -1375,8 +1375,7 @@ extension WorkspaceFilesViewModel {
             .removeDuplicates()
             .sink { [weak self] disabled in
                 guard let self else { return }
-                globalCodeMapsSettingRevision += 1
-                let revision = globalCodeMapsSettingRevision
+                let revision = settings.codeMapSettingsSnapshot().globalSettingRevision
                 let store = workspaceFileContextStore
                 Task { await store.setCodeMapsGloballyDisabled(disabled, settingsRevision: revision) }
             }

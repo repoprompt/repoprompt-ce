@@ -1157,6 +1157,13 @@ import XCTest
                 XCTAssertEqual(reply.rootsCount, 1)
                 XCTAssertNil(reply.errorCode)
             }
+            let replicaBatchBindings = replica.agentModeViewModel.worktreeBindingStates(forAgentSessionIDs: [shared.session])
+            XCTAssertEqual(replicaBatchBindings[shared.session], .hydrated([]))
+            let replicaResolvedBindings = await replica.agentModeViewModel.resolveWorktreeBindingStateEnsuringOwnership(
+                sessionID: shared.session,
+                tabID: shared.tab
+            )
+            XCTAssertEqual(replicaResolvedBindings, .hydrated([]))
             XCTAssertNil(replica.agentModeViewModel.sessions[shared.tab])
 
             let tab = ComposeTabState(name: "Other context")

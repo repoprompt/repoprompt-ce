@@ -1,8 +1,10 @@
+import MCP
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
 
@@ -880,6 +882,101 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertTrue(condition(), "Timed out waiting for WorkspaceCatalogStore convergence")
+    }
+
+    #if DEBUG
+        func testDomainRuntimeShutdownEvictsAndTearsDownCompositionCatalogAndRegistry() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            let runtimeID = runtime.identity.runtimeID
+
+            let catalogStore = AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: runtime)
+            let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: runtime)
+            catalogStore.start()
+            await catalogStore.awaitLoaded()
+            let lease = await registry.acquire(workspaceID: UUID(), viewportID: .headless(UUID()))
+            XCTAssertNotNil(lease.runtime)
+            XCTAssertTrue(AppDomainRuntimeComposition.shared.hasCachedCatalogStoreForTesting(runtimeID: runtimeID))
+            XCTAssertTrue(AppDomainRuntimeComposition.shared.hasCachedWorkspaceRuntimeRegistryForTesting(runtimeID: runtimeID))
+
+            _ = await runtime.shutdown()
+
+            XCTAssertFalse(
+                AppDomainRuntimeComposition.shared.hasCachedCatalogStoreForTesting(runtimeID: runtimeID),
+                "Shutting down MCPDomainRuntime must evict its WorkspaceCatalogStore"
+            )
+            XCTAssertFalse(
+                AppDomainRuntimeComposition.shared.hasCachedWorkspaceRuntimeRegistryForTesting(runtimeID: runtimeID),
+                "Shutting down MCPDomainRuntime must evict and shut down its WorkspaceRuntimeRegistry"
+            )
+            let activeAfterShutdown = await registry.activeWorkspaceIDs()
+            XCTAssertTrue(activeAfterShutdown.isEmpty)
+        }
+
+        func testSharedStoreCodeMapSettingsRespectProcessWideRevisionAcrossWindows() async throws {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("SharedCodeMapRevisionTests-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let suiteName = "SharedCodeMapRevisionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let settings = GlobalSettingsStore(
+                defaults: defaults,
+                fileStore: GlobalSettingsFileStore(fileURL: tempDir.appendingPathComponent("globalSettings.json"))
+            )
+            let sharedStore = AgentHostWorkspaceResources.makeFiles(settingsStore: settings)
+            let filesWindow1 = WorkspaceFilesViewModel(workspaceFileContextStore: sharedStore, settingsStore: settings)
+            filesWindow1.bindGlobalCodeMapsSetting(settings)
+
+            // Window 1 toggles code maps off and on twice, advancing the shared revision.
+            settings.setCodeMapsGloballyDisabled(true, commit: false)
+            settings.setCodeMapsGloballyDisabled(false, commit: false)
+            settings.setCodeMapsGloballyDisabled(true, commit: false)
+            try await AsyncTestWait.waitUntil("shared store receives disabled=true from Window 1") {
+                await sharedStore.codeMapsGloballyDisabled
+            }
+
+            // Window 2 opens later on the exact same shared store; toggling from Window 2 must not be dropped.
+            let filesWindow2 = WorkspaceFilesViewModel(workspaceFileContextStore: sharedStore, settingsStore: settings)
+            filesWindow2.bindGlobalCodeMapsSetting(settings)
+            settings.setCodeMapsGloballyDisabled(false, commit: false)
+            try await AsyncTestWait.waitUntil("shared store receives disabled=false after Window 2 binds") {
+                await !sharedStore.codeMapsGloballyDisabled
+            }
+        }
+    #endif
+
+    func testAllowsEmptyChooserTargetWindowCoversWorkspaceCatalogActionsOnly() {
+        for action in ["list", "switch", "create", "hide", "unhide", "delete"] {
+            XCTAssertTrue(
+                ServerNetworkManager.allowsEmptyChooserTargetWindow(
+                    toolName: MCPGlobalToolName.manageWorkspaces,
+                    args: ["action": .string(action)]
+                ),
+                "manage_workspaces action=\(action) must be allowed against an empty chooser window"
+            )
+        }
+        for action in ["add_folder", "remove_folder", "list_tabs", "select_tab", "create_tab", "close_tab"] {
+            XCTAssertFalse(
+                ServerNetworkManager.allowsEmptyChooserTargetWindow(
+                    toolName: MCPGlobalToolName.manageWorkspaces,
+                    args: ["action": .string(action)]
+                ),
+                "manage_workspaces action=\(action) requires an active workspace"
+            )
+        }
+        XCTAssertFalse(
+            ServerNetworkManager.allowsEmptyChooserTargetWindow(
+                toolName: MCPWindowToolName.getFileTree,
+                args: ["type": .string("roots")]
+            )
+        )
     }
 }
 

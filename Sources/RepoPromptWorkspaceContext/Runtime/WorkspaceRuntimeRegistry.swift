@@ -88,6 +88,7 @@ package actor WorkspaceRuntimeRegistry {
         await beginMutation()
 
         var runtimeToTearDown: WorkspaceRuntime?
+        var runtimeToDetachViewport: WorkspaceRuntime?
         if let previousWorkspaceID = workspaceIDByViewport[viewportID],
            previousWorkspaceID != workspaceID,
            var previousEntry = activeByWorkspaceID[previousWorkspaceID]
@@ -98,6 +99,7 @@ package actor WorkspaceRuntimeRegistry {
                 runtimeToTearDown = previousEntry.runtime
             } else {
                 activeByWorkspaceID[previousWorkspaceID] = previousEntry
+                runtimeToDetachViewport = previousEntry.runtime
             }
         }
 
@@ -130,6 +132,9 @@ package actor WorkspaceRuntimeRegistry {
         )
 
         endMutation()
+        if let runtimeToDetachViewport {
+            await runtimeToDetachViewport.detachViewport(viewportID)
+        }
         if let runtimeToTearDown {
             await runtimeToTearDown.tearDown()
         }
@@ -154,6 +159,7 @@ package actor WorkspaceRuntimeRegistry {
         }
 
         var runtimeToTearDown: WorkspaceRuntime?
+        var runtimeToDetachViewport: WorkspaceRuntime?
         if var entry = activeByWorkspaceID[workspaceID] {
             entry.viewportIDs.remove(viewportID)
             if entry.viewportIDs.isEmpty {
@@ -161,11 +167,15 @@ package actor WorkspaceRuntimeRegistry {
                 runtimeToTearDown = entry.runtime
             } else {
                 activeByWorkspaceID[workspaceID] = entry
+                runtimeToDetachViewport = entry.runtime
             }
         }
 
         _ = await domainRegistry.detach(viewportID: viewportID)
         endMutation()
+        if let runtimeToDetachViewport {
+            await runtimeToDetachViewport.detachViewport(viewportID)
+        }
         if let runtimeToTearDown {
             await runtimeToTearDown.tearDown()
         }
