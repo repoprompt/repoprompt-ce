@@ -1180,6 +1180,8 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var providerConversationCleanupAction: String?
         package var restrictMCPAgentDiscoveryToRoleLabels: Bool?
         package var agentSessionHandoffInstructions: String?
+        package var automaticWakesPaused: Bool?
+        package var allowsSelfWakeConfiguration: Bool?
         package var claudeWakeCompactionThresholdPercent: Int?
         package var subagentDefaultWaitSeconds: Int?
         /// App-global UI preference; skips only the confirmation dialog, never authority.
@@ -1218,6 +1220,8 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             providerConversationCleanupAction: String? = nil,
             restrictMCPAgentDiscoveryToRoleLabels: Bool? = nil,
             agentSessionHandoffInstructions: String? = nil,
+            automaticWakesPaused: Bool? = nil,
+            allowsSelfWakeConfiguration: Bool? = nil,
             claudeWakeCompactionThresholdPercent: Int? = nil,
             subagentDefaultWaitSeconds: Int? = nil,
             suppressOversightLinkConfirmation: Bool? = nil,
@@ -1253,6 +1257,8 @@ package struct GlobalScalarPreferences: Codable, Equatable {
             self.providerConversationCleanupAction = providerConversationCleanupAction
             self.restrictMCPAgentDiscoveryToRoleLabels = restrictMCPAgentDiscoveryToRoleLabels
             self.agentSessionHandoffInstructions = agentSessionHandoffInstructions
+            self.automaticWakesPaused = automaticWakesPaused
+            self.allowsSelfWakeConfiguration = allowsSelfWakeConfiguration
             self.claudeWakeCompactionThresholdPercent = claudeWakeCompactionThresholdPercent
             self.subagentDefaultWaitSeconds = subagentDefaultWaitSeconds
             self.suppressOversightLinkConfirmation = suppressOversightLinkConfirmation

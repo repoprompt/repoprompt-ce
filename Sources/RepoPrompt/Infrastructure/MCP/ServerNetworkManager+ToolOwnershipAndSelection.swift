@@ -1057,6 +1057,7 @@ extension ServerNetworkManager {
         let hasActiveOutboundLink: Bool
         /// Catalog reachability only; every scope operation re-authorizes at execution.
         var isSessionAdminEligible = false
+        var canConfigureOwnWake = false
         /// Activation admission: the session is eligible to activate right now.
         let canBecomeOverseer: Bool
         /// Catalog listing and early call admission. Wider than `canBecomeOverseer`: a session
@@ -1067,10 +1068,21 @@ extension ServerNetworkManager {
 
         var additionalGrants: Set<String> {
             var grants: Set<String> = []
-            if hasAnyActiveLink || hasActivatedOverseer { grants.insert(MCPWindowToolName.agentSessionLink) }
-            if hasActiveOutboundLink { grants.insert(MCPWindowToolName.selfNoop) }
-            if canListBecomeOverseer { grants.insert(MCPWindowToolName.becomeOverseer) }
-            if isSessionAdminEligible { grants.insert(MCPWindowToolName.sessionAdmin) }
+            if hasAnyActiveLink || hasActivatedOverseer {
+                grants.insert(MCPWindowToolName.agentSessionLink)
+            }
+            if hasActiveOutboundLink {
+                grants.insert(MCPWindowToolName.selfNoop)
+            }
+            if canListBecomeOverseer {
+                grants.insert(MCPWindowToolName.becomeOverseer)
+            }
+            if isSessionAdminEligible {
+                grants.insert(MCPWindowToolName.sessionAdmin)
+            }
+            if canConfigureOwnWake {
+                grants.insert(MCPWindowToolName.selfConfigureWake)
+            }
             return grants
         }
 
@@ -1146,14 +1158,24 @@ extension ServerNetworkManager {
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
         // an intermediate route fence, not the final fence after all owner reads below.
-        let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope) = await MainActor.run {
+        let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope, canConfigureOwnWake) = await MainActor.run {
+            let endpoint = routeToken.observerEndpoint
             let bridge = AgentSessionLinkRuntimeBridge.shared
+            let canConfigureOwnWake: Bool = if !bridge.isFrozenForShutdown,
+                                               GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
+                                               let session = WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint),
+                                               session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
+                                               session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration
+            {
+                session.parentSessionID == nil
+            } else { false }
             return (
                 bridge.overseerBootstrapState(for: routeToken.observerEndpoint),
                 bridge.overseerBootstrapRefusal(for: routeToken.observerEndpoint)?.isPermanent == false,
                 ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
                 OverseerAuthorizationEngine.current.listsFullOversightSurface,
-                bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID)
+                bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID),
+                canConfigureOwnWake
             )
         }
         // Still qualify the complete sample against the exact current run/endpoint and bootstrap
@@ -1190,6 +1212,7 @@ extension ServerNetworkManager {
         // Explicit incarnation-local overseer opt-in can request a scope, but grants no scope
         // authority. Keep durable scope eligibility independent of activation retirement.
         snapshot.canListBecomeOverseer = isEnabledState && oversightEnabled && (eligible || transientlyIneligible)
+        snapshot.canConfigureOwnWake = canConfigureOwnWake
         // Every session that can become an overseer also sees session_admin from its first turn,
         // so it can request a scope without waiting for a catalog refresh some providers (Codex)
         // never perform mid-thread. Listing grants nothing: each op re-authorizes at execution.

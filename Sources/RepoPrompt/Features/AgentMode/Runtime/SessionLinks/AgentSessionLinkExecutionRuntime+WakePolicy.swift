@@ -1,5 +1,8 @@
 import Foundation
+import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
     enum PeriodicIdleWakeChange {
@@ -81,5 +84,102 @@ extension AgentSessionLinkExecutionRuntime {
         session.monitorObservationSignal.send(())
         owner.presentation.oversightPolicyChanged(session)
         return true
+    }
+
+    /// Assigns only durable fields. No callback or persistence may run under the grant fence.
+    static func writeWakeSettings(
+        _ session: TabSession, autoWake: Bool?, routine: (enabled: Bool, seconds: Int)?,
+        keepAlive: Bool?, keepAliveSeconds: Int?
+    ) -> [String: Value] {
+        var changed: [String: Value] = [:]
+        if let autoWake, session.oversight.autoWakeOnUpdates != autoWake {
+            session.oversight.autoWakeOnUpdates = autoWake
+            changed["auto_wake_on_updates"] = .bool(autoWake)
+        }
+        if let routine, (session.oversight.routineWakeIntervalEnabled, session.oversight.routineWakeIntervalSeconds) != routine {
+            session.oversight.routineWakeIntervalEnabled = routine.enabled
+            session.oversight.routineWakeIntervalSeconds = routine.seconds
+            changed["routine_interval_seconds"] = .int(routine.enabled ? routine.seconds : 0)
+        }
+        if let keepAlive,
+           session.oversight.periodicIdleWakeEnabled != keepAlive
+           || session.oversight.periodicIdleWakeAllowsStandalone != keepAlive
+        {
+            session.oversight.periodicIdleWakeEnabled = keepAlive
+            session.oversight.periodicIdleWakeAllowsStandalone = keepAlive
+            changed["keep_alive_enabled"] = .bool(keepAlive)
+        }
+        if let keepAliveSeconds, session.oversight.periodicIdleWakeIntervalSeconds != keepAliveSeconds {
+            session.oversight.periodicIdleWakeIntervalSeconds = keepAliveSeconds
+            changed["keep_alive_interval_seconds"] = .int(keepAliveSeconds)
+        }
+        return changed
+    }
+
+    func publishWakeSettings(
+        _ changed: [String: Value],
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        session: TabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
+        guard !changed.isEmpty else { return }
+        session.isDirty = true
+        owner.persistence.scheduleSave(for: session)
+        if changed["auto_wake_on_updates"] != nil {
+            // Re-enable clears failure suppression, not the selection/admission fence or queue.
+            if session.oversight.autoWakeOnUpdates {
+                agentSessionLinkClearAutoWakeSuppression(for: endpoint)
+            }
+            agentSessionLinkFenceAutoWakeSelectionChange(for: endpoint)
+        }
+        if changed["routine_interval_seconds"] != nil {
+            agentSessionLinkNoteRoutineWakeIntervalChanged(for: endpoint)
+        }
+        if changed["keep_alive_enabled"] != nil || changed["keep_alive_interval_seconds"] != nil {
+            agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
+        session.monitorObservationSignal.send(())
+        owner.presentation.oversightPolicyChanged(session)
+    }
+
+    func agentSelfConfigureWake(
+        patch: AgentSelfMCPToolService.WakePatch,
+        origin: AgentSelfMCPCallOrigin,
+        settings: GlobalSettingsStore,
+        outbound: DomainAgentSessionLinkOutboundCommit?,
+        isRouteCurrent: @MainActor () -> Bool
+    ) async -> [String: Value]? {
+        let endpoint = origin.endpoint
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        guard !Task.isCancelled, !bridge.isFrozenForShutdown, isRouteCurrent(),
+              let session = origin.matchingSession(endpoint: endpoint, lookup: { sessions[$0] }, observerEndpoint: {
+                  agentSessionLinkObserverEndpoint(tabID: $0)
+              }), session.parentSessionID == nil, session.runState == .running, !session.terminalCommitInProgress,
+              session.hasLoadedPersistedState,
+              let command = admit(endpoint: endpoint), command.writer.session === session, command.isCurrent,
+              settings.allowsSelfWakeConfiguration(),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake)
+        else { return nil }
+        let routineSelection = patch.routineSeconds.map {
+            AgentSessionLinkRoutineWakeInterval.pickerSelection($0, retaining: session.oversight.routineWakeIntervalSeconds)
+        }
+        func mutate() -> [String: Value] {
+            Self.writeWakeSettings(
+                session, autoWake: patch.autoWake, routine: routineSelection,
+                keepAlive: patch.keepAlive, keepAliveSeconds: patch.keepAliveSeconds
+            )
+        }
+        let changed: [String: Value]
+        if patch.changesAutoWake, bridge.overseerBootstrapState(for: endpoint)?.activation == nil {
+            guard let committed = outbound?.withLiveGrant(mutate) else { return nil }
+            changed = committed
+        } else {
+            changed = mutate()
+        }
+        publishWakeSettings(changed, for: endpoint, session: session, owner: command.writer.scope)
+        if changed["auto_wake_on_updates"] != nil {
+            await bridge.refreshWakeSettingsProjection(for: endpoint)
+        }
+        return changed
     }
 }

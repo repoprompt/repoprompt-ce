@@ -3,10 +3,14 @@ import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 import SwiftUI
+
+private let automaticWakePauseMessage = "Automatic wakes are paused in Settings."
 
 struct AgentKeepAlivePill: View {
     let props: AgentKeepAlivePillProps?
+    @ObservedObject private var settings = GlobalSettingsStore.shared
     @ObservedObject private var fontScale = FontScaleManager.shared
     @State private var showPopover = false
     @State private var refused = false
@@ -14,33 +18,39 @@ struct AgentKeepAlivePill: View {
     private typealias Copy = AgentMonitorPeriodicWakeCopy
 
     var body: some View {
+        let paused = settings.automaticWakesPaused()
+        let enabled = !paused && props?.enabled == true
         Button { showPopover.toggle() } label: {
-            Image(systemName: props?.enabled == true ? "clock.fill" : "clock")
+            Image(systemName: enabled ? "clock.fill" : "clock")
                 .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
-                .foregroundStyle(props?.enabled == true ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .foregroundStyle(enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, AgentPillMetrics.horizontalPadding())
                 .frame(height: AgentPillMetrics.height())
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius()))
         }
         .buttonStyle(.plain)
-        .disabled(props == nil)
-        .hoverTooltip(props == nil ? Copy.unavailable : Copy.title, .top)
+        .disabled(!paused && props == nil)
+        .hoverTooltip(paused ? automaticWakePauseMessage : (props == nil ? Copy.unavailable : Copy.title), .top)
         .accessibilityLabel(Copy.title)
-        .accessibilityValue(accessibilityStatus)
+        .accessibilityValue(paused ? automaticWakePauseMessage : accessibilityStatus)
         .accessibilityHint(props == nil ? Copy.unavailable : "")
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(Copy.title).font(.headline)
-                if let props {
-                    controls(props)
-                    if props.requiresOversight {
-                        Button(Copy.enableStandalone) { apply(.enabled(true), at: props.endpoint) }
-                            .accessibilityHint(Copy.oversightOnly)
+                if settings.automaticWakesPaused() {
+                    Text(automaticWakePauseMessage).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(Copy.title).font(.headline)
+                    if let props {
+                        controls(props)
+                        if props.requiresOversight {
+                            Button(Copy.enableStandalone) { apply(.enabled(true), at: props.endpoint) }
+                                .accessibilityHint(Copy.oversightOnly)
+                        }
                     }
-                }
-                Text(Copy.spend).font(.caption).foregroundStyle(.secondary)
-                if refused || props == nil {
-                    Text(Copy.unavailable).font(.caption).foregroundStyle(.secondary)
+                    Text(Copy.spend).font(.caption).foregroundStyle(.secondary)
+                    if refused || props == nil {
+                        Text(Copy.unavailable).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(12)
@@ -186,6 +196,7 @@ struct AgentMonitorPill: View {
 
 struct AgentMonitorPopoverView: View {
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    @ObservedObject private var settings = GlobalSettingsStore.shared
     private var props: AgentMonitorPillProps {
         statusPillsUI.snapshot.monitor
     }
@@ -305,16 +316,19 @@ struct AgentMonitorPopoverView: View {
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
                         .hoverTooltip("Off by default; applies only to one-time command approvals on managed lanes until this session is rebound or the app closes. Allowlist: git --no-pager status/log/diff (log/diff need --no-ext-diff --no-textconv), gh run view, grep. Conductor commands require manual approval because they run workspace-controlled code. Only simple commands without quoting, shell expansion, redirects, or unknown options qualify. Repository tools and configuration must be trusted. Turn off here to revoke immediately; other approvals remain manual.")
                     }
-                    if props.isOverseer {
+                    if settings.automaticWakesPaused() {
+                        Divider()
+                        Text(automaticWakePauseMessage).font(.caption).foregroundStyle(.secondary)
+                    } else if props.isOverseer {
                         Divider()
                         // Scoped to the controls so the Add field is not re-rendered every minute.
                         TimelineView(.periodic(from: freshnessTickAnchor, by: 60)) { timeline in
                             observerControlsSection(now: timeline.date)
                         }
-                        if let pending = props.pendingUpdates, !pending.isEmpty {
-                            Divider()
-                            pendingUpdatesSection
-                        }
+                    }
+                    if props.isOverseer, let pending = props.pendingUpdates, !pending.isEmpty {
+                        Divider()
+                        pendingUpdatesSection
                     }
                     if hasPersistenceContent {
                         Divider()

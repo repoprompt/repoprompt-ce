@@ -172,6 +172,10 @@ extension AgentSessionLinkRuntimeBridge {
     ///
     /// Scopes merge rather than overwrite: a status-only refresh queued behind a membership change
     /// must not narrow that pending full rebuild.
+    func refreshWakeSettingsProjection(for endpoint: DomainAgentSessionLinkEndpointIdentity) async {
+        await requestProjectionRefresh(.sessions([endpoint.sessionID]))
+    }
+
     func requestProjectionRefresh(_ scope: ProjectionRefreshScope = .full) async {
         await enqueueProjectionRefresh(scope).value
     }

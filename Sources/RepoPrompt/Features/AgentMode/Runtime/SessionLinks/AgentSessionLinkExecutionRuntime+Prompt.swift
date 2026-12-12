@@ -784,7 +784,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
         if let periodicAttempt {
             guard periodicAttempt.phase != .cancelledBeforeDispatch,
-                  agentSessionLinkPeriodicWakeIsEligible(session, endpoint: periodicAttempt.observerEndpoint)
+                  agentSessionLinkPeriodicWakeIsEligible(
+                      session, endpoint: periodicAttempt.observerEndpoint,
+                      ignoresAutomaticWakePause: periodicAttempt.phase == .dispatching
+                  )
             else { return .requiredLaneBatchUnavailable }
         }
         guard let context = agentSessionLinkPromptContext(for: session) else {

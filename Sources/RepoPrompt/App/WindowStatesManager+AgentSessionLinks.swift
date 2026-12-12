@@ -1214,6 +1214,23 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return runtime.agentSessionLinkModelCandidate(for: endpoint)
     }
 
+    /// Read-only exact session lookup for catalog advertisement. Covers both independent hosts
+    /// and (in DEBUG fixtures) visible windows; never falls back to discovery.
+    func agentSessionLinkCatalogSession(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentTabSession? {
+        guard !isTerminating else { return nil }
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime.sessions[endpoint.tabID]
+        }
+        #if DEBUG
+            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
+            return window.agentModeViewModel.sessions[endpoint.tabID]
+        #else
+            return nil
+        #endif
+    }
+
     func agentSessionLinkBootstrapState(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapState? {

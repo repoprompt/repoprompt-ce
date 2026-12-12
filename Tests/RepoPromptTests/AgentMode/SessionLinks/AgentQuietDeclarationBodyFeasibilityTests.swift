@@ -269,7 +269,8 @@ import RepoPromptAgentRuntime
                         window.agentModeViewModel.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocationID)
                     },
                     readSelf: { _, _, _ in nil },
-                    scheduleCompact: { _, _, _, _, _ in .unavailable }
+                    scheduleCompact: { _, _, _, _, _ in .unavailable },
+                    resolveLinkAuthority: { AgentSessionLinkRuntimeBridge.sharedLinkAuthority }
                 )
                 return try await MCPInvocationContextBridge.withInvocation(context) {
                     try await service.executeNoop(args: [:])
