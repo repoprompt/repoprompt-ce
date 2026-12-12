@@ -4,8 +4,7 @@ import RepoPromptAIContracts
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 
-/// Coverage for current built-in catalogs: GPT-6.1 Sol / GPT-6 Astra / Luna / Sol
-/// and Claude Sonnet 5.5 / Opus 5.5 / Fable 5.2 / Mythos 5.1 across built-in surfaces.
+/// Built-in chat and Agent Mode catalog identities and provider mappings.
 final class CurrentModelCatalogTests: XCTestCase {
     // MARK: Codex CLI (chat)
 
@@ -84,6 +83,11 @@ final class CurrentModelCatalogTests: XCTestCase {
 
     func testDirectOpenAIGPT6EntriesUseResponsesAPIWithEfforts() {
         let expectations: [(AIModel, String, String, String)] = [
+            (.gpt63Astra, "gpt-6.3-astra", "gpt-6.3-astra", "medium"),
+            (.gpt63AstraLow, "gpt-6.3-astra-low", "gpt-6.3-astra", "low"),
+            (.gpt63AstraHigh, "gpt-6.3-astra-high", "gpt-6.3-astra", "high"),
+            (.gpt63AstraXHigh, "gpt-6.3-astra-xhigh", "gpt-6.3-astra", "xhigh"),
+            (.gpt63AstraMax, "gpt-6.3-astra-max", "gpt-6.3-astra", "max"),
             (.gpt62Sol, "gpt-6.2-sol", "gpt-6.2-sol", "medium"),
             (.gpt62SolLow, "gpt-6.2-sol-low", "gpt-6.2-sol", "low"),
             (.gpt62SolHigh, "gpt-6.2-sol-high", "gpt-6.2-sol", "high"),

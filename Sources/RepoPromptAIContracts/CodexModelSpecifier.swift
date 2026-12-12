@@ -46,25 +46,26 @@ package struct CodexModelSpecifier: Equatable {
         // stored selections such as `gpt-5.5-xhigh` and `gpt-5.1-codex-max-low`.
         // Extended efforts require discovery metadata or a known legacy family, so a
         // legitimate base ID such as `gpt-5.1-codex-max` is not split by its name alone.
-        let suffixes: [(suffix: String, effort: ReasoningEffort, requiresKnownFamilySupport: Bool)] = [
-            ("-xhigh", .xhigh, false),
-            ("-maximum", .max, true),
-            ("-ultra", .ultra, true),
-            ("-max", .max, true),
-            ("-medium", .medium, false),
-            ("-minimal", .minimal, false),
-            ("-high", .high, false),
-            ("-none", .none, false),
-            ("-low", .low, false)
+        let suffixes: [(suffix: String, effort: ReasoningEffort)] = [
+            ("-xhigh", .xhigh),
+            ("-maximum", .max),
+            ("-persistent", .persistent),
+            ("-ultra", .ultra),
+            ("-max", .max),
+            ("-medium", .medium),
+            ("-minimal", .minimal),
+            ("-high", .high),
+            ("-none", .none),
+            ("-low", .low)
         ]
         var base = raw
         var effort: ReasoningEffort? = nil
         let lowered = CodexModelIdentity.key(raw)
-        for (suffix, candidateEffort, requiresKnownFamilySupport) in suffixes where lowered.hasSuffix(suffix) {
+        for (suffix, candidateEffort) in suffixes where lowered.hasSuffix(suffix) {
             let candidate = String(raw.dropLast(suffix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !candidate.isEmpty else { break }
-            if !requiresKnownFamilySupport || Self.supportsExtendedEffort(
+            if !candidateEffort.requiresKnownFamilySupport || Self.supportsExtendedEffort(
                 candidateEffort,
                 forBaseCandidate: candidate,
                 rawModel: raw,
@@ -120,6 +121,8 @@ package struct CodexModelSpecifier: Equatable {
         // unavailable or omits capabilities previously supported by those families.
         let supported: Set<ReasoningEffort>
         switch supportBase {
+        case "gpt-6.3-astra":
+            supported = [.max, .ultra, .persistent]
         case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol":
             supported = [.max, .ultra]
         case "gpt-6-sol", "gpt-6-luna", "gpt-6-astra":

@@ -144,6 +144,7 @@ struct CodexAppServerAppLaunchHost: CodexAppServerLaunchHost {
         let arguments = CodexOverrides.cliConfigArgs(
             toolPolicy: .init(
                 toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+                multiAgentEnabled: workspaceVoiceOnly ? false : nil,
                 modelReasoningSummary: reasoningSummary
             ),
             featurePolicy: featurePolicy
@@ -162,7 +163,7 @@ struct CodexAppServerAppLaunchHost: CodexAppServerLaunchHost {
         let voiceOverrides = [
             "features.shell_tool=false", "features.unified_exec=false", "features.code_mode=false",
             "features.code_mode_only=false", "features.apps=false", "features.plugins=false",
-            "features.memories=false", "features.multi_agent=false", "features.multi_agent_v2=false",
+            "features.memories=false",
             "features.hooks=false", "features.tool_suggest=false",
             "web_search=\"disabled\"", "realtime.type=\"conversational\""
         ]

@@ -1,5 +1,5 @@
 {
-  "codexVersion": "0.173.0",
+  "codexVersion": "0.177.3",
   "definitions": {
     "AppToolApproval": {
       "enum": [
@@ -209,6 +209,12 @@
         "http_headers_helper": {
           "type": "string"
         },
+        "http_headers_helper_env_vars": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "name": {
           "type": "string"
         },
@@ -300,5 +306,5 @@
       ]
     }
   },
-  "source": "https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/core/config.schema.json"
+  "source": "https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/config.schema.json"
 }

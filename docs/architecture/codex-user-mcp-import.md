@@ -46,6 +46,9 @@ OAuth tables, and string/object or array-table `env_vars`. It rejects duplicate 
 conflicting keys/tables, invalid names/control characters, ambiguous inline/dotted
 root server definitions, unsupported value forms, and excessive nesting. Servers
 must specify exactly one command or URL and satisfy the pinned transport rules.
+The importer skips servers declaring `http_headers_helper_env_vars`. These
+grants depend on the source configuration layer and helper executable. Copying
+them into the managed home would grant access in a different context.
 
 `Scripts/Fixtures/codex-mcp-import-schema.json` is the transitive
 `RawMcpServerConfig` projection from the official **bundled** Codex config schema

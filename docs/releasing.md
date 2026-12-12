@@ -43,11 +43,11 @@ the closed app's version history.
 
 ## Bundled Codex artifact
 
-Debug and release packaging include the complete official OpenAI Codex 0.173.0
+Debug and release packaging include the complete official OpenAI Codex 0.177.3
 standalone package. The authority is the repository-owned
 [`Vendor/Codex/manifest.json`](../Vendor/Codex/manifest.json), which pins the
-official [`rust-v0.173.0` release](https://github.com/openai/codex/releases/tag/rust-v0.173.0),
-the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-package_SHA256SUMS),
+official [`rust-v0.177.3` release](https://github.com/openai/codex/releases/tag/rust-v0.177.3),
+the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package_SHA256SUMS),
 both macOS package assets, their complete extracted layouts, file hashes,
 architectures, and primary executable signing identities. The upstream release
 publishes SHA-256 sums but does not document a public GPG, minisign, or SLSA
@@ -108,6 +108,10 @@ selections remain intact. Settings separately reports the immutable active launc
 selection and a saved next-launch selection when they differ, while all runtime consumers
 retain the process-wide active selection until relaunch. Model availability continues to
 come from runtime metadata and existing explicit model selections are not rewritten.
+[GPT-6.3 Astra with ChatGPT sign-in](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+requires Codex 0.177.1 or newer and account access. Workspace Voice now follows
+the ChatGPT voice on the Mac’s Codex account. Remote presets from earlier
+phone builds are accepted and ignored.
 External version validation uses the captured launch environment, including its interpreter
 search path.
 RepoPrompt rejects custom executables older than 0.155.0, the first stable Codex minor
@@ -132,7 +136,7 @@ definitions that would redefine the owned table/keys, or uses
 
 The 0.170.0 release added `bin/codex-exec-server`. Both architectures pin the
 helper's OpenAI signature and assign it the empty release entitlement profile.
-The 0.173.0 package's voice source inventory includes PCRE2 10.48. The guarded
+The 0.177.3 package's voice source inventory includes PCRE2 10.48. The guarded
 candidate tool rejects unreviewed layout changes.
 
 To diagnose acquisition independently of a build, run:
@@ -141,7 +145,7 @@ To diagnose acquisition independently of a build, run:
 python3 Scripts/codex_runtime_artifact.py acquire --arch all
 python3 Scripts/codex_runtime_artifact.py verify \
   --arch aarch64-apple-darwin \
-  --package .build/codex-runtime/0.173.0/aarch64-apple-darwin
+  --package .build/codex-runtime/0.177.3/aarch64-apple-darwin
 python3 Scripts/codex_runtime_artifact.py stage-bundle \
   --arch all \
   --cache-root .build/codex-runtime \
@@ -230,10 +234,10 @@ inventory/architecture, normalized-payload, and OpenAI signing-identity drift.
 The official output directory contains a proposed `candidate-manifest.json`,
 `candidate-provenance.json`, sanitized `release-metadata.json`, the upstream
 checksum file, self-checksums, and a deterministic `candidate-report.md`. The live
-0.173.0 pin remains authoritative
+0.177.3 pin remains authoritative
 until a maintainer reviews and deliberately applies a complete rotation change.
 
-The previous bundle pin for the 0.173.0 rotation is Codex 0.170.0.
+The previous bundle pin for the 0.177.3 rotation is Codex 0.173.0.
 After a reviewed rotation, roll back by reverting the complete rotation change and
 rebuilding from the restored manifest rather than mixing old and new authority files.
 
