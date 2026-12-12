@@ -7,6 +7,7 @@ import RepoPromptWorkspaceCore
 protocol WorkspaceMenuItem {
     var id: UUID { get }
     var name: String { get }
+    var repoPaths: [String] { get }
     var lastUsed: Date { get }
     var isSystemWorkspace: Bool { get }
     var isHiddenInMenus: Bool { get }
@@ -83,15 +84,13 @@ enum WorkspaceChooserQuery: Equatable {
         rawSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func applying(to presentation: WorkspaceChooserPresentation) -> WorkspaceChooserPresentation {
-        guard case let .ready(catalog, refresh) = presentation else { return presentation }
-        let candidates: [WorkspaceModel]
+    func candidates<Item: WorkspaceMenuItem>(in items: [Item]) -> [Item] {
         switch self {
         case .compact:
-            candidates = WorkspaceMenuPolicy.items(in: catalog.workspaces)
+            return WorkspaceMenuPolicy.items(in: items)
         case let .expanded(collection, _):
             let search = trimmedSearchText
-            candidates = WorkspaceMenuPolicy.items(in: catalog.workspaces, query: .init(includeTemporary: true)).filter {
+            return WorkspaceMenuPolicy.items(in: items, query: .init(includeTemporary: true)).filter {
                 $0.isTemporaryWorkspace == (collection == .temporary)
                     && (
                         search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
@@ -99,6 +98,11 @@ enum WorkspaceChooserQuery: Equatable {
                     )
             }
         }
+    }
+
+    func applying(to presentation: WorkspaceChooserPresentation) -> WorkspaceChooserPresentation {
+        guard case let .ready(catalog, refresh) = presentation else { return presentation }
+        let candidates = candidates(in: catalog.workspaces)
         var rows = candidates.filter { catalog.openingAvailability(for: $0) == .available }
         if case let .compact(maxRecent) = self { rows = Array(rows.prefix(maxRecent)) }
         if rows.isEmpty, refresh == .current,
