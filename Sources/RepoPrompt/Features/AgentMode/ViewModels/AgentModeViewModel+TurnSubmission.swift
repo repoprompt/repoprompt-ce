@@ -58,6 +58,7 @@ extension AgentModeViewModel {
     func submitUserTurnCreatingSessionIfNeeded(
         text: String,
         target: AgentComposerSubmitTarget,
+        draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
         let attempt = AgentComposerSubmitAttempt(
@@ -65,7 +66,7 @@ extension AgentModeViewModel {
             target: target,
             inputRevision: 0,
             noticeRevision: 0,
-            rawDraftSnapshot: text
+            rawDraftSnapshot: text, draftOrigin: draftOrigin
         )
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):
@@ -149,7 +150,7 @@ extension AgentModeViewModel {
                 resyncAfterRejectedSubmitTarget(target)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
-            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: preparedSession) {
+            if repromptDispatchTexts[claim.attempt.id] != nil, let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
                 return blocked
             }
             let repromptedText = repromptDispatchTexts[claim.attempt.id]
@@ -190,7 +191,7 @@ extension AgentModeViewModel {
                     ui.statusPills.update(makeStatusPillsSnapshot())
                 }
             }
-            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession) {
+            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
                 return blocked
             }
             do {
@@ -223,7 +224,7 @@ extension AgentModeViewModel {
             else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
-            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession) {
+            if let blocked = preflightInitialUserTurn(text: text, session: preparedSession, draftOrigin: claim.attempt.draftOrigin) {
                 return blocked
             }
             preparedSession.pendingInitialStartLocation = .local
@@ -570,10 +571,12 @@ extension AgentModeViewModel {
             && session.selectedWorkflow == nil
     }
 
-    func preflightInitialUserTurn(text: String, session: TabSession) -> UserTurnSubmissionResult? {
+    func preflightInitialUserTurn(
+        text: String, session: TabSession, draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session
+    ) -> UserTurnSubmissionResult? {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = session.pendingFileAttachments
-        let taggedFiles = session.pendingTaggedFileAttachments
+        let attachments = draftOrigin.usesSessionAttachments ? session.pendingFileAttachments : []
+        let taggedFiles = draftOrigin.usesSessionAttachments ? session.pendingTaggedFileAttachments : []
         guard !trimmedText.isEmpty || !attachments.isEmpty || !taggedFiles.isEmpty else {
             return .blocked(message: "")
         }
@@ -717,8 +720,10 @@ extension AgentModeViewModel {
         }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
-        let attachmentsToSend = remoteAttachments ?? session.pendingFileAttachments
-        let taggedFilesToSend = remoteAttachments == nil ? session.pendingTaggedFileAttachments : []
+        let draftOrigin = providerSwitchClaim?.attempt.draftOrigin ?? .session
+        let usesSessionAttachments = remoteAttachments == nil && draftOrigin.usesSessionAttachments
+        let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
+        let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
         if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
             return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
         }
@@ -864,7 +869,7 @@ extension AgentModeViewModel {
 
         // An unloaded payload may restore a pending switch. Its composer remains untouched until
         // hydration and actual input admission finish.
-        if originatingHost == nil, remoteAttachments == nil, session.pendingHandoff.providerSwitchDelivery == nil,
+        if originatingHost == nil, usesSessionAttachments, session.pendingHandoff.providerSwitchDelivery == nil,
            !(isLocalComposerInput && codexAttemptID == nil && !taggedFilesToSend.isEmpty),
            session.activeAgentSessionID == nil || session.hasLoadedPersistedState
         {

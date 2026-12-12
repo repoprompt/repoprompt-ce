@@ -1116,7 +1116,8 @@ import XCTest
 
             let replicaAgentMode = replica.agentModeViewModel
             await replicaAgentMode.handleWorkspaceSwitch(replicaWorkspace)
-            XCTAssertNotNil(replicaAgentMode.refusedWorkspaceActivationOwner)
+            XCTAssertNil(replicaAgentMode.refusedWorkspaceActivationOwner)
+            XCTAssertFalse(replicaAgentMode.isAwaitingWorkspaceAdoption)
             XCTAssertNil(replicaAgentMode.sessions[observation.tabID])
             return (liveWindow, observation.tabID, observation.sessionID, replicaWorkspace)
         }
@@ -1164,6 +1165,144 @@ import XCTest
             XCTAssertTrue(source.isCurrent())
             shared.writer.beginClose()
             XCTAssertFalse(source.isCurrent())
+        }
+
+        func testOpeningWorkspaceWithInactivePeerChatKeepsOtherTabWritable() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let recorder = AdmissionProviderRecorder(expectedCount: 1, blockProviders: false)
+            _ = try await makeAgentRunStartService(window: fixture.window, recorder: recorder).execute(args: [
+                "op": .string("start"), "message": .string("Create one durable chat"),
+                "detach": .bool(true), "timeout": .int(0)
+            ])
+            let observations = await recorder.observations()
+            let chat = try XCTUnwrap(observations.first)
+            let peer = try await fixture.makePeerWindow()
+            let active = try XCTUnwrap(peer.workspaceManager.activeWorkspace)
+            let selected = try XCTUnwrap(active.activeComposeTabID)
+            XCTAssertNotEqual(selected, chat.tabID)
+            XCTAssertTrue(active.composeTabs.contains { $0.activeAgentSessionID == chat.sessionID })
+            let vm = peer.agentModeViewModel
+            XCTAssertNil(vm.refusedWorkspaceActivationOwner)
+            XCTAssertNil(vm.composerSubmitDisabledReason(tabID: selected, session: vm.sessions[selected]))
+            XCTAssertNil(vm.sessions[selected])
+            vm.setAgentModeActive(true)
+            XCTAssertEqual(vm.makeComposerSubmitTarget(tabID: selected, session: vm.sessions[selected])?.route, .createAgentSessionFromSourceTab)
+            XCTAssertNil(vm.session(for: chat.tabID, createIfNeeded: true))
+            XCTAssertNil(vm.sessions[chat.tabID])
+            let result = await AppDeepLinkRouter.shared.route(agentSession: .init(
+                workspaceID: active.id, tabID: chat.tabID, sessionID: chat.sessionID
+            ))
+            XCTAssertEqual(result, .routed)
+            XCTAssertEqual(peer.promptManager.activeComposeTabID, selected)
+        }
+
+        func testPeerSubmissionCannotConsumeAnIdenticalOwnerDraftOrBypassPendingClaim() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let vm = shared.writer.agentModeViewModel
+            let replica = fixture.window.agentModeViewModel
+            fixture.window.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            replica.setAgentModeActive(true)
+            let projection = try XCTUnwrap(replica.ui.sharedSession.current)
+            let session = try XCTUnwrap(vm.sessions[shared.tab])
+            let text = "unsent in both windows"
+            vm.storeDraftText(for: shared.tab, text)
+            projection.draft.text = text
+            let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: shared.tab, session: session))
+            let attempt = AgentComposerSubmitAttempt(
+                id: UUID(), target: target, inputRevision: 0, noticeRevision: 0,
+                rawDraftSnapshot: text, draftOrigin: .peerWindow
+            )
+            guard case let .claimed(claim) = vm.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
+            else { return XCTFail("The exact writer should admit a peer editor") }
+            defer { vm.releaseComposerSubmitClaim(claim) }
+            vm.clearComposerDraftIfUnchanged(for: claim)
+            XCTAssertFalse(vm.runtimeSessionStore.submissions.clearSubmittedDraft(claim))
+            XCTAssertEqual(session.draftText, text)
+            let before = session.items.count
+            guard case .blocked = await projection.send(text) else { return XCTFail("A second claim must fail") }
+            XCTAssertEqual(session.items.count, before)
+            XCTAssertEqual(projection.draft.text, text)
+            XCTAssertEqual(session.draftText, text)
+            replica.ui.sharedSession.detach()
+            XCTAssertFalse(projection.isCurrent())
+            guard case .blocked = await projection.send(text) else { return XCTFail("A stale window must not send") }
+        }
+
+        func testPeerOpeningDuringHydrationFollowsTheWritersTranscriptAndRunState() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let owner = shared.writer.agentModeViewModel
+            let original = try XCTUnwrap(owner.sessions[shared.tab])
+            let presentation = owner.runtimeSessionStore.presentation
+            original.hasLoadedPersistedState = false
+            defer { original.hasLoadedPersistedState = true }
+            let reader = fixture.window.agentModeViewModel
+            fixture.window.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            reader.setAgentModeActive(true)
+            reader.onTabChanged(shared.tab)
+            let projection = try XCTUnwrap(reader.ui.sharedSession.current)
+            XCTAssertNil(projection.transcript.snapshot)
+            XCTAssertTrue(projection.transcript.isLoading)
+            guard case .blocked = await projection.send("too early") else { return XCTFail("Still loading") }
+            original.hasLoadedPersistedState = true
+            presentation.hydrationProjected(original, event: .sortDate(nil))
+            try await waitUntil("peer hydration") { projection.transcript.snapshot != nil }
+            XCTAssertFalse(projection.transcript.isLoading)
+            let prior = original.runState
+            defer { original.runState = prior }
+            original.runState = .running
+            presentation.runStateChanged(original)
+            try await waitUntil("peer run state") { projection.transcript.snapshot?.runState == .running }
+            original.runState = .completed
+            presentation.runStateChanged(original)
+            try await waitUntil("peer completion") { projection.transcript.snapshot?.runState == .completed }
+            XCTAssertNil(reader.sessions[shared.tab])
+            XCTAssertTrue(presentation.hasPresenter(for: original))
+        }
+
+        func testSharedTabObservesOneWriterAndRecoversSendAfterPresenterCloses() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let replica = fixture.window
+            let vm = replica.agentModeViewModel
+            let original = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
+            replica.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            vm.setAgentModeActive(true)
+            let projection = try XCTUnwrap(vm.ui.sharedSession.current)
+            XCTAssertEqual(projection.tabID, shared.tab)
+            projection.draft.text = "Continue this draft after handoff"
+            XCTAssertEqual(projection.transcript.snapshot?.runState, original.runState)
+            XCTAssertTrue(projection.isCurrent())
+            XCTAssertNil(vm.sessions[shared.tab])
+            let manager = WindowStatesManager.shared
+            func assertSingleEndpoint() throws {
+                guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                    sessionID: shared.session, expectedWorkspaceID: fixture.workspaceID
+                ) else { return XCTFail("Expected one live writer") }
+                XCTAssertTrue(writer.session === original)
+                XCTAssertEqual(manager.agentSessionLinkCandidates(
+                    forSessionIDs: [shared.session], includeLocation: false
+                )[shared.session]?.count, 1)
+                XCTAssertEqual(manager.agentSessionLinkCandidates(includeLocation: false).count(where: { $0.sessionID == shared.session }), 1)
+            }
+            try assertSingleEndpoint()
+            shared.writer.beginClose()
+            await shared.writer.tearDown()
+            manager.unregisterWindowState(shared.writer)
+            try await waitUntil("peer can offer Continue Here") { projection.transcript.isDetached }
+            await projection.resumeHere()
+            XCTAssertTrue(vm.sessions[shared.tab] === original)
+            XCTAssertNil(vm.ui.sharedSession.current)
+            XCTAssertFalse(projection.isCurrent())
+            XCTAssertNil(vm.composerSubmitDisabledReason(tabID: shared.tab, session: original))
+            XCTAssertEqual(vm.draftRuntime.text(for: shared.tab), "Continue this draft after handoff")
+            XCTAssertEqual(vm.makeComposerSubmitTarget(tabID: shared.tab, session: original)?.route, .existingAgentSession)
+            try assertSingleEndpoint()
         }
 
         func testTwoWindowsReadRootsForSharedAgentTabAndRejectStaleWorkspace() async throws {
@@ -1223,7 +1362,7 @@ import XCTest
             XCTAssertEqual(original.tree, first.path)
         }
 
-        func testRemoteFollowUpUsesLiveOwnerWhenEarlierWindowRefusesWorkspace() async throws {
+        func testRemoteFollowUpUsesLiveOwnerWithEarlierWorkspaceReplica() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }
             let replica = fixture.window

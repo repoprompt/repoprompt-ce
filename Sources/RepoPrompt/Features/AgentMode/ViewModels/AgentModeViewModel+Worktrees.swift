@@ -73,10 +73,23 @@ extension AgentModeViewModel {
     /// the original host retains the Agent writer. Observe that exact writer's bindings
     /// without attempting to adopt the host or hydrating a session in the second window.
     func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
-        guard let owner = refusedWorkspaceActivationOwner else {
-            return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+        // Workspace adoption and session ownership are independent. A successful
+        // adoption can still be reading a peer's carrier. Never hydrate it locally.
+        let refused = refusedWorkspaceActivationOwner
+        if refused == nil {
+            guard canonicalWorkspaceHostPreparation != nil else {
+                return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            }
+            switch runtimeSessionStore.resolveWriter(sessionID: sessionID) {
+            case .unavailable(.absent):
+                return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            case let .unique(writer) where writer.scope === runtimeSessionStore:
+                return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            case .unique: break
+            case .unavailable, .conflicting: return .unavailable
+            }
         }
-        guard let workspaceID = owner.workspaceID, let tabID,
+        guard let workspaceID = (refused ?? sessionIndexOwner)?.workspaceID, let tabID,
               let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
               manager.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))?.activeAgentSessionID == sessionID,
               case let .unique(writer) = runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID),

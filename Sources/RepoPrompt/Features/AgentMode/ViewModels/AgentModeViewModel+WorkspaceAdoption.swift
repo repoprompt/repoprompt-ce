@@ -225,15 +225,21 @@ extension AgentModeViewModel {
                     && !session.runState.isActive && session.activeRunOwnership == nil
                     && (readiness.isInterrupted || readiness.terminalFailure != nil)
                 guard writer.binding.tabID == candidate.tabID, writer.isCurrent,
-                      (session.hasLoadedPersistedState && session.permitsBoundOperationAndSave) || canPresentRecovery,
-                      !host.scope.isRetiring,
-                      activation.owns(scope: host.scope, route: host.route),
-                      host.route.hasCurrentModelCatalogRoute,
-                      host === runtimeHost || !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
+                      !host.scope.isRetiring, activation.owns(scope: host.scope, route: host.route),
+                      host.route.hasCurrentModelCatalogRoute
+                else { return .blocked }
+                // A peer can keep its own execution scope. This window will use a
+                // projection for that carrier and can run unrelated tabs independently.
+                if host !== runtimeHost, host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) }) {
+                    continue
+                }
+                guard (session.hasLoadedPersistedState && session.permitsBoundOperationAndSave) || canPresentRecovery
                 else { return .blocked }
                 if candidate.isActiveTab { return .retained(writer, host) }
                 if let existing = uniqueRetained {
-                    if existing.host !== host { return .blocked }
+                    // Distinct inactive chats can have distinct detached hosts.
+                    // Give the new window its own scope instead of electing either.
+                    if existing.host !== host { return .unowned }
                 } else {
                     uniqueRetained = (writer, host)
                 }
@@ -279,6 +285,7 @@ extension AgentModeViewModel {
         beginDestructiveWorkspaceAdoption(owner)
         ui.sessionSidebar.invalidateSelectionForWorkspaceChange()
         sessionSidebarArchivedVisibleSessionCount = Self.sessionSidebarArchivedPageSize
+        ui.sharedSession.detach()
         lastKnownWorkspaceSnapshot = workspace
         installSessionIndexOwner(owner, workspace: workspace)
         clearQueuedWorkspaceSwitchOwner(owner)
