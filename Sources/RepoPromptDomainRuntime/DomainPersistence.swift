@@ -1948,6 +1948,10 @@ package struct DomainPersistenceCoordinator {
                 guard let diskBytes, DomainContentDigest.sha256(diskBytes) == metadataBaseDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
                 }
+                #if DEBUG
+                    // This transaction also replaces the working journal.
+                    try DomainPersistenceRecoveryFaultsForTesting.check(.working)
+                #endif
                 let next = expectedWorkingRevision &+ 1
                 pendingRevisions = DomainRevisionState(
                     workingRevision: next, savedRevision: durable.revisions.savedRevision, dirtyRevision: next
