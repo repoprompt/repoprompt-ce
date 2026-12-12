@@ -230,30 +230,32 @@ final class WorkspaceCatalogStore: ObservableObject {
 
     private func consume(_ event: DomainWorkspaceEvent, runID: UUID) async {
         guard event.sequence > lastAppliedSequence else { return }
-        switch event.kind {
-        case .operationDeduplicated:
-            lastAppliedSequence = max(lastAppliedSequence, event.sequence)
-            publicationSequence = max(publicationSequence, event.sequence)
-            return
-        case .workspaceDeleted:
-            if let workspaceID = event.workspaceID {
-                removeEntry(workspaceID: workspaceID, catalogRevision: event.catalogRevision, sequence: event.sequence)
+        if event.sequence == lastAppliedSequence &+ 1 {
+            switch event.kind {
+            case .operationDeduplicated:
+                lastAppliedSequence = max(lastAppliedSequence, event.sequence)
+                publicationSequence = max(publicationSequence, event.sequence)
                 return
+            case .workspaceDeleted:
+                if let workspaceID = event.workspaceID {
+                    removeEntry(workspaceID: workspaceID, catalogRevision: event.catalogRevision, sequence: event.sequence)
+                    return
+                }
+            case .workingStateCommitted, .savedDocumentCommitted:
+                if let workspaceID = event.workspaceID,
+                   let snapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
+                {
+                    guard activeRunID == runID, !Task.isCancelled else { return }
+                    upsertEntry(
+                        DomainWorkspaceCatalogEntry(from: snapshot),
+                        catalogRevision: event.catalogRevision,
+                        sequence: event.sequence
+                    )
+                    return
+                }
+            case .bootstrapped, .workspaceCreated, .externalReloaded, .externalConflict, .degraded, .routingChanged:
+                break
             }
-        case .workingStateCommitted, .savedDocumentCommitted:
-            if let workspaceID = event.workspaceID,
-               let snapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
-            {
-                guard activeRunID == runID, !Task.isCancelled else { return }
-                upsertEntry(
-                    DomainWorkspaceCatalogEntry(from: snapshot),
-                    catalogRevision: event.catalogRevision,
-                    sequence: event.sequence
-                )
-                return
-            }
-        case .bootstrapped, .workspaceCreated, .externalReloaded, .externalConflict, .degraded, .routingChanged:
-            break
         }
         let summary = await store.catalogSummarySnapshot()
         guard activeRunID == runID, !Task.isCancelled else { return }

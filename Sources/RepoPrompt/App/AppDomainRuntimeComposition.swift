@@ -99,10 +99,11 @@ final class AppDomainRuntimeComposition: Sendable {
                 precondition(slot == nil)
                 slot = (id, runtime)
             }
+            // A scoped tool invocation can borrow the catalog of an existing fixture window.
+            let runtimeID = runtime.identity.runtimeID
+            let ownsCatalog = catalogStoresByRuntimeID[runtimeID] == nil
             let restoreRuntime = {
-                if let testStore = self.catalogStoresByRuntimeID.removeValue(forKey: runtime.identity.runtimeID) {
-                    testStore.stop()
-                }
+                if ownsCatalog { self.catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop() }
                 self.testRuntime.withLock { slot in
                     precondition(slot?.id == id)
                     slot = nil
