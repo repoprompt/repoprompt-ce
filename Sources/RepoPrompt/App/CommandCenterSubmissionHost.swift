@@ -96,7 +96,7 @@ enum CommandCenterSubmissionHost {
         let current = CommandCenterConversationHost.source(for: owner).isCurrent
         return .init(id: id, isCurrent: current, submit: { text in
             guard current() else { return .blocked(message: "The session changed before Send.") }
-            return await owner.submitHumanTurn(text)
+            return await owner.submitHumanTurn(text, draftOrigin: .commandCenter)
         })
     }
 

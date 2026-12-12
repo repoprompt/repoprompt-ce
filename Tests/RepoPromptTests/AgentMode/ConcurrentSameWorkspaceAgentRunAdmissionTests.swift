@@ -1213,7 +1213,7 @@ import XCTest
             let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: shared.tab, session: session))
             let attempt = AgentComposerSubmitAttempt(
                 id: UUID(), target: target, inputRevision: 0, noticeRevision: 0,
-                rawDraftSnapshot: text, draftOrigin: .separateEditor
+                rawDraftSnapshot: text, draftOrigin: .peerWindow
             )
             guard case let .claimed(claim) = vm.claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false)
             else { return XCTFail("The exact writer should admit a peer editor") }
