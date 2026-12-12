@@ -1269,7 +1269,6 @@ import XCTest
                     let window = f.makeWindow()
                     let manager = window.workspaceManager
                     let files = window.workspaceFilesViewModel
-                    let store = files.workspaceFileContextStore
                     await manager.awaitInitialized()
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                     let targets = try [Fixture.requestedID, Fixture.aardvarkID].prefix(loadCount).map {
@@ -1278,21 +1277,29 @@ import XCTest
                     let paths = targets.map { manager.gitDataDirectory(for: $0).path }
                     let entered = paths.map { Signal("store published git-data root before UI handoff: \($0)") }
                     let gate = f.makeGate()
-                    await store.setRootLoadWillReturnHandlerForTesting { path, _ in
-                        guard let index = paths.firstIndex(of: path) else { return }
-                        // Keep the handoff held even after its owning load is cancelled. The
-                        // fixture owns/releases this gate on every exit and this task is joined.
-                        await Task { @MainActor in
-                            await gate.wait { entered[index].fire() }
-                        }.value
+                    var stores: [UUID: WorkspaceFileContextStore] = [:]
+                    manager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { workspaceID in
+                        guard let index = targets.firstIndex(where: { $0.id == workspaceID }) else { return }
+                        let store = files.workspaceFileContextStore
+                        stores[workspaceID] = store
+                        let expectedPath = paths[index]
+                        let signal = entered[index]
+                        await store.setRootLoadWillReturnHandlerForTesting { path, _ in
+                            guard path == expectedPath else { return }
+                            await Task { @MainActor in
+                                await gate.wait { signal.fire() }
+                            }.value
+                        }
                     }
+                    defer { manager.setWorkspaceRootHydrationWillSpawnHandlerForTesting(nil) }
                     for (index, target) in targets.enumerated() {
                         let result = await manager.requestWorkspaceSwitch(to: target)
                         XCTAssertTrue(result.didSwitch, "\(result)")
                         try await f.wait(entered[index])
+                        let store = try XCTUnwrap(stores[target.id])
+                        let published = await store.roots()
+                        XCTAssertEqual(published.map(\.standardizedFullPath), [paths[index]])
                     }
-                    let published = await store.roots()
-                    XCTAssertEqual(Set(published.map(\.standardizedFullPath)), Set(paths))
                     XCTAssertTrue(files.rootFolders.isEmpty, "the published roots have not reached their UI owner")
 
                     let joining = Signal("window teardown joins every post-switch load")
@@ -1313,14 +1320,17 @@ import XCTest
                     XCTAssertEqual(finished.count, 0, "teardown cannot finish ahead of owned root cleanup")
                     gate.release()
                     await close.value
-                    await store.setRootLoadWillReturnHandlerForTesting(nil)
-
-                    let remaining = await store.roots()
-                    XCTAssertTrue(remaining.isEmpty, "cancelled loads must unload their exact published roots")
+                    for store in stores.values {
+                        await store.setRootLoadWillReturnHandlerForTesting(nil)
+                        let remaining = await store.roots()
+                        XCTAssertTrue(remaining.isEmpty, "cancelled loads must unload their exact published roots")
+                    }
                     XCTAssertTrue(files.rootFolders.isEmpty, "closing must not publish a late UI root")
                     await manager.ensureGitDataRootLoadedForActiveWorkspace(reason: "closed-window regression")
-                    let afterLateRequest = await store.roots()
-                    XCTAssertTrue(afterLateRequest.isEmpty, "a closed window cannot admit a new git-data load")
+                    for store in stores.values {
+                        let afterLateRequest = await store.roots()
+                        XCTAssertTrue(afterLateRequest.isEmpty, "a closed window cannot admit a new git-data load")
+                    }
                 }
             }
         }
@@ -7747,7 +7757,10 @@ import XCTest
                 route.setWorkspaceRouteConsumptionHandlerForTesting(nil)
             }
             routes.removeAll()
+            var closingStores: [ObjectIdentifier: WorkspaceFileContextStore] = [:]
             for window in windows {
+                let store = window.workspaceFileContextStore
+                closingStores[ObjectIdentifier(store)] = store
                 let manager = window.workspaceManager
                 await window.joinDomainWorkspaceBridgeForTesting()
                 if !tornDownWindowIDs.contains(window.windowID) {
@@ -7758,11 +7771,19 @@ import XCTest
                 for workspace in manager.workspaces where !workspace.isEphemeral {
                     await manager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
                 }
-                for root in await window.workspaceFilesViewModel.workspaceFileContextStore.roots() {
-                    await window.workspaceFilesViewModel.unloadRootFolderPath(root.standardizedFullPath)
+                if let registry = window.workspaceRuntimeRegistry {
+                    let attached = await registry.runtime(for: .window(window.windowID))
+                    XCTAssertNil(attached, "A closed window must release its viewport")
                 }
-                let remaining = await window.workspaceFilesViewModel.workspaceFileContextStore.roots()
-                XCTAssertTrue(remaining.isEmpty, "Window roots must be unloaded")
+            }
+            for store in closingStores.values {
+                do {
+                    try await AsyncTestWait.waitUntil("all fixture windows and idle Agent hosts release their roots") {
+                        await store.roots().isEmpty
+                    }
+                } catch {
+                    XCTFail("Fixture root cleanup failed: \(error)")
+                }
             }
             windows.removeAll()
             projectionObserversByWindowID.removeAll()

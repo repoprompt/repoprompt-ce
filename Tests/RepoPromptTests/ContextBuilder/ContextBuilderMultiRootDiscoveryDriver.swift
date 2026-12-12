@@ -153,6 +153,14 @@ import XCTest
             ))
         }
 
+        /// A window can detach its shell while an Agent retains the root. Replacement cases
+        /// must revoke the existing lifetime before they can install another at the same path.
+        func removePrimaryRootForReplacement(at path: String) async throws {
+            let primary = await files.workspaceFileContextStore.exactRootRef(path: path, kind: .primaryWorkspace)
+            let outcome = try await files.unloadRootFolder(XCTUnwrap(primary), kind: .primaryWorkspace)
+            XCTAssertEqual(outcome, .unloaded)
+        }
+
         func resolve(
             tabID: UUID? = nil,
             bindings: [AgentSessionWorktreeBinding] = [],

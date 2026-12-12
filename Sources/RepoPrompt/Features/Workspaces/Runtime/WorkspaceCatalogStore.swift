@@ -126,19 +126,35 @@ final class WorkspaceCatalogStore: ObservableObject {
     }
 
     func chooserEntries(for query: WorkspaceChooserQuery) -> [DomainWorkspaceCatalogEntry] {
-        switch query {
-        case let .compact(maxRecent):
-            return Array(WorkspaceMenuPolicy.items(in: entries).prefix(maxRecent))
-        case let .expanded(collection, _):
-            let search = query.trimmedSearchText
-            return WorkspaceMenuPolicy.items(in: entries, query: .init(includeTemporary: true)).filter { entry in
-                entry.isTemporaryWorkspace == (collection == .temporary)
-                    && (
-                        search.isEmpty
-                            || entry.name.localizedCaseInsensitiveContains(search)
-                            || entry.repoPaths.contains { $0.localizedCaseInsensitiveContains(search) }
-                    )
-            }
+        Self.chooserEntries(for: query, in: entries)
+    }
+
+    static func chooserEntries(
+        for query: WorkspaceChooserQuery, in entries: [DomainWorkspaceCatalogEntry]
+    ) -> [DomainWorkspaceCatalogEntry] {
+        let rows = query.candidates(in: entries)
+        if case let .compact(maxRecent) = query { return Array(rows.prefix(maxRecent)) }
+        return rows
+    }
+
+    /// Presentation only. Do not project an unmigrated legacy index or a partial
+    /// catalog as a successful load. Probe folder availability before limiting recents.
+    func initialChooserEntries() async -> [DomainWorkspaceCatalogEntry]? {
+        await awaitLoaded()
+        guard isLoaded, health.acceptsMutations, unavailableWorkspaceIDs.isEmpty,
+              isBootstrapped || catalogRevision > 0, !Task.isCancelled else { return nil }
+        let snapshot = entries
+        let candidates = snapshot.filter { !$0.isSystemWorkspace && !$0.isHiddenInMenus && $0.health.acceptsMutations }
+        let targets = candidates.map { WorkspaceOpeningAvailability.Target(folders: $0.loadableRepoPaths) }
+        let required = Set(targets.filter(\.requiresFolder))
+        var evidence: [WorkspaceOpeningAvailability.Target: WorkspaceOpeningAvailability] = [:]
+        if !required.isEmpty {
+            guard let checked = try? await WorkspaceOpeningAvailability.inspect(required) else { return nil }
+            evidence = checked
+        }
+        guard !Task.isCancelled, snapshot == entries, health.acceptsMutations, unavailableWorkspaceIDs.isEmpty else { return nil }
+        return zip(candidates, targets).compactMap { entry, target in
+            !target.requiresFolder || evidence[target] == .available ? entry : nil
         }
     }
 
@@ -293,30 +309,32 @@ final class WorkspaceCatalogStore: ObservableObject {
 
     private func consume(_ event: DomainWorkspaceEvent, runID: UUID) async {
         guard event.sequence > lastAppliedSequence else { return }
-        switch event.kind {
-        case .operationDeduplicated:
-            lastAppliedSequence = max(lastAppliedSequence, event.sequence)
-            publicationSequence = max(publicationSequence, event.sequence)
-            return
-        case .workspaceDeleted:
-            if let workspaceID = event.workspaceID {
-                removeEntry(workspaceID: workspaceID, catalogRevision: event.catalogRevision, sequence: event.sequence)
+        if event.sequence == lastAppliedSequence &+ 1 {
+            switch event.kind {
+            case .operationDeduplicated:
+                lastAppliedSequence = max(lastAppliedSequence, event.sequence)
+                publicationSequence = max(publicationSequence, event.sequence)
                 return
+            case .workspaceDeleted:
+                if let workspaceID = event.workspaceID {
+                    removeEntry(workspaceID: workspaceID, catalogRevision: event.catalogRevision, sequence: event.sequence)
+                    return
+                }
+            case .workingStateCommitted, .savedDocumentCommitted:
+                if let workspaceID = event.workspaceID,
+                   let snapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
+                {
+                    guard activeRunID == runID, !Task.isCancelled else { return }
+                    upsertEntry(
+                        DomainWorkspaceCatalogEntry(from: snapshot),
+                        catalogRevision: event.catalogRevision,
+                        sequence: event.sequence
+                    )
+                    return
+                }
+            case .bootstrapped, .workspaceCreated, .externalReloaded, .externalConflict, .degraded, .routingChanged:
+                break
             }
-        case .workingStateCommitted, .savedDocumentCommitted:
-            if let workspaceID = event.workspaceID,
-               let snapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
-            {
-                guard activeRunID == runID, !Task.isCancelled else { return }
-                upsertEntry(
-                    DomainWorkspaceCatalogEntry(from: snapshot),
-                    catalogRevision: event.catalogRevision,
-                    sequence: event.sequence
-                )
-                return
-            }
-        case .bootstrapped, .workspaceCreated, .externalReloaded, .externalConflict, .degraded, .routingChanged:
-            break
         }
         let summary = await store.catalogSummarySnapshot()
         guard activeRunID == runID, !Task.isCancelled else { return }

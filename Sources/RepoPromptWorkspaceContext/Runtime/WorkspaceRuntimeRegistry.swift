@@ -40,7 +40,8 @@ package actor WorkspaceRuntimeRegistry {
     private let makeSearchService: @Sendable () -> WorkspaceSearchService
     private var activeByWorkspaceID: [UUID: ActiveEntry] = [:]
     private var workspaceIDByViewport: [DomainWorkspaceViewportID: UUID] = [:]
-    private var viewportEpochs: [DomainWorkspaceViewportID: UInt64] = [:]
+    private var mutationInProgress = false
+    private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
     private var nextRuntimeGeneration: UInt64 = 0
 
     package init(
@@ -51,6 +52,24 @@ package actor WorkspaceRuntimeRegistry {
         self.domainRegistry = domainRegistry
         self.makeFileContextStore = makeFileContextStore
         self.makeSearchService = makeSearchService
+    }
+
+    /// Only the two registry mutations share this gate. File cleanup may suspend
+    /// for much longer and must never replay a stale attachment when it finishes.
+    private func beginMutation() async {
+        guard mutationInProgress else {
+            mutationInProgress = true
+            return
+        }
+        await withCheckedContinuation { mutationWaiters.append($0) }
+    }
+
+    private func endMutation() {
+        if mutationWaiters.isEmpty {
+            mutationInProgress = false
+        } else {
+            mutationWaiters.removeFirst().resume()
+        }
     }
 
     // MARK: - Lease Lifecycle
@@ -66,8 +85,7 @@ package actor WorkspaceRuntimeRegistry {
         contextID: UUID? = nil,
         rootPaths: [String] = []
     ) async -> WorkspaceRuntimeLease {
-        viewportEpochs[viewportID, default: 0] &+= 1
-        let epoch = viewportEpochs[viewportID] ?? 0
+        await beginMutation()
 
         var runtimeToTearDown: WorkspaceRuntime?
         if let previousWorkspaceID = workspaceIDByViewport[viewportID],
@@ -111,23 +129,9 @@ package actor WorkspaceRuntimeRegistry {
             rootPaths: rootPaths
         )
 
+        endMutation()
         if let runtimeToTearDown {
             await runtimeToTearDown.tearDown()
-        }
-
-        // If a newer acquire or release superseded this viewport while suspended on domainRegistry,
-        // re-sync domainRegistry to the latest viewport state so both registries never diverge.
-        if viewportEpochs[viewportID] != epoch {
-            if let currentWorkspaceID = workspaceIDByViewport[viewportID] {
-                _ = await domainRegistry.attach(
-                    viewportID: viewportID,
-                    workspaceID: currentWorkspaceID,
-                    contextID: nil,
-                    rootPaths: []
-                )
-            } else {
-                _ = await domainRegistry.detach(viewportID: viewportID)
-            }
         }
 
         return WorkspaceRuntimeLease(
@@ -142,10 +146,10 @@ package actor WorkspaceRuntimeRegistry {
     /// When the last viewport detaches from a workspace, tears down its shared store and search service.
     @discardableResult
     package func release(viewportID: DomainWorkspaceViewportID) async -> Bool {
-        viewportEpochs[viewportID, default: 0] &+= 1
-        let epoch = viewportEpochs[viewportID] ?? 0
+        await beginMutation()
         guard let workspaceID = workspaceIDByViewport.removeValue(forKey: viewportID) else {
             _ = await domainRegistry.detach(viewportID: viewportID)
+            endMutation()
             return false
         }
 
@@ -161,16 +165,9 @@ package actor WorkspaceRuntimeRegistry {
         }
 
         _ = await domainRegistry.detach(viewportID: viewportID)
+        endMutation()
         if let runtimeToTearDown {
             await runtimeToTearDown.tearDown()
-        }
-        if viewportEpochs[viewportID] != epoch, let currentWorkspaceID = workspaceIDByViewport[viewportID] {
-            _ = await domainRegistry.attach(
-                viewportID: viewportID,
-                workspaceID: currentWorkspaceID,
-                contextID: nil,
-                rootPaths: []
-            )
         }
         return true
     }
@@ -180,7 +177,9 @@ package actor WorkspaceRuntimeRegistry {
         viewportID: DomainWorkspaceViewportID,
         contextID: UUID?
     ) async -> Bool {
-        await domainRegistry.updateContext(viewportID: viewportID, contextID: contextID)
+        await beginMutation()
+        defer { endMutation() }
+        return await domainRegistry.updateContext(viewportID: viewportID, contextID: contextID)
     }
 
     @discardableResult
@@ -188,7 +187,9 @@ package actor WorkspaceRuntimeRegistry {
         workspaceID: UUID,
         rootPaths: [String]
     ) async -> Bool {
-        await domainRegistry.updateRoots(workspaceID: workspaceID, rootPaths: rootPaths)
+        await beginMutation()
+        defer { endMutation() }
+        return await domainRegistry.updateRoots(workspaceID: workspaceID, rootPaths: rootPaths)
     }
 
     // MARK: - Queries
@@ -216,10 +217,12 @@ package actor WorkspaceRuntimeRegistry {
 
     /// Tears down every active workspace runtime (called during app/test runtime shutdown).
     package func shutdown() async {
+        await beginMutation()
         let runtimes = activeByWorkspaceID.values.map(\.runtime)
         activeByWorkspaceID.removeAll()
         workspaceIDByViewport.removeAll()
         await domainRegistry.shutdown()
+        endMutation()
         for runtime in runtimes {
             await runtime.tearDown()
         }

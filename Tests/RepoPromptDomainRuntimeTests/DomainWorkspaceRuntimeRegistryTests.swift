@@ -31,17 +31,22 @@ final class DomainWorkspaceRuntimeRegistryTests: XCTestCase {
             viewportID: .window(2),
             workspaceID: workspaceID,
             contextID: tab2,
-            rootPaths: ["/repo/a"]
+            rootPaths: ["/repo/a", "/repo/b"]
         )
         XCTAssertFalse(r2.activatedWorkspace)
         XCTAssertEqual(r2.lifecycleGeneration, r1.lifecycleGeneration)
+
+        let firstAttachment = await registry.attachment(for: .window(1))
+        XCTAssertEqual(firstAttachment?.rootPaths, ["/repo/a", "/repo/b"])
+        XCTAssertEqual(firstAttachment?.activeContextID, tab1)
 
         let r3 = await registry.attach(
             viewportID: .headless(headlessID),
             workspaceID: workspaceID,
             contextID: nil,
-            rootPaths: ["/repo/a"]
+            rootPaths: []
         )
+        XCTAssertEqual(r3.attachment.rootPaths, ["/repo/a", "/repo/b"])
         XCTAssertFalse(r3.activatedWorkspace)
         let windowsAfterThird = await registry.attachedWindowIDs(for: workspaceID)
         let viewportsAfterThird = await registry.attachedViewportIDs(for: workspaceID)
@@ -70,7 +75,7 @@ final class DomainWorkspaceRuntimeRegistryTests: XCTestCase {
         // Verify subscriber received lifecycle events in sequence order.
         var iterator = subscription.events.makeAsyncIterator()
         var kinds: [DomainWorkspaceRuntimeEventKind] = []
-        for _ in 0 ..< 8 {
+        for _ in 0 ..< 9 {
             if let event = await iterator.next() {
                 kinds.append(event.kind)
             }

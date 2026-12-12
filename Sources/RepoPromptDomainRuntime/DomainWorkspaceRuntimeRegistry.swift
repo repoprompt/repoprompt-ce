@@ -143,6 +143,19 @@ package actor DomainWorkspaceRuntimeRegistry {
                 activatedAt: activatedAt
             )
         }
+
+        mutating func replaceRoots(_ rootPaths: [String]) {
+            self.rootPaths = rootPaths
+            for (viewportID, attachment) in attachmentsByViewport {
+                attachmentsByViewport[viewportID] = DomainWorkspaceViewportAttachment(
+                    viewportID: viewportID,
+                    workspaceID: attachment.workspaceID,
+                    activeContextID: attachment.activeContextID,
+                    rootPaths: rootPaths,
+                    attachedAt: attachment.attachedAt
+                )
+            }
+        }
     }
 
     private var entriesByWorkspaceID: [UUID: MutableRuntimeEntry] = [:]
@@ -242,7 +255,7 @@ package actor DomainWorkspaceRuntimeRegistry {
             entry = existing
             activatedWorkspace = false
             if !rootPaths.isEmpty, entry.rootPaths != rootPaths {
-                entry.rootPaths = rootPaths
+                entry.replaceRoots(rootPaths)
                 emit(.rootsUpdated(workspaceID: workspaceID, rootPaths: rootPaths))
             }
         } else {
@@ -316,16 +329,7 @@ package actor DomainWorkspaceRuntimeRegistry {
     ) -> Bool {
         guard var entry = entriesByWorkspaceID[workspaceID] else { return false }
         guard entry.rootPaths != rootPaths else { return false }
-        entry.rootPaths = rootPaths
-        for (viewportID, attachment) in entry.attachmentsByViewport {
-            entry.attachmentsByViewport[viewportID] = DomainWorkspaceViewportAttachment(
-                viewportID: viewportID,
-                workspaceID: workspaceID,
-                activeContextID: attachment.activeContextID,
-                rootPaths: rootPaths,
-                attachedAt: attachment.attachedAt
-            )
-        }
+        entry.replaceRoots(rootPaths)
         entriesByWorkspaceID[workspaceID] = entry
         emit(.rootsUpdated(workspaceID: workspaceID, rootPaths: rootPaths))
         return true

@@ -1073,7 +1073,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let driver = fixture.driver
                 let workspace = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id))
                 for root in fixture.roots {
-                    await driver.files.unloadRootFolderPath(root.path)
+                    try await driver.removePrimaryRootForReplacement(at: root.path)
                 }
                 for root in [fixture.beta, fixture.gamma] {
                     try await driver.files.loadFolder(at: root, for: workspace)
@@ -1524,7 +1524,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 XCTAssertTrue(adopted)
                 if adversarialOrder {
                     for root in roots {
-                        await driver.files.unloadRootFolderPath(root.path)
+                        try await driver.removePrimaryRootForReplacement(at: root.path)
                     }
                     for root in [roots[1], roots[2], roots[0]] {
                         try await driver.files.loadFolder(at: root, for: workspace)

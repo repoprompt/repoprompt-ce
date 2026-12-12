@@ -2692,6 +2692,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertEqual(visible.map(\.standardizedFullPath), [otherRoot.standardizedFileURL.path])
             }
             try await completeHeldTool?()
+            if otherRoot != nil {
+                let retained = await window.workspaceRuntimeRegistry?.runtime(for: workspace.id)
+                XCTAssertTrue(retained?.fileContextStore === rootLease.resources.files, "The running Agent still holds the original workspace runtime")
+            }
             try await activateVisibleLifetimeWorkspace(workspace, in: window)
             if otherRoot != nil {
                 let visible = await window.workspaceFilesViewModel.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)

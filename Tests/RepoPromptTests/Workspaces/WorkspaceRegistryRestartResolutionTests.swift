@@ -531,6 +531,78 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
     #endif
 
     #if DEBUG
+        func testColdChooserRendersMetadataBeforeFullProjectionAndResolvesOnlyAcceptedRows() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let tab = ComposeTabState(name: "Draft", promptText: "Keep this prompt")
+            let project = WorkspaceModel(
+                name: "Project", repoPaths: [fixture.root.path], isSavedWorkspace: true,
+                composeTabs: [tab], activeComposeTabID: tab.id
+            )
+            let missing = WorkspaceModel(
+                name: "Missing", repoPaths: [fixture.root.appendingPathComponent("absent").path],
+                lastUsed: .distantFuture, isSavedWorkspace: true
+            )
+            let hidden = WorkspaceModel(name: "Hidden", repoPaths: [], isHiddenInMenus: true, isSavedWorkspace: true)
+            let writer = fixture.makeRuntime()
+            let others = (0 ..< 122).map { index in
+                WorkspaceModel(
+                    name: "Archive \(index)", repoPaths: [fixture.root.path], lastUsed: .distantPast,
+                    currentPromptText: String(repeating: "Long prompt ", count: 1000), isSavedWorkspace: true
+                )
+            }
+            for model in [project, missing, hidden] + others {
+                let created = try await fixture.create(model, in: writer)
+                XCTAssertEqual(created.disposition, .applied)
+            }
+
+            _ = await writer.shutdown()
+            let runtime = fixture.makeRuntime()
+            let gate = AsyncStream<Void>.makeStream()
+            defer { gate.continuation.finish() }
+            await runtime.workspaceStore.testSetBeforeBootstrapPersistence {
+                for await _ in gate.stream {}
+            }
+            let store = WorkspaceCatalogStore(store: runtime.workspaceStore)
+            let window = makeBridgedWindow(windowID: -931, runtime: runtime, catalogStore: store)
+            let manager = window.manager
+            defer {
+                window.bridge.stop()
+                manager.prepareForWindowClose()
+                store.stop()
+            }
+            let start = ContinuousClock.now
+            window.bridge.start()
+            try await waitUntil { manager.initialChooser != nil }
+            let initial = try XCTUnwrap(manager.initialChooser)
+            XCTAssertEqual(initial.entries.count, 123)
+            XCTAssertFalse(store.isBootstrapped)
+            XCTAssertEqual(store.decodedCacheMissesForTesting, 0)
+            XCTAssertTrue(manager.workspaces.isEmpty)
+            XCTAssertFalse(manager.hasAcceptedDomainCatalogForRestoration)
+            var consumed: WorkspaceChooserConsumption?
+            manager.setWorkspaceChooserConsumptionHandlerForTesting { consumed = $0 }
+            for query in [WorkspaceChooserQuery.compact(maxRecent: 1), .expanded(collection: .saved, searchText: "Pro")] {
+                consumed = nil
+                _ = WorkspaceChooserResultsView(workspaceManager: manager, query: query, onOpenWorkspace: { _ in }).body
+                XCTAssertEqual(consumed?.kind, .ready)
+                XCTAssertEqual(consumed?.orderedIDs, [project.id])
+            }
+            print("125 workspaces, cold bridge to compact and expanded chooser rows: \(ContinuousClock.now - start)")
+            let row = try XCTUnwrap(initial.entries.first { $0.id == project.id })
+            let selection = Task { await initial.resolve(row) }
+            try await waitUntil { window.bridge.initialProjectionWaiterCountForTesting == 1 }
+            gate.continuation.finish()
+            let resolved = await selection.value
+            XCTAssertEqual(resolved?.composeTabs.first?.promptText, "Keep this prompt")
+            XCTAssertNil(manager.initialChooser)
+            XCTAssertTrue(manager.hasAcceptedDomainCatalogForRestoration)
+            window.bridge.stop()
+            let retired = await initial.resolve(row)
+            XCTAssertNil(retired)
+            _ = await runtime.shutdown()
+        }
+
         func testMultipleWindowsShareSingleCatalogDecodeCache() async throws {
             let fixture = try CatalogStoreRuntimeFixture()
             defer { fixture.remove() }

@@ -131,25 +131,30 @@ final class AppDomainRuntimeComposition: Sendable {
                 precondition(slot == nil)
                 slot = (id, runtime)
             }
+            // A scoped tool invocation can borrow a runtime already used by a fixture window.
+            // Its catalog and registry must live through later workspace switches in that window.
+            let runtimeID = runtime.identity.runtimeID
+            let ownsCatalog = catalogStoresByRuntimeID[runtimeID] == nil
+            let ownsRegistry = workspaceRuntimeRegistriesByRuntimeID[runtimeID] == nil
+            var registryToShutDown: WorkspaceRuntimeRegistry?
             let restoreRuntime = {
-                if let testStore = self.catalogStoresByRuntimeID.removeValue(forKey: runtime.identity.runtimeID) {
-                    testStore.stop()
-                }
-                if let testRegistry = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtime.identity.runtimeID) {
-                    Task { await testRegistry.shutdown() }
-                }
+                if ownsCatalog { self.catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop() }
+                if ownsRegistry { registryToShutDown = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID) }
                 self.testRuntime.withLock { slot in
                     precondition(slot?.id == id)
                     slot = nil
                 }
             }
+            let result: Result<Void, Error>
             do {
                 try await operation()
-                await restoreRegistration(restoreRuntime)
+                result = .success(())
             } catch {
-                await restoreRegistration(restoreRuntime)
-                throw error
+                result = .failure(error)
             }
+            await restoreRegistration(restoreRuntime)
+            await registryToShutDown?.shutdown()
+            try result.get()
         }
     #endif
 

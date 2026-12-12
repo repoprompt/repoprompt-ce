@@ -5,6 +5,36 @@ import RepoPromptWorkspaceContextTestSupport
 import XCTest
 
 final class WorkspaceRuntimeRegistryTests: XCTestCase {
+    func testConcurrentReattachmentsPreserveContextAndNeverPublishPhantomChanges() async {
+        let domain = DomainWorkspaceRuntimeRegistry()
+        let registry = WorkspaceRuntimeRegistry(domainRegistry: domain, makeFileContextStore: { WorkspaceFileContextStore() })
+        let workspaceID = UUID()
+        let contextID = UUID()
+        let roots = ["/tmp/project"]
+
+        // Regardless of scheduling order, every request carries exactly the same binding.
+        let initial = await registry.acquire(workspaceID: workspaceID, viewportID: .window(1), contextID: contextID, rootPaths: roots)
+        for _ in 0 ..< 10 {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0 ..< 16 {
+                    group.addTask {
+                        _ = await registry.acquire(workspaceID: workspaceID, viewportID: .window(1), contextID: contextID, rootPaths: roots)
+                    }
+                }
+            }
+            let current = await domain.attachment(for: .window(1))
+            XCTAssertEqual(current, initial.receipt.attachment)
+        }
+        let snapshot = await domain.snapshot()
+        XCTAssertEqual(snapshot.publicationSequence, initial.receipt.sequence, "Identical attachments must not publish a transient nil context")
+        let changed = await registry.updateContext(viewportID: .window(1), contextID: nil)
+        XCTAssertTrue(changed, "An explicit request to clear the context must still work")
+        let cleared = await domain.attachment(for: .window(1))
+        XCTAssertNil(cleared?.activeContextID)
+        XCTAssertEqual(cleared?.rootPaths, roots)
+        await registry.shutdown()
+    }
+
     func testMultipleViewportsShareSingleRuntimeAndDeduplicateRootLoads() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("WorkspaceRuntimeRegistryTests-\(UUID().uuidString)", isDirectory: true)
