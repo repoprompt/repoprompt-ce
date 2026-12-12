@@ -154,6 +154,7 @@ package actor WorkspaceFileContextStore {
     var deferredRootUnloads: Set<RetainedRootLifetime> = []
 
     package struct RootPresentationHandoff {
+        package let store: WorkspaceFileContextStore
         package let root: WorkspaceRootRecord
         let id: UUID
         let lifetimeID: UUID
@@ -164,10 +165,11 @@ package actor WorkspaceFileContextStore {
         var deliveryGeneration: UInt64 = 0
         var attachmentGeneration: UInt64 = 0
         var pendingHandoffs = Set<UUID>()
+        var attachedViewports = Set<Int>()
         var deliveryWaiters: RootLoadFlightWaiterTracker?
 
         var blocksRemoval: Bool {
-            !pendingHandoffs.isEmpty || deliveryWaiters?.hasActiveWaiters() == true
+            !attachedViewports.isEmpty || !pendingHandoffs.isEmpty || deliveryWaiters?.hasActiveWaiters() == true
         }
     }
 
@@ -240,11 +242,7 @@ package actor WorkspaceFileContextStore {
     // Patch exactly one logical catalog record—the common single-file watcher case—and rebuild for
     // every broader batch until measured evidence supports increasing this deliberately conservative cap.
     static let maxRootCatalogShardPatchLogicalMutationCount = 1
-    static let defaultMaxPendingDeltasPerRoot = 10000
     let pathMatchWorker = PathMatchWorker()
-    let deferredReplayBuffer = DeferredReplayBufferActor(
-        maxPendingDeltasPerRoot: WorkspaceFileContextStore.defaultMaxPendingDeltasPerRoot
-    )
     let codemapRuntimeProvider: CodeMapArtifactRuntimeProvider.Factory
     let codemapLocalGitClassificationProbe: WorkspaceCodemapLocalGitClassificationProbe
     let codemapGitEligibilityProbe: WorkspaceCodemapGitEligibilityProbe

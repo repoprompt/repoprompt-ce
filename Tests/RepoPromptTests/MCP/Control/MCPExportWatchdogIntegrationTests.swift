@@ -5108,7 +5108,6 @@ import XCTest
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
                 let context = fixture.contextA
                 let window = context.window
-                let store = window.workspaceFileContextStore
                 let parent = fixture.rootURL.appendingPathComponent("ExportParent")
                 let nested = parent.appendingPathComponent("Nested")
                 let target = nested.appendingPathComponent("receipt.md")
@@ -5122,6 +5121,7 @@ import XCTest
                     window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
                     let endpoint = try fixture.endpointA()
                     try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let store = window.workspaceFileContextStore
                     let roots = await store.rootRefs(scope: .visibleWorkspace)
                     let parentRoot = try XCTUnwrap(roots.first { $0.standardizedFullPath == parent.standardizedFileURL.path })
                     XCTAssertTrue(roots.contains { $0.standardizedFullPath == nested.standardizedFileURL.path })
@@ -5146,7 +5146,7 @@ import XCTest
                     XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).contains(Self.exportReadbackPrompt))
                     await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
                 } catch {
-                    await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
+                    await window.workspaceFileContextStore.setAppliedIngressDidCaptureWatermarksHandler(nil)
                     await fixture.cleanup()
                     throw error
                 }
@@ -5180,7 +5180,9 @@ import XCTest
                     let endpoint = try fixture.endpointA()
                     let manager = fixture.networkManager
                     let window = fixture.contextA.window
-                    let store = window.workspaceFileContextStore
+                    let registry = try XCTUnwrap(window.workspaceRuntimeRegistry)
+                    let holder = await registry.acquire(workspaceID: fixture.contextA.workspaceID, viewportID: .headless(UUID()))
+                    let store = holder.runtime.fileContextStore
                     let collidingBaseName = fixture.contextA.rootURL.lastPathComponent
                     let collidingRootB = fixture.rootURL
                         .appendingPathComponent("visible-collision", isDirectory: true)
@@ -5202,7 +5204,9 @@ import XCTest
                         )
                         XCTAssertFalse(setResponse.rawJSON.contains("\"isError\":true"), setResponse.rawJSON)
 
-                        retention = try await store.retainRoots(ids: [fixture.contextA.rootID])
+                        XCTAssertTrue(window.workspaceFileContextStore === store)
+                        let rootID = try await fixture.contextA.activePrimaryRootID()
+                        retention = try await store.retainRoots(ids: [rootID])
 
                         let tabB = UUID()
                         var workspaceB = WorkspaceModel(
@@ -5230,6 +5234,8 @@ import XCTest
                             reason: "detach-a-while-retained-export-test"
                         )
                         XCTAssertTrue(switched.didSwitch)
+                        XCTAssertFalse(window.workspaceFileContextStore === store)
+                        XCTAssertTrue(try XCTUnwrap(retention).rootLifetimesAreCurrent)
                         window.promptManager.loadComposeTabsFromWorkspace(workspaceB, syncPromptText: true)
 
                         // 1. Endpoint still explicitly bound to detached Workspace A (stale frozenFileToolAuthority)
@@ -5293,6 +5299,7 @@ import XCTest
                         if let retention {
                             await store.releaseRootRetention(retention)
                         }
+                        await registry.release(viewportID: holder.viewportID)
                         await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
                         await fixture.cleanup()
                         try await fixture.assertCleanedUp()
@@ -5300,6 +5307,7 @@ import XCTest
                         if let retention {
                             await store.releaseRootRetention(retention)
                         }
+                        await registry.release(viewportID: holder.viewportID)
                         await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
                         await fixture.cleanup()
                         throw error
@@ -6300,8 +6308,8 @@ import XCTest
             await contextA.window.mcpServer.shutdownListener()
             await AppDomainRuntimeComposition.shared.unregister(contextB.catalogService)
             await AppDomainRuntimeComposition.shared.unregister(contextA.catalogService)
-            await contextB.window.workspaceFileContextStore.unloadRoot(id: contextB.rootID)
-            await contextA.window.workspaceFileContextStore.unloadRoot(id: contextA.rootID)
+            await contextB.initialFileStore.unloadRoot(id: contextB.rootID)
+            await contextA.initialFileStore.unloadRoot(id: contextA.rootID)
             contextB.window.workspaceManager.workspaces.removeAll { $0.id == contextB.workspaceID }
             contextA.window.workspaceManager.workspaces.removeAll { $0.id == contextA.workspaceID }
             WindowStatesManager.shared.unregisterWindowState(contextB.window)
@@ -6463,7 +6471,7 @@ import XCTest
 
         private static func cleanupContext(_ context: PersistentMCPTestContext) async {
             await AppDomainRuntimeComposition.shared.unregister(context.catalogService)
-            await context.window.workspaceFileContextStore.unloadRoot(id: context.rootID)
+            await context.initialFileStore.unloadRoot(id: context.rootID)
             context.window.workspaceManager.workspaces.removeAll { $0.id == context.workspaceID }
             try? FileManager.default.removeItem(at: context.rootURL)
         }
@@ -6473,12 +6481,19 @@ import XCTest
     final class PersistentMCPTestContext {
         let rootURL: URL
         let fileURL: URL
+        let initialFileStore: WorkspaceFileContextStore
         let rootID: UUID
         let window: WindowState
         let workspaceID: UUID
         let tabID: UUID
         let sentinel: String
         let catalogService: MCPAppToolCatalogRegistration
+
+        func activePrimaryRootID() async throws -> UUID {
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspaceID)
+            let root = await window.workspaceFileContextStore.exactRootRef(path: rootURL.path, kind: .primaryWorkspace)
+            return try XCTUnwrap(root).id
+        }
 
         init(
             rootURL: URL,
@@ -6492,6 +6507,7 @@ import XCTest
         ) {
             self.rootURL = rootURL
             self.fileURL = fileURL
+            initialFileStore = window.workspaceFileContextStore
             self.rootID = rootID
             self.window = window
             self.workspaceID = workspaceID

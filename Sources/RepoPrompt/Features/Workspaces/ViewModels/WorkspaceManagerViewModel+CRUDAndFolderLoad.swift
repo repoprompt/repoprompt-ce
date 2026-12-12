@@ -1209,7 +1209,8 @@ extension WorkspaceManagerViewModel {
         // rebuild: the explicit searchCatalogSnapshot + prepareIndex immediately below owns the initial build.
         await workspaceSearchService.startKeepingFresh(
             with: fileManager.workspaceFileContextStore,
-            scheduleInitialRebuild: false
+            scheduleInitialRebuild: false,
+            reuseActiveBinding: fileManager.runtimeViewportID != nil
         )
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
         let searchCatalogRequirement: WorkspaceSearchCatalogAccessRequirement = .recordsAndPathIndexes

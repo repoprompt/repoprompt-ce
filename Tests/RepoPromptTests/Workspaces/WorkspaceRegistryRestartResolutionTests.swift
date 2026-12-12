@@ -409,6 +409,127 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
         first.stop()
     }
 
+    func testAppDomainRuntimeCompositionSharesSingleWorkspaceRuntimeRegistryPerRuntime() async throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+        let runtime = fixture.makeRuntime()
+
+        let first = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: runtime)
+        let second = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: runtime)
+        XCTAssertTrue(first === second, "All windows for a runtime must share one process-owned WorkspaceRuntimeRegistry")
+        await first.shutdown()
+    }
+
+    #if DEBUG
+        func testTwoWindowsOnSameWorkspaceShareSingleWorkspaceRuntimeAndDetachCleanly() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+
+            let repoDir = fixture.root.appendingPathComponent("shared-repo", isDirectory: true)
+            try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+            let sentinel = repoDir.appendingPathComponent("SharedViewport.swift")
+            try Data("struct SharedViewport {}".utf8).write(to: sentinel)
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+
+            let workspace = WorkspaceModel(
+                name: "Shared Runtime Workspace",
+                repoPaths: [repoDir.path],
+                isSavedWorkspace: true
+            )
+            let created = try await fixture.create(workspace, in: runtime)
+            XCTAssertEqual(created.disposition, .applied)
+
+            let snapshot = await runtime.workspaceStore.snapshot()
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+            let window1 = WindowState(domainRuntime: runtime)
+            let window2 = WindowState(domainRuntime: runtime)
+            XCTAssertTrue(window1.workspaceRuntimeRegistry === window2.workspaceRuntimeRegistry)
+
+            let w1Projected = await window1.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: snapshot.publicationSequence)
+            let w2Projected = await window2.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: snapshot.publicationSequence)
+            XCTAssertEqual(w1Projected, true)
+            XCTAssertEqual(w2Projected, true)
+
+            let target1 = try XCTUnwrap(window1.workspaceManager.workspace(withID: workspace.id))
+            let target2 = try XCTUnwrap(window2.workspaceManager.workspace(withID: workspace.id))
+            _ = await window1.workspaceManager.switchWorkspace(to: target1, saveState: false, reason: "sharedRuntimeTest")
+            _ = await window2.workspaceManager.switchWorkspace(to: target2, saveState: false, reason: "sharedRuntimeTest")
+
+            await window1.awaitWorkspaceRuntimeSyncForTesting()
+            await window2.awaitWorkspaceRuntimeSyncForTesting()
+
+            let runtime1 = try XCTUnwrap(window1.activeWorkspaceRuntime)
+            let runtime2 = try XCTUnwrap(window2.activeWorkspaceRuntime)
+            XCTAssertTrue(runtime1 === runtime2, "Two windows viewing the same workspace must attach to the exact same WorkspaceRuntime")
+            XCTAssertTrue(runtime1.fileContextStore === runtime2.fileContextStore)
+            XCTAssertTrue(runtime1.searchService === runtime2.searchService)
+            XCTAssertTrue(window1.workspaceFilesViewModel.workspaceFileContextStore === runtime1.fileContextStore)
+            XCTAssertTrue(window2.workspaceFilesViewModel.workspaceFileContextStore === runtime1.fileContextStore)
+            XCTAssertTrue(window1.workspaceSearchService === runtime1.searchService)
+            XCTAssertTrue(window2.workspaceSearchService === runtime1.searchService)
+            let rootKey = window1.workspaceFilesViewModel.rootKey(forPath: repoDir.path)
+            let firstRoot = try XCTUnwrap(window1.workspaceFilesViewModel.workspaceFileContextRootsByRootKey[rootKey])
+            let secondRoot = try XCTUnwrap(window2.workspaceFilesViewModel.workspaceFileContextRootsByRootKey[rootKey])
+            XCTAssertEqual(firstRoot.id, secondRoot.id)
+            let attachedWindows = await runtime.workspaceRuntimeRegistry.attachedWindowIDs(for: workspace.id)
+            XCTAssertEqual(attachedWindows, [window1.windowID, window2.windowID])
+
+            let otherDir = fixture.root.appendingPathComponent("other-repo", isDirectory: true)
+            try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+            let otherWorkspace = WorkspaceModel(name: "Other Workspace", repoPaths: [otherDir.path], isSavedWorkspace: true)
+            _ = try await fixture.create(otherWorkspace, in: runtime)
+            let revision = await runtime.workspaceStore.snapshot().publicationSequence
+            let projected = await window1.domainWorkspacePresentationBridgeForTesting?.waitUntilProjected(through: revision)
+            XCTAssertEqual(projected, true)
+            let other = try XCTUnwrap(window1.workspaceManager.workspace(withID: otherWorkspace.id))
+            let switched = await window1.workspaceManager.switchWorkspace(to: other, saveState: false)
+            XCTAssertTrue(switched.didSwitch)
+            XCTAssertFalse(window1.workspaceFileContextStore === window2.workspaceFileContextStore)
+            let movedSearch = try await window1.mcpServer.workspaceSearch(
+                "SharedViewport.swift", .path, false, true, 10, 10, nil, [], [], 0, false, false, false, .visibleWorkspace
+            )
+            XCTAssertTrue((movedSearch.paths ?? []).isEmpty)
+            let returned = await window1.workspaceManager.switchWorkspace(to: target1, saveState: false)
+            XCTAssertTrue(returned.didSwitch)
+            XCTAssertTrue(window1.workspaceFileContextStore === window2.workspaceFileContextStore)
+
+            // Closing Window 1 keeps the shared WorkspaceRuntime alive for Window 2.
+            await window1.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
+            await window1.tearDown()
+            XCTAssertNil(window1.activeWorkspaceRuntime)
+            let afterW1Close = await runtime.workspaceRuntimeRegistry.attachedWindowIDs(for: workspace.id)
+            XCTAssertEqual(afterW1Close, [window2.windowID])
+            let stillActiveAfterW1Close = await runtime.workspaceRuntimeRegistry.isWorkspaceActive(workspace.id)
+            XCTAssertTrue(stillActiveAfterW1Close)
+            let survivingRoots = await window2.workspaceFileContextStore.rootRecords(forRootFolderPaths: [repoDir.path])
+            XCTAssertEqual(survivingRoots.map(\.id), [secondRoot.id])
+            let survivingSearch = try await window2.mcpServer.workspaceSearch(
+                "SharedViewport.swift", .path, false, true, 10, 10, nil, [], [], 0, false, false, false, .visibleWorkspace
+            )
+            XCTAssertEqual(survivingSearch.paths?.map { URL(fileURLWithPath: $0).lastPathComponent }, [sentinel.lastPathComponent])
+
+            // Closing Window 2 detaches the final viewport and deactivates the workspace runtime.
+            await window2.domainWorkspacePresentationBridgeForTesting?.stopAndJoinForTesting()
+            await window2.tearDown()
+            XCTAssertNil(window2.activeWorkspaceRuntime)
+            let remainingWindows = await runtime.workspaceRuntimeRegistry.attachedWindowIDs(for: workspace.id)
+            XCTAssertTrue(remainingWindows.isEmpty)
+            try await AsyncTestWait.waitUntil("idle Agent hosts release the workspace runtime after both windows close") {
+                await !runtime.workspaceRuntimeRegistry.isWorkspaceActive(workspace.id)
+            }
+            if let registry = window2.workspaceRuntimeRegistry {
+                let remainingRuntime = await registry.runtime(for: workspace.id)
+                XCTAssertNil(remainingRuntime)
+            }
+        }
+    #endif
+
     #if DEBUG
         func testColdChooserRendersMetadataBeforeFullProjectionAndResolvesOnlyAcceptedRows() async throws {
             let fixture = try CatalogStoreRuntimeFixture()

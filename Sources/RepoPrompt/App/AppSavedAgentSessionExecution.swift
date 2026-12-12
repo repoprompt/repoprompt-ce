@@ -246,12 +246,17 @@ enum AppSavedAgentSessionExecution {
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         host.scope.persistence.composition = storage.persistenceComposition(scope: host.scope, canonicalStorage: canonicalStorage)
-        let files = AgentHostWorkspaceResources.makeFiles(settingsStore: settings)
-        let resources = AgentHostWorkspaceResources(files: files, contexts: domain.contextStore)
+        let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: domain, settingsStore: settings)
+        let resources = await AgentHostWorkspaceResources.attach(
+            workspaceID: workspace.id, rootPaths: workspace.repoPaths, registry: registry, contexts: domain.contextStore
+        )
+        let files = resources.files
         let index = AgentWorkspaceSessionIndexStore()
         index.receiveWorkspaceSwitchNotification(workspace)
         let loaded: AgentSavedSessionTargetLoader.RuntimeLoad
+        var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
         do {
+            guard isStillAuthorized() else { throw AgentSavedSessionTargetLoader.Failure.changed }
             guard let settingsLease = APISettingsRuntimeLease.acquire(from: providerSettings) else {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
@@ -271,13 +276,9 @@ enum AppSavedAgentSessionExecution {
                 try Task.checkCancellation()
                 guard isStillAuthorized() else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
                 do {
-                    let root = try await files.loadRoot(
-                        path: path,
-                        kind: .primaryWorkspace,
-                        fileSystemSettings: fileSystemSettings,
-                        cancelUnderlyingLoadOnCallerCancellation: true
-                    )
-                    rootIDs.append(root.id)
+                    let retained = try await files.loadOrJoinAndRetainPrimaryRoot(path: path, fileSystemSettings: fileSystemSettings)
+                    pendingRetentions.append(retained.retention)
+                    rootIDs.append(retained.root.id)
                 } catch {
                     guard isStillAuthorized(), !Task.isCancelled else { throw AgentSavedSessionTargetLoader.Failure.changed }
                     throw AgentSavedSessionTargetLoader.Failure.rootsUnavailable(.loadFailed)
@@ -287,6 +288,11 @@ enum AppSavedAgentSessionExecution {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
             try await activation.retainHostFileResources(rootIDs: rootIDs)
+            for retention in pendingRetentions {
+                await files.releaseRootRetention(retention)
+            }
+            pendingRetentions.removeAll()
+            guard isStillAuthorized(), !Task.isCancelled else { throw AgentSavedSessionTargetLoader.Failure.changed }
             try host.installHostRunExecution(sessionTitle: { _ in target.entry.name }, settings: settings, perf: perf, diagnostics: diagnostics)
             try await installRoute(host)
             var catalog = catalog
@@ -307,6 +313,10 @@ enum AppSavedAgentSessionExecution {
                 isStillAuthorized: isStillAuthorized
             ).get()
         } catch {
+            for retention in pendingRetentions {
+                await files.releaseRootRetention(retention)
+            }
+            if host.workspaceActivation == nil { await resources.releaseRuntimeAttachment() }
             host.beginRetirement().startIfNeeded()
             throw error
         }

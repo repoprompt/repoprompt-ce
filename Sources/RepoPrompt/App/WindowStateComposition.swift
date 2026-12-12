@@ -70,6 +70,7 @@ struct WindowStateComposition {
     let chatDataService: ChatDataService
     let workspaceManager: WorkspaceManagerViewModel
     let workspaceCatalogStore: WorkspaceCatalogStore?
+    let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
 }
 
@@ -311,11 +312,15 @@ enum WindowStateCompositionFactory {
         )
 
         // 7) The workspace manager projects the domain's workspace authority into this presenter,
-        // while the process-owned WorkspaceCatalogStore serves lightweight metadata across windows.
+        // while process-owned WorkspaceCatalogStore and WorkspaceRuntimeRegistry serve lightweight
+        // metadata and shared active workspace runtimes across windows.
         let workspaceCatalogStore = domainRuntime.map {
             AppDomainRuntimeComposition.shared.workspaceCatalogStore(for: $0)
         }
         workspaceCatalogStore?.start()
+        let workspaceRuntimeRegistry = domainRuntime.map {
+            AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: $0, settingsStore: settingsStore)
+        }
         let domainWorkspaceClient = domainRuntime.map {
             DomainWorkspaceAuthorityClient(store: $0.workspaceStore, windowID: windowID, metadataPathPolicy: $0.configuration.metadataPathPolicy)
         }
@@ -385,8 +390,9 @@ enum WindowStateCompositionFactory {
             workspaceManager: workspaceManager,
             selectionCoordinator: selectionCoordinator,
             windowID: windowID,
-            workspaceSearch: { [store = workspaceFileContextStore, workspaceManager] pattern, mode, isRegex, caseInsensitive, maxPaths, maxMatches, paths, includeExtensions, excludePatterns, contextLines, wholeWord, countOnly, fuzzySpaceMatching, rootScope in
-                try await StoreBackedWorkspaceSearch.search(
+            workspaceSearch: { [workspaceFilesViewModel, workspaceManager] pattern, mode, isRegex, caseInsensitive, maxPaths, maxMatches, paths, includeExtensions, excludePatterns, contextLines, wholeWord, countOnly, fuzzySpaceMatching, rootScope in
+                let store = workspaceFilesViewModel.workspaceFileContextStore
+                let result = try await StoreBackedWorkspaceSearch.search(
                     pattern: pattern,
                     mode: mode,
                     isRegex: isRegex,
@@ -404,6 +410,10 @@ enum WindowStateCompositionFactory {
                     store: store,
                     workspaceManager: workspaceManager
                 )
+                guard store === workspaceFilesViewModel.workspaceFileContextStore else {
+                    throw StoreBackedWorkspaceSearchError.workspaceReadinessSuperseded
+                }
+                return result
             },
             ensureGitDataRootLoaded: { [fileManager = workspaceFilesViewModel] workspace, workspaceManager in
                 try await fileManager.ensureGitDataRootLoaded(
@@ -435,13 +445,25 @@ enum WindowStateCompositionFactory {
 
         let canonicalWorkspaceHostPreparation: AgentModeViewModel.CanonicalWorkspaceHostPreparation? = if agentModeViewModelFactory == nil, let domainRuntime {
             { workspace, owner, activations in
-                try await prepareVisibleAgentHost(
-                    workspace: workspace, owner: owner, activations: activations,
-                    resources: workspaceResources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
-                    runtime: domainRuntime, providerResources: visibleAgentProviderResources,
-                    claudeControllerFactory: visibleClaudeControllerFactory
-                ) { host, roots in
-                    try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
+                let resources = if let workspaceRuntimeRegistry, injectedWorkspaceFileContextStore == nil {
+                    await AgentHostWorkspaceResources.attach(
+                        workspaceID: workspace.id, rootPaths: workspace.repoPaths, registry: workspaceRuntimeRegistry, contexts: domainRuntime.contextStore
+                    )
+                } else {
+                    workspaceResources
+                }
+                do {
+                    return try await prepareVisibleAgentHost(
+                        workspace: workspace, owner: owner, activations: activations,
+                        resources: resources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
+                        runtime: domainRuntime, providerResources: visibleAgentProviderResources,
+                        claudeControllerFactory: visibleClaudeControllerFactory
+                    ) { host, roots in
+                        try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
+                    }
+                } catch {
+                    await resources.releaseRuntimeAttachment()
+                    throw error
                 }
             }
         } else {
@@ -565,6 +587,7 @@ enum WindowStateCompositionFactory {
                 chatDataService: chatDataService,
                 workspaceManager: workspaceManager,
                 workspaceCatalogStore: workspaceCatalogStore,
+                workspaceRuntimeRegistry: workspaceRuntimeRegistry,
                 domainWorkspacePresentationBridge: domainWorkspacePresentationBridge
             )
         #else
@@ -588,6 +611,7 @@ enum WindowStateCompositionFactory {
                 chatDataService: chatDataService,
                 workspaceManager: workspaceManager,
                 workspaceCatalogStore: workspaceCatalogStore,
+                workspaceRuntimeRegistry: workspaceRuntimeRegistry,
                 domainWorkspacePresentationBridge: domainWorkspacePresentationBridge
             )
         #endif

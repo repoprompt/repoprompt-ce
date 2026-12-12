@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -1092,9 +1093,9 @@ import XCTest
             ))
         }
 
-        func testRemoteFollowUpUsesLiveOwnerWhenEarlierWindowRefusesWorkspace() async throws {
-            let fixture = try await DurableAgentAdmissionFixture.make()
-            trackCleanup { await fixture.cleanup() }
+        private func presentSharedAgentTab(in fixture: DurableAgentAdmissionFixture) async throws
+            -> (writer: WindowState, tab: UUID, session: UUID, workspace: WorkspaceModel)
+        {
             let replica = fixture.window
             let liveWindow = try await fixture.makePeerWindow()
             let recorder = AdmissionProviderRecorder(expectedCount: 1, blockProviders: false)
@@ -1106,8 +1107,6 @@ import XCTest
             ])
             let observations = await recorder.observations()
             let observation = try XCTUnwrap(observations.first)
-            let liveAgentMode = liveWindow.agentModeViewModel
-            let session = try XCTUnwrap(liveAgentMode.sessions[observation.tabID])
             let canonicalSnapshot = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspaceID)
             let canonical = try XCTUnwrap(canonicalSnapshot)
             var replicaWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
@@ -1119,11 +1118,79 @@ import XCTest
             await replicaAgentMode.handleWorkspaceSwitch(replicaWorkspace)
             XCTAssertNotNil(replicaAgentMode.refusedWorkspaceActivationOwner)
             XCTAssertNil(replicaAgentMode.sessions[observation.tabID])
+            return (liveWindow, observation.tabID, observation.sessionID, replicaWorkspace)
+        }
+
+        func testTwoWindowsReadRootsForSharedAgentTabAndRejectStaleWorkspace() async throws {
+            let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+            let first = base.appendingPathComponent("first")
+            let second = base.appendingPathComponent("second")
+            try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+            let fixture = try await DurableAgentAdmissionFixture.make(repoPaths: [first.path])
+            trackCleanup {
+                await fixture.cleanup()
+                try? FileManager.default.removeItem(at: base)
+            }
+            let replica = fixture.window
+            let shared = try await presentSharedAgentTab(in: fixture)
+
+            func roots(in window: WindowState, workspaceID: UUID, tabID: UUID) async throws -> ToolResultDTOs.FileTreeDTO {
+                let server = window.mcpServer
+                let name = MCPWindowToolName.getFileTree
+                let tool = try XCTUnwrap(server.makeToolCatalog(route: server.routeResources).materializeTools().first { $0.name == name })
+                let metadata = MCPRequestMetadata(
+                    connectionID: UUID(),
+                    clientName: nil,
+                    windowID: window.windowID,
+                    tabContextHint: .init(tabID: tabID, workspaceID: workspaceID, windowID: window.windowID)
+                )
+                let result = try await MCPInvocationContextBridge.withInvocation(.trustedLocal(toolName: name, metadata: metadata)) {
+                    try await tool(["type": .string("roots")])
+                }
+                return try XCTUnwrap(result.decode(ToolResultDTOs.FileTreeDTO.self))
+            }
+
+            for window in [shared.writer, replica] {
+                let reply = try await roots(in: window, workspaceID: fixture.workspaceID, tabID: shared.tab)
+                XCTAssertEqual(reply.tree, first.path)
+                XCTAssertEqual(reply.rootsCount, 1)
+                XCTAssertNil(reply.errorCode)
+            }
+            XCTAssertNil(replica.agentModeViewModel.sessions[shared.tab])
+
+            let tab = ComposeTabState(name: "Other context")
+            let other = WorkspaceModel(name: "Other workspace", repoPaths: [second.path], composeTabs: [tab], activeComposeTabID: tab.id)
+            let manager = replica.workspaceManager
+            let created = try await DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: replica.windowID)
+                .create(other, fileURL: manager.workspaceFileURL(for: other))
+            XCTAssertEqual(created.disposition, .applied)
+            try await awaitDurableAdmissionCatalog(window: replica, runtime: fixture.runtime, workspaceID: other.id)
+            let switched = await manager.switchWorkspace(to: other, saveState: false)
+            XCTAssertTrue(switched.didSwitch)
+
+            let stale = try await roots(in: replica, workspaceID: fixture.workspaceID, tabID: shared.tab)
+            XCTAssertNotNil(stale.errorCode, stale.tree)
+            XCTAssertEqual(stale.rootsCount, 0)
+            let moved = try await roots(in: replica, workspaceID: other.id, tabID: tab.id)
+            XCTAssertEqual(moved.tree, second.path)
+            let original = try await roots(in: shared.writer, workspaceID: fixture.workspaceID, tabID: shared.tab)
+            XCTAssertEqual(original.tree, first.path)
+        }
+
+        func testRemoteFollowUpUsesLiveOwnerWhenEarlierWindowRefusesWorkspace() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let replica = fixture.window
+            let shared = try await presentSharedAgentTab(in: fixture)
+            let replicaAgentMode = replica.agentModeViewModel
+            let liveAgentMode = shared.writer.agentModeViewModel
+            let session = try XCTUnwrap(liveAgentMode.sessions[shared.tab])
             let readableSession = try await replicaAgentMode.mcpResolveSessionID(
-                reference: observation.sessionID.uuidString,
-                workspace: replicaWorkspace
+                reference: shared.session.uuidString,
+                workspace: shared.workspace
             )
-            XCTAssertEqual(readableSession, observation.sessionID)
+            XCTAssertEqual(readableSession, shared.session)
 
             var resolvedOnLiveOwner = false
             liveAgentMode.test_setAfterExplicitTabSessionReady { resolvedOnLiveOwner = true }
@@ -1135,7 +1202,7 @@ import XCTest
                 _ = try await service.execute(.init(
                     operation: .followUp,
                     workspaceID: fixture.workspaceID.uuidString,
-                    sessionID: observation.sessionID,
+                    sessionID: shared.session,
                     message: "Continue the existing chat"
                 ), authorizeDispatch: {
                     if resolvedOnLiveOwner {
@@ -1149,7 +1216,7 @@ import XCTest
 
             XCTAssertTrue(resolvedOnLiveOwner)
             XCTAssertEqual(session.items.count, itemCount)
-            XCTAssertNil(replicaAgentMode.sessions[observation.tabID])
+            XCTAssertNil(replicaAgentMode.sessions[shared.tab])
         }
 
         func testSecondWindowCannotStartPublishedProvisionalSessionBeforeAcceptance() async throws {
@@ -2804,7 +2871,7 @@ import XCTest
             self.workspaceFileURL = workspaceFileURL
         }
 
-        static func make() async throws -> DurableAgentAdmissionFixture {
+        static func make(repoPaths: [String] = []) async throws -> DurableAgentAdmissionFixture {
             let container = FileManager.default.temporaryDirectory.appendingPathComponent(
                 "ConcurrentSameWorkspaceAgentRunAdmissionTests-Durable-\(UUID().uuidString)",
                 isDirectory: true
@@ -2840,7 +2907,7 @@ import XCTest
                 let originalTab = ComposeTabState(name: "Durable foreground")
                 let workspace = WorkspaceModel(
                     name: "Concurrent durable admission \(UUID().uuidString.prefix(8))",
-                    repoPaths: [],
+                    repoPaths: repoPaths,
                     composeTabs: [originalTab],
                     activeComposeTabID: originalTab.id
                 )

@@ -121,6 +121,7 @@ package actor MCPDomainRuntime {
     package nonisolated let persistenceCoordinator: DomainPersistenceCoordinator
     package nonisolated let workspaceStore: DomainWorkspaceStore
     package nonisolated let contextStore: DomainContextStore
+    package nonisolated let workspaceRuntimeRegistry: DomainWorkspaceRuntimeRegistry
     package nonisolated let routingCoordinator: DomainRoutingCoordinator
     package nonisolated let standaloneScopeCoordinator: DomainStandaloneScopeCoordinator
     package nonisolated let readSideEffectCoordinator: DomainReadSideEffectCoordinator
@@ -180,6 +181,7 @@ package actor MCPDomainRuntime {
         let contextStore = DomainContextStore(authority: authority)
         self.workspaceStore = workspaceStore
         self.contextStore = contextStore
+        workspaceRuntimeRegistry = DomainWorkspaceRuntimeRegistry()
         let routingCoordinator = DomainRoutingCoordinator(
             identity: runtimeIdentity,
             contextStore: contextStore,
@@ -312,6 +314,7 @@ package actor MCPDomainRuntime {
         await credentialEnvelopeStore.shutdown()
         await readSideEffectCoordinator.shutdown()
         await routingCoordinator.shutdown()
+        await workspaceRuntimeRegistry.shutdown()
         lifecycle = .stopped
         publishSnapshot()
         return DomainShutdownResult(

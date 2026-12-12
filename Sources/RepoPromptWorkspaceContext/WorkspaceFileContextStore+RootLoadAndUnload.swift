@@ -224,7 +224,7 @@ extension WorkspaceFileContextStore {
             let id = UUID()
             let generation = rootPresentations[lifetime, default: .init()].attachmentGeneration
             rootPresentations[lifetime, default: .init()].pendingHandoffs.insert(id)
-            return RootPresentationHandoff(root: root, id: id, lifetimeID: state.lifetimeID, attachmentGeneration: generation)
+            return RootPresentationHandoff(store: self, root: root, id: id, lifetimeID: state.lifetimeID, attachmentGeneration: generation)
         }
     }
 
@@ -437,7 +437,8 @@ extension WorkspaceFileContextStore {
     package func settleRootPresentation(
         _ handoff: RootPresentationHandoff,
         attached: Bool,
-        detachIfUnowned: Bool
+        detachIfUnowned: Bool,
+        viewportID: Int? = nil
     ) async {
         let lifetime = RetainedRootLifetime(rootID: handoff.root.id, lifetimeID: handoff.lifetimeID)
         guard rootStatesByID[lifetime.rootID]?.lifetimeID == lifetime.lifetimeID,
@@ -445,6 +446,7 @@ extension WorkspaceFileContextStore {
               presentation.pendingHandoffs.remove(handoff.id) != nil
         else { return }
         if attached {
+            if let viewportID { presentation.attachedViewports.insert(viewportID) }
             presentation.attachmentGeneration &+= 1
             deferredRootUnloads.remove(lifetime)
         }
@@ -1080,8 +1082,22 @@ extension WorkspaceFileContextStore {
     }
 
     /// Ordinary presentation loss leaves only exact retained lifetimes loaded.
-    package func detachRootPresentations(ids rootIDs: [UUID]) async {
+    package func detachRootPresentations(ids rootIDs: [UUID], viewportID: Int? = nil) async {
+        if let viewportID {
+            for rootID in rootIDs {
+                guard let state = rootStatesByID[rootID] else { continue }
+                let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+                rootPresentations[lifetime]?.attachedViewports.remove(viewportID)
+            }
+        }
         await unloadRoots(ids: rootIDs, preservingRetainedLifetimes: true)
+    }
+
+    package func detachAllRootPresentations(viewportID: Int) async {
+        let ids = rootPresentations.compactMap { lifetime, presentation in
+            presentation.attachedViewports.contains(viewportID) ? lifetime.rootID : nil
+        }
+        await detachRootPresentations(ids: ids, viewportID: viewportID)
     }
 
     /// Prune only deferred-unload roots that currently have zero active retentions.
@@ -1107,6 +1123,10 @@ extension WorkspaceFileContextStore {
             guard seenRootIDs.insert(rootID).inserted else { return false }
             guard let state = rootStatesByID[rootID] else { return true }
             let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+            if preservingRetainedLifetimes, let presentation = rootPresentations[lifetime], !presentation.attachedViewports.isEmpty {
+                // A peer still displays this root. Marking it detached here would hide it from that peer's searches.
+                return false
+            }
             if preservingRetainedLifetimes,
                rootRetentionCounts[lifetime, default: 0] > 0 || rootPresentations[lifetime]?.blocksRemoval == true
             {

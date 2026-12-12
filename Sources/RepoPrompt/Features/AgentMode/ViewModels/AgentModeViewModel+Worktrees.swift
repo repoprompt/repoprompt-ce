@@ -69,6 +69,27 @@ extension AgentModeViewModel {
         })
     }
 
+    /// A second presentation of the same workspace can read its shared file store while
+    /// the original host retains the Agent writer. Observe that exact writer's bindings
+    /// without attempting to adopt the host or hydrating a session in the second window.
+    func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
+        guard let owner = refusedWorkspaceActivationOwner else {
+            return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+        }
+        guard let workspaceID = owner.workspaceID, let tabID,
+              let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
+              manager.composeTab(for: .init(workspaceID: workspaceID, tabID: tabID))?.activeAgentSessionID == sessionID,
+              case let .unique(writer) = runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID),
+              writer.binding.tabID == tabID, let query = writer.query(), query.commandRejection == nil,
+              !writer.session.worktreeBindingTransitionInProgress,
+              let host = writer.scope.executableHost, let activation = host.workspaceActivation,
+              activation.owns(scope: writer.scope, route: host.route),
+              let lease = activation.catalogFileLease, lease.rootsAreCurrent,
+              lease.resources.files === promptManager?.workspaceFileContextStore
+        else { return .unavailable }
+        return .hydrated(writer.session.worktreeBindings)
+    }
+
     func worktreeBindings(forAgentSessionID sessionID: UUID, tabID: UUID? = nil) -> [AgentSessionWorktreeBinding] {
         worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID).bindings ?? []
     }

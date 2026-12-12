@@ -84,9 +84,20 @@ class WindowState: ObservableObject {
 
     // MARK: - Per-Window View Models
 
-    let workspaceResources: AgentHostWorkspaceResources
-    let workspaceFileContextStore: WorkspaceFileContextStore
-    let workspaceSearchService: WorkspaceSearchService
+    private let chooserResources: AgentHostWorkspaceResources
+    private let chooserSearchService: WorkspaceSearchService
+    var workspaceResources: AgentHostWorkspaceResources {
+        AgentHostWorkspaceResources(files: workspaceFileContextStore, contexts: chooserResources.contexts)
+    }
+
+    var workspaceFileContextStore: WorkspaceFileContextStore {
+        workspaceFilesViewModel.workspaceFileContextStore
+    }
+
+    var workspaceSearchService: WorkspaceSearchService {
+        workspaceManager.workspaceSearchService
+    }
+
     let selectionCoordinator: WorkspaceSelectionCoordinator
     let workspaceFilesViewModel: WorkspaceFilesViewModel
     let settingsManager: WindowSettingsManager
@@ -115,6 +126,11 @@ class WindowState: ObservableObject {
 
     let workspaceManager: WorkspaceManagerViewModel
     let workspaceCatalogStore: WorkspaceCatalogStore?
+    let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
+    @Published private(set) var activeWorkspaceRuntime: WorkspaceRuntime?
+    private var activeWorkspaceRuntimeLease: WorkspaceRuntimeLease?
+    private var workspaceRuntimeSyncGeneration: UInt64 = 0
+    private var workspaceRuntimeSyncTask: Task<Void, Never>?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
     weak var windowStatesManager: WindowStatesManager?
 
@@ -638,9 +654,8 @@ class WindowState: ObservableObject {
         )
         compositionSpan.end()
 
-        workspaceResources = composition.workspaceResources
-        workspaceFileContextStore = composition.workspaceFileContextStore
-        workspaceSearchService = composition.workspaceSearchService
+        chooserResources = composition.workspaceResources
+        chooserSearchService = composition.workspaceSearchService
         selectionCoordinator = composition.selectionCoordinator
         workspaceFilesViewModel = composition.workspaceFilesViewModel
         settingsManager = composition.settingsManager
@@ -660,6 +675,7 @@ class WindowState: ObservableObject {
         chatDataService = composition.chatDataService
         workspaceManager = composition.workspaceManager
         workspaceCatalogStore = composition.workspaceCatalogStore
+        workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
         workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
@@ -736,6 +752,15 @@ class WindowState: ObservableObject {
 
         // Default activation can finish before the authority catalog is accepted. A later
         // accepted publication must release queued restores without polling the legacy index.
+        if workspaceRuntimeRegistry != nil, injectedWorkspaceFileContextStore == nil {
+            workspaceManager.awaitWorkspaceFileResources = { [weak self] workspaceID in
+                guard let self else { return false }
+                await workspaceRuntimeSyncTask?.value
+                guard !isClosing, let runtime = activeWorkspaceRuntime else { return false }
+                return runtime.workspaceID == workspaceID && workspaceFileContextStore === runtime.fileContextStore
+            }
+        }
+
         workspaceManager.$workspaceChooserPresentation
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -770,6 +795,7 @@ class WindowState: ObservableObject {
             .sink { [weak self] workspaceID in
                 self?.noteActiveWorkspacePublishedForCapture(workspaceID)
                 self?.noteActiveWorkspacePublishedForTitle(workspaceID)
+                self?.syncWorkspaceRuntimeAttachment(workspaceID: workspaceID)
             }
             .store(in: &cancellables)
         workspaceManager.$activeWorkspaceSwitch
@@ -809,6 +835,19 @@ class WindowState: ObservableObject {
                       notifiedWindowID == windowID
                 else { return }
                 requestWindowTitleUpdate(reason: .activeComposeTabChanged)
+                syncWorkspaceRuntimeContext(tabID: promptManager.activeComposeTabID)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .workspaceRepoPathsDidChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                guard let self,
+                      let changedWorkspaceID = notification.userInfo?["workspaceID"] as? UUID,
+                      changedWorkspaceID == workspaceManager.activeWorkspaceID,
+                      let workspace = workspaceManager.workspace(withID: changedWorkspaceID)
+                else { return }
+                syncWorkspaceRuntimeRoots(workspaceID: changedWorkspaceID, rootPaths: workspace.repoPaths)
             }
             .store(in: &cancellables)
 
@@ -909,6 +948,104 @@ class WindowState: ObservableObject {
         windowCounter
     }
 
+    // MARK: - Process-Owned WorkspaceRuntime Viewport Binding
+
+    @discardableResult
+    private func installFileResources(runtime: WorkspaceRuntime?) -> [Task<Void, Never>] {
+        let store = runtime?.fileContextStore ?? chooserResources.files
+        guard store !== workspaceFileContextStore else { return [] }
+        let search = runtime?.searchService ?? chooserSearchService
+        let previous = workspaceFilesViewModel.bindFileStore(store, viewportID: runtime == nil ? nil : windowID)
+        selectionCoordinator.bindFileStore(store)
+        workspaceManager.workspaceSearchService = search
+        workspaceManager.checkoutRefreshService = WorkspaceCheckoutRefreshService(store: store, searchService: search)
+        return previous
+    }
+
+    func syncWorkspaceRuntimeAttachment(workspaceID: UUID?) {
+        guard let registry = workspaceRuntimeRegistry else { return }
+        if let workspaceID, activeWorkspaceRuntime?.workspaceID == workspaceID { return }
+        workspaceRuntimeSyncGeneration &+= 1
+        let generation = workspaceRuntimeSyncGeneration
+        let viewportID = DomainWorkspaceViewportID.window(windowID)
+        let priorTask = workspaceRuntimeSyncTask
+        let outgoingStore = workspaceFileContextStore
+        let outgoingViewport = workspaceFilesViewModel.runtimeViewportID
+        let bindsFileResources = workspaceManager.awaitWorkspaceFileResources != nil
+        let oldSubscriptions = bindsFileResources ? installFileResources(runtime: nil) : []
+        activeWorkspaceRuntimeLease = nil
+        activeWorkspaceRuntime = nil
+
+        let target = workspaceID.flatMap { workspaceManager.workspace(withID: $0) }
+        let targetContext = target?.activeComposeTabID
+        let roots = target?.repoPaths ?? []
+        workspaceRuntimeSyncTask = Task { [weak self] in
+            await priorTask?.value
+            for task in oldSubscriptions {
+                await task.value
+            }
+            if let outgoingViewport { await outgoingStore.detachAllRootPresentations(viewportID: outgoingViewport) }
+            guard let self, workspaceRuntimeSyncGeneration == generation else { return }
+            guard !isClosing, let workspaceID else {
+                _ = await registry.release(viewportID: viewportID)
+                return
+            }
+            let lease = await registry.acquire(workspaceID: workspaceID, viewportID: viewportID, contextID: targetContext, rootPaths: roots)
+            guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
+            if bindsFileResources {
+                let settings = workspaceFilesViewModel.settingsStore
+                await lease.runtime.fileContextStore.setNonGitCodeMapsEnabled(settings.nonGitCodeMapsEnabled)
+                await lease.runtime.fileContextStore.setCodeMapsGloballyDisabled(settings.globalCodeMapsDisabled())
+                guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
+                installFileResources(runtime: lease.runtime)
+            }
+            activeWorkspaceRuntimeLease = lease
+            activeWorkspaceRuntime = lease.runtime
+        }
+    }
+
+    func syncWorkspaceRuntimeContext(tabID: UUID?) {
+        guard let registry = workspaceRuntimeRegistry, !isClosing,
+              workspaceManager.activeWorkspaceID != nil
+        else { return }
+        let viewportID = DomainWorkspaceViewportID.window(windowID)
+        let priorTask = workspaceRuntimeSyncTask
+        workspaceRuntimeSyncTask = Task {
+            await priorTask?.value
+            _ = await registry.updateContext(viewportID: viewportID, contextID: tabID)
+        }
+    }
+
+    func syncWorkspaceRuntimeRoots(workspaceID: UUID, rootPaths: [String]) {
+        guard let registry = workspaceRuntimeRegistry, !isClosing else { return }
+        let priorTask = workspaceRuntimeSyncTask
+        workspaceRuntimeSyncTask = Task {
+            await priorTask?.value
+            _ = await registry.updateRoots(workspaceID: workspaceID, rootPaths: rootPaths)
+        }
+    }
+
+    func detachWorkspaceRuntimeForWindowClose() async {
+        workspaceRuntimeSyncGeneration &+= 1
+        let priorTask = workspaceRuntimeSyncTask
+        workspaceRuntimeSyncTask = nil
+        activeWorkspaceRuntimeLease = nil
+        activeWorkspaceRuntime = nil
+        await priorTask?.value
+        if let viewportID = workspaceFilesViewModel.runtimeViewportID {
+            await workspaceFileContextStore.detachAllRootPresentations(viewportID: viewportID)
+        }
+        if let registry = workspaceRuntimeRegistry {
+            _ = await registry.release(viewportID: .window(windowID))
+        }
+    }
+
+    #if DEBUG
+        func awaitWorkspaceRuntimeSyncForTesting() async {
+            await workspaceRuntimeSyncTask?.value
+        }
+    #endif
+
     // MARK: - Teardown
 
     func tearDown() async {
@@ -945,6 +1082,7 @@ class WindowState: ObservableObject {
         // a long-lived subscription, so explicit cancellation is required to bound closed-window
         // memory and prevent stale windows from multiplying catalog snapshot work.
         domainWorkspacePresentationBridge?.stop()
+        await detachWorkspaceRuntimeForWindowClose()
         // A shared route belongs to the lease owner, not this teardown. In particular a
         // timed-out retirement waiter must not revoke routing needed by the retained host.
         let mayDisposePresentationRoute = !mcpServer.routeResources.isLeaseManaged
@@ -1023,6 +1161,7 @@ class WindowState: ObservableObject {
         pendingWindowTitleUpdateTask?.cancel()
         pendingFocusUpdateTask?.cancel()
         pendingFocusSideEffectsTask?.cancel()
+        workspaceRuntimeSyncTask?.cancel()
         // Do not call unregisterWindowState here; deinit is nonisolated and
         // you can't hop to @MainActor. Unregistration happens in ContentView onDisappear.
     }

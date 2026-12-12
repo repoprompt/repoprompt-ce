@@ -1415,7 +1415,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         observeCodexComputerUseSetting()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
-            return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
         }
         mcpServer.registerAgentWorktreeBindingsResolver { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
@@ -1636,7 +1636,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             testMCPServer?.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
                 guard let self else { return .unavailable }
-                return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+                return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
             }
             testMCPServer?.registerAgentWorktreeBindingsResolver { [weak self] sessionID, tabID in
                 guard let self else { return .unavailable }

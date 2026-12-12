@@ -557,7 +557,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     let composeTabSnapshotSubject = PassthroughSubject<ComposeTabState, Never>()
     let fileManager: WorkspaceFilesViewModel
     let promptViewModel: PromptViewModel
-    let workspaceSearchService: WorkspaceSearchService
+    var workspaceSearchService: WorkspaceSearchService
+    var awaitWorkspaceFileResources: (@MainActor (UUID) async -> Bool)?
     /// Non-nil only in production composition; nil is the isolated legacy test owner.
     let domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient?
     /// Process-owned lightweight workspace catalog shared across windows bound to the same runtime.

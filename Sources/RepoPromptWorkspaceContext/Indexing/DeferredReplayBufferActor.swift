@@ -54,7 +54,11 @@ package struct DeferredReplayPendingWorkSnapshot: Equatable {
     }
 #endif
 
-actor DeferredReplayBufferActor {
+package actor DeferredReplayBufferActor {
+    package init() {
+        self.init(maxPendingDeltasPerRoot: 10000)
+    }
+
     private static let defaultImmediateReplayChunkSize = 100
 
     private let maxPendingDeltasPerRoot: Int
@@ -84,7 +88,7 @@ actor DeferredReplayBufferActor {
         self.preparationActor = preparationActor
     }
 
-    func updateRoutingState(
+    package func updateRoutingState(
         isWindowFocused: Bool,
         isReplayActive: Bool,
         routingVersion incomingRoutingVersion: UInt64
@@ -95,7 +99,7 @@ actor DeferredReplayBufferActor {
         routingVersion = incomingRoutingVersion
     }
 
-    func updateImmediateReplayChunkSizeOverride(_ chunkSize: Int?) {
+    package func updateImmediateReplayChunkSizeOverride(_ chunkSize: Int?) {
         if let chunkSize {
             immediateReplayChunkSizeOverride = max(chunkSize, 1)
         } else {
@@ -103,17 +107,17 @@ actor DeferredReplayBufferActor {
         }
     }
 
-    func registerActiveRootGeneration(_ generation: UInt64, forRootKey rootKey: String) {
+    package func registerActiveRootGeneration(_ generation: UInt64, forRootKey rootKey: String) {
         activeRootGenerations[rootKey] = generation
         clearBufferedState(forRootKey: rootKey)
     }
 
-    func unregisterActiveRootGeneration(forRootKey rootKey: String) {
+    package func unregisterActiveRootGeneration(forRootKey rootKey: String) {
         activeRootGenerations.removeValue(forKey: rootKey)
         clearBufferedState(forRootKey: rootKey)
     }
 
-    func ingestLiveDeltas(
+    package func ingestLiveDeltas(
         _ deltas: [FileSystemDelta],
         forRootKey rootKey: String,
         rootGeneration: UInt64
@@ -124,7 +128,7 @@ actor DeferredReplayBufferActor {
         return await routeIngress(deltas, forRootKey: rootKey, rootGeneration: rootGeneration)
     }
 
-    func ingestLiveDeltas(
+    package func ingestLiveDeltas(
         _ deltas: [FileSystemDelta],
         forRootKey rootKey: String
     ) async -> DeferredReplayIngressResult {
@@ -185,11 +189,11 @@ actor DeferredReplayBufferActor {
         )
     }
 
-    func finishPreparedImmediateIngress(_ immediateReplay: PreparedImmediateReplay) {
+    package func finishPreparedImmediateIngress(_ immediateReplay: PreparedImmediateReplay) {
         releaseImmediatePreparedIngressReservation(immediateReplay.reservation)
     }
 
-    func enqueueDeferredDeltas(
+    package func enqueueDeferredDeltas(
         _ deltas: [FileSystemDelta],
         forRootKey rootKey: String
     ) -> DeferredReplayIngressResult {
@@ -217,7 +221,7 @@ actor DeferredReplayBufferActor {
         return .queued
     }
 
-    func drainPreparedBatches(
+    package func drainPreparedBatches(
         preferredRootOrder: [String],
         chunkSize: Int
     ) async -> [PreparedFileSystemReplayBatch] {
@@ -248,18 +252,18 @@ actor DeferredReplayBufferActor {
         return batches
     }
 
-    func clearRoot(_ rootKey: String) {
+    package func clearRoot(_ rootKey: String) {
         clearBufferedState(forRootKey: rootKey)
     }
 
-    func clearAll() {
+    package func clearAll() {
         pendingDeltasByRoot.removeAll(keepingCapacity: false)
         overflowedRoots.removeAll(keepingCapacity: false)
         activeRootGenerations.removeAll(keepingCapacity: false)
         immediatePreparedIngressReservation = nil
     }
 
-    func hasPendingWork() -> Bool {
+    package func hasPendingWork() -> Bool {
         !pendingDeltasByRoot.isEmpty
     }
 
@@ -267,7 +271,7 @@ actor DeferredReplayBufferActor {
         pendingDeltasByRoot[rootKey]?.count ?? 0
     }
 
-    func pendingWorkSnapshot() -> DeferredReplayPendingWorkSnapshot {
+    package func pendingWorkSnapshot() -> DeferredReplayPendingWorkSnapshot {
         DeferredReplayPendingWorkSnapshot(
             pendingRootCount: pendingDeltasByRoot.count,
             pendingDeltaCount: pendingDeltasByRoot.values.reduce(0) { $0 + $1.count },
@@ -276,7 +280,7 @@ actor DeferredReplayBufferActor {
     }
 
     #if DEBUG
-        func diagnosticsSnapshot() -> DeferredReplayBufferDiagnostics {
+        package func diagnosticsSnapshot() -> DeferredReplayBufferDiagnostics {
             let snapshot = pendingWorkSnapshot()
             return DeferredReplayBufferDiagnostics(
                 pendingRootCount: snapshot.pendingRootCount,

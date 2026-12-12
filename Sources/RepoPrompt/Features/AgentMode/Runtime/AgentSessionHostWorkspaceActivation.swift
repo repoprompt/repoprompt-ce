@@ -141,20 +141,27 @@ final class AgentSessionHostWorkspaceActivation {
 
     /// A child owns its own activation and settings lease. It borrows the exact parent's file
     /// store and authority, not a presenter or the parent's saved-carrier proof.
-    func makeChildActivation(routeID: Int, workspace: WorkspaceModel, childSessionID: UUID) throws -> AgentSessionHostWorkspaceActivation {
+    func makeChildActivation(routeID: Int, workspace: WorkspaceModel, childSessionID: UUID) async throws -> AgentSessionHostWorkspaceActivation {
         guard isCurrent, catalogFileLease?.rootsAreCurrent == true,
               workspace.id == key.owner.workspaceID, routeID != authority.windowID,
               let childSettings = APISettingsRuntimeLease.acquire(from: settings.settings)
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let index = AgentWorkspaceSessionIndexStore()
         index.receiveWorkspaceSwitchNotification(workspace)
+        let childResources = if let attachment = resources.runtimeAttachment {
+            await AgentHostWorkspaceResources.attach(workspaceID: workspace.id, rootPaths: [], registry: attachment.registry, contexts: resources.contexts)
+        } else {
+            resources
+        }
         do {
+            guard isCurrent, !Task.isCancelled, childResources.files === resources.files else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
             return try .init(
                 windowID: routeID,
                 authority: .init(store: authority.store, windowID: routeID, metadataPathPolicy: authority.metadataPathPolicy),
-                activations: index, resources: resources, settings: childSettings, retainedChildSessionID: childSessionID
+                activations: index, resources: childResources, settings: childSettings, retainedChildSessionID: childSessionID
             )
         } catch {
+            await childResources.releaseRuntimeAttachment()
             childSettings.release()
             throw error
         }
@@ -550,7 +557,9 @@ final class AgentSessionHostWorkspaceActivation {
         for retention in gitRetentions.values {
             await resources.files.releaseRootRetention(retention)
         }
-        if savedTarget != nil {
+        if resources.runtimeAttachment != nil {
+            await resources.releaseRuntimeAttachment()
+        } else if savedTarget != nil {
             // Saved composition created this private store, including roots loaded before a failed lease acquisition.
             let rootIDs = await resources.files.rootRefs().map(\.id)
             await resources.files.unloadRoots(ids: rootIDs)

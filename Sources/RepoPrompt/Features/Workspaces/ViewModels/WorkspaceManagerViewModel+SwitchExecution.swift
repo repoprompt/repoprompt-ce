@@ -269,7 +269,7 @@ extension WorkspaceManagerViewModel {
         let schedulerStopSpan = StartupPhaseLog.begin(.tokenSchedulerStop, window: promptViewModel.windowID)
         await promptViewModel.stopTokenCountUpdateTimer()
         schedulerStopSpan.end()
-        await workspaceSearchService.reset()
+        if fileManager.runtimeViewportID == nil { await workspaceSearchService.reset() }
         if let cancellation = cancellationResult(
             operationID: operationID,
             targetWorkspace: newWorkspace,
@@ -329,6 +329,24 @@ extension WorkspaceManagerViewModel {
             #endif
             let saveUnloadDuration = Date().timeIntervalSince(saveUnloadStart)
             logWorkspaceSwitch("save/unload END from \"\(oldActive.name)\" duration=\(String(format: "%.3f", saveUnloadDuration))s")
+        }
+
+        func publishActiveWorkspace(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult? {
+            guard let awaitWorkspaceFileResources else {
+                setActiveWorkspaceID(workspace.id)
+                return nil
+            }
+            if activeWorkspaceID != workspace.id, !rootsUnloadedBeforeFolderLoad {
+                await fileManager.detachAllRootFolderPresentations()
+                rootsUnloadedBeforeFolderLoad = true
+                markWorkspaceSwitchRootsUnloaded(operationID)
+            }
+            if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "detaching previous file resources") {
+                return cancellation
+            }
+            setActiveWorkspaceID(workspace.id)
+            guard await awaitWorkspaceFileResources(workspace.id) else { return .cancelled("Workspace activation was superseded.") }
+            return cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "attaching workspace runtime")
         }
 
         advanceWorkspaceSwitchOperation(operationID, to: .loadingTargetWorkspace)
@@ -393,7 +411,7 @@ extension WorkspaceManagerViewModel {
             ) {
                 return cancellation
             }
-            setActiveWorkspaceID(loadedWorkspace.id) // Set the active ID
+            if let result = await publishActiveWorkspace(loadedWorkspace) { return result }
         } else {
             let diskURL = workspaceFileURL(for: newWorkspace)
             guard FileManager.default.fileExists(atPath: diskURL.path) else {
@@ -436,7 +454,7 @@ extension WorkspaceManagerViewModel {
                 ) {
                     return cancellation
                 }
-                setActiveWorkspaceID(upgraded.id)
+                if let result = await publishActiveWorkspace(upgraded) { return result }
             } catch {
                 let message = "Workspace switch could not load \"\(newWorkspace.name)\" from disk: \(error.localizedDescription)"
                 print("‼️ switchWorkspace: \(message)")
@@ -783,7 +801,7 @@ extension WorkspaceManagerViewModel {
         let schedulerStopSpan = StartupPhaseLog.begin(.tokenSchedulerStop, window: promptViewModel.windowID)
         await promptViewModel.stopTokenCountUpdateTimer()
         schedulerStopSpan.end()
-        await workspaceSearchService.reset()
+        if fileManager.runtimeViewportID == nil { await workspaceSearchService.reset() }
         if let cancellation = cancellationResult(
             operationID: operationID,
             targetWorkspaceName: Self.emptyWorkspaceDisplayName,
@@ -884,7 +902,7 @@ extension WorkspaceManagerViewModel {
                 )
             }
             invalidateWorkspaceSearchReadiness()
-            await workspaceSearchService.reset()
+            if fileManager.runtimeViewportID == nil { await workspaceSearchService.reset() }
             fileManager.cancelAllLoadingTasks()
             return
         }

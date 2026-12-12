@@ -1665,8 +1665,8 @@ class WindowStatesManager: ObservableObject {
         let windowID = state.windowID
         restoredInstanceClaimsByWindowID[windowID] = WorkspaceInstanceAssignment(workspaceID: workspaceID, number: number)
 
-        // The initial Default workspace can already be fully active when the session file arrives.
-        // It has no new switch callback to install the claimed number.
+        // If the window already activated the matching workspace before the session entry
+        // arrived, reconcile its claimed instance number now (no new switch callback will fire).
         guard let workspace = state.workspaceManager.activeWorkspace, workspace.id == workspaceID,
               let previous = assignedInstanceByWindowID[windowID], previous.workspaceID == workspaceID,
               previous.number != number, !state.workspaceManager.isSwitchingWorkspace,

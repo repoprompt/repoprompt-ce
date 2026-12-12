@@ -211,8 +211,15 @@ package final class WorkspaceSelectionCoordinator {
     }
 
     private weak var workspaceManager: (any WorkspaceSelectionHost)?
-    let store: WorkspaceFileContextStore
-    let mutationService: WorkspaceSelectionMutationService
+    private(set) var store: WorkspaceFileContextStore
+    private(set) var mutationService: WorkspaceSelectionMutationService
+
+    package func bindFileStore(_ store: WorkspaceFileContextStore) {
+        guard self.store !== store else { return }
+        self.store = store
+        mutationService = WorkspaceSelectionMutationService(store: store)
+    }
+
     private let changeSubject = PassthroughSubject<Change, Never>()
     private var applyingSelectionMirrorDepth = 0
     package enum SelectionMirrorOutcome: Equatable {

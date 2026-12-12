@@ -368,13 +368,13 @@ extension WorkspaceFilesViewModel {
         let rootKey = rootKey(forPath: folder.fullPath)
         invalidateRootLoadToken(forRootKey: rootKey)
         _ = advanceRootReplayIngressGeneration(forRootKey: rootKey)
-        await workspaceFileContextStore.unregisterDeferredReplayRootGeneration(forRootKey: rootKey)
+        await deferredReplay.unregisterActiveRootGeneration(forRootKey: rootKey)
 
         detachRootReferences(rootID: folder.id, rootKey: rootKey, standardizedRootPath: stdRoot, shell: folder)
         await clearPathResolutionCaches()
 
         if let workspaceRoot = workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey) {
-            await workspaceFileContextStore.unloadRoot(id: workspaceRoot.id)
+            await unloadPresentationRoots([workspaceRoot.id])
         }
 
         finishRootReferenceTeardown(standardizedRootPath: stdRoot, removedShell: true)
@@ -442,7 +442,7 @@ extension WorkspaceFilesViewModel {
         }
         detachRootReferences(rootID: expected.id, rootKey: rootKey, standardizedRootPath: standardizedRootPath, shell: shell)
 
-        await workspaceFileContextStore.unregisterDeferredReplayRootGeneration(forRootKey: rootKey)
+        await deferredReplay.unregisterActiveRootGeneration(forRootKey: rootKey)
         await clearPathResolutionCaches()
         #if DEBUG
             if let rootTeardownWillUnloadStoreRootHandler {
@@ -765,9 +765,8 @@ extension WorkspaceFilesViewModel {
         isWindowFocused = focused
         let routingVersion = advanceDeferredReplayRoutingVersion()
         let isReplayActive = isReplayingDeltas
-        let store = workspaceFileContextStore
-        Task { [weak self, store, focused, isReplayActive, routingVersion] in
-            await store.updateDeferredReplayRoutingState(
+        Task { [weak self, deferredReplay, focused, isReplayActive, routingVersion] in
+            await deferredReplay.updateRoutingState(
                 isWindowFocused: focused,
                 isReplayActive: isReplayActive,
                 routingVersion: routingVersion
@@ -805,7 +804,7 @@ extension WorkspaceFilesViewModel {
             }
 
             guard isWindowFocused || aggressive else { return }
-            guard await workspaceFileContextStore.hasDeferredReplayPendingWork() || aggressive else { return }
+            guard await deferredReplay.hasPendingWork() || aggressive else { return }
 
             // Start a new replay
             let runID = UUID()
@@ -829,7 +828,7 @@ extension WorkspaceFilesViewModel {
             deltaReplayTask = task
             await task.value
 
-            guard isWindowFocused, await workspaceFileContextStore.hasDeferredReplayPendingWork() else { return }
+            guard isWindowFocused, await deferredReplay.hasPendingWork() else { return }
         }
     }
 
@@ -838,7 +837,7 @@ extension WorkspaceFilesViewModel {
     private func runDeltaReplay(aggressive: Bool) async {
         let signpost = RepoFileReplayPerf.begin("runDeltaReplay")
         defer { RepoFileReplayPerf.end("runDeltaReplay", signpost) }
-        let pendingSnapshotAtStart = await workspaceFileContextStore.deferredReplayPendingWorkSnapshot()
+        let pendingSnapshotAtStart = await deferredReplay.pendingWorkSnapshot()
         let pendingRootCountAtStart = pendingSnapshotAtStart.pendingRootCount
         let pendingDeltaCountAtStart = pendingSnapshotAtStart.pendingDeltaCount
         let baseChunkSize = aggressive ? 10000 : 100
@@ -1010,13 +1009,13 @@ extension WorkspaceFilesViewModel {
 
         while true {
             replayPassCount += 1
-            let preparedBatches = await workspaceFileContextStore.drainDeferredReplayPreparedBatches(
+            let preparedBatches = await deferredReplay.drainPreparedBatches(
                 preferredRootOrder: rootFolders.map(\.standardizedFullPath),
                 chunkSize: chunkSize
             )
             if preparedBatches.isEmpty {
                 await Task.yield()
-                if await workspaceFileContextStore.hasDeferredReplayPendingWork() {
+                if await deferredReplay.hasPendingWork() {
                     continue
                 }
                 break
@@ -1044,13 +1043,13 @@ extension WorkspaceFilesViewModel {
 
             while true {
                 replayPassCount += 1
-                let preparedBatches = await workspaceFileContextStore.drainDeferredReplayPreparedBatches(
+                let preparedBatches = await deferredReplay.drainPreparedBatches(
                     preferredRootOrder: rootFolders.map(\.standardizedFullPath),
                     chunkSize: chunkSize
                 )
                 if preparedBatches.isEmpty {
                     await Task.yield()
-                    if await workspaceFileContextStore.hasDeferredReplayPendingWork() {
+                    if await deferredReplay.hasPendingWork() {
                         continue
                     }
                     break
@@ -1149,7 +1148,7 @@ extension WorkspaceFilesViewModel {
         isReplayingDeltas = false
         _ = advanceDeferredReplayRoutingVersion()
         await syncDeferredReplayRoutingState()
-        await workspaceFileContextStore.clearDeferredReplayBuffer()
+        await deferredReplay.clearAll()
         pendingChildInserts.removeAll()
         pendingInsertParents.removeAll()
         isInsertFlushScheduled = false
@@ -1183,11 +1182,7 @@ extension WorkspaceFilesViewModel {
         await clearPathResolutionCaches()
         await Task.yield()
 
-        if preservingRetainedLifetimes {
-            await workspaceFileContextStore.detachRootPresentations(ids: storeRootsToUnload.map(\.id))
-        } else {
-            await workspaceFileContextStore.unloadRoots(ids: storeRootsToUnload.map(\.id))
-        }
+        await unloadPresentationRoots(storeRootsToUnload.map(\.id), preservingRetentions: preservingRetainedLifetimes)
 
         // Identity-pinned teardowns own their Store unloads; join them before the final reset.
         while let teardown = rootTeardownsByRootKey.values.first {
