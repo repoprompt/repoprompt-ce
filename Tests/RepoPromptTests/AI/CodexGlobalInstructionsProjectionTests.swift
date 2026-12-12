@@ -197,6 +197,10 @@ final class CodexUserMCPImportTests: XCTestCase {
         [mcp_servers.bad]
         command = "synthetic-secret"
         unknown_option = "never-echo-this-value"
+        [mcp_servers.granted]
+        url = "https://example.invalid"
+        http_headers_helper = "/usr/bin/fixture"
+        http_headers_helper_env_vars = ["PRIVATE_HELPER_TOKEN"]
         [mcp_servers.good]
         command = "fixture"
         [unrelated broken section]
@@ -214,6 +218,9 @@ final class CodexUserMCPImportTests: XCTestCase {
         let result = try CodexUserMCPImport.merge(source: source, destination: "")
         XCTAssertEqual(result.importedNames, ["good", "other"])
         XCTAssertTrue(result.skipped.joined().contains("unknown_option"))
+        XCTAssertTrue(result.skipped.joined().contains("http_headers_helper_env_vars"))
+        XCTAssertFalse(result.summary.contains("PRIVATE_HELPER_TOKEN"))
+        XCTAssertFalse(result.content.contains("PRIVATE_HELPER_TOKEN"))
         XCTAssertTrue(result.skipped.joined().contains("section at line"))
         XCTAssertFalse(result.summary.contains("never-echo-this-value"))
         XCTAssertFalse(result.summary.contains("synthetic-secret"))

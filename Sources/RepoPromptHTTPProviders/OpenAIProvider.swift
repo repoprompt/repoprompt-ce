@@ -101,6 +101,7 @@ package class OpenAIProvider: AIProvider {
         case .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
              .gpt54, .gpt54Low, .gpt54High, .gpt54XHigh,
              .gpt54Mini, .gpt54MiniLow, .gpt54MiniHigh, .gpt54MiniXHigh, .gpt54Nano,
+             .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax,
              .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax,
              .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax,
              .gpt61Sol, .gpt61SolLow, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax,
@@ -147,6 +148,7 @@ package class OpenAIProvider: AIProvider {
              .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
              .gpt54, .gpt54Low, .gpt54High, .gpt54XHigh,
              .gpt54Mini, .gpt54MiniLow, .gpt54MiniHigh, .gpt54MiniXHigh, .gpt54Nano,
+             .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax,
              .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax,
              .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax,
              .gpt61Sol, .gpt61SolLow, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax,
@@ -901,6 +903,8 @@ package class OpenAIProvider: AIProvider {
         case .gpt54Low: return (.gpt54, "low")
         case .gpt54: return (.gpt54, "medium")
         // ── GPT-6 family (no none/minimal on 6.1 Sol or Astra) ──
+        case .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax:
+            return (.gpt63Astra, host.defaultReasoningEffort(for: model))
         case .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax:
             return (.gpt62Sol, host.defaultReasoningEffort(for: model))
         case .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax:

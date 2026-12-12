@@ -22,6 +22,11 @@ public enum AIModel: Equatable, Hashable {
     case gpt54Nano
 
     // GPT-6 family (OpenAI Responses API)
+    case gpt63Astra
+    case gpt63AstraLow
+    case gpt63AstraHigh
+    case gpt63AstraXHigh
+    case gpt63AstraMax
     case gpt62Sol
     case gpt62SolLow
     case gpt62SolHigh
@@ -286,6 +291,11 @@ public enum AIModel: Equatable, Hashable {
         case gpt54MiniHigh
         case gpt54MiniXHigh
         case gpt54Nano
+        case gpt63Astra
+        case gpt63AstraLow
+        case gpt63AstraHigh
+        case gpt63AstraXHigh
+        case gpt63AstraMax
         case gpt62Sol
         case gpt62SolLow
         case gpt62SolHigh
@@ -530,6 +540,16 @@ public enum AIModel: Equatable, Hashable {
             .staticCase(.gpt54MiniXHigh)
         case .gpt54Nano:
             .staticCase(.gpt54Nano)
+        case .gpt63Astra:
+            .staticCase(.gpt63Astra)
+        case .gpt63AstraLow:
+            .staticCase(.gpt63AstraLow)
+        case .gpt63AstraHigh:
+            .staticCase(.gpt63AstraHigh)
+        case .gpt63AstraXHigh:
+            .staticCase(.gpt63AstraXHigh)
+        case .gpt63AstraMax:
+            .staticCase(.gpt63AstraMax)
         case .gpt62Sol:
             .staticCase(.gpt62Sol)
         case .gpt62SolLow:
