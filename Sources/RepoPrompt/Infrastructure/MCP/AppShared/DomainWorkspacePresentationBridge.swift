@@ -364,8 +364,10 @@ private extension DomainCommandOutcome {
 final class DomainWorkspacePresentationBridge {
     private weak var workspaceManager: WorkspaceManagerViewModel?
     private let client: DomainWorkspaceAuthorityClient
+    private weak var catalogStore: WorkspaceCatalogStore?
     private let publishAcceptedMetadata: ([DomainWorkspaceSnapshot]) -> Void
     private var subscriptionTask: Task<Void, Never>?
+    private var initialChooserTask: Task<Void, Never>?
     private var initialProjectionIsPending = false
     private var initialProjectionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// Subscription incarnation created by `start()` and invalidated by `stop()`. An authority read
@@ -388,15 +390,18 @@ final class DomainWorkspacePresentationBridge {
     init(
         workspaceManager: WorkspaceManagerViewModel,
         client: DomainWorkspaceAuthorityClient,
+        catalogStore: WorkspaceCatalogStore? = nil,
         publishAcceptedMetadata: @escaping ([DomainWorkspaceSnapshot]) -> Void = { _ in }
     ) {
         self.publishAcceptedMetadata = publishAcceptedMetadata
         self.workspaceManager = workspaceManager
         self.client = client
+        self.catalogStore = catalogStore ?? workspaceManager.workspaceCatalogStore
     }
 
     deinit {
         subscriptionTask?.cancel()
+        initialChooserTask?.cancel()
         catalogRefreshTask?.cancel()
     }
 
@@ -624,6 +629,9 @@ final class DomainWorkspacePresentationBridge {
 
     private func finishInitialProjection() {
         initialProjectionIsPending = false
+        initialChooserTask?.cancel()
+        initialChooserTask = nil
+        if workspaceManager?.initialChooser != nil { workspaceManager?.initialChooser = nil }
         let finishedWaiters = initialProjectionWaiters
         initialProjectionWaiters.removeAll()
         for waiter in finishedWaiters.values {
@@ -643,6 +651,27 @@ final class DomainWorkspacePresentationBridge {
         let runID = UUID()
         subscriptionRunID = runID
         initialProjectionIsPending = true
+        if let catalogStore, case .loading = manager.workspaceChooserPresentation {
+            initialChooserTask = Task { [weak self] in
+                guard let entries = await catalogStore.initialChooserEntries(),
+                      let self, isCurrentRun(runID), initialProjectionIsPending,
+                      let manager = workspaceManager, case .loading = manager.workspaceChooserPresentation,
+                      !manager.requiresFullCatalogReconciliation else { return }
+                manager.initialChooser = .init(entries: entries) { [weak self] entry in
+                    guard let self, isCurrentRun(runID) else { return nil }
+                    await awaitInitialProjection()
+                    guard isCurrentRun(runID), let manager = workspaceManager,
+                          !manager.requiresFullCatalogReconciliation,
+                          case let .ready(catalog, .current) = manager.workspaceChooserPresentation,
+                          !catalog.unavailableDocuments.contains(entry.id),
+                          let current = catalog.workspaces.first(where: { $0.id == entry.id }),
+                          !current.isSystemWorkspace, !current.isHiddenInMenus,
+                          current.repoPaths == entry.repoPaths, current.name == entry.name,
+                          current.isTemporaryWorkspace == entry.isTemporaryWorkspace else { return nil }
+                    return current
+                }
+            }
+        }
         subscriptionTask = Task { [weak self, client] in
             let subscription = await client.store.subscribe()
             if let self {
@@ -906,6 +935,10 @@ final class DomainWorkspacePresentationBridge {
         var reusableIDs: Set<UUID> = []
         var failedIDs: Set<UUID> = []
         var nextModels: [UUID: WorkspaceModel] = [:]
+        #if DEBUG
+            var usedSharedDecodeCache = false
+            var didInvokePreparationHook = false
+        #endif
         while true {
             guard isCurrentRun(runID) else { return .cancelled }
             if let rejection = manager.catalogReadRejection(snapshot, attempt: attempt) {
@@ -940,18 +973,42 @@ final class DomainWorkspacePresentationBridge {
                     preparedIDs.insert(workspaceID)
                     do {
                         try manager.checkDomainWorkspaceCatalogRecordDecoding(record)
-                        recordsToDecode.append(record)
+                        if !manager.requiresFullCatalogReconciliation,
+                           let shared = catalogStore?.cachedDecodedModel(
+                               workspaceID: workspaceID,
+                               contentDigest: record.document.contentDigest,
+                               fileURL: record.document.fileURL
+                           )
+                        {
+                            nextModels[workspaceID] = shared
+                            #if DEBUG
+                                usedSharedDecodeCache = true
+                            #endif
+                        } else {
+                            recordsToDecode.append(record)
+                        }
                     } catch {
                         failedIDs.insert(workspaceID)
                     }
                 }
             }
             if recordsToDecode.isEmpty {
+                #if DEBUG
+                    if usedSharedDecodeCache, !didInvokePreparationHook, let hook = catalogPreparationDidFinishForTesting {
+                        didInvokePreparationHook = true
+                        await hook(false)
+                        guard isCurrentRun(runID) else { return .cancelled }
+                        if let rejection = manager.catalogReadRejection(snapshot, attempt: attempt) {
+                            return rejection
+                        }
+                    }
+                #endif
                 break
             }
             do {
                 let prepared = try await WorkspaceFileDecodeCache.shared.documentPreparation.decode(recordsToDecode)
                 #if DEBUG
+                    didInvokePreparationHook = true
                     await catalogPreparationDidFinishForTesting?(prepared.wasOnMainThread)
                 #endif
                 guard isCurrentRun(runID) else { return .cancelled }
@@ -963,6 +1020,7 @@ final class DomainWorkspacePresentationBridge {
                         AgentModePerfDiagnostics.increment("workspace.prepare.projectionReplanned")
                     }
                 #endif
+                catalogStore?.storeDecodedModels(prepared.models, for: recordsToDecode)
                 nextModels.merge(prepared.models) { _, prepared in prepared }
                 failedIDs.formUnion(prepared.failedIDs)
             } catch {

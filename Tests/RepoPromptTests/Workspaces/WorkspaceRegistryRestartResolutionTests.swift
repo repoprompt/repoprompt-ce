@@ -409,6 +409,277 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
         first.stop()
     }
 
+    #if DEBUG
+        func testColdChooserRendersMetadataBeforeFullProjectionAndResolvesOnlyAcceptedRows() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let tab = ComposeTabState(name: "Draft", promptText: "Keep this prompt")
+            let project = WorkspaceModel(
+                name: "Project", repoPaths: [fixture.root.path], isSavedWorkspace: true,
+                composeTabs: [tab], activeComposeTabID: tab.id
+            )
+            let missing = WorkspaceModel(
+                name: "Missing", repoPaths: [fixture.root.appendingPathComponent("absent").path],
+                lastUsed: .distantFuture, isSavedWorkspace: true
+            )
+            let hidden = WorkspaceModel(name: "Hidden", repoPaths: [], isHiddenInMenus: true, isSavedWorkspace: true)
+            let writer = fixture.makeRuntime()
+            let others = (0 ..< 122).map { index in
+                WorkspaceModel(
+                    name: "Archive \(index)", repoPaths: [fixture.root.path], lastUsed: .distantPast,
+                    currentPromptText: String(repeating: "Long prompt ", count: 1000), isSavedWorkspace: true
+                )
+            }
+            for model in [project, missing, hidden] + others {
+                let created = try await fixture.create(model, in: writer)
+                XCTAssertEqual(created.disposition, .applied)
+            }
+
+            _ = await writer.shutdown()
+            let runtime = fixture.makeRuntime()
+            let gate = AsyncStream<Void>.makeStream()
+            defer { gate.continuation.finish() }
+            await runtime.workspaceStore.testSetBeforeBootstrapPersistence {
+                for await _ in gate.stream {}
+            }
+            let store = WorkspaceCatalogStore(store: runtime.workspaceStore)
+            let window = makeBridgedWindow(windowID: -931, runtime: runtime, catalogStore: store)
+            let manager = window.manager
+            defer {
+                window.bridge.stop()
+                manager.prepareForWindowClose()
+                store.stop()
+            }
+            let start = ContinuousClock.now
+            window.bridge.start()
+            try await waitUntil { manager.initialChooser != nil }
+            let initial = try XCTUnwrap(manager.initialChooser)
+            XCTAssertEqual(initial.entries.count, 123)
+            XCTAssertFalse(store.isBootstrapped)
+            XCTAssertEqual(store.decodedCacheMissesForTesting, 0)
+            XCTAssertTrue(manager.workspaces.isEmpty)
+            XCTAssertFalse(manager.hasAcceptedDomainCatalogForRestoration)
+            var consumed: WorkspaceChooserConsumption?
+            manager.setWorkspaceChooserConsumptionHandlerForTesting { consumed = $0 }
+            for query in [WorkspaceChooserQuery.compact(maxRecent: 1), .expanded(collection: .saved, searchText: "Pro")] {
+                consumed = nil
+                _ = WorkspaceChooserResultsView(workspaceManager: manager, query: query, onOpenWorkspace: { _ in }).body
+                XCTAssertEqual(consumed?.kind, .ready)
+                XCTAssertEqual(consumed?.orderedIDs, [project.id])
+            }
+            print("125 workspaces, cold bridge to compact and expanded chooser rows: \(ContinuousClock.now - start)")
+            let row = try XCTUnwrap(initial.entries.first { $0.id == project.id })
+            let selection = Task { await initial.resolve(row) }
+            try await waitUntil { window.bridge.initialProjectionWaiterCountForTesting == 1 }
+            gate.continuation.finish()
+            let resolved = await selection.value
+            XCTAssertEqual(resolved?.composeTabs.first?.promptText, "Keep this prompt")
+            XCTAssertNil(manager.initialChooser)
+            XCTAssertTrue(manager.hasAcceptedDomainCatalogForRestoration)
+            window.bridge.stop()
+            let retired = await initial.resolve(row)
+            XCTAssertNil(retired)
+            _ = await runtime.shutdown()
+        }
+
+        func testMultipleWindowsShareSingleCatalogDecodeCache() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+
+            let runtime = fixture.makeRuntime()
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+
+            var createdIDs: [UUID] = []
+            for index in 0 ..< 25 {
+                let model = WorkspaceModel(
+                    name: "Shared Catalog Workspace \(index)",
+                    repoPaths: ["/Users/dev/shared-\(index)"],
+                    isSavedWorkspace: true
+                )
+                let outcome = try await fixture.create(model, in: runtime)
+                XCTAssertEqual(outcome.disposition, .applied)
+                createdIDs.append(model.id)
+            }
+
+            let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore)
+            defer { catalogStore.stop() }
+            await catalogStore.awaitLoaded()
+            catalogStore.resetDecodedCacheMetricsForTesting()
+
+            let initialSnapshot = await runtime.workspaceStore.snapshot()
+            XCTAssertEqual(initialSnapshot.workspaces.count, 25)
+
+            // Window 1 populates the shared canonical decode cache once per workspace.
+            let window1 = makeBridgedWindow(windowID: -901, runtime: runtime, catalogStore: catalogStore)
+            defer { window1.manager.prepareForWindowClose() }
+            window1.bridge.start()
+            let w1Projected = await window1.bridge.waitUntilProjected(through: initialSnapshot.publicationSequence)
+            XCTAssertTrue(w1Projected)
+            XCTAssertEqual(window1.manager.workspaces.count, 25)
+            XCTAssertEqual(catalogStore.decodedCacheMissesForTesting, 25)
+            XCTAssertEqual(catalogStore.decodedCacheHitsForTesting, 0)
+
+            // Windows 2 and 3 reuse the shared decode cache with zero redundant JSON decodes.
+            let window2 = makeBridgedWindow(windowID: -902, runtime: runtime, catalogStore: catalogStore)
+            defer { window2.manager.prepareForWindowClose() }
+            let window3 = makeBridgedWindow(windowID: -903, runtime: runtime, catalogStore: catalogStore)
+            defer { window3.manager.prepareForWindowClose() }
+            window2.bridge.start()
+            window3.bridge.start()
+            let w2Projected = await window2.bridge.waitUntilProjected(through: initialSnapshot.publicationSequence)
+            let w3Projected = await window3.bridge.waitUntilProjected(through: initialSnapshot.publicationSequence)
+            XCTAssertTrue(w2Projected)
+            XCTAssertTrue(w3Projected)
+            XCTAssertEqual(window2.manager.workspaces.count, 25)
+            XCTAssertEqual(window3.manager.workspaces.count, 25)
+            XCTAssertEqual(
+                catalogStore.decodedCacheMissesForTesting,
+                25,
+                "Subsequent windows must reuse shared decoded models instead of decoding the catalog again"
+            )
+            XCTAssertEqual(catalogStore.decodedCacheHitsForTesting, 50)
+
+            // Mutating one workspace converges all 3 live windows and repopulates the shared cache.
+            let targetID = try XCTUnwrap(createdIDs.first)
+            let renamed = await catalogStore.rename(workspaceID: targetID, newName: "Renamed Shared Workspace")
+            XCTAssertEqual(renamed.disposition, .applied)
+
+            let postRenameSnapshot = await runtime.workspaceStore.snapshot()
+            let w1Updated = await window1.bridge.waitUntilProjected(through: postRenameSnapshot.publicationSequence)
+            let w2Updated = await window2.bridge.waitUntilProjected(through: postRenameSnapshot.publicationSequence)
+            let w3Updated = await window3.bridge.waitUntilProjected(through: postRenameSnapshot.publicationSequence)
+            XCTAssertTrue(w1Updated)
+            XCTAssertTrue(w2Updated)
+            XCTAssertTrue(w3Updated)
+            XCTAssertEqual(window1.manager.workspace(withID: targetID)?.name, "Renamed Shared Workspace")
+            XCTAssertEqual(window2.manager.workspace(withID: targetID)?.name, "Renamed Shared Workspace")
+            XCTAssertEqual(window3.manager.workspace(withID: targetID)?.name, "Renamed Shared Workspace")
+
+            let missesBeforeWindow4 = catalogStore.decodedCacheMissesForTesting
+            let hitsBeforeWindow4 = catalogStore.decodedCacheHitsForTesting
+            XCTAssertGreaterThanOrEqual(missesBeforeWindow4, 26)
+            XCTAssertLessThanOrEqual(missesBeforeWindow4, 28, "Only the single mutated workspace may miss across the 3 concurrent windows")
+
+            // Window 4 opening after the rename gets 100% cache hits including the renamed workspace.
+            let window4 = makeBridgedWindow(windowID: -904, runtime: runtime, catalogStore: catalogStore)
+            defer { window4.manager.prepareForWindowClose() }
+            window4.bridge.start()
+            let w4Projected = await window4.bridge.waitUntilProjected(through: postRenameSnapshot.publicationSequence)
+            XCTAssertTrue(w4Projected)
+            XCTAssertEqual(window4.manager.workspace(withID: targetID)?.name, "Renamed Shared Workspace")
+            XCTAssertEqual(catalogStore.decodedCacheMissesForTesting, missesBeforeWindow4)
+            XCTAssertEqual(catalogStore.decodedCacheHitsForTesting, hitsBeforeWindow4 + 25)
+
+            await window1.bridge.stopAndJoinForTesting()
+            await window2.bridge.stopAndJoinForTesting()
+            await window3.bridge.stopAndJoinForTesting()
+            await window4.bridge.stopAndJoinForTesting()
+        }
+    #endif
+
+    func testAuthorityBackedBridgedWindowIgnoresLegacyDiskReloadNotifications() async throws {
+        let fixture = try CatalogStoreRuntimeFixture()
+        defer { fixture.remove() }
+
+        let runtime = fixture.makeRuntime()
+        try await runtime.start()
+        defer { Task { _ = await runtime.shutdown() } }
+
+        let model = WorkspaceModel(name: "Bridged Window", repoPaths: ["/Users/dev/bridged"], isSavedWorkspace: true)
+        let created = try await fixture.create(model, in: runtime)
+        XCTAssertEqual(created.disposition, .applied)
+
+        let catalogStore = WorkspaceCatalogStore(store: runtime.workspaceStore)
+        defer { catalogStore.stop() }
+        await catalogStore.awaitLoaded()
+
+        let window = makeBridgedWindow(windowID: -910, runtime: runtime, catalogStore: catalogStore)
+        defer { window.manager.prepareForWindowClose() }
+        window.bridge.start()
+        let snapshot = await runtime.workspaceStore.snapshot()
+        let projected = await window.bridge.waitUntilProjected(through: snapshot.publicationSequence)
+        XCTAssertTrue(projected)
+
+        XCTAssertNil(window.manager.reloadWorkspacesTask)
+        XCTAssertNil(window.manager.reloadPresetsTask)
+
+        let peerManagerID = UUID()
+        NotificationCenter.default.post(
+            name: .workspaceListDidChange,
+            object: nil,
+            userInfo: ["managerID": peerManagerID]
+        )
+        NotificationCenter.default.post(
+            name: .workspacePresetsDidChange,
+            object: nil,
+            userInfo: ["managerID": peerManagerID]
+        )
+        await Task.yield()
+
+        XCTAssertNil(
+            window.manager.reloadWorkspacesTask,
+            "Authority-backed bridged windows must not launch legacy disk catalog reloads on .workspaceListDidChange"
+        )
+        XCTAssertNil(
+            window.manager.reloadPresetsTask,
+            "Authority-backed bridged windows must not launch legacy disk preset reloads on .workspacePresetsDidChange"
+        )
+
+        #if DEBUG
+            await window.bridge.stopAndJoinForTesting()
+        #else
+            window.bridge.stop()
+        #endif
+    }
+
+    private func makeBridgedWindow(
+        windowID: Int,
+        runtime: MCPDomainRuntime,
+        catalogStore: WorkspaceCatalogStore
+    ) -> (manager: WorkspaceManagerViewModel, bridge: DomainWorkspacePresentationBridge) {
+        let keyManager = KeyManager(
+            secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
+        )
+        let aiQueriesService = AIQueriesService(keyManager: keyManager)
+        let fileManager = WorkspaceFilesViewModel()
+        let apiSettings = APISettingsViewModel(
+            aiQueriesService: aiQueriesService,
+            keyManager: keyManager,
+            loadStoredDataOnInit: false
+        )
+        let prompt = PromptViewModel(
+            fileManager: fileManager,
+            apiSettingsViewModel: apiSettings,
+            windowID: windowID,
+            settingsManager: WindowSettingsManager(windowID: windowID)
+        )
+        let client = DomainWorkspaceAuthorityClient(
+            store: runtime.workspaceStore,
+            windowID: windowID,
+            metadataPathPolicy: runtime.configuration.metadataPathPolicy
+        )
+        let manager = WorkspaceManagerViewModel(
+            fileManager: fileManager,
+            promptViewModel: prompt,
+            domainWorkspaceAuthorityClient: client,
+            workspaceCatalogStore: catalogStore,
+            workspaceActivityCoordinator: WorkspaceActivityCoordinator(),
+            performInitialWorkspaceActivation: false
+        )
+        let bridge = DomainWorkspacePresentationBridge(
+            workspaceManager: manager,
+            client: client,
+            catalogStore: catalogStore
+        )
+        manager.installDomainCatalogRefresh(
+            request: { [weak bridge] isRetry in bridge?.requestCatalogRefresh(isRetry: isRetry) },
+            cancel: { [weak bridge] in bridge?.cancelCatalogRefresh() },
+            awaitRefresh: { [weak bridge] in await bridge?.refreshForAgentAdmission() ?? false }
+        )
+        return (manager, bridge)
+    }
+
     private func waitUntil(
         timeout: Duration = .seconds(2),
         condition: @MainActor () -> Bool

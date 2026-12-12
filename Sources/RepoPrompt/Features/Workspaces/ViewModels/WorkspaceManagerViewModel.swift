@@ -30,6 +30,14 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The chooser's coherent rows (#1142). Authority-backed managers start loading; constructor
     /// rows are internal only until an accepted catalog reconciliation publishes.
     @WorkspaceChooserPublication private(set) var workspaceChooserPresentation: WorkspaceChooserPresentation = .loading
+    /// Metadata for the first paint only. These rows cannot establish catalog
+    /// membership, populate an active workspace, or advance a restore checkpoint.
+    struct InitialChooser {
+        let entries: [DomainWorkspaceCatalogEntry]
+        let resolve: @MainActor (DomainWorkspaceCatalogEntry) async -> WorkspaceModel?
+    }
+
+    @Published var initialChooser: InitialChooser?
     /// Installed by composition with weak Bridge captures; the manager owns no refresh task.
     var domainCatalogRefreshRequest: ((_ isRetry: Bool) -> Void)?
     var domainCatalogRefreshCancellation: (() -> Void)?
@@ -972,11 +980,14 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Listen for workspace list changes from other windows
+        // Listen for workspace list changes from other windows (legacy/bridgeless fallback only:
+        // authority-backed windows with a presentation bridge receive incremental updates from
+        // DomainWorkspaceContextAuthority and WorkspaceCatalogStore without full-disk reload storms).
         NotificationCenter.default.publisher(for: .workspaceListDidChange)
             .sink { [weak self] notification in
                 guard
                     let self,
+                    domainWorkspaceAuthorityClient == nil || domainCatalogRefreshRequest == nil,
                     let senderID = notification.userInfo?["managerID"] as? UUID,
                     senderID != instanceID
                 else { return }
@@ -997,11 +1008,13 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Listen for preset changes from other windows
+        // Listen for preset changes from other windows (legacy/bridgeless fallback only:
+        // authority-backed windows already receive preset updates via the authority stream).
         NotificationCenter.default.publisher(for: .workspacePresetsDidChange)
             .sink { [weak self] notification in
                 guard
                     let self,
+                    domainWorkspaceAuthorityClient == nil || domainCatalogRefreshRequest == nil,
                     let senderID = notification.userInfo?["managerID"] as? UUID,
                     senderID != instanceID
                 else { return }

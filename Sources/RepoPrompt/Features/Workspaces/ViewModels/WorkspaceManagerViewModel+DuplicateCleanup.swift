@@ -537,9 +537,14 @@ extension WorkspaceManagerViewModel {
         }
 
         if !retiredWorkspaceIDs.isEmpty {
-            await rebuildAndSaveIndexAsync()
-            await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
+            if domainWorkspaceAuthorityClient == nil {
+                await rebuildAndSaveIndexAsync()
+                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
+            }
             for window in windowStates?.workspaceWindowHosts ?? [] {
+                guard window.workspaceManager.domainWorkspaceAuthorityClient == nil
+                    || window.workspaceManager.domainCatalogRefreshRequest == nil
+                else { continue }
                 window.workspaceManager.reloadWorkspacesFromDisk()
             }
             NotificationCenter.default.post(

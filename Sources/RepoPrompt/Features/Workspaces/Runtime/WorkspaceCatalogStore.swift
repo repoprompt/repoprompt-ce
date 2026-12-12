@@ -21,11 +21,31 @@ final class WorkspaceCatalogStore: ObservableObject {
     @Published private(set) var isLoaded = false
     @Published private(set) var isBootstrapped = false
 
+    private struct CachedDecodedWorkspace {
+        let contentDigest: String
+        let fileURL: URL
+        let model: WorkspaceModel
+    }
+
     private let store: DomainWorkspaceStore
     private var subscriptionTask: Task<Void, Never>?
     private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var lastAppliedSequence: UInt64 = 0
     private var activeRunID: UUID?
+    /// Process-wide canonical `WorkspaceModel` decode cache keyed by workspace ID + exact
+    /// `(contentDigest, fileURL)`. Shared across all windows bound to this runtime so opening
+    /// additional windows never re-decodes unchanged `workspace.json` documents.
+    private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
+
+    #if DEBUG
+        private(set) var decodedCacheHitsForTesting: Int = 0
+        private(set) var decodedCacheMissesForTesting: Int = 0
+
+        func resetDecodedCacheMetricsForTesting() {
+            decodedCacheHitsForTesting = 0
+            decodedCacheMissesForTesting = 0
+        }
+    #endif
 
     init(store: DomainWorkspaceStore) {
         self.store = store
@@ -106,20 +126,79 @@ final class WorkspaceCatalogStore: ObservableObject {
     }
 
     func chooserEntries(for query: WorkspaceChooserQuery) -> [DomainWorkspaceCatalogEntry] {
-        switch query {
-        case let .compact(maxRecent):
-            return Array(WorkspaceMenuPolicy.items(in: entries).prefix(maxRecent))
-        case let .expanded(collection, _):
-            let search = query.trimmedSearchText
-            return WorkspaceMenuPolicy.items(in: entries, query: .init(includeTemporary: true)).filter { entry in
-                entry.isTemporaryWorkspace == (collection == .temporary)
-                    && (
-                        search.isEmpty
-                            || entry.name.localizedCaseInsensitiveContains(search)
-                            || entry.repoPaths.contains { $0.localizedCaseInsensitiveContains(search) }
-                    )
-            }
+        Self.chooserEntries(for: query, in: entries)
+    }
+
+    static func chooserEntries(
+        for query: WorkspaceChooserQuery, in entries: [DomainWorkspaceCatalogEntry]
+    ) -> [DomainWorkspaceCatalogEntry] {
+        let rows = query.candidates(in: entries)
+        if case let .compact(maxRecent) = query { return Array(rows.prefix(maxRecent)) }
+        return rows
+    }
+
+    /// Presentation only. Do not project an unmigrated legacy index or a partial
+    /// catalog as a successful load. Probe folder availability before limiting recents.
+    func initialChooserEntries() async -> [DomainWorkspaceCatalogEntry]? {
+        await awaitLoaded()
+        guard isLoaded, health.acceptsMutations, unavailableWorkspaceIDs.isEmpty,
+              isBootstrapped || catalogRevision > 0, !Task.isCancelled else { return nil }
+        let snapshot = entries
+        let candidates = snapshot.filter { !$0.isSystemWorkspace && !$0.isHiddenInMenus && $0.health.acceptsMutations }
+        let targets = candidates.map { WorkspaceOpeningAvailability.Target(folders: $0.loadableRepoPaths) }
+        let required = Set(targets.filter(\.requiresFolder))
+        var evidence: [WorkspaceOpeningAvailability.Target: WorkspaceOpeningAvailability] = [:]
+        if !required.isEmpty {
+            guard let checked = try? await WorkspaceOpeningAvailability.inspect(required) else { return nil }
+            evidence = checked
         }
+        guard !Task.isCancelled, snapshot == entries, health.acceptsMutations, unavailableWorkspaceIDs.isEmpty else { return nil }
+        return zip(candidates, targets).compactMap { entry, target in
+            !target.requiresFolder || evidence[target] == .available ? entry : nil
+        }
+    }
+
+    // MARK: - Shared Canonical Decode Cache
+
+    /// Returns a process-shared canonical `WorkspaceModel` only when both `contentDigest` and
+    /// `fileURL` match exactly. Local per-window drafts are never stored here.
+    func cachedDecodedModel(
+        workspaceID: UUID,
+        contentDigest: String,
+        fileURL: URL
+    ) -> WorkspaceModel? {
+        guard let cached = decodedModelsByID[workspaceID],
+              cached.contentDigest == contentDigest,
+              cached.fileURL == fileURL
+        else {
+            #if DEBUG
+                decodedCacheMissesForTesting += 1
+            #endif
+            return nil
+        }
+        #if DEBUG
+            decodedCacheHitsForTesting += 1
+        #endif
+        return cached.model
+    }
+
+    func storeDecodedModels(
+        _ models: [UUID: WorkspaceModel],
+        for records: [DomainWorkspaceSnapshot]
+    ) {
+        for record in records {
+            let id = record.document.workspaceID
+            guard let model = models[id] else { continue }
+            decodedModelsByID[id] = CachedDecodedWorkspace(
+                contentDigest: record.document.contentDigest,
+                fileURL: record.document.fileURL,
+                model: model
+            )
+        }
+    }
+
+    func pruneDecodedModels(keeping validWorkspaceIDs: Set<UUID>) {
+        decodedModelsByID = decodedModelsByID.filter { validWorkspaceIDs.contains($0.key) }
     }
 
     // MARK: - Atomic Metadata Mutations
@@ -271,6 +350,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         unavailableWorkspaceIDs = summary.unavailableWorkspaceIDs
         entries = summary.entries
         entriesByID = Dictionary(summary.entries.map { ($0.workspaceID, $0) }, uniquingKeysWith: { _, latest in latest })
+        pruneDecodedModels(keeping: Set(entriesByID.keys))
         isBootstrapped = isBootstrapped || summary.isBootstrapped
         isLoaded = true
     }
@@ -301,6 +381,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         self.catalogRevision = max(self.catalogRevision, catalogRevision)
         unavailableWorkspaceIDs.remove(workspaceID)
         entriesByID.removeValue(forKey: workspaceID)
+        decodedModelsByID.removeValue(forKey: workspaceID)
         entries = Self.sortedEntries(Array(entriesByID.values))
     }
 
