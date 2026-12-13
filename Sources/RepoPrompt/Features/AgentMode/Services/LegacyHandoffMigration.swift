@@ -78,9 +78,9 @@ enum LegacyHandoffMigration {
 }
 
 extension AgentModeViewModel {
-    /// The normal workspace index is already complete. Never wait for this on the
-    /// selected-tab path, enumerate unrelated workspaces or hydrate background tabs.
-    nonisolated func migrateMissingHandoffs(
+    /// Run only after activation indexing. Resolve exact saved conversations
+    /// before considering legacy forks. Never hydrate background tabs here.
+    nonisolated func migrateMissingConversations(
         workspace: WorkspaceModel, owner: SessionIndexOwner, missing: [UUID: UUID]
     ) async {
         guard !missing.isEmpty, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
@@ -91,9 +91,13 @@ extension AgentModeViewModel {
         )
         let absent = missing.filter { service.confirmsMissingSavedConversation(id: $0.value, directory: directory) }
         guard !absent.isEmpty else { return }
+        let imported = await importMergedWorkspaces(workspace, owner: owner, directory: directory, absent: absent)
+        if !imported.isEmpty { await refreshImportedSessions(owner) }
+        let remaining = Set(absent.keys).subtracting(imported)
+        guard !remaining.isEmpty, !Task.isCancelled else { return }
         do {
             let headers = try await ChatDataService().handoffHeaders(for: workspace)
-            let copies = LegacyHandoffMigration.copies(headers, missing: Set(absent.keys))
+            let copies = LegacyHandoffMigration.copies(headers, missing: remaining)
             for (tabID, copy) in copies {
                 try Task.checkCancellation()
                 guard let id = absent[tabID],
@@ -104,11 +108,11 @@ extension AgentModeViewModel {
                     guard let source = try await service.readSavedConversation(id: copy.source.sessionID, for: workspace),
                           let child = try LegacyHandoffMigration.reconstruct(
                               source: source, copy: copy, workspaceID: workspace.id, tabID: tabID, sessionID: id, name: name
-                          ), await permitsHandoffMigration(
-                              owner: owner, directory: directory, tabID: tabID, id: id, source: copy.source
+                          ), await permitsImport(
+                              owner: owner, directory: directory, bindings: [tabID: id, copy.source.tabID: copy.source.sessionID], restoring: [tabID]
                           ) else { continue }
                     _ = try await service.saveAgentSession(child, for: workspace, durability: .createIfAbsent)
-                    await reloadMigratedHandoff(tabID: tabID, id: id, owner: owner)
+                    await reloadMigratedConversation(tabID: tabID, id: id, owner: owner)
                 } catch is CancellationError { return }
                 catch { print("[AgentMode] Handoff import skipped for \(id): \(error)") }
             }
@@ -116,8 +120,13 @@ extension AgentModeViewModel {
         catch { print("[AgentMode] Handoff scan skipped: \(error)") }
     }
 
-    private func permitsHandoffMigration(
-        owner: SessionIndexOwner, directory: URL, tabID: UUID, id: UUID, source: LegacyHandoffMigration.Source
+    private func refreshImportedSessions(_ owner: SessionIndexOwner) {
+        guard sessionIndexStore.isOwnerCurrent(owner), let current = workspaceManager?.activeWorkspace, current.id == owner.workspaceID else { return }
+        refreshSessionListCache(for: current)
+    }
+
+    func permitsImport(
+        owner: SessionIndexOwner, directory: URL, bindings: [UUID: UUID], restoring: Set<UUID>, source: WorkspaceModel? = nil
     ) async -> Bool {
         guard let manager = workspaceManager, let workspaceID = owner.workspaceID,
               sessionIndexStore.isOwnerCurrent(owner),
@@ -129,21 +138,27 @@ extension AgentModeViewModel {
               ).standardizedFileURL.path == directory.standardizedFileURL.path
         else { return false }
         let tabs = stored.composeTabs + stored.stashedTabs.map(\.tab)
-        for (tab, session) in [(tabID, id), (source.tabID, source.sessionID)] {
+        let byTab = Dictionary(grouping: tabs, by: \.id)
+        let bySession = Dictionary(grouping: tabs, by: \.activeAgentSessionID)
+        if let source {
+            guard manager.workspace(withID: source.id) == nil, stored.repoPaths == source.repoPaths,
+                  (source.composeTabs + source.stashedTabs.map(\.tab)).allSatisfy({ byTab[$0.id]?.count == 1 }) else { return false }
+        }
+        for (tab, session) in bindings {
             guard AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: session) == .live,
                   let carrier = manager.uniqueSessionCarrier(tabID: tab), carrier.workspaceID == workspaceID,
                   carrier.tab.activeAgentSessionID == session, manager.sessionCarriers(sessionIDs: [session]).count == 1,
-                  tabs.count(where: { $0.id == tab || $0.activeAgentSessionID == session }) == 1,
-                  tabs.contains(where: { $0.id == tab && $0.activeAgentSessionID == session }) else { return false }
-        }
-        if let live = sessions[tabID] {
-            return live.activeAgentSessionID == id && !live.isDirty && !live.runState.isActive
-                && !live.qualifiedRestorationReadiness.isCreating && !live.qualifiedRestorationReadiness.isAuthoritative
+                  byTab[tab]?.count == 1, bySession[session]?.count == 1,
+                  byTab[tab]?.first?.activeAgentSessionID == session else { return false }
+            if restoring.contains(tab), let live = sessions[tab] {
+                guard live.activeAgentSessionID == session, !live.isDirty, !live.runState.isActive,
+                      !live.qualifiedRestorationReadiness.isCreating, !live.qualifiedRestorationReadiness.isAuthoritative else { return false }
+            }
         }
         return true
     }
 
-    private func reloadMigratedHandoff(tabID: UUID, id: UUID, owner: SessionIndexOwner) async {
+    func reloadMigratedConversation(tabID: UUID, id: UUID, owner: SessionIndexOwner) async {
         guard sessionIndexStore.isOwnerCurrent(owner), let session = sessions[tabID], session.activeAgentSessionID == id else { return }
         // An earlier read can observe ENOENT and still be returning to the main actor.
         let binding = session.currentRestorationBindingToken

@@ -862,7 +862,7 @@ extension AgentModeViewModel {
                     }
                 #endif
                 let missing = await applySidebarIndexCompletion(token: token, inspectMissing: explicitOwner != nil)
-                await migrateMissingHandoffs(workspace: workspace, owner: owner, missing: missing)
+                await migrateMissingConversations(workspace: workspace, owner: owner, missing: missing)
             } catch {
                 guard !Task.isCancelled else { return }
                 #if DEBUG
