@@ -144,8 +144,10 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
             activationWaiterCondition.lock()
             defer { activationWaiterCondition.unlock() }
             while activationWaiterArrivals == 0 {
-                if !activationWaiterCondition.wait(until: deadline) {
-                    return activationWaiterArrivals > 0
+                // A waiter can arrive between timeout and lock reacquisition.
+                // Consume that arrival exactly once through the common success path.
+                if !activationWaiterCondition.wait(until: deadline), activationWaiterArrivals == 0 {
+                    return false
                 }
             }
             activationWaiterArrivals -= 1

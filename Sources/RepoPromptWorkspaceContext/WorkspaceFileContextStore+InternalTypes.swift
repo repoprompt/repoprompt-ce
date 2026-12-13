@@ -843,7 +843,16 @@ extension WorkspaceFileContextStore {
 
     struct WatcherPublisherAttachment {
         let subscription: WorkspaceFileSystemIngressCoordinator.Subscription
-        let cancellable: AnyCancellable
+        private let cancellable: AnyCancellable
+
+        init(subscription: WorkspaceFileSystemIngressCoordinator.Subscription, cancellable: AnyCancellable) {
+            self.subscription = subscription
+            self.cancellable = cancellable
+        }
+
+        func cancel() {
+            cancellable.cancel()
+        }
     }
 
     struct WatcherInfrastructureFlight {

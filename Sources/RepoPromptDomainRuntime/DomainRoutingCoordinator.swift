@@ -191,7 +191,6 @@ package enum DomainRunLaunchTokenError: Error, Equatable {
     case staleContextRevision(expected: UInt64, actual: UInt64)
     case runContextConflict
     case incompleteOracleIdentity
-    case randomGenerationFailed
 }
 
 package actor DomainRoutingCoordinator {

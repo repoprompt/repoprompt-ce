@@ -96,7 +96,9 @@ package struct DurableArtifactStoreHooks: @unchecked Sendable {
     package static let live = DurableArtifactStoreHooks(
         now: { UInt64(max(0, Date().timeIntervalSince1970)) },
         randomBytes: { count in
-            guard count > 0 else { return Data() }
+            guard count >= 0 else {
+                throw DurableArtifactStoreError.ioFailure(operation: "secure-random", code: EINVAL)
+            }
             var generator = SystemRandomNumberGenerator()
             var bytes = [UInt8](repeating: 0, count: count)
             for index in bytes.indices {

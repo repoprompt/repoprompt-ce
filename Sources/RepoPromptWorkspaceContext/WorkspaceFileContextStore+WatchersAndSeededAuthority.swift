@@ -1,3 +1,4 @@
+import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -218,7 +219,7 @@ extension WorkspaceFileContextStore {
                 subscription = attachment.subscription
             } else {
                 state.service.fseventRecoverySignal.clear()
-                watcherPublisherAttachmentsByKey.removeValue(forKey: key)?.cancellable.cancel()
+                watcherPublisherAttachmentsByKey.removeValue(forKey: key)?.cancel()
                 guard let attachedSubscription = try await attachPublisherIngress(
                     state: state,
                     key: key
@@ -667,7 +668,7 @@ extension WorkspaceFileContextStore {
     ) {
         if watcherPublisherAttachmentsByKey[key]?.subscription == subscription {
             rootStatesByID[key.rootID]?.service.fseventRecoverySignal.clear()
-            watcherPublisherAttachmentsByKey.removeValue(forKey: key)?.cancellable.cancel()
+            watcherPublisherAttachmentsByKey.removeValue(forKey: key)?.cancel()
         }
         publisherIngressCoordinator.closePublisherIngress(subscription)
     }

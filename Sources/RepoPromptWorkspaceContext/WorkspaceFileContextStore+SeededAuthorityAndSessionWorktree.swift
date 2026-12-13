@@ -551,7 +551,7 @@ extension WorkspaceFileContextStore {
         pendingSeededRootsByID[pendingID] = pending
         pending.state.service.fseventRecoverySignal.clear()
         await pending.state.service.abortSeededPreparation(initializationID: pending.initializationID)
-        pending.attachment?.cancellable.cancel()
+        pending.attachment?.cancel()
         if let subscription = pending.attachment?.subscription {
             publisherIngressCoordinator.closePublisherIngress(subscription)
             await publisherIngressCoordinator.waitForCurrentPublisherIngress(rootIDs: [pending.state.root.id])
