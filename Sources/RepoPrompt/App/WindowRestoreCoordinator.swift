@@ -120,12 +120,13 @@ final class WindowRestoreCoordinator {
         var slotOpenTimeout: Duration = .seconds(15)
         /// How long to wait for the SwiftUI launch window before opening every slot ourselves.
         var launchWindowGrace: Duration = .seconds(5)
-        /// Hard cap for the whole restore; anything still pending is resolved at this point.
+        /// Maximum wait without an active restore attempt completing and freeing capacity.
         var settleDeadline: Duration = .seconds(90)
         /// Saved-entry workspace activations allowed in flight at once. A hard limit: a slot waits
         /// for capacity until the settle deadline and is preserved (not opened) if none frees up.
         var maxConcurrentApplies = 2
         var pollInterval: Duration = .milliseconds(25)
+        var sleepForDeadline: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     }
 
     /// Requests a main window tagged `.restore(slotID)`. Registration arrives separately.
@@ -412,6 +413,10 @@ final class WindowRestoreCoordinator {
         persistenceGate.finishRestoringWindow(windowID)
         onRestoreProgress?()
         checkSettled()
+        // Only a matched completion frees capacity. Shutdown clears the timer while still opening.
+        if phase == .opening, deadlineTask != nil {
+            startSettleDeadline()
+        }
     }
 
     // MARK: - Persistence
@@ -586,8 +591,9 @@ final class WindowRestoreCoordinator {
     private func startSettleDeadline() {
         deadlineTask?.cancel()
         let deadline = configuration.settleDeadline
+        let sleep = configuration.sleepForDeadline
         deadlineTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: deadline)
+            try? await sleep(deadline)
             guard !Task.isCancelled, let self, phase == .opening else { return }
             openingTask?.cancel()
             for index in slots.indices where !slots[index].state.isTerminal {
@@ -605,6 +611,7 @@ final class WindowRestoreCoordinator {
     private func checkSettled() {
         guard phase == .opening, openingLoopFinished, slots.allSatisfy(\.state.isTerminal) else { return }
         deadlineTask?.cancel()
+        deadlineTask = nil
         let failed = failedSlotCount
         if let preferredSlotID,
            let preferred = slots.first(where: { $0.id == preferredSlotID }),
