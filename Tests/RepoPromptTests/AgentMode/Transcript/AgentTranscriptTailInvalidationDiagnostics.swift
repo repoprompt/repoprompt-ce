@@ -210,6 +210,37 @@
             let renderEvents: Int
         }
 
+        private func revealSnapshot(
+            from initial: AgentTranscriptUISnapshot,
+            source: [AgentChatItem]
+        ) -> AgentTranscriptUISnapshot {
+            var snapshot = initial
+            // Supply an intentionally uncompressed presentation. The production retention policy
+            // can otherwise reduce 300 source messages to 64 rows before the host sees them.
+            let blocks = source.map { item in
+                AgentTranscriptRenderBlock(
+                    id: item.id.uuidString, kind: item.kind == .user ? .request : .standaloneAssistant,
+                    turnID: item.id, retentionTier: .full, rows: [item], isArchived: false
+                )
+            }
+            let presentation = snapshot.presentation
+            snapshot.presentationRevision += 1
+            snapshot.presentation = .init(
+                tabID: presentation.tabID, revision: presentation.revision + 1,
+                visibleBlocks: blocks, workingBlocks: blocks,
+                visibleRows: source, workingRows: source,
+                isTranscriptWindowExpanded: true, bindingsHydrated: presentation.bindingsHydrated,
+                hydratedPersistentBinding: presentation.hydratedPersistentBinding,
+                hydratedBindingTransitionGeneration: presentation.hydratedBindingTransitionGeneration,
+                metadata: presentation.metadata
+            )
+            snapshot.renderEntries = .init(
+                blocks: blocks,
+                recentAssistantItemIDs: presentation.metadata.recentAssistantItemIDs
+            )
+            return snapshot
+        }
+
         private func countRevealWork(
             turns: Int, source: [AgentChatItem]
         ) async throws -> (rows: Int, built: Int, measured: Int, viewport: NSSize) {
@@ -223,27 +254,7 @@
             }
             let last = try XCTUnwrap(fixture.source.last?.id)
             XCTAssertNil(recorder.bodies[last])
-            // Supply an intentionally uncompressed presentation. The production retention policy
-            // can otherwise reduce 300 source messages to 64 rows before the host sees them.
-            let blocks = fixture.source.map { item in
-                AgentTranscriptRenderBlock(
-                    id: item.id.uuidString, kind: item.kind == .user ? .request : .standaloneAssistant,
-                    turnID: item.id, retentionTier: .full, rows: [item], isArchived: false
-                )
-            }
-            var snapshot = fixture.store.snapshot
-            let presentation = snapshot.presentation
-            snapshot.presentationRevision += 1
-            snapshot.presentation = .init(
-                tabID: fixture.tabID, revision: presentation.revision + 1,
-                visibleBlocks: blocks, workingBlocks: blocks,
-                visibleRows: fixture.source, workingRows: fixture.source,
-                isTranscriptWindowExpanded: true, bindingsHydrated: presentation.bindingsHydrated,
-                hydratedPersistentBinding: presentation.hydratedPersistentBinding,
-                hydratedBindingTransitionGeneration: presentation.hydratedBindingTransitionGeneration,
-                metadata: presentation.metadata
-            )
-            fixture.store.update(snapshot)
+            XCTAssertEqual(fixture.store.snapshot.presentation.visibleRows.map(\.id), source.map(\.id))
             let hiddenBodies = recorder.bodies.count
             let hiddenMeasurements = recorder.measuredRowCount
             recorder.bodies = [:]
@@ -768,8 +779,15 @@
             let store = deferMount ? AgentTranscriptUIStore() : vm.ui.transcript
             let parent: AnyView
             if deferMount {
-                // The realization diagnostic owns its input so mount-time VM sync cannot reapply retention.
-                store.update(vm.ui.transcript.snapshot)
+                // Publish once, before constructing the view. A retained-history snapshot followed
+                // by a full replacement gives the lazy stack two different initial scroll targets.
+                let initial = vm.ui.transcript.snapshot
+                guard initial.isHydrated, initial.currentTabID == tab.id,
+                      initial.presentation.tabID == tab.id, initial.panePresentation == .transcript
+                else {
+                    throw GateFailure(description: "reveal requires a hydrated transcript for the selected tab")
+                }
+                store.update(revealSnapshot(from: initial, source: source))
                 parent = AnyView(AgentModeChatDetailView(
                     agentModeVM: vm, transcriptUI: store, runInteractionUI: vm.ui.runInteraction,
                     statusPillsUI: vm.ui.statusPills, openContextDrawerFiles: {},
