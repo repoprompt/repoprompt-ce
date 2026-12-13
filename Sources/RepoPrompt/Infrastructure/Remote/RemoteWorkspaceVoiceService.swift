@@ -38,7 +38,7 @@ struct RemoteWorkspaceVoiceAccess {
     var canConfigureTools: () -> Bool = { false }
 }
 
-/// The paired device has one call. Each call owns an ephemeral Codex app-server
+/// The Mac hosts one call at a time. Each call owns an ephemeral Codex app-server
 /// thread, while its chat tools operate on the workspace's normal sessions.
 @MainActor
 final class RemoteWorkspaceVoiceService {
@@ -104,6 +104,10 @@ final class RemoteWorkspaceVoiceService {
         .init(callID: request.callID, workspaceID: request.workspaceID, phase: .ended)
     }
 
+    func invalidateIfUnauthorized() {
+        if let call, !call.isAuthorized() { invalidate() }
+    }
+
     func invalidate() {
         guard let call else { return }
         call.finish(.ended)
@@ -120,7 +124,7 @@ extension RemoteWorkspaceVoiceService {
         let id: UUID
         let peerEndpointID: String
         let workspaceID: UUID
-        private let isAuthorized: @MainActor () -> Bool
+        let isAuthorized: @MainActor () -> Bool
         private var workspace: RemoteWorkspaceVoiceAccess?
         private let client = CodexAppServerClient(provisionsRepoPromptMCPOnStart: false, workspaceVoiceOnly: true)
         private var phase: RemoteWorkspaceVoiceStatus.Phase = .connecting

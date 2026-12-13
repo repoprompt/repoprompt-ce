@@ -14,7 +14,11 @@ struct RemoteIrohGatewayDiagnostics: Equatable {
     var state = "stopped"
     var endpointID: String?
     var path: RemoteIrohPathKind = .unknown
-    var activePeerCount = 0
+    var readinessByDevice: [String: RemoteIrohPhoneReadiness] = [:]
+    var activePeerCount: Int {
+        readinessByDevice.count
+    }
+
     var phoneReadiness: RemoteIrohPhoneReadiness = .offline
     var lastTransitionAt: Date?
     var lastError: String?
@@ -187,7 +191,7 @@ final class RemoteIrohGatewayAdapter {
         activeGeneration = nil
         update {
             $0.state = "stopped"
-            $0.activePeerCount = 0
+            $0.readinessByDevice = [:]
             $0.phoneReadiness = .offline
             $0.lastSyncedActivityAt = nil
             $0.path = .unknown
@@ -197,8 +201,8 @@ final class RemoteIrohGatewayAdapter {
         }
     }
 
-    func revokePeerSessions() {
-        sessions.removeAll()
+    func retainSessions(for deviceIDs: Set<String>) {
+        sessions = sessions.filter { deviceIDs.contains($0.value.deviceID) }
         publishSessionCount()
     }
 
@@ -691,6 +695,10 @@ final class RemoteIrohGatewayAdapter {
     private func publishSessionCount() {
         let now = Date()
         let active = sessions.values.filter { $0.sync.readiness(at: now) != .offline }
+        var readinessByDevice: [String: RemoteIrohPhoneReadiness] = [:]
+        for session in active {
+            readinessByDevice[session.deviceID] = session.sync.readiness(at: now)
+        }
         let lastSyncedActivity = active.filter(\.sync.hasConfirmedSync).compactMap(\.sync.lastActivityAt).max()
         let readiness = if lastSyncedActivity != nil {
             RemoteIrohPhoneReadiness.connected
@@ -699,13 +707,13 @@ final class RemoteIrohGatewayAdapter {
         } else {
             active.isEmpty ? RemoteIrohPhoneReadiness.offline : .legacyActive
         }
-        guard diagnostics.activePeerCount != active.count || diagnostics.phoneReadiness != readiness
+        guard diagnostics.readinessByDevice != readinessByDevice || diagnostics.phoneReadiness != readiness
             || diagnostics.lastSyncedActivityAt != lastSyncedActivity
         else {
             return
         }
         update {
-            $0.activePeerCount = active.count
+            $0.readinessByDevice = readinessByDevice
             $0.phoneReadiness = readiness
             $0.lastSyncedActivityAt = lastSyncedActivity
         }

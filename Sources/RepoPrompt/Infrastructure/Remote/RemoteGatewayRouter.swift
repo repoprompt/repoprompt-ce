@@ -88,7 +88,7 @@ struct RemoteGatewayRoutingServices {
     var authorize: (RemoteGatewayRequestContext) -> Bool
     var pairIroh: (RemoteIrohPairingRequest, String) -> Result<RemoteIrohPairingResponse, Error>
     var confirmIroh: (RemotePairingConfirmation, String) throws -> Void
-    var unpair: () -> RemoteGatewayRevocationResult
+    var unpair: (String) -> RemoteGatewayRevocationResult
     var snapshot: () async -> RemoteSnapshot?
     var bootstrapSnapshot: () async -> RemoteSnapshot?
     var diagnostics: () async -> RemoteDiagnostics?
@@ -98,15 +98,15 @@ struct RemoteGatewayRoutingServices {
     var replay: (UInt64?) async -> RemoteEventReplayResult
     var authorizationState: () -> RemoteAuthorizationState
     var commandGeneration: () -> UInt64
-    var execute: (RemoteCommandRequest, @escaping RemoteDispatchAuthorization) async -> RemoteGatewayCommandResult
+    var execute: (RemoteCommandRequest, String, @escaping RemoteDispatchAuthorization) async -> RemoteGatewayCommandResult
     var eventCursor: () async -> UInt64
-    var workspaceVoiceConsent: () -> Bool
+    var workspaceVoiceConsent: (String) -> Bool
     var workspaceVoice: (RemoteWorkspaceVoiceRequest, RemoteGatewayRequestContext) throws -> RemoteWorkspaceVoiceStatus
     var workspacePresentation: (RemoteWorkspacePresentation, @escaping RemoteDispatchAuthorization) async throws -> Void
 
     init(
         authorize: @escaping (RemoteGatewayRequestContext) -> Bool,
-        unpair: @escaping () -> RemoteGatewayRevocationResult,
+        unpair: @escaping (String) -> RemoteGatewayRevocationResult,
         snapshot: @escaping () async -> RemoteSnapshot?,
         diagnostics: @escaping () async -> RemoteDiagnostics?,
         history: @escaping (RemoteHistoryRPCRequest) async throws -> RemoteHistoryPage?,
@@ -114,7 +114,7 @@ struct RemoteGatewayRoutingServices {
         replay: @escaping (UInt64?) async -> RemoteEventReplayResult,
         authorizationState: @escaping () -> RemoteAuthorizationState,
         commandGeneration: @escaping () -> UInt64,
-        execute: @escaping (RemoteCommandRequest, @escaping RemoteDispatchAuthorization) async -> RemoteGatewayCommandResult,
+        execute: @escaping (RemoteCommandRequest, String, @escaping RemoteDispatchAuthorization) async -> RemoteGatewayCommandResult,
         eventCursor: @escaping () async -> UInt64,
         imageAttachment: @escaping (RemoteImageAttachmentRequest) async throws -> RemoteImageAttachmentChunk? = { _ in nil },
         pairIroh: @escaping (RemoteIrohPairingRequest, String) -> Result<RemoteIrohPairingResponse, Error> = { _, _ in
@@ -124,7 +124,7 @@ struct RemoteGatewayRoutingServices {
             throw RemoteGatewayRouterError.irohUnavailable
         },
         bootstrapSnapshot: (() async -> RemoteSnapshot?)? = nil,
-        workspaceVoiceConsent: @escaping () -> Bool = { false },
+        workspaceVoiceConsent: @escaping (String) -> Bool = { _ in false },
         workspaceVoice: @escaping (RemoteWorkspaceVoiceRequest, RemoteGatewayRequestContext) throws -> RemoteWorkspaceVoiceStatus = { _, _ in
             throw RemoteWorkspaceVoiceError.unavailable
         },
@@ -207,7 +207,7 @@ final class RemoteGatewayRequestRouter {
             preconditionFailure("Pairing is handled before authorization.")
 
         case .unpair:
-            guard case .success = services.unpair() else {
+            guard case .success = services.unpair(context.deviceID) else {
                 return .error(
                     .init(
                         code: "revocation_failed",
@@ -306,7 +306,7 @@ final class RemoteGatewayRequestRouter {
             guard services.authorizationState().allows(.control) else {
                 return .error(.init(code: "forbidden", message: "Workspace Voice requires Control permission on the Mac."), status: 403)
             }
-            guard request.action != .start || services.workspaceVoiceConsent() else {
+            guard request.action != .start || services.workspaceVoiceConsent(context.deviceID) else {
                 return .error(.init(
                     code: "workspace_voice_consent_required",
                     message: "Allow OpenAI data sharing for Workspace Voice in Remote settings on the Mac."
@@ -409,7 +409,7 @@ final class RemoteGatewayRequestRouter {
             )
         }
 
-        switch await services.execute(command, authorizeDispatch(context, requiring: requiredAuthority)) {
+        switch await services.execute(command, context.deviceID, authorizeDispatch(context, requiring: requiredAuthority)) {
         case let .success(response):
             return await encode(Self.attachingEventCursor(
                 to: response,

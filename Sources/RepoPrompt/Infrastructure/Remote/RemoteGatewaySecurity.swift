@@ -15,6 +15,8 @@ enum RemoteGatewaySecurityError: LocalizedError {
     case confirmationRejected
     case pairingInProgress
     case alreadyPaired
+    case invalidNickname
+    case duplicateNickname
     case gatewayUnavailable
     case storageResetUnavailable
 
@@ -55,7 +57,11 @@ enum RemoteGatewaySecurityError: LocalizedError {
         case .pairingInProgress:
             "A phone is already confirming this code. Resume on that phone or generate a new code."
         case .alreadyPaired:
-            "This Mac is already paired. To replace the phone, unpair it in Mac Settings."
+            "This device is already paired. Unpair it in Mac Settings to pair it again."
+        case .invalidNickname:
+            "Enter a nickname between 1 and 128 characters."
+        case .duplicateNickname:
+            "Another paired device already uses that nickname."
         case .gatewayUnavailable:
             "Remote is unavailable on your Mac. Enable Remote in Mac Settings to resume."
         case .storageResetUnavailable:
@@ -112,7 +118,7 @@ struct RemoteStoredDeviceCredential: Codable, Equatable {
     let deviceID: String
     let credential: String
     let expiresAt: Date
-    let deviceName: String
+    var deviceName: String
     let irohPeerEndpointID: String
     var pairingAttemptID: UUID? = nil
 }
@@ -187,29 +193,50 @@ struct RemotePendingPairing: Codable, Equatable {
 
 /// One Keychain item is the transaction boundary for prepare, promotion and revocation.
 struct RemoteStoredPairingState: Codable, Equatable {
+    private struct LegacyState: Decodable {
+        let version: Int
+        let active: RemoteStoredDeviceCredential?
+        let pending: RemotePendingPairing?
+        let advertisement: RemotePendingPairingSecret?
+    }
+
     let version: Int
-    var active: RemoteStoredDeviceCredential?
+    var devices: [RemoteStoredDeviceCredential]
     var pending: RemotePendingPairing?
     var advertisement: RemotePendingPairingSecret?
 
     init(
-        active: RemoteStoredDeviceCredential? = nil,
+        devices: [RemoteStoredDeviceCredential] = [],
         pending: RemotePendingPairing? = nil,
         advertisement: RemotePendingPairingSecret? = nil
     ) {
-        version = 1
-        self.active = active
+        version = 2
+        self.devices = devices
         self.pending = pending
         self.advertisement = advertisement
     }
 
     static func decode(_ data: Data) throws -> Self {
         let decoder = JSONDecoder()
-        if let state = try? decoder.decode(Self.self, from: data), state.version == 1 {
+        if let state = try? decoder.decode(Self.self, from: data), state.version == 2 {
             return state
         }
-        return try Self(active: decoder.decode(RemoteStoredDeviceCredential.self, from: data))
+        if let state = try? decoder.decode(LegacyState.self, from: data), state.version == 1 {
+            return Self(
+                devices: state.active.map { [$0] } ?? [],
+                pending: state.pending,
+                advertisement: state.advertisement
+            )
+        }
+        return try Self(devices: [decoder.decode(RemoteStoredDeviceCredential.self, from: data)])
     }
+}
+
+struct RemotePairedDevice: Equatable, Identifiable {
+    let id: String
+    let nickname: String
+    let expiresAt: Date
+    let isExpired: Bool
 }
 
 enum RemoteDesktopPairingStatus: Equatable {
@@ -238,14 +265,15 @@ final class RemotePairingManager {
     private var storedState: RemoteStoredPairingState
     private(set) var storageError: Error?
     private let reloadStoredState: (() throws -> RemoteStoredPairingState)?
-    private var storedDevice: RemoteStoredDeviceCredential? {
-        storedState.active
+    private var notificationDevice: RemoteStoredDeviceCredential? {
+        storedState.devices.count == 1 ? storedState.devices.first : nil
     }
 
     private var notificationRegistration: RemoteNotificationRegistration?
 
     private let now: () -> Date
     private let randomBytes: (Int) throws -> Data
+    private let removeNotificationRegistration: () -> Void
     private let persistState: (RemoteStoredPairingState) throws -> Void
     private let encoder = JSONEncoder()
 
@@ -270,20 +298,18 @@ final class RemotePairingManager {
                 try RemoteGatewayKeychain.shared.read(.remotePairedDevice)
                     .map(RemoteStoredPairingState.decode) ?? RemoteStoredPairingState()
             },
+            removeNotificationRegistration: {
+                try? RemoteGatewayKeychain.shared.remove(.remoteNotificationRegistration)
+            },
             persistState: { state in
-                if state.pending == nil, state.advertisement == nil {
-                    if let active = state.active {
-                        // Existing desktop builds can still read confirmed credentials after a rollback.
-                        try RemoteGatewayKeychain.shared.write(
-                            JSONEncoder().encode(active), for: .remotePairedDevice
-                        )
+                if state.pending == nil, state.advertisement == nil, state.devices.count <= 1 {
+                    if let device = state.devices.first {
+                        try RemoteGatewayKeychain.shared.write(JSONEncoder().encode(device), for: .remotePairedDevice)
                     } else {
                         try RemoteGatewayKeychain.shared.remove(.remotePairedDevice)
                     }
                 } else {
-                    try RemoteGatewayKeychain.shared.write(
-                        JSONEncoder().encode(state), for: .remotePairedDevice
-                    )
+                    try RemoteGatewayKeychain.shared.write(JSONEncoder().encode(state), for: .remotePairedDevice)
                 }
             }
         )
@@ -296,6 +322,7 @@ final class RemotePairingManager {
         now: @escaping () -> Date,
         randomBytes: @escaping (Int) throws -> Data,
         reloadStoredState: (() throws -> RemoteStoredPairingState)? = nil,
+        removeNotificationRegistration: @escaping () -> Void = {},
         persistState: @escaping (RemoteStoredPairingState) throws -> Void
     ) {
         self.desktopInstanceID = desktopInstanceID
@@ -304,6 +331,7 @@ final class RemotePairingManager {
         self.now = now
         self.randomBytes = randomBytes
         self.reloadStoredState = reloadStoredState
+        self.removeNotificationRegistration = removeNotificationRegistration
         self.persistState = persistState
         retryStorageRead()
     }
@@ -319,12 +347,19 @@ final class RemotePairingManager {
     }
 
     var hasStoredPairing: Bool {
-        storedDevice != nil || storedState.pending != nil || pendingSecret != nil
+        !storedState.devices.isEmpty || storedState.pending != nil || pendingSecret != nil
+    }
+
+    var pairedDevices: [RemotePairedDevice] {
+        guard storageError == nil else { return [] }
+        let date = now()
+        return storedState.devices.map {
+            RemotePairedDevice(id: $0.deviceID, nickname: $0.deviceName, expiresAt: $0.expiresAt, isExpired: $0.expiresAt <= date)
+        }
     }
 
     var isPaired: Bool {
-        guard storageError == nil, let storedDevice else { return false }
-        return now() < storedDevice.expiresAt
+        storageError == nil && storedState.devices.contains { now() < $0.expiresAt }
     }
 
     var status: RemoteDesktopPairingStatus {
@@ -332,9 +367,6 @@ final class RemotePairingManager {
             let unreadable = storageError is DecodingError
                 || (storageError as? KeychainService.KeychainError) == .invalidData
             return unreadable ? .storageUnreadable : .storageUnavailable
-        }
-        if isPaired, let storedDevice {
-            return .paired(expiresAt: storedDevice.expiresAt)
         }
         if let pending = storedState.pending {
             return now() < pending.expiresAt
@@ -344,23 +376,48 @@ final class RemotePairingManager {
         if let pendingSecret {
             return now() < pendingSecret.expiresAt ? .codeReady(expiresAt: pendingSecret.expiresAt) : .codeExpired
         }
-        return storedDevice == nil ? .idle : .credentialExpired
+        if let expiry = storedState.devices.map(\.expiresAt).filter({ now() < $0 }).min() {
+            return .paired(expiresAt: expiry)
+        }
+        return storedState.devices.isEmpty ? .idle : .credentialExpired
     }
 
     var pairedDeviceID: String? {
-        isPaired ? storedDevice?.deviceID : nil
+        guard let notificationDevice, now() < notificationDevice.expiresAt, storageError == nil else { return nil }
+        return notificationDevice.deviceID
     }
 
     var pairedCredential: String? {
-        isPaired ? storedDevice?.credential : nil
+        guard pairedDeviceID != nil else { return nil }
+        return notificationDevice?.credential
     }
 
-    var pairedDeviceName: String? {
-        storedDevice?.deviceName
+    func credentialFingerprint(deviceID: String) -> Data? {
+        guard storageError == nil,
+              let device = storedState.devices.first(where: { $0.deviceID == deviceID && now() < $0.expiresAt })
+        else { return nil }
+        return Data(SHA256.hash(data: Data(device.credential.utf8)))
     }
 
-    var pairedIrohPeerEndpointID: String? {
-        storedDevice?.irohPeerEndpointID
+    func renameDevice(id: String, nickname: String) throws {
+        if let storageError { throw storageError }
+        let name = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= Self.maximumDeviceNameCharacters else {
+            throw RemoteGatewaySecurityError.invalidNickname
+        }
+        guard let index = storedState.devices.firstIndex(where: { $0.deviceID == id }) else {
+            throw RemoteGatewaySecurityError.deviceCredentialUnavailable
+        }
+        guard !storedState.devices.contains(where: { $0.deviceID != id && Self.namesMatch($0.deviceName, name) }),
+              storedState.pending.map({ now() >= $0.expiresAt || !Self.namesMatch($0.credential.deviceName, name) }) ?? true
+        else { throw RemoteGatewaySecurityError.duplicateNickname }
+        var updated = storedState
+        updated.devices[index].deviceName = name
+        try save(updated)
+    }
+
+    private static func namesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(rhs) == .orderedSame
     }
 
     var registeredNotification: RemoteNotificationRegistration? {
@@ -371,10 +428,14 @@ final class RemotePairingManager {
         if let storageError {
             throw storageError
         }
-        guard !isPaired else { throw RemoteGatewaySecurityError.alreadyPaired }
         let pending = try createPendingSecret()
-        try save(.init(active: storedDevice, advertisement: pending))
+        try save(.init(devices: storedState.devices, advertisement: pending))
         return makeAdvertisement(server: server, secret: pending)
+    }
+
+    func cancelPairing() throws {
+        if let storageError { throw storageError }
+        try save(.init(devices: storedState.devices))
     }
 
     func restoreAdvertisement(server: RemoteIrohEndpointAddress) -> RemoteIrohPairingAdvertisement? {
@@ -414,7 +475,9 @@ final class RemotePairingManager {
         if let storageError {
             throw storageError
         }
-        guard !isPaired else { throw RemoteGatewaySecurityError.alreadyPaired }
+        guard !storedState.devices.contains(where: {
+            $0.irohPeerEndpointID == authenticatedPeerEndpointID && now() < $0.expiresAt
+        }) else { throw RemoteGatewaySecurityError.alreadyPaired }
         guard request.oneTimeSecret.utf8.count <= 256 else {
             throw RemoteGatewaySecurityError.pairingSecretInvalid
         }
@@ -451,7 +514,7 @@ final class RemotePairingManager {
             expiresAt: now().addingTimeInterval(Self.pairingLifetime),
             credential: credential
         )
-        try save(.init(active: storedDevice, pending: pending))
+        try save(.init(devices: storedState.devices, pending: pending))
         return provisionalResponse(for: pending, desktop: desktop)
     }
 
@@ -481,8 +544,8 @@ final class RemotePairingManager {
                 at: now()
             )
         }
-        if let storedDevice, isPaired {
-            guard matches(storedDevice) else { throw RemoteGatewaySecurityError.confirmationRejected }
+        if let device = storedState.devices.first(where: { $0.deviceID == hello.deviceID }) {
+            guard matches(device) else { throw RemoteGatewaySecurityError.confirmationRejected }
             return false
         }
         guard let pending = storedState.pending else { throw RemoteGatewaySecurityError.attemptUnavailable }
@@ -495,9 +558,9 @@ final class RemotePairingManager {
     }
 
     private func activate(_ credential: RemoteStoredDeviceCredential) throws {
-        try save(.init(active: credential))
-        notificationRegistration = nil
-        try? RemoteGatewayKeychain.shared.remove(.remoteNotificationRegistration)
+        let otherDevices = storedState.devices.filter { $0.irohPeerEndpointID != credential.irohPeerEndpointID }
+        try save(.init(devices: otherDevices + [credential]))
+        clearNotificationRegistration()
     }
 
     func isAuthorizedIroh(
@@ -509,12 +572,28 @@ final class RemotePairingManager {
             authorizationHeader: authorizationHeader,
             deviceID: deviceID,
             authenticatedPeerEndpointID: authenticatedPeerEndpointID,
-            credential: storedDevice,
+            credential: storedState.devices.first { $0.deviceID == deviceID },
             at: now()
         )
     }
 
-    func revokeDevice() throws {
+    func revokeDevice(id: String) throws {
+        if let storageError { throw storageError }
+        guard let index = storedState.devices.firstIndex(where: { $0.deviceID == id }) else {
+            throw RemoteGatewaySecurityError.deviceCredentialUnavailable
+        }
+        var updated = storedState
+        let device = updated.devices.remove(at: index)
+        if updated.pending?.credential.irohPeerEndpointID == device.irohPeerEndpointID {
+            updated.pending = nil
+        }
+        try save(updated)
+        if updated.devices.isEmpty || notificationRegistration != nil {
+            clearNotificationRegistration()
+        }
+    }
+
+    func revokeAllDevices() throws {
         // Durable credential deletion must succeed before the in-memory paired
         // state changes, otherwise a restart could resurrect a revoked phone.
         if let storageError {
@@ -533,16 +612,17 @@ final class RemotePairingManager {
     private func clearPairingStorage() throws {
         try save(.init())
         storageError = nil
+        clearNotificationRegistration()
+    }
+
+    private func clearNotificationRegistration() {
         notificationRegistration = nil
-        // The bearer deletion above is the authoritative revocation. Ancillary
-        // notification cleanup must not turn a successful unpair into a failure.
-        try? RemoteGatewayKeychain.shared.remove(.remoteNotificationRegistration)
+        removeNotificationRegistration()
     }
 
     func registerNotifications(_ registration: RemoteNotificationRegistration) throws {
         guard !registration.deviceToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let storedDevice,
-              now() < storedDevice.expiresAt
+              pairedDeviceID != nil
         else {
             throw RemoteGatewaySecurityError.deviceCredentialUnavailable
         }
@@ -599,12 +679,26 @@ final class RemotePairingManager {
         attemptID: UUID?
     ) throws -> RemoteStoredDeviceCredential {
         let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let boundedName = String(trimmedName.prefix(Self.maximumDeviceNameCharacters))
+        let bounded = String(trimmedName.prefix(Self.maximumDeviceNameCharacters)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = bounded.isEmpty ? "Remote device" : bounded
+        let nickname: String
+        if let previous = storedState.devices.first(where: { $0.irohPeerEndpointID == irohPeerEndpointID }) {
+            nickname = previous.deviceName
+        } else {
+            var proposed = baseName
+            var number = 2
+            while storedState.devices.contains(where: { Self.namesMatch($0.deviceName, proposed) }) {
+                let suffix = " (\(number))"
+                proposed = String(baseName.prefix(Self.maximumDeviceNameCharacters - suffix.count)) + suffix
+                number += 1
+            }
+            nickname = proposed
+        }
         return try RemoteStoredDeviceCredential(
             deviceID: UUID().uuidString,
             credential: remoteBase64URL(randomBytes(48)),
             expiresAt: now().addingTimeInterval(Self.credentialLifetime),
-            deviceName: boundedName.isEmpty ? "Remote device" : boundedName,
+            deviceName: nickname,
             irohPeerEndpointID: irohPeerEndpointID,
             pairingAttemptID: attemptID
         )
