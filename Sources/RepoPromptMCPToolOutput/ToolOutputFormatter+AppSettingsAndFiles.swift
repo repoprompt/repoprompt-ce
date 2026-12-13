@@ -630,6 +630,7 @@ package extension ToolOutputFormatter {
     private struct BindContextResponseDTO: Decodable {
         let windows: [BindContextWindowDTO]?
         let binding: BindContextBindingDTO
+        let error: String?
         let changed: Bool?
         let previousBinding: BindContextBindingDTO?
         let matchedBy: String?
@@ -640,7 +641,7 @@ package extension ToolOutputFormatter {
 
         enum CodingKeys: String, CodingKey {
             case windows
-            case binding
+            case binding, error
             case changed
             case previousBinding = "previous_binding"
             case matchedBy = "matched_by"
@@ -671,7 +672,9 @@ package extension ToolOutputFormatter {
         }
         let op = args["op"]?.stringValue?.lowercased() ?? "status"
         var out: [String] = []
-        out.append("## Tab Context Binding \(statusIcon(success: dto.binding.bindingKind != "unbound" || op == "list" || op == "status"))")
+        let success = dto.error == nil && (dto.binding.bindingKind != "unbound" || op == "list" || op == "status")
+        out.append("## Tab Context Binding \(statusIcon(success: success))")
+        if let error = dto.error { out.append(error) }
         out.append("- **Binding**: \(bindingSummaryLine(dto.binding))")
 
         if let changed = dto.changed {
