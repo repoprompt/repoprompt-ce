@@ -238,10 +238,14 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let task: Task<CodexManagedAuthRefreshResult, Never>
     }
 
+    private typealias DeviceCodePresenter = @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
+
     private struct InFlightLogin {
         let id: UUID
         let flow: CodexManagedLoginFlow
         let task: Task<CodexManagedChatgptLoginResult, Never>
+        var presenters: [DeviceCodePresenter]
+        var deviceCode: CodexManagedChatgptDeviceCode?
     }
 
     private struct InFlightLogout {
@@ -263,8 +267,6 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     private var inFlightLogout: InFlightLogout?
     private var latestManagedAccount: CodexManagedAccount?
     private var authMutationGeneration: UInt64 = 0
-    private var deviceCodePresenters: [UUID: @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void] = [:]
-    private var currentDeviceCode: CodexManagedChatgptDeviceCode?
 
     /// What this authority last concluded about managed credentials. `unknown` until the first
     /// conclusion, so the launch-time account check is not reported as a transition.
@@ -480,15 +482,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     package func startManagedChatgptDeviceCodeLogin(
         presentDeviceCode: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
-        let presenterID = UUID()
-        deviceCodePresenters[presenterID] = presentDeviceCode
-        defer { deviceCodePresenters[presenterID] = nil }
-
-        if let currentDeviceCode, inFlightLogin?.flow == .deviceCode {
-            await presentDeviceCode(currentDeviceCode, false)
-        }
-
-        return await startManagedLogin(flow: .deviceCode) { [
+        await startManagedLogin(flow: .deviceCode, presenter: presentDeviceCode) { [
             clientFactory,
             refreshRequestTimeout,
             deviceCodeLoginValidationTimeout,
@@ -508,7 +502,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 sleep: sleep,
                 browserOpened: nil,
                 deviceCodeStarted: { [self] code in
-                    await self?.publishDeviceCode(code, initiatingPresenterID: presenterID)
+                    await self?.publishDeviceCode(code)
                 }
             )
         }
@@ -516,6 +510,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
 
     private func startManagedLogin(
         flow: CodexManagedLoginFlow,
+        presenter: DeviceCodePresenter? = nil,
         operation: @escaping @Sendable () async -> CodexManagedChatgptLoginResult
     ) async -> CodexManagedChatgptLoginResult {
         if let inFlightLogout {
@@ -529,6 +524,18 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             }
             if let slot = inFlightLogin {
                 if slot.flow == flow {
+                    guard !slot.task.isCancelled else {
+                        return .failed(message: "A different Codex sign-in method was selected.")
+                    }
+                    // The async presenter can outlive sign out or a browser replacement.
+                    // Always join this exact attempt, including after a suspended presentation.
+                    if let presenter {
+                        if let code = slot.deviceCode {
+                            await presenter(code, false)
+                        } else {
+                            inFlightLogin?.presenters.append(presenter)
+                        }
+                    }
                     let result = await slot.task.value
                     guard operationGeneration == authMutationGeneration else {
                         return .failed(message: "Codex sign-in was canceled because sign out started.")
@@ -539,7 +546,6 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 _ = await slot.task.value
                 if inFlightLogin?.id == slot.id {
                     inFlightLogin = nil
-                    currentDeviceCode = nil
                 }
                 continue
             }
@@ -574,11 +580,10 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             let task = Task<CodexManagedChatgptLoginResult, Never> {
                 await operation()
             }
-            inFlightLogin = InFlightLogin(id: id, flow: flow, task: task)
+            inFlightLogin = InFlightLogin(id: id, flow: flow, task: task, presenters: presenter.map { [$0] } ?? [])
             let result = await task.value
             if inFlightLogin?.id == id {
                 inFlightLogin = nil
-                currentDeviceCode = nil
             }
             guard operationGeneration == authMutationGeneration else {
                 return .failed(message: "Codex sign-in was canceled because sign out started.")
@@ -615,7 +620,6 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let refreshTask = inFlightRefresh?.task
         refreshTask?.cancel()
         inFlightRefresh = nil
-        currentDeviceCode = nil
 
         var retirementTasks: [Task<Void, Never>] = []
         if let loginTask {
@@ -706,13 +710,13 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return retired
     }
 
-    private func publishDeviceCode(
-        _ code: CodexManagedChatgptDeviceCode,
-        initiatingPresenterID: UUID
-    ) async {
-        currentDeviceCode = code
-        for (presenterID, presenter) in deviceCodePresenters {
-            await presenter(code, presenterID == initiatingPresenterID)
+    private func publishDeviceCode(_ code: CodexManagedChatgptDeviceCode) async {
+        guard !Task.isCancelled, let slot = inFlightLogin, slot.flow == .deviceCode else { return }
+        inFlightLogin?.deviceCode = code
+        inFlightLogin?.presenters.removeAll()
+        for (index, presenter) in slot.presenters.enumerated() {
+            guard !Task.isCancelled, inFlightLogin?.id == slot.id else { return }
+            await presenter(code, index == 0)
         }
     }
 
@@ -769,6 +773,7 @@ package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                     try Task.checkCancellation()
                     await deviceCodeStarted?(deviceCode)
                 }
+                try Task.checkCancellation()
 
                 let notificationTask = Task {
                     var iterator = notifications.makeAsyncIterator()
