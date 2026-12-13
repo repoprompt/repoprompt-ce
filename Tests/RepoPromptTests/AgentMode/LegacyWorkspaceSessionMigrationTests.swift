@@ -113,12 +113,33 @@ final class LegacyWorkspaceSessionMigrationTests: XCTestCase {
         XCTAssertTrue(try JSONDecoder().decode(WorkspaceModel.self, from: malformed).composeTabsDecodeWasLossy)
         try malformed.write(to: document)
         XCTAssertTrue(sources([origin.id]).isEmpty)
+        var ambiguous = origin
+        ambiguous.stashedTabs = [StashedTab(tab: extra)]
+        try JSONEncoder().encode(ambiguous).write(to: document)
+        XCTAssertTrue(sources([origin.id]).isEmpty)
         try intact.write(to: document)
         target.composeTabsDroppedDuringDecode = 1
         XCTAssertTrue(sources([origin.id]).isEmpty)
         target.composeTabsDroppedDuringDecode = 0
         let source = try XCTUnwrap(sources([origin.id]).first)
         XCTAssertEqual(source.bindings, [tab.id: id])
+        let destination = try XCTUnwrap(target.customStoragePath)
+        func stillMatches(_ current: WorkspaceModel) -> Bool {
+            LegacyWorkspaceSessionMigration.acceptsDestination(current, for: source, directory: destination, root: root)
+        }
+        XCTAssertTrue(stillMatches(target))
+        var moved = target
+        moved.customStoragePath = root.appendingPathComponent("Different")
+        XCTAssertFalse(stillMatches(moved))
+        moved = target
+        moved.repoPaths = ["/different"]
+        XCTAssertFalse(stillMatches(moved))
+        moved = target
+        moved.stashedTabs.append(StashedTab(tab: ComposeTabState(name: "Conflict", activeAgentSessionID: id)))
+        XCTAssertFalse(stillMatches(moved))
+        moved = target
+        moved.stashedTabs = []
+        XCTAssertFalse(stillMatches(moved))
         // A second claimant is ambiguous even if its workspace document is missing.
         let competing = try XCTUnwrap(folders[intermediate.id]).appendingPathComponent("AgentSessions")
         try FileManager.default.createDirectory(at: competing, withIntermediateDirectories: true)

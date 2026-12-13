@@ -26,29 +26,25 @@ extension AgentModeViewModel {
     }
 
     func permitsImport(
-        owner: SessionIndexOwner, directory: URL, bindings: [UUID: UUID], restoring: Set<UUID>, source: WorkspaceModel
+        owner: SessionIndexOwner, directory: URL, restoring: Set<UUID>, source: LegacyWorkspaceSessionMigration.Source
     ) async -> Bool {
         guard let manager = workspaceManager, let workspaceID = owner.workspaceID,
               sessionIndexStore.isOwnerCurrent(owner),
               let stored = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID),
-              sessionIndexStore.isOwnerCurrent(owner), !Task.isCancelled,
-              manager.activeWorkspaceID == workspaceID, manager.activeWorkspace?.composeTabsDecodeWasLossy == false,
-              !stored.composeTabsDecodeWasLossy, stored.consolidatedIntoWorkspaceID == nil, !stored.isEphemeral,
-              WorkspaceSessionSidecarMigration.workspaceDirectory(
-                  for: stored, root: AgentSessionDataService.defaultWorkspaceRootURL()
-              ).standardizedFileURL.path == directory.standardizedFileURL.path
+              sessionIndexStore.isOwnerCurrent(owner), !Task.isCancelled, workspaceManager === manager,
+              manager.activeWorkspaceID == workspaceID, stored.id == workspaceID,
+              let live = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace,
+              manager.workspace(withID: source.workspace.id) == nil
         else { return false }
-        let tabs = stored.composeTabs + stored.stashedTabs.map(\.tab)
-        let byTab = Dictionary(grouping: tabs, by: \.id)
-        let bySession = Dictionary(grouping: tabs, by: \.activeAgentSessionID)
-        guard manager.workspace(withID: source.id) == nil, stored.repoPaths == source.repoPaths,
-              (source.composeTabs + source.stashedTabs.map(\.tab)).allSatisfy({ byTab[$0.id]?.count == 1 }) else { return false }
-        for (tab, session) in bindings {
+        let root = AgentSessionDataService.defaultWorkspaceRootURL()
+        guard LegacyWorkspaceSessionMigration.acceptsDestination(stored, for: source, directory: directory, root: root),
+              LegacyWorkspaceSessionMigration.acceptsDestination(live, for: source, directory: directory, root: root)
+        else { return false }
+        for (tab, session) in source.bindings {
             guard AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: session) == .live,
                   let carrier = manager.uniqueSessionCarrier(tabID: tab), carrier.workspaceID == workspaceID,
-                  carrier.tab.activeAgentSessionID == session, manager.sessionCarriers(sessionIDs: [session]).count == 1,
-                  byTab[tab]?.count == 1, bySession[session]?.count == 1,
-                  byTab[tab]?.first?.activeAgentSessionID == session else { return false }
+                  carrier.tab.activeAgentSessionID == session, manager.sessionCarriers(sessionIDs: [session]).count == 1
+            else { return false }
             if restoring.contains(tab) {
                 guard LegacyWorkspaceSessionMigration.permitsRestore(
                     tabID: tab, sessionID: session, workspaceID: workspaceID, in: runtimeSessionStore

@@ -118,7 +118,8 @@ enum LegacyWorkspaceSessionMigration {
               WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: folder.deletingLastPathComponent()).standardizedFileURL.path == folder.standardizedFileURL.path
         else { return nil }
         let tabs = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
-        guard !tabs.isEmpty, tabs.allSatisfy({ targetTabs.contains($0.id) }) else { return nil }
+        guard !tabs.isEmpty, Set(tabs.map(\.id)).count == tabs.count,
+              tabs.allSatisfy({ targetTabs.contains($0.id) }) else { return nil }
         var pairs: [UUID: UUID] = [:]
         for tab in tabs {
             guard let session = tab.activeAgentSessionID, ids.contains(session) else { continue }
@@ -126,6 +127,26 @@ enum LegacyWorkspaceSessionMigration {
         }
         guard pairs.count == ids.count, Set(pairs.values) == ids else { return nil }
         return Source(workspace: workspace, bindings: pairs)
+    }
+
+    /// Both the durable document and the current projection must still identify
+    /// the prepared destination. A root edit need not change the activation token.
+    static func acceptsDestination(
+        _ target: WorkspaceModel, for source: Source, directory: URL, root: URL
+    ) -> Bool {
+        guard !target.composeTabsDecodeWasLossy, !target.isEphemeral, !target.isSystemWorkspace,
+              target.consolidatedIntoWorkspaceID == nil, target.id != source.workspace.id,
+              target.repoPaths == source.workspace.repoPaths,
+              WorkspaceSessionSidecarMigration.workspaceDirectory(for: target, root: root).standardizedFileURL.path == directory.standardizedFileURL.path
+        else { return false }
+        let tabs = target.composeTabs + target.stashedTabs.map(\.tab)
+        let byTab = Dictionary(grouping: tabs, by: \.id)
+        let bySession = Dictionary(grouping: tabs, by: \.activeAgentSessionID)
+        let originalTabs = source.workspace.composeTabs + source.workspace.stashedTabs.map(\.tab)
+        guard originalTabs.allSatisfy({ byTab[$0.id]?.count == 1 }) else { return false }
+        return source.bindings.allSatisfy { tab, session in
+            bySession[session]?.count == 1 && byTab[tab]?.first?.activeAgentSessionID == session
+        }
     }
 
     /// A retry may verify a file already published by the same migration. Never replace it.
@@ -191,9 +212,8 @@ extension AgentModeViewModel {
                       await permitsImport(
                           owner: owner,
                           directory: directory,
-                          bindings: source.bindings,
                           restoring: Set(absent.keys),
-                          source: source.workspace
+                          source: source
                       )
                 else { continue }
                 try Task.checkCancellation()
