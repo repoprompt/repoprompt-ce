@@ -78,7 +78,9 @@ final class RemoteWorkspaceVoiceService {
                 isAuthorized: isAuthorized
             )
             call = next
-            next.start(offerSDP: offerSDP, voice: request.voice, openWorkspace: openWorkspace)
+            // Older phones still send a preset. Codex now uses the ChatGPT account voice.
+            // Never turn a legacy per-call choice into an account-wide settings change.
+            next.start(offerSDP: offerSDP, openWorkspace: openWorkspace)
             return next.status
         case .status:
             if endedCallIDs.contains(request.callID) { return endedStatus(for: request) }
@@ -160,7 +162,7 @@ extension RemoteWorkspaceVoiceService {
         }
 
         func start(
-            offerSDP: String, voice: RemoteWorkspaceVoicePreset?,
+            offerSDP: String,
             openWorkspace: @escaping @MainActor () async throws -> RemoteWorkspaceVoiceAccess
         ) {
             renew()
@@ -182,14 +184,14 @@ extension RemoteWorkspaceVoiceService {
                     return
                 }
                 do {
-                    try await open(offerSDP: offerSDP, voice: voice)
+                    try await open(offerSDP: offerSDP)
                 } catch {
                     failCodexVoice(detail: error.localizedDescription)
                 }
             }
         }
 
-        private func open(offerSDP: String, voice: RemoteWorkspaceVoicePreset?) async throws {
+        private func open(offerSDP: String) async throws {
             try requireAccess()
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("rp-workspace-voice-\(id.uuidString)")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -249,7 +251,7 @@ extension RemoteWorkspaceVoiceService {
                 }
             }
 
-            var params: [String: Any] = [
+            let params: [String: Any] = [
                 "threadId": threadID,
                 "voiceSessionId": id.uuidString,
                 // Codex defaults an unspecified WebRTC request to V1. V3 enables commentary handoffs.
@@ -265,7 +267,6 @@ extension RemoteWorkspaceVoiceService {
                 Delegate an explicit request to hang up so the coordinator can end the voice call.
                 """
             ]
-            if let voice { params["voice"] = voice.rawValue }
             _ = try await client.request(method: "thread/realtime/start", params: params)
         }
 
@@ -314,8 +315,8 @@ extension RemoteWorkspaceVoiceService {
                 "Codex voice is rate-limited. Try again in a moment."
             } else if reason.contains("invalid sdp") || reason.contains("invalid offer") {
                 "Codex rejected the iPhone’s audio connection. Try starting voice again."
-            } else if reason.contains("voice"), reason.contains("unsupported") || reason.contains("invalid") {
-                "Codex rejected the selected voice. Choose Codex default in Remote Settings."
+            } else if reason.contains("chatgpt"), reason.contains("sign in") || reason.contains("login") || reason.contains("auth") {
+                "Sign in to Codex with ChatGPT in RepoPrompt CE on your Mac to use Workspace Voice."
             } else if reason.contains("session.model") || reason.contains("require conversational realtime")
                 || reason.contains("model_not_found")
             {

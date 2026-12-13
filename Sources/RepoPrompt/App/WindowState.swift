@@ -436,6 +436,7 @@ class WindowState: ObservableObject {
 
     /// Accepted restore execution and the protection session capture relies on. See
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
+    var unusedNavigationRequest: UUID?
     var restoreLifetime = WindowRestoreLifetime()
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution

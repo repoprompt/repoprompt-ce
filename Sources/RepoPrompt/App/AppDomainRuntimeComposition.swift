@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -57,6 +58,7 @@ final class AppDomainRuntimeComposition: Sendable {
     /// Process-owned active workspace runtime registries keyed by `MCPDomainRuntime.identity.runtimeID`.
     /// All windows and headless/agent hosts bound to the same runtime share one `WorkspaceRuntimeRegistry`.
     @MainActor private var workspaceRuntimeRegistriesByRuntimeID: [UUID: WorkspaceRuntimeRegistry] = [:]
+    @MainActor private var codeMapSubscriptions: [UUID: AnyCancellable] = [:]
     @MainActor private var workspaceRuntimeRegistryShutdownHookIDsByRuntimeID: [UUID: UUID] = [:]
 
     @MainActor
@@ -101,6 +103,13 @@ final class AppDomainRuntimeComposition: Sendable {
             }
         )
         workspaceRuntimeRegistriesByRuntimeID[runtimeID] = registry
+        codeMapSubscriptions[runtimeID] = resolvedSettings.$codeMapsGloballyDisabled
+            .combineLatest(resolvedSettings.$nonGitCodeMapsEnabled)
+            .dropFirst()
+            .sink { [weak registry, weak resolvedSettings] _ in
+                guard let registry, let snapshot = resolvedSettings?.codeMapSettingsSnapshot() else { return }
+                Task { await registry.applyCodeMapSettings(snapshot) }
+            }
         let hookID = resolvedRuntime.registerShutdownHook { [weak self, weak registry] in
             let removed: WorkspaceRuntimeRegistry? = await MainActor.run {
                 guard let self else { return nil }
@@ -108,6 +117,7 @@ final class AppDomainRuntimeComposition: Sendable {
                 guard let registry, self.workspaceRuntimeRegistriesByRuntimeID[runtimeID] === registry else {
                     return nil
                 }
+                self.codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
                 return self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
             }
             await removed?.shutdown()
@@ -179,6 +189,7 @@ final class AppDomainRuntimeComposition: Sendable {
                     if let hookID = self.workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID) {
                         runtime.unregisterShutdownHook(hookID)
                     }
+                    self.codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
                     registryToShutDown = self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
                 }
                 self.testRuntime.withLock { slot in

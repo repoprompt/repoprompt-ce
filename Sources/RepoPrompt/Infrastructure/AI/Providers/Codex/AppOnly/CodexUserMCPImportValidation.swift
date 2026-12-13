@@ -24,6 +24,11 @@ enum CodexUserMCPImportValidation {
     static func validate(_ object: [String: Value]) throws {
         let definitions = CodexUserMCPSchema.definitions
         try validate(.object(object), schema: definitions["RawMcpServerConfig"] as? [String: Any] ?? [:], definitions: definitions, path: [])
+        // A helper environment grant depends on its source config layer and executable.
+        // A snapshot cannot carry that provenance into the managed Codex home.
+        if object["http_headers_helper_env_vars"] != nil {
+            throw InvalidKey(path: ["http_headers_helper_env_vars"])
+        }
         let command = object["command"] != nil
         guard command != (object["url"] != nil) else { throw InvalidKey(path: ["command", "url"]) }
         let incompatible = command

@@ -1386,7 +1386,9 @@ extension WorkspaceFilesViewModel {
             .removeDuplicates()
             .sink { [weak self] enabled in
                 guard let self else { return }
-                Task { await self.workspaceFileContextStore.setNonGitCodeMapsEnabled(enabled) }
+                let revision = settings.codeMapSettingsSnapshot().nonGitSettingRevision
+                let store = workspaceFileContextStore
+                Task { await store.setNonGitCodeMapsEnabled(enabled, settingsRevision: revision) }
             }
     }
 

@@ -83,6 +83,14 @@ final class WorkspaceRuntimeRegistryTests: XCTestCase {
         let loadCount = await lease1.runtime.primaryRootLoadCount()
         XCTAssertEqual(loadCount, 1)
 
+        let handoff = try await lease1.runtime.fileContextStore.loadRootForPresentation(
+            path: repoA.path, respectRepoIgnore: true, respectCursorignore: false,
+            skipSymlinks: false, enableHierarchicalIgnores: true
+        )
+        await lease1.runtime.fileContextStore.settleRootPresentation(
+            handoff, attached: true, detachIfUnowned: false, viewportID: .window(1)
+        )
+
         // Releasing Window 1 and Window 2 keeps the runtime & loaded roots alive for the headless viewport.
         _ = await registry.release(viewportID: .window(1))
         _ = await registry.release(viewportID: .window(2))
@@ -90,7 +98,7 @@ final class WorkspaceRuntimeRegistryTests: XCTestCase {
         XCTAssertEqual(countAfterPeerDetach, 1)
         let retainedAfterPeerDetach = await lease3.runtime.retainedRootPaths()
         XCTAssertEqual(retainedAfterPeerDetach.count, 1)
-        let liveRoots = await lease3.runtime.fileContextStore.rootRefs()
+        let liveRoots = await lease3.runtime.fileContextStore.rootRefs(scope: .visibleWorkspace)
         XCTAssertEqual(liveRoots.count, 1)
 
         // Releasing the final viewport tears down the runtime and unloads roots.
@@ -216,6 +224,13 @@ final class WorkspaceRuntimeRegistryTests: XCTestCase {
             rootsWhileRepoBRetained.contains(where: { $0.id == explicitRetention.root.id }),
             "reconcileRoots must preserve explicitly retained roots"
         )
+
+        let visibleAfterRemoval = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertFalse(visibleAfterRemoval.contains { $0.id == explicitRetention.root.id })
+        _ = try await lease2.runtime.reconcileRoots([repoA.path, repoB.path])
+        let visibleAfterRejoin = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertTrue(visibleAfterRejoin.contains { $0.id == explicitRetention.root.id })
+        _ = try await lease2.runtime.reconcileRoots([repoA.path])
 
         // Release final viewport WITHOUT manually detaching headlessViewport's presentation first:
         // tearDown() must clear lingering presentation markers so repoA unloads, while keeping retained repoB.

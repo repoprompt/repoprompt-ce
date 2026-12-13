@@ -166,10 +166,16 @@ package actor WorkspaceFileContextStore {
         var attachmentGeneration: UInt64 = 0
         var pendingHandoffs = Set<UUID>()
         var attachedViewports = Set<DomainWorkspaceViewportID>()
+        var runtimePresentationRetentions = Set<UUID>()
+
+        var isPresented: Bool {
+            !attachedViewports.isEmpty || !runtimePresentationRetentions.isEmpty
+        }
+
         var deliveryWaiters: RootLoadFlightWaiterTracker?
 
         var blocksRemoval: Bool {
-            !attachedViewports.isEmpty || !pendingHandoffs.isEmpty || deliveryWaiters?.hasActiveWaiters() == true
+            isPresented || !pendingHandoffs.isEmpty || deliveryWaiters?.hasActiveWaiters() == true
         }
     }
 
@@ -250,6 +256,7 @@ package actor WorkspaceFileContextStore {
     package var nonGitCodeMapsEnabled: Bool
     package var codeMapsGloballyDisabled: Bool
     var codeMapsGlobalSettingRevision: UInt64 = 0
+    var nonGitSettingRevision: UInt64 = 0
     var codeMapsGlobalTransitionID = UUID()
     let selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory
     let selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy
@@ -488,6 +495,7 @@ package actor WorkspaceFileContextStore {
             codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
             nonGitCodeMapsEnabled: Bool = true,
             codeMapsGloballyDisabled: Bool = false,
+            nonGitSettingRevision: UInt64 = 0,
             codeMapsGlobalSettingRevision: UInt64 = 0,
             codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
             codemapGraphIndexBuildLaunchPolicyForTesting: CodemapGraphIndexBuildLaunchPolicyForTesting = .enabled,
@@ -534,6 +542,7 @@ package actor WorkspaceFileContextStore {
             self.codemapGraphIndexBuildRetryPolicy = codemapGraphIndexBuildRetryPolicy
             self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
             self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
+            self.nonGitSettingRevision = nonGitSettingRevision
             self.codeMapsGlobalSettingRevision = codeMapsGlobalSettingRevision
             self.codemapRootPausePolicy = codemapRootPausePolicy
             self.codemapGraphIndexBuildLaunchPolicyForTesting = codemapGraphIndexBuildLaunchPolicyForTesting
@@ -576,6 +585,7 @@ package actor WorkspaceFileContextStore {
             codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
             nonGitCodeMapsEnabled: Bool = false,
             codeMapsGloballyDisabled: Bool = false,
+            nonGitSettingRevision: UInt64 = 0,
             codeMapsGlobalSettingRevision: UInt64 = 0,
             codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
             selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
@@ -620,6 +630,7 @@ package actor WorkspaceFileContextStore {
             self.codemapGraphIndexBuildRetryPolicy = codemapGraphIndexBuildRetryPolicy
             self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
             self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
+            self.nonGitSettingRevision = nonGitSettingRevision
             self.codeMapsGlobalSettingRevision = codeMapsGlobalSettingRevision
             self.codemapRootPausePolicy = codemapRootPausePolicy
             self.selectionGraphFactory = selectionGraphFactory

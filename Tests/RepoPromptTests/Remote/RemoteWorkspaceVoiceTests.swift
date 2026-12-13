@@ -239,7 +239,7 @@ final class RemoteWorkspaceVoiceTests: XCTestCase {
         let callID = UUID()
         let workspaceID = UUID()
         let start = RemoteWorkspaceVoiceRequest(
-            action: .start, callID: callID, workspaceID: workspaceID, offerSDP: "v=0\r\n"
+            action: .start, callID: callID, workspaceID: workspaceID, offerSDP: "v=0\r\n", voice: .juniper
         )
         var attempts = 0
         let opening = try service.handle(start, peerEndpointID: "paired-phone", isAuthorized: { true }) {

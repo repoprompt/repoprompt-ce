@@ -128,7 +128,8 @@ private extension WorkspaceRuntime {
                 }
                 let loaded = try await fileContextStore.loadOrJoinAndRetainPrimaryRoot(
                     path: canonicalPath,
-                    fileSystemSettings: fileSystemSettings
+                    fileSystemSettings: fileSystemSettings,
+                    restorePresentation: true
                 )
                 if isTornDown {
                     await fileContextStore.releaseRootRetention(loaded.retention)

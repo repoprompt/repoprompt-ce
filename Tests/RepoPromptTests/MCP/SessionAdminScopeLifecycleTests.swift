@@ -9334,24 +9334,78 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         try await assertExactTargetFlow(placement: "inactive")
     }
 
+    private func humanSessionFactory(
+        _ controller: MonitorFakeNativeController, onStart: @escaping @MainActor () -> Void
+    ) -> WindowStateCompositionFactory.AgentModeViewModelFactory {
+        { windowID, prompt, manager, server in
+            let vm = AgentModeViewModel(
+                testWindowID: windowID, testWorkspacePath: FileManager.default.temporaryDirectory.path,
+                codexControllerFactory: { _, _, _, _, _, _ in fatalError("No Codex") },
+                claudeControllerFactory: { _, _, _, _ in
+                    onStart()
+                    return controller
+                },
+                mcpServerEnabler: { true }, testMCPServer: server,
+                testWorkspaceFileContextStore: prompt.workspaceFileContextStore
+            )
+            vm.promptManager = prompt
+            vm.workspaceManager = manager
+            return vm
+        }
+    }
+
+    func testPeerWindowSendsTextWithoutConsumingTheWritersAttachments() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let controller = MonitorFakeNativeController()
+            let fixture = try await LoadedWindowFixture.make(
+                activeID: UUID(), parentID: nil, agentFactory: humanSessionFactory(controller) {}
+            )
+            addTeardownBlock { @MainActor in await fixture.cleanup() }
+            _ = try await fixture.persistActiveCarriers()
+            let window = fixture.window, vm = window.agentModeViewModel
+            let settings = window.apiSettingsViewModel
+            let connected = settings.isClaudeCodeConnected, cli = settings.claudeCodeCLIStatus
+            defer {
+                settings.isClaudeCodeConnected = connected
+                settings.test_setClaudeCodeCLIStatus(cli)
+            }
+            settings.isClaudeCodeConnected = true
+            settings.test_setClaudeCodeCLIStatus(.binaryPresent)
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let created = try await vm.createHumanSessionWithoutActivation(
+                sessionName: "Shared chat",
+                selection: .init(role: .pair, agentRaw: "claudeCode", modelRaw: "claude-fable-5-2", reasoningEffortRaw: nil, modelParameterSelections: []),
+                expectedWorkspaceID: workspace.id
+            )
+            guard case let .created(id, tab, _) = created else { return XCTFail("Expected a saved session") }
+            let writer = try XCTUnwrap(vm.runtimeWriter(sessionID: id))
+            let actions = try XCTUnwrap(AgentWindowSessionActions.live(writer.identity, tabID: tab))
+            let session = writer.session
+            let image = AgentFileAttachment(source: .localFile(path: fixture.directory.appendingPathComponent("private.png").path))
+            let file = AgentTaggedFileAttachment(relativePath: "private.txt", displayName: "private.txt")
+            session.pendingFileAttachments = [image]
+            session.pendingTaggedFileAttachments = [file]
+            vm.storeDraftText(for: tab, "owner draft")
+            let result = await actions.submit("peer text only")
+            guard result == .submitted else { return XCTFail("The peer should send its text: \(result)") }
+            try await AsyncTestWait.waitUntil("peer message dispatch", timeout: 15) { await controller.sentCount == 1 }
+            let messages = await controller.sentMessages
+            XCTAssertTrue(messages.first?.contains("peer text only") == true)
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertTrue(row.attachments.isEmpty)
+            XCTAssertTrue(row.taggedFileAttachments.isEmpty)
+            XCTAssertEqual(session.pendingFileAttachments, [image])
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [file])
+            XCTAssertEqual(vm.draftRuntime.text(for: tab), "owner draft")
+            _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: tab, session: session))
+        }
+    }
+
     func testCommandCenterHumanCreationAndExistingSendLeaveRegularPresentationUnchanged() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             var starts = 0
             let controller = MonitorFakeNativeController()
-            let factory: WindowStateCompositionFactory.AgentModeViewModelFactory = { windowID, prompt, manager, server in
-                let vm = AgentModeViewModel(
-                    testWindowID: windowID, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-                    codexControllerFactory: { _, _, _, _, _, _ in fatalError("No Codex") },
-                    claudeControllerFactory: { _, _, _, _ in starts += 1
-                        return controller
-                    },
-                    mcpServerEnabler: { true }, testMCPServer: server,
-                    testWorkspaceFileContextStore: prompt.workspaceFileContextStore
-                )
-                vm.promptManager = prompt
-                vm.workspaceManager = manager
-                return vm
-            }
+            let factory = humanSessionFactory(controller) { starts += 1 }
             let fixture = try await LoadedWindowFixture.make(activeID: UUID(), parentID: nil, agentFactory: factory)
             addTeardownBlock { @MainActor in await fixture.cleanup() }
             _ = try await fixture.persistActiveCarriers()
@@ -9481,11 +9535,14 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             defer { ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(priorAutoEdit) }
             var humanDraft = AgentComposerDraftState(text: "production host turn", agent: .claudeCode, model: selection.modelRaw)
             humanDraft.autoEdit = true
+            let attachment = fixture.directory.appendingPathComponent("deliberate.txt")
+            try Data("Command Center attachment".utf8).write(to: attachment)
             let receipt = await CommandCenterSubmissionHost.coordinator().send(
                 target: .draft(projectID: workspace.id, draftID: humanDraft.id),
                 text: humanDraft.text,
                 windowID: window.windowID,
                 selection: selection,
+                attachments: [attachment],
                 draftConfiguration: humanDraft
             )
             XCTAssertEqual(receipt.outcome, .sent, receipt.message ?? "production host receipt")
@@ -9494,6 +9551,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(hosted.session.autoEditEnabled)
             XCTAssertFalse(hosted.session.isMCPOriginated)
             XCTAssertEqual(hosted.session.restorationReadiness, .authoritative(hosted.binding, .freshBindingDurablyCreated))
+            let firstTurn = try XCTUnwrap(hosted.session.items.first { $0.kind == .user })
+            XCTAssertEqual(firstTurn.attachments.map(\.fileName), [attachment.lastPathComponent])
             try await AsyncTestWait.waitUntil("production host native dispatch", timeout: 15) { await controller.sentCount == 2 }
             XCTAssertEqual(vm.currentTabID, tab)
             XCTAssertEqual(window.promptManager.activeComposeTabID, tab)

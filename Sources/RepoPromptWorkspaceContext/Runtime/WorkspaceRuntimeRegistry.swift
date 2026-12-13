@@ -202,6 +202,14 @@ package actor WorkspaceRuntimeRegistry {
         return await domainRegistry.updateRoots(workspaceID: workspaceID, rootPaths: rootPaths)
     }
 
+    /// Headless viewports have no window subscription. Fan out to each shared store once.
+    package func applyCodeMapSettings(_ snapshot: GlobalSettingsStore.CodeMapSettingsSnapshot) async {
+        let stores = activeByWorkspaceID.values.map(\.runtime.fileContextStore)
+        for store in stores {
+            await store.applyCodeMapSettings(snapshot)
+        }
+    }
+
     // MARK: - Queries
 
     package func runtime(for workspaceID: UUID) -> WorkspaceRuntime? {
@@ -236,5 +244,12 @@ package actor WorkspaceRuntimeRegistry {
         for runtime in runtimes {
             await runtime.tearDown()
         }
+    }
+}
+
+package extension WorkspaceFileContextStore {
+    func applyCodeMapSettings(_ snapshot: GlobalSettingsStore.CodeMapSettingsSnapshot) async {
+        await setNonGitCodeMapsEnabled(snapshot.nonGitCodeMapsEnabled, settingsRevision: snapshot.nonGitSettingRevision)
+        await setCodeMapsGloballyDisabled(snapshot.codeMapsGloballyDisabled, settingsRevision: snapshot.globalSettingRevision)
     }
 }

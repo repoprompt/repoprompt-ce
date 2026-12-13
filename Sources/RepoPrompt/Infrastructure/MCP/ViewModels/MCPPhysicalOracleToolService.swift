@@ -499,14 +499,11 @@ struct MCPPhysicalOracleToolService {
             )
         }
 
-        if agentModeViewModel.refusedWorkspaceActivationOwner != nil {
+        if let shared = agentModeViewModel.sharedLiveOwnerWorktreeBindingState(forAgentSessionID: storedSessionID, tabID: tabID) {
             return AgentOracleOwner(
                 agentSessionID: storedSessionID,
                 runID: tabContext?.runID,
-                worktreeBindingState: agentModeViewModel.mcpWorktreeBindingState(
-                    sessionID: storedSessionID,
-                    tabID: tabID
-                )
+                worktreeBindingState: shared
             )
         }
 

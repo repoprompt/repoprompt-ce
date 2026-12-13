@@ -58,13 +58,14 @@ extension WindowState {
             )
             guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
             if bindsFileResources {
-                let codeMapSettings = workspaceFilesViewModel.settingsStore.codeMapSettingsSnapshot()
-                await lease.runtime.fileContextStore.setNonGitCodeMapsEnabled(codeMapSettings.nonGitCodeMapsEnabled)
-                await lease.runtime.fileContextStore.setCodeMapsGloballyDisabled(
-                    codeMapSettings.codeMapsGloballyDisabled,
-                    settingsRevision: codeMapSettings.globalSettingRevision
-                )
-                guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
+                // Until install, subscribers still target the chooser. Catch up after either suspension.
+                let settings = workspaceFilesViewModel.settingsStore
+                while true {
+                    let snapshot = settings.codeMapSettingsSnapshot()
+                    await lease.runtime.fileContextStore.applyCodeMapSettings(snapshot)
+                    guard !isClosing, workspaceRuntimeSyncGeneration == generation else { return }
+                    if settings.codeMapSettingsSnapshot() == snapshot { break }
+                }
                 installFileResources(runtime: lease.runtime)
             }
             activeWorkspaceRuntimeLease = lease

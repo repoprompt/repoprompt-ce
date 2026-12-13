@@ -912,6 +912,16 @@ extension WindowRoutingService {
                         throw MCPError.invalidRequest("Workspace deletion was denied by the user.")
                     }
 
+                    // Approval can outlive the original window or its workspace selection.
+                    let stillEligible = await MainActor.run {
+                        let windows = routingService.windowStates.allWindows
+                        guard windows.contains(where: { $0 === targetWindow }), !targetWindow.isClosing else { return false }
+                        let showing = windows.filter { $0.workspaceManager.activeWorkspaceID == workspace.id }
+                        return closeWindow ? showing.only === targetWindow : showing.isEmpty
+                    }
+                    guard stillEligible else {
+                        throw MCPError.invalidRequest("Workspace or window activity changed. Switch away and retry deletion.")
+                    }
                     if closeWindow {
                         let switchResult = await targetWindow.workspaceManager.requestExitToEmptyWorkspace(
                             saveState: false,
@@ -923,14 +933,16 @@ extension WindowRoutingService {
                         }
                     }
 
-                    // Delete the workspace
-                    await MainActor.run {
-                        targetWindow.workspaceManager.deleteWorkspace(workspace)
+                    guard await targetWindow.workspaceManager.deleteWorkspaceAsync(workspace) else {
+                        throw MCPError.invalidRequest("Workspace deletion did not complete. Refresh the workspace list and retry.")
                     }
 
                     if closeWindow {
                         let authorization = Self.workspaceDeleteCloseAuthorization()
                         try await MainActor.run {
+                            guard targetWindow.workspaceManager.activeWorkspaceID == nil else {
+                                throw MCPError.invalidRequest("Workspace deleted. The target window changed and was left open.")
+                            }
                             try routingService.windowStates.requestCloseWindow(
                                 windowID: targetWindow.windowID,
                                 authorization: authorization

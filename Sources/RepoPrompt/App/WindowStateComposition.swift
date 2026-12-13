@@ -506,6 +506,7 @@ enum WindowStateCompositionFactory {
                 canonicalWorkspaceHostPreparation: canonicalWorkspaceHostPreparation
             )
         }
+        agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
         agentModeViewModel.repromptService = .live(keyManager: keyManager)
         agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in

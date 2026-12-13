@@ -5698,7 +5698,12 @@ import XCTest
                 XCTAssertEqual(retained.displayName, renamed.displayName)
                 XCTAssertEqual(retained.locationLabel, renamed.locationLabel)
 
+                // Take the external editor's revision only after the outgoing window's writes.
+                // Working-document commits are tracked separately from scheduled saves.
+                try await fixture.acknowledgeWindowObservers(window)
                 await workspaceManager.debugDrainScheduledSaves()
+                await workspaceManager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                 let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -1828)
                 let snapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
                 let record = try XCTUnwrap(snapshot)
@@ -5710,7 +5715,9 @@ import XCTest
                     changed, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision,
                     expectedContentDigest: record.document.contentDigest
                 )
-                XCTAssertEqual(saved.disposition, .applied)
+                guard saved.disposition == .applied else {
+                    return XCTFail("Canonical rename failed: \(saved.disposition), \(String(describing: saved.errorCode))")
+                }
                 try await fixture.awaitCatalogProjection(window)
                 let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(reloaded.displayName, "Canonical lane name")

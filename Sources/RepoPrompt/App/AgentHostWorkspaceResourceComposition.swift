@@ -12,6 +12,7 @@ extension AgentHostWorkspaceResources {
         makeFiles(
             nonGitCodeMapsEnabled: codeMapSettings.nonGitCodeMapsEnabled,
             codeMapsGloballyDisabled: codeMapSettings.codeMapsGloballyDisabled,
+            nonGitSettingRevision: codeMapSettings.nonGitSettingRevision,
             codeMapsGlobalSettingRevision: codeMapSettings.globalSettingRevision
         )
     }
@@ -19,6 +20,7 @@ extension AgentHostWorkspaceResources {
     nonisolated static func makeFiles(
         nonGitCodeMapsEnabled: Bool,
         codeMapsGloballyDisabled: Bool,
+        nonGitSettingRevision: UInt64 = 0,
         codeMapsGlobalSettingRevision: UInt64 = 0
     ) -> WorkspaceFileContextStore {
         #if DEBUG
@@ -26,6 +28,7 @@ extension AgentHostWorkspaceResources {
                 startupFeatureFlags: .current(), enableCatalogShardShadowValidation: false,
                 nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
                 codeMapsGloballyDisabled: codeMapsGloballyDisabled,
+                nonGitSettingRevision: nonGitSettingRevision,
                 codeMapsGlobalSettingRevision: codeMapsGlobalSettingRevision,
                 restorePerfRecorder: AppWorkspaceRestorePerfRecorder(), perfRecorder: AppAgentModePerfRecorder()
             )
@@ -33,6 +36,7 @@ extension AgentHostWorkspaceResources {
             WorkspaceFileContextStore(
                 startupFeatureFlags: .current(), nonGitCodeMapsEnabled: nonGitCodeMapsEnabled,
                 codeMapsGloballyDisabled: codeMapsGloballyDisabled,
+                nonGitSettingRevision: nonGitSettingRevision,
                 codeMapsGlobalSettingRevision: codeMapsGlobalSettingRevision,
                 restorePerfRecorder: AppWorkspaceRestorePerfRecorder(), perfRecorder: AppAgentModePerfRecorder()
             )

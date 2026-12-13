@@ -62,6 +62,22 @@ package struct AgentComposerSubmitAttempt: Equatable {
     package let target: AgentComposerSubmitTarget
     package let inputRevision: UInt64
     package let noticeRevision: UInt64
+    /// An external editor has its own draft even when its text happens to equal
+    /// the session composer's. Only the originating editor can consume that input.
+    package enum DraftOrigin: Equatable {
+        case session, commandCenter, peerWindow
+
+        /// Command Center imports files into the destination before its first turn.
+        /// The peer editor only supplies text and never owns the writer's staged files.
+        package var usesSessionAttachments: Bool {
+            switch self {
+            case .session, .commandCenter: true
+            case .peerWindow: false
+            }
+        }
+    }
+
+    package let draftOrigin: DraftOrigin
     package let rawDraftSnapshot: String
 
     package init(
@@ -69,12 +85,14 @@ package struct AgentComposerSubmitAttempt: Equatable {
         target: AgentComposerSubmitTarget,
         inputRevision: UInt64,
         noticeRevision: UInt64,
-        rawDraftSnapshot: String
+        rawDraftSnapshot: String,
+        draftOrigin: DraftOrigin = .session
     ) {
         self.id = id
         self.target = target
         self.inputRevision = inputRevision
         self.noticeRevision = noticeRevision
+        self.draftOrigin = draftOrigin
         self.rawDraftSnapshot = rawDraftSnapshot
     }
 

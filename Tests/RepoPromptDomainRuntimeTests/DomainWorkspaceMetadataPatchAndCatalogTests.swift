@@ -470,7 +470,9 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
 
         actor HookRecorder {
             var events: [String] = []
-            func record(_ label: String) { events.append(label) }
+            func record(_ label: String) {
+                events.append(label)
+            }
         }
         let recorder = HookRecorder()
         _ = runtime.registerShutdownHook { await recorder.record("active") }

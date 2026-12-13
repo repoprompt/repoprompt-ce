@@ -18,6 +18,7 @@ struct AgentModeView: View {
     @ObservedObject var promptManager: PromptViewModel
     @ObservedObject private var workspaceManager: WorkspaceManagerViewModel
 
+    @ObservedObject private var sharedSession: AgentWindowSessionStore
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -41,6 +42,7 @@ struct AgentModeView: View {
         self.promptManager = promptManager
         _workspaceManager = ObservedObject(wrappedValue: windowState.workspaceManager)
 
+        _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
             rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
@@ -114,40 +116,47 @@ struct AgentModeView: View {
                     max: sidebarMaxWidth
                 )
             } detail: {
-                #if DEBUG
-                    AgentModeDetailWithSidebarView(
-                        agentModeVM: agentModeVM,
-                        runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
-                        statusPillsUI: agentModeVM.ui.statusPills,
-                        contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
-                        oracleViewModel: windowState.oracleViewModel,
-                        promptManager: promptManager,
-                        workspaceSearchService: windowState.workspaceSearchService,
-                        selectionCoordinator: windowState.selectionCoordinator,
-                        stressHarness: windowState.agentChatStressHarness,
-                        windowID: windowState.windowID,
-                        currentTabID: currentTabID,
-                        codexManagedLoginAction: codexManagedLoginAction
+                if let projection = sharedSession.current, projection.tabID == currentTabID {
+                    AgentSharedSessionView(
+                        projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
                     )
-                    .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                #else
-                    AgentModeDetailWithSidebarView(
-                        agentModeVM: agentModeVM,
-                        runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
-                        statusPillsUI: agentModeVM.ui.statusPills,
-                        contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
-                        oracleViewModel: windowState.oracleViewModel,
-                        promptManager: promptManager,
-                        workspaceSearchService: windowState.workspaceSearchService,
-                        selectionCoordinator: windowState.selectionCoordinator,
-                        windowID: windowState.windowID,
-                        currentTabID: currentTabID,
-                        codexManagedLoginAction: codexManagedLoginAction
-                    )
-                    .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                #endif
+                    .id(projection.id)
+                } else {
+                    #if DEBUG
+                        AgentModeDetailWithSidebarView(
+                            agentModeVM: agentModeVM,
+                            runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
+                            statusPillsUI: agentModeVM.ui.statusPills,
+                            contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
+                            oracleViewModel: windowState.oracleViewModel,
+                            promptManager: promptManager,
+                            workspaceSearchService: windowState.workspaceSearchService,
+                            selectionCoordinator: windowState.selectionCoordinator,
+                            stressHarness: windowState.agentChatStressHarness,
+                            windowID: windowState.windowID,
+                            currentTabID: currentTabID,
+                            codexManagedLoginAction: codexManagedLoginAction
+                        )
+                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #else
+                        AgentModeDetailWithSidebarView(
+                            agentModeVM: agentModeVM,
+                            runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
+                            statusPillsUI: agentModeVM.ui.statusPills,
+                            contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
+                            oracleViewModel: windowState.oracleViewModel,
+                            promptManager: promptManager,
+                            workspaceSearchService: windowState.workspaceSearchService,
+                            selectionCoordinator: windowState.selectionCoordinator,
+                            windowID: windowState.windowID,
+                            currentTabID: currentTabID,
+                            codexManagedLoginAction: codexManagedLoginAction
+                        )
+                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #endif
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }

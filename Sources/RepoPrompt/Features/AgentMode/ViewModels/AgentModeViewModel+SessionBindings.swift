@@ -29,6 +29,7 @@ extension AgentModeViewModel {
         if let tabID, isDuplicateActivationOfLiveTarget(tabID) {
             return
         }
+        ui.sharedSession.detach()
         let activationGeneration = advanceSessionActivationGeneration()
         noteSidebarRestoreSelection(tabID)
         let shouldDeferForWorkspaceSwitch = !allowDuringWorkspaceSwitch && workspaceManager?.isSwitchingWorkspace == true
@@ -68,7 +69,20 @@ extension AgentModeViewModel {
             return
         }
 
+        if presentSharedSessionIfNeeded(tabID: tabID) {
+            workspaceSwitchInFlight = false
+            pendingTabIDForLoad = nil
+            clearBindings()
+            return
+        }
         guard isAgentModeActive else {
+            // Only a committed canonical host has settled independently of the
+            // UI. The legacy path still needs activation before a passive editor
+            // refresh may allocate a session in the selected tab.
+            if allowDuringWorkspaceSwitch, runtimeHost.workspaceActivation != nil, !isAwaitingWorkspaceAdoption {
+                workspaceSwitchInFlight = false
+                activeSessionLoadInProgressTabID = nil
+            }
             pendingTabIDForLoad = tabID
             return
         }
@@ -338,6 +352,14 @@ extension AgentModeViewModel {
         let explicitSessionID = explicitActiveSessionID(for: tabID)
         guard createIfNeeded || explicitSessionID != nil else {
             return nil
+        }
+        // A projection has no local writer slot. Never turn a rejected persistent
+        // binding into a new, unbound conversation in the same carrier.
+        if let explicitSessionID, canonicalWorkspaceHostPreparation != nil {
+            switch runtimeSessionStore.resolveWriter(sessionID: explicitSessionID) {
+            case .unavailable(.absent): break
+            case .unique, .unavailable, .conflicting: return nil
+            }
         }
         let newSession = makeSession(for: tabID)
         if let explicitSessionID {

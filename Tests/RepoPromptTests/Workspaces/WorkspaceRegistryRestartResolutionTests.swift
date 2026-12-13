@@ -898,7 +898,8 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             catalogStore.start()
             await catalogStore.awaitLoaded()
             let lease = await registry.acquire(workspaceID: UUID(), viewportID: .headless(UUID()))
-            XCTAssertNotNil(lease.runtime)
+            let active = await registry.activeWorkspaceIDs()
+            XCTAssertEqual(active, [lease.workspaceID])
             XCTAssertTrue(AppDomainRuntimeComposition.shared.hasCachedCatalogStoreForTesting(runtimeID: runtimeID))
             XCTAssertTrue(AppDomainRuntimeComposition.shared.hasCachedWorkspaceRuntimeRegistryForTesting(runtimeID: runtimeID))
 
@@ -930,6 +931,13 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 defaults: defaults,
                 fileStore: GlobalSettingsFileStore(fileURL: tempDir.appendingPathComponent("globalSettings.json"))
             )
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let runtime = fixture.makeRuntime()
+            let registry = AppDomainRuntimeComposition.shared.workspaceRuntimeRegistry(for: runtime, settingsStore: settings)
+            let headless = await registry.acquire(workspaceID: UUID(), viewportID: .headless(UUID()))
+            let headlessStore = headless.runtime.fileContextStore
+            let stale = settings.codeMapSettingsSnapshot()
             let sharedStore = AgentHostWorkspaceResources.makeFiles(settingsStore: settings)
             let filesWindow1 = WorkspaceFilesViewModel(workspaceFileContextStore: sharedStore, settingsStore: settings)
             filesWindow1.bindGlobalCodeMapsSetting(settings)
@@ -942,9 +950,24 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
                 await sharedStore.codeMapsGloballyDisabled
             }
 
+            filesWindow1.globalCodeMapsSettingCancellable?.cancel()
+            settings.setNonGitCodeMapsEnabled(true, commit: false)
+            try await AsyncTestWait.waitUntil("headless runtime receives both CodeMap preferences") {
+                let disabled = await headlessStore.codeMapsGloballyDisabled
+                let nonGit = await headlessStore.nonGitCodeMapsEnabled
+                return disabled && nonGit
+            }
+            let lateStore = AgentHostWorkspaceResources.makeFiles(settingsStore: settings)
+            await lateStore.applyCodeMapSettings(stale)
+            let lateDisabled = await lateStore.codeMapsGloballyDisabled
+            let lateNonGit = await lateStore.nonGitCodeMapsEnabled
+            XCTAssertTrue(lateDisabled)
+            XCTAssertTrue(lateNonGit)
+            _ = await runtime.shutdown()
             // Window 2 opens later on the exact same shared store; toggling from Window 2 must not be dropped.
             let filesWindow2 = WorkspaceFilesViewModel(workspaceFileContextStore: sharedStore, settingsStore: settings)
             filesWindow2.bindGlobalCodeMapsSetting(settings)
+            defer { filesWindow2.globalCodeMapsSettingCancellable?.cancel() }
             settings.setCodeMapsGloballyDisabled(false, commit: false)
             try await AsyncTestWait.waitUntil("shared store receives disabled=false after Window 2 binds") {
                 await !sharedStore.codeMapsGloballyDisabled

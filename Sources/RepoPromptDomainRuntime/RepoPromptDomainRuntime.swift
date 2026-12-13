@@ -148,6 +148,7 @@ package actor MCPDomainRuntime {
     private var lifecycle: DomainRuntimeLifecycle = .created
     private var publicationSequence: UInt64 = 0
     private var startTask: Task<Void, Never>?
+    private var shutdownTask: Task<Void, Never>?
     private var externalReloadTask: Task<Void, Never>?
 
     package init(
@@ -285,6 +286,7 @@ package actor MCPDomainRuntime {
         startTask = nil
         let workspaceSnapshot = await workspaceAuthority.snapshot()
         let agentSessions = await agentSessionStore.snapshot()
+        guard lifecycle == .starting else { return }
         lifecycle = workspaceSnapshot.health.acceptsMutations && agentSessions.persistenceHealth == .ready
             ? .ready
             : .degraded
@@ -318,14 +320,18 @@ package actor MCPDomainRuntime {
 
     package func shutdown() async -> DomainShutdownResult {
         let previousLifecycle = lifecycle
-        guard lifecycle != .stopped else {
-            return DomainShutdownResult(
-                identity: identity,
-                previousLifecycle: previousLifecycle,
-                finalLifecycle: .stopped
-            )
+        if let shutdownTask {
+            await shutdownTask.value
+        } else if lifecycle != .stopped {
+            lifecycle = .draining
+            let task = Task { await self.finishShutdown() }
+            shutdownTask = task
+            await task.value
         }
-        lifecycle = .draining
+        return DomainShutdownResult(identity: identity, previousLifecycle: previousLifecycle, finalLifecycle: .stopped)
+    }
+
+    private func finishShutdown() async {
         startTask?.cancel()
         startTask = nil
         publishSnapshot()
@@ -356,12 +362,8 @@ package actor MCPDomainRuntime {
         }
         await workspaceRuntimeRegistry.shutdown()
         lifecycle = .stopped
+        shutdownTask = nil
         publishSnapshot()
-        return DomainShutdownResult(
-            identity: identity,
-            previousLifecycle: previousLifecycle,
-            finalLifecycle: .stopped
-        )
     }
 
     package func snapshot() async -> DomainRuntimeSnapshot {
@@ -422,7 +424,7 @@ package actor MCPDomainRuntime {
         guard lifecycle == .ready || lifecycle == .degraded else { return }
         let snapshot = await workspaceAuthority.snapshot()
         let next: DomainRuntimeLifecycle = snapshot.health.acceptsMutations ? .ready : .degraded
-        guard next != lifecycle else { return }
+        guard lifecycle == .ready || lifecycle == .degraded, next != lifecycle else { return }
         lifecycle = next
         publishSnapshot()
     }

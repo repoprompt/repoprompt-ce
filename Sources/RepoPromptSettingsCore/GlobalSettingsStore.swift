@@ -52,15 +52,18 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         package let nonGitCodeMapsEnabled: Bool
         package let codeMapsGloballyDisabled: Bool
         package let globalSettingRevision: UInt64
+        package let nonGitSettingRevision: UInt64
 
         package init(
             nonGitCodeMapsEnabled: Bool,
             codeMapsGloballyDisabled: Bool,
-            globalSettingRevision: UInt64
+            globalSettingRevision: UInt64,
+            nonGitSettingRevision: UInt64 = 1
         ) {
             self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
             self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
             self.globalSettingRevision = globalSettingRevision
+            self.nonGitSettingRevision = nonGitSettingRevision
         }
     }
 
@@ -82,7 +85,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             state = CodeMapSettingsSnapshot(
                 nonGitCodeMapsEnabled: state.nonGitCodeMapsEnabled,
                 codeMapsGloballyDisabled: disabled,
-                globalSettingRevision: changed ? state.globalSettingRevision &+ 1 : state.globalSettingRevision
+                globalSettingRevision: changed ? state.globalSettingRevision &+ 1 : state.globalSettingRevision,
+                nonGitSettingRevision: state.nonGitSettingRevision
             )
         }
         codeMapsGloballyDisabled = disabled
@@ -93,7 +97,8 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             state = CodeMapSettingsSnapshot(
                 nonGitCodeMapsEnabled: enabled,
                 codeMapsGloballyDisabled: state.codeMapsGloballyDisabled,
-                globalSettingRevision: state.globalSettingRevision
+                globalSettingRevision: state.globalSettingRevision,
+                nonGitSettingRevision: state.nonGitCodeMapsEnabled == enabled ? state.nonGitSettingRevision : state.nonGitSettingRevision &+ 1
             )
         }
         nonGitCodeMapsEnabled = enabled
