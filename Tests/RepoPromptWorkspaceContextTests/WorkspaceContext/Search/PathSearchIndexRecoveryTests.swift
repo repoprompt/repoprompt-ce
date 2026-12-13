@@ -306,7 +306,7 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
             entries.append(added)
             entries = ordered(entries)
             index = index.applyingPatch(identity: identity(lifetime, generation * 2), entries: entries, changedFileIDs: [added.id])
-            weak var overlay = index.overlayOwnersForTesting.first
+            weak let overlay = index.overlayOwnersForTesting.first
             XCTAssertNotNil(overlay)
             assertParity(index, entries: entries)
             entries.removeAll { $0.id == added.id }
@@ -411,7 +411,7 @@ final class WorkspaceRootCatalogCompactionTests: XCTestCase {
         for projected in [false, true] {
             let entries = makeEntries(count: 128)
             var held: WorkspaceSearchRootPathIndex? = if projected { try await makeProjected(entries) } else { makeIndex(entries) }
-            weak var oldBase = held?.baseOwnerForTesting
+            weak let oldBase = held?.baseOwnerForTesting
             let lifetime = try XCTUnwrap(held?.identity.lifetimeID)
             let nextEntries = Array(entries.dropLast())
             let current = try XCTUnwrap(try held?.applyingPatch(
