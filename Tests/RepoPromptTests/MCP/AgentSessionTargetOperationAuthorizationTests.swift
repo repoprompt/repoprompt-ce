@@ -590,7 +590,8 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
             _ = try await export.value
             XCTFail("A second physical claim must invalidate an in-flight export")
         } catch let MCPError.invalidParams(message) {
-            XCTAssertTrue(message.contains("ambiguous_agent_session"), message)
+            let detail = try XCTUnwrap(message)
+            XCTAssertTrue(detail.contains("ambiguous_agent_session"), detail)
         }
     }
 
