@@ -28,6 +28,7 @@ import XCTest
             storageRoot = AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: storageRoot)
             try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
             UserDefaults.standard.set(storageRoot.path, forKey: "GlobalCustomStorageURL")
+            await ChatDataService.test_setWorkspaceRootOverride(storageRoot)
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
         }
 
@@ -42,6 +43,7 @@ import XCTest
             }
             domainRuntimes.removeAll()
             await WorkspaceDiskWriterComposition.processWriter.removeAllForTesting()
+            await ChatDataService.test_setWorkspaceRootOverride(nil)
             try? FileManager.default.removeItem(at: storageRoot)
             if let originalStoragePath {
                 UserDefaults.standard.set(originalStoragePath, forKey: "GlobalCustomStorageURL")
@@ -1080,12 +1082,14 @@ import XCTest
         }
 
         func testReopeningExistingWorkspacePreservesStateAndInventory() async throws {
-            let manager = makeManager()
+            let manager = makeManager(isolateChatSelection: true)
             await manager.awaitInitialized()
             let folder = try makeFolder(named: "ExistingProject")
             let selectedFile = folder.appendingPathComponent("README.md").path
+            let chatID = UUID()
             let preservedTab = ComposeTabState(
                 name: "Review",
+                activeChatSessionID: chatID,
                 selection: StoredSelection(selectedPaths: [selectedFile]),
                 promptText: "Preserve this prompt"
             )
@@ -1107,6 +1111,8 @@ import XCTest
             )
             let workspaceFile = try manager.saveWorkspaceToFile(existing)
             await WorkspaceDiskWriterComposition.processWriter.flush(url: workspaceFile)
+            let chat = ChatSession(id: chatID, workspaceID: existing.id, composeTabID: preservedTab.id, name: "Saved review")
+            _ = try await ChatDataService().saveChatSession(chat, for: existing)
             manager.workspaces.append(WorkspaceModel(
                 id: existing.id,
                 dateModified: existing.dateModified,
@@ -1140,12 +1146,14 @@ import XCTest
         func testReopeningExistingWorkspacePreservesStateThroughDomainAuthority() async throws {
             let runtime = try await makeDomainRuntime()
             let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1306)
-            let manager = makeManager(domainRuntime: runtime)
+            let manager = makeManager(domainRuntime: runtime, isolateChatSelection: true)
             await manager.awaitInitialized()
             let folder = try makeFolder(named: "DomainExistingProject")
             let selectedFile = folder.appendingPathComponent("README.md").path
+            let chatID = UUID()
             let preservedTab = ComposeTabState(
                 name: "Review",
+                activeChatSessionID: chatID,
                 selection: StoredSelection(selectedPaths: [selectedFile]),
                 promptText: "Preserve this prompt"
             )
@@ -1167,6 +1175,8 @@ import XCTest
             )
 
             try await saveAuthoritativeWorkspace(existing, using: client)
+            let chat = ChatSession(id: chatID, workspaceID: existing.id, composeTabID: preservedTab.id, name: "Saved review")
+            _ = try await ChatDataService().saveChatSession(chat, for: existing)
             try await waitUntil {
                 manager.workspace(withID: existing.id)?.composeTabs == [preservedTab, secondaryTab]
             }
@@ -2403,12 +2413,20 @@ import XCTest
             return runtime
         }
 
-        private func makeManager(domainRuntime: MCPDomainRuntime? = nil) -> WorkspaceManagerViewModel {
+        private func makeManager(
+            domainRuntime: MCPDomainRuntime? = nil,
+            isolateChatSelection: Bool = false
+        ) -> WorkspaceManagerViewModel {
             let composition = WindowStateCompositionFactory.make(
                 windowID: -1300 - Int.random(in: 1 ... 99),
                 sharedMCPService: MCPService(),
                 domainRuntime: domainRuntime
             )
+            if isolateChatSelection {
+                // Keep workspace chat hydration, but prevent a tab notification from creating
+                // a blank chat before the saved catalog has loaded.
+                composition.oracleViewModel.disableActiveComposeTabChangedListenerForTesting()
+            }
             managers.append(composition.workspaceManager)
             if let domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge {
                 domainBridges.append(domainWorkspacePresentationBridge)
