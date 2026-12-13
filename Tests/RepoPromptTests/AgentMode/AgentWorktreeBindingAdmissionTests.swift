@@ -2098,7 +2098,9 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             worktreeRootPath: physical.path, commonGitDir: identity.repository.commonGitDir,
             isMainWorktree: false, source: "test"
         )]
-        _ = try await prompt.workspaceFileContextStore.loadRoot(path: logical.path)
+        // Activation already owns the logical root load. Join it before projecting the worktree.
+        let ticket = try XCTUnwrap(manager.requestRootReconciliation(workspaceID: workspace.id))
+        _ = try await manager.awaitRootReconciliationCompletion(ticket: ticket)
         let materializer = WorkspaceRootBindingProjectionMaterializer(store: prompt.workspaceFileContextStore)
         let preparation = try await materializer.prepare(sessionID: sessionID, bindings: session.worktreeBindings)
         _ = try await materializer.commit(preparation)
