@@ -70,14 +70,10 @@ final class AppDomainRuntimeComposition: Sendable {
         }
         let store = WorkspaceCatalogStore(store: resolvedRuntime.workspaceStore)
         catalogStoresByRuntimeID[runtimeID] = store
-        let hookID = resolvedRuntime.registerShutdownHook { [weak self, weak store] in
-            await MainActor.run {
-                guard let self else { return }
-                self.catalogStoreShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
-                if let store, self.catalogStoresByRuntimeID[runtimeID] === store {
-                    self.catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop()
-                }
-            }
+        let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak store] in
+            guard let self, let store, catalogStoresByRuntimeID[runtimeID] === store else { return }
+            catalogStoreShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
+            catalogStoresByRuntimeID.removeValue(forKey: runtimeID)?.stop()
         }
         catalogStoreShutdownHookIDsByRuntimeID[runtimeID] = hookID
         return store
@@ -110,17 +106,12 @@ final class AppDomainRuntimeComposition: Sendable {
                 guard let registry, let snapshot = resolvedSettings?.codeMapSettingsSnapshot() else { return }
                 Task { await registry.applyCodeMapSettings(snapshot) }
             }
-        let hookID = resolvedRuntime.registerShutdownHook { [weak self, weak registry] in
-            let removed: WorkspaceRuntimeRegistry? = await MainActor.run {
-                guard let self else { return nil }
-                self.workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
-                guard let registry, self.workspaceRuntimeRegistriesByRuntimeID[runtimeID] === registry else {
-                    return nil
-                }
-                self.codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
-                return self.workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
-            }
-            await removed?.shutdown()
+        let hookID = resolvedRuntime.registerShutdownHook { @MainActor [weak self, weak registry] in
+            guard let self, let registry, workspaceRuntimeRegistriesByRuntimeID[runtimeID] === registry else { return }
+            workspaceRuntimeRegistryShutdownHookIDsByRuntimeID.removeValue(forKey: runtimeID)
+            codeMapSubscriptions.removeValue(forKey: runtimeID)?.cancel()
+            workspaceRuntimeRegistriesByRuntimeID.removeValue(forKey: runtimeID)
+            await registry.shutdown()
         }
         workspaceRuntimeRegistryShutdownHookIDsByRuntimeID[runtimeID] = hookID
         return registry
