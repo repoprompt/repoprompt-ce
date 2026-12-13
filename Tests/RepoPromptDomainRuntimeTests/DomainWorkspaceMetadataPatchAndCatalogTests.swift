@@ -54,16 +54,18 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }
         let files = FileManager.default
-        for (name, sanitized) in [("B/C", "B_C"), (" Edge ", "Edge")] {
+        for (name, sanitized) in [("B/C", "B_C"), ("B//C", "B__C"), (" Edge ", "Edge")] {
             let id = UUID()
             let primary = fixture.workspacesRoot.appendingPathComponent("Workspace-\(sanitized)-\(id)")
             let document = primary.appendingPathComponent("workspace.json")
-            let raw = fixture.workspacesRoot.appendingPathComponent("Workspace-\(name)-\(id)")
+            let historicalName = name == "B//C" ? "B/C" : name
+            let raw = fixture.workspacesRoot.appendingPathComponent("Workspace-\(historicalName)-\(id)")
             let own = primary.appendingPathComponent("Chats/ChatSession-\(UUID()).json")
             try files.createDirectory(at: own.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data().write(to: own)
             let history = DomainWorkspaceStoragePath.SecondaryHistory(id: id, name: name, registered: primary)
             XCTAssertFalse(try history.contains(folder: "Chats"))
+            XCTAssertTrue(DomainWorkspaceStoragePath.permitsRename(id: id, name: name, document: document))
             for (folder, prefix) in [("AgentSessions", "AgentSession"), ("Chats", "ChatSession")] {
                 let other = raw.appendingPathComponent(folder)
                 try files.createDirectory(at: other, withIntermediateDirectories: true)
@@ -84,7 +86,7 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         let id = original.workspaceID
         let link = fixture.workspacesRoot.appendingPathComponent("Workspace-Link")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture.root)
-        for name in ["B/../C", "B/./C", "B//C", "B/\u{0}/C", "Link/Missing"] {
+        for name in ["B/../C", "B/./C", "B//../C", "B/\u{0}/C", "Link/Missing"] {
             let history = DomainWorkspaceStoragePath.SecondaryHistory(id: id, name: name, registered: original.fileURL.deletingLastPathComponent())
             XCTAssertThrowsError(try history.contains(folder: "Chats"))
             XCTAssertThrowsError(try history.contains(folder: "AgentSessions", filename: "AgentSession-\(UUID()).json"))
@@ -118,6 +120,17 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
             try Data("unresolved".utf8).write(to: file)
             let refused = await rename("C")
             XCTAssertEqual(refused.disposition, .conflict)
+            XCTAssertEqual(refused.diagnostic, "unresolved_session_history")
+            let stale = await authority.execute(.init(
+                operationID: UUID(), expectedWorkspaceRevision: created.after?.workingRevision, origin: .standalone,
+                command: .replaceWorkingDocument(original)
+            ))
+            XCTAssertEqual(stale.diagnostic, "workspace_revision_mismatch")
+            let fresh = await authority.execute(.init(
+                operationID: UUID(), expectedWorkspaceRevision: initial.after?.workingRevision, origin: .standalone,
+                command: .replaceWorkingDocument(original)
+            ))
+            XCTAssertEqual(fresh.diagnostic, "unresolved_session_history")
             let current = await authority.canonicalWorkspaceSnapshot(id)
             XCTAssertEqual(current?.document.metadata.name, "B")
             try FileManager.default.removeItem(at: file)

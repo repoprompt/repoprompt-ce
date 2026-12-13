@@ -62,12 +62,14 @@ package extension DomainWorkspaceStoragePath {
             }
 
             for name in candidates {
-                // Validate before URL normalization. O_NOFOLLOW_ANY also rejects intermediate links.
-                let parts = name.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false)
-                guard parts.allSatisfy({ Self.validComponent(String(decoding: $0, as: UTF8.self)) }) else {
+                // POSIX treats repeated separators as one. Keep dot components for rejection
+                // and preserve every slash in the separately sanitized spelling.
+                let parts = name.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+                guard parts.allSatisfy(Self.validComponent) else {
                     throw CocoaError(.fileReadUnknown)
                 }
-                let other = openat(root, name, flags | O_NOFOLLOW_ANY)
+                let relative = parts.count > 1 ? parts.joined(separator: "/") : name
+                let other = openat(root, relative, flags | O_NOFOLLOW_ANY)
                 if other < 0, errno == ENOENT { continue }
                 guard other >= 0 else { throw CocoaError(.fileReadUnknown) }
                 defer { close(other) }
