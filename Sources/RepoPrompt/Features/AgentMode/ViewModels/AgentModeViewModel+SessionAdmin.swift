@@ -665,23 +665,8 @@ extension AgentModeViewModel {
     }
 
     func freshSessionCreationIsCurrent(_ creation: FreshSessionCreation) -> Bool {
-        guard workspaceManager?.activeWorkspaceID == creation.workspaceID,
-              sessions[creation.session.tabID] === creation.session,
-              creation.session.currentRestorationBindingToken == creation.bindingToken,
-              let carrier = workspaceManager?.uniqueSessionCarrier(tabID: creation.session.tabID),
-              carrier.workspaceID == creation.workspaceID else { return false }
-        if let pending = creation.session.unpublishedCarrier {
-            guard pending.ownerID == creation.ownerID, carrier.stashedTabID == nil,
-                  workspaceManager?.sessionCarriers(
-                      sessionIDs: [creation.bindingToken.bindingIdentity.sessionID], tabIDs: [creation.session.tabID]
-                  ).count == 1 else { return false }
-        }
-        let unpublished = creation.session.unpublishedCarrier?.installed == false
-        guard carrier.tab.activeAgentSessionID == (unpublished ? nil : creation.bindingToken.bindingIdentity.sessionID) else { return false }
-        return creation.session.creationHandleIsCurrent(creation)
-            || creation.session.qualifiedRestorationReadiness == .authoritative(
-                creation.bindingToken, .freshBindingDurablyCreated
-            )
+        guard let workspaceManager else { return false }
+        return AgentSessionCarrierPublication.matches(creation, in: runtimeSessionStore, manager: workspaceManager)
     }
 
     func requireCurrentCreationPreparation(_ handle: AgentSessionCreationHandle) throws {
@@ -790,50 +775,20 @@ extension AgentModeViewModel {
         return await publishCreationIfSaved(handle, result: result)
     }
 
-    /// The workspace may be saved independently at any suspension. Keep the tab unbound
-    /// until the persistence owner acknowledges the exact transcript, even on retry.
     func publishCreationIfSaved(
         _ handle: AgentSessionCreationHandle, result: AgentSessionSaveCoreResult
     ) async -> AgentSessionSaveCoreResult {
-        guard case let .durablySaved(token) = result,
-              handle.session.unpublishedCarrier?.ownerID == handle.ownerID else { return result }
-        let binding = handle.bindingToken.bindingIdentity
-        let session = handle.session
-        guard token == handle.bindingToken, freshSessionCreationIsCurrent(handle), let workspaceManager,
-              session.activeCreationSaveOwnerID == nil,
-              let writer = try? runtimeWriter(sessionID: binding.sessionID, expectedWorkspaceID: handle.workspaceID),
-              writer.scope === runtimeSessionStore, writer.session === session, writer.restoration == token
-        else { return .deferred("The destination changed before its saved transcript could be linked.") }
-
-        session.activeCreationSaveOwnerID = handle.ownerID
-        defer {
-            if session.activeCreationSaveOwnerID == handle.ownerID { session.activeCreationSaveOwnerID = nil }
-        }
-        if session.unpublishedCarrier?.installed == false {
-            guard workspaceManager.compareAndSetActiveAgentSessionID(
-                expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: handle.workspaceID
-            ) else { return .deferred("The destination was rebound before publication.") }
-            session.unpublishedCarrier?.installed = true
-        }
-        // The transcript already committed. Finish this exact publication even if the
-        // requesting task is cancelled, without granting authority to a successor writer.
-        let saved = await Task { @MainActor in
-            guard writer.isCurrent, freshSessionCreationIsCurrent(handle) else { return false }
+        guard case let .durablySaved(token) = result, handle.session.unpublishedCarrier != nil else { return result }
+        guard let workspaceManager, token == handle.bindingToken else { return .deferred("The destination changed before publication.") }
+        let scope = runtimeSessionStore
+        return await AgentSessionCarrierPublication.publish(handle, in: scope, manager: workspaceManager) { [self] in
+            self.workspaceManager === workspaceManager && runtimeSessionStore === scope
+        } persist: { [self] in
             #if DEBUG
                 if let test_persistHandoffCarrier { return await test_persistHandoffCarrier(handle) }
             #endif
-            guard let current = workspaceManager.activeWorkspace, current.id == handle.workspaceID,
-                  !current.composeTabsDecodeWasLossy, current.consolidatedIntoWorkspaceID == nil else { return false }
-            if !current.isEphemeral {
-                return await workspaceManager.persistAgentCarrier(binding)
-            }
-            workspaceManager.pollAndSaveState()
-            return true
-        }.value
-        guard saved, writer.isCurrent, freshSessionCreationIsCurrent(handle), session.confirmCarrierPublication(handle) else {
-            return .deferred("The conversation was saved but its workspace binding could not be confirmed.")
+            return await workspaceManager.persistAgentCarrier(token.bindingIdentity)
         }
-        return result
     }
 
     /// Retry restoration of the same identity. An absent payload is never a new-session claim.

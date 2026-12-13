@@ -682,7 +682,7 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
     }
 
     func testCarrierConfirmationFailureKeepsCreationBlockedAndRetriesOnlyPublication() async throws {
-        try await withFixture(bindSource: false) { fixture in
+        try await withFixture(bindSource: false, ephemeral: false) { fixture in
             let vm = fixture.viewModel
             var payloadWrites = 0
             var publications = 0
@@ -699,7 +699,8 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 XCTAssertFalse(handle.session.permitsBoundOperationAndSave)
                 XCTAssertNotNil(handle.session.operationAdmissionFailureMessage)
                 XCTAssertEqual(fixture.window.workspaceManager.activeAgentSessionID(forTabID: handle.session.tabID), handle.session.activeAgentSessionID)
-                return publications == 2
+                guard publications == 2 else { return false }
+                return await fixture.window.workspaceManager.persistAgentCarrier(handle.bindingToken.bindingIdentity)
             }
             defer { vm.test_persistHandoffCarrier = nil }
             do {
@@ -719,6 +720,10 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 XCTAssertTrue(saved)
                 XCTAssertTrue(child.permitsBoundOperationAndSave)
                 XCTAssertNil(vm.captureSessionCreationRetry(for: child))
+                let manager = fixture.window.workspaceManager
+                let durable = await manager.durableWorkspaceForMutationReadback(workspaceID: retry.workspaceID)
+                let carrier = try XCTUnwrap(durable?.composeTabs.first { $0.id == child.tabID })
+                XCTAssertEqual(carrier.activeAgentSessionID, partial.sessionID)
             }
             XCTAssertEqual(publications, 2)
             XCTAssertEqual(payloadWrites, 1)
@@ -726,8 +731,9 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
     }
 
     func testCarrierPublicationRejectsCompetingPhysicalClaimsAfterSave() async throws {
-        for stash in [false, true] {
-            try await withFixture(bindSource: false) { fixture in
+        enum Change: CaseIterable { case stash, duplicate, lossy }
+        for change in Change.allCases {
+            try await withFixture(bindSource: false, ephemeral: false) { fixture in
                 let vm = fixture.viewModel
                 let manager = fixture.window.workspaceManager
                 var changed = false
@@ -740,10 +746,13 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                     guard let index = manager.workspaces.firstIndex(where: { $0.id == handle.workspaceID }),
                           let position = manager.workspaces[index].composeTabs.firstIndex(where: { $0.id == handle.session.tabID })
                     else { return false }
-                    if stash {
+                    switch change {
+                    case .lossy:
+                        manager.workspaces[index].composeTabsDroppedDuringDecode = 1
+                    case .stash:
                         let tab = manager.workspaces[index].composeTabs.remove(at: position)
                         manager.workspaces[index].stashedTabs.append(StashedTab(tab: tab))
-                    } else {
+                    case .duplicate:
                         let other = ComposeTabState(name: "Competing claim", activeAgentSessionID: handle.session.activeAgentSessionID)
                         manager.workspaces[index].composeTabs.append(other)
                     }
@@ -768,7 +777,7 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
     }
 
     func testCancellationAfterPayloadAcknowledgementStillPublishesCarrier() async throws {
-        try await withFixture(bindSource: false) { fixture in
+        try await withFixture(bindSource: false, ephemeral: false) { fixture in
             let vm = fixture.viewModel
             let cutoff = try XCTUnwrap(fixture.sourceSession.items.last?.id)
             var published = false
@@ -781,8 +790,9 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 XCTAssertFalse(handle.session.permitsBoundOperationAndSave)
                 withUnsafeCurrentTask { $0?.cancel() }
             }
-            vm.test_persistHandoffCarrier = { _ in
-                published = !Task.isCancelled
+            vm.test_persistHandoffCarrier = { handle in
+                guard !Task.isCancelled else { return false }
+                published = await fixture.window.workspaceManager.persistAgentCarrier(handle.bindingToken.bindingIdentity)
                 return published
             }
             defer {
@@ -800,6 +810,54 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
             XCTAssertTrue(published)
             XCTAssertTrue(try XCTUnwrap(vm.sessions[tabID]).permitsBoundOperationAndSave)
             XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
+        }
+    }
+
+    func testSavedHandoffStaysInBackgroundWhenCancelledDuringInheritanceOrReclaimedDuringCloning() async throws {
+        for reclaim in [false, true] {
+            try await withFixture(bindSource: false) { fixture in
+                let vm = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let cutoff = try XCTUnwrap(fixture.sourceSession.items.last?.id)
+                var inherited = false
+                var savedID: UUID?
+                vm.test_setAgentSessionSaver { session, workspace, count in
+                    try await AgentSessionDataService.shared.saveAgentSession(
+                        session, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                    )
+                }
+                vm.test_afterHandoffChatClone = { child in
+                    XCTAssertTrue(child.permitsBoundOperationAndSave)
+                    savedID = child.activeAgentSessionID
+                    guard reclaim, let index = manager.workspaces.firstIndex(where: { $0.id == manager.activeWorkspaceID }) else { return }
+                    manager.workspaces[index].composeTabs.append(ComposeTabState(name: "Duplicate", activeAgentSessionID: savedID))
+                }
+                defer { vm.test_afterHandoffChatClone = nil }
+                vm.test_setAgentSessionLinkInheritanceHandler { _, _ in
+                    inherited = true
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return .empty
+                }
+                let fork = Task { @MainActor in
+                    try await vm.prepareHandoffToNewTab(
+                        upToItemID: cutoff, destinationAgent: fixture.sourceSession.selectedAgent,
+                        destinationModelRaw: fixture.sourceSession.selectedModelRaw, destinationReasoningEffortRaw: nil
+                    )
+                }
+                do {
+                    let child = try await fork.value
+                    XCTAssertFalse(reclaim)
+                    XCTAssertTrue(fork.isCancelled)
+                    XCTAssertEqual(vm.sessions[child]?.activeAgentSessionID, savedID)
+                } catch let partial as SessionAdminPartialForkError {
+                    XCTAssertTrue(reclaim)
+                    XCTAssertEqual(partial.sessionID, savedID)
+                    XCTAssertEqual(partial.code, "target_changed")
+                }
+                XCTAssertNotNil(savedID)
+                XCTAssertEqual(inherited, !reclaim)
+                XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
+            }
         }
     }
 

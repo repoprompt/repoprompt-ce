@@ -324,7 +324,8 @@ extension AgentModeViewModel {
         func destinationIsCurrent() -> Bool {
             // Storage placement can change without rebinding the tab. Copied paths must still
             // belong to the destination's current root at every later preparation boundary.
-            runtimeHost === sourceHost && freshSessionCreationIsCurrent(destinationCreation)
+            runtimeHost === sourceHost && self.workspaceManager === workspaceManager
+                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost.scope, manager: workspaceManager, handoff: true)
                 && (localAttachments.isEmpty || sessionAttachmentsRootURL() == handoffAttachmentStore?.rootURL)
         }
         #if DEBUG
@@ -576,7 +577,7 @@ extension AgentModeViewModel {
                 detail: "The fork was saved, but its destination changed before activation."
             )
         }
-        guard activateDestination else {
+        guard activateDestination, !Task.isCancelled else {
             if omittedImageCount > 0 { onImagesOmitted?(omittedImageCount) }
             return destTabID
         }
