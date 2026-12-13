@@ -149,9 +149,8 @@ class WindowState: ObservableObject {
     var isAgentSidebarCollapsed = false
     /// Narrow titlebar state observed only by the principal toolbar title cluster.
     let agentChatTitleCluster = AgentChatTitleClusterModel(title: WindowTitleFormatter.defaultTitle)
-    /// The workspace colour sticker and its picker, fed from the resolved title; observed only by
-    /// the sticker buttons in the sidebar's titlebar cluster and the leading titlebar accessory.
-    let workspaceSticker = WorkspaceStickerModel()
+    /// Isolate workspace colour changes from window-wide observation.
+    let workspaceAccent = WorkspaceAccentModel()
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
@@ -679,7 +678,7 @@ class WindowState: ObservableObject {
         workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
-        workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
+        workspaceAccent.onSelectColor = { [weak self] workspaceID, color in
             self?.setTitleWorkspaceColor(color, expectedWorkspaceID: workspaceID)
         }
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
