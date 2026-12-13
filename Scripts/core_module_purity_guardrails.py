@@ -25,12 +25,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+from modularization_metrics import swift_files
 from swift_imports import SwiftImportScanError, UI_MODULES, mask_non_code, scan_imports, strip_bom
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -49,25 +49,13 @@ IMPORT_RULES: Mapping[str, str] = {
 }
 
 PATTERN_RULES: Mapping[str, re.Pattern[str]] = {
-    "userdefaults_standard": re.compile(r"\bUserDefaults\.standard\b"),
-    "bundle_main": re.compile(r"\bBundle\.main\b"),
+    "userdefaults_standard": re.compile(r"\bUserDefaults`?\s*\.\s*`?standard\b"),
+    "bundle_main": re.compile(r"\bBundle`?\s*\.\s*`?main\b"),
     "dispatch_semaphore": re.compile(r"\bDispatchSemaphore\b"),
-    "main_actor": re.compile(r"@MainActor\b"),
+    "main_actor": re.compile(r"@\s*`?MainActor\b"),
 }
 
 ALL_RULES: Tuple[str, ...] = tuple(IMPORT_RULES.keys()) + tuple(PATTERN_RULES.keys())
-
-
-def swift_files(directory: Path) -> List[Path]:
-    if not directory.is_dir():
-        return []
-    found = [
-        Path(dirpath) / name
-        for dirpath, _, filenames in os.walk(directory)
-        for name in filenames
-        if name.endswith(".swift")
-    ]
-    return sorted(p for p in found if ".build" not in p.parts)
 
 
 def audited_modules(root: Path, modules_file: Path = DEFAULT_MODULES) -> Dict[str, Path]:
@@ -82,6 +70,8 @@ def audited_modules(root: Path, modules_file: Path = DEFAULT_MODULES) -> Dict[st
             continue
         if entry.get("app_free_tests") or name in ALWAYS_AUDITED_MODULES:
             result[name] = root / source_root
+    if not result:
+        raise SwiftImportScanError("no core modules selected for audit")
     return result
 
 
@@ -101,13 +91,16 @@ def collect(
         module_counts: Dict[str, int] = {rule: 0 for rule in ALL_RULES}
         module_details: Dict[str, List[str]] = {rule: [] for rule in ALL_RULES}
 
-        for path in swift_files(module_dir):
+        files = swift_files(module_dir)
+        if not files:
+            raise SwiftImportScanError(f"{module_name}: no Swift sources found in {module_dir}")
+        for path in files:
             rel = path.relative_to(root).as_posix()
             raw = path.read_text(encoding="utf-8")
             stripped = strip_bom(raw)
             try:
                 imports = scan_imports(stripped)
-                masked = mask_non_code(stripped)
+                masked = mask_non_code(stripped, preserve_interpolations=True)
             except SwiftImportScanError as error:
                 raise SwiftImportScanError(f"{rel}: {error}") from error
 
@@ -227,7 +220,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         ui_violations, current, details = collect(root, args.modules)
-    except SwiftImportScanError as error:
+    except (OSError, ValueError, KeyError) as error:
         print(f"core module purity scan failed closed: {error}", file=sys.stderr)
         return 2
 

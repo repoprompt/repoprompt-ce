@@ -135,13 +135,16 @@ def strip_swift(text: str) -> str:
 def swift_files(directory: Path) -> List[Path]:
     if not directory.is_dir():
         return []
-    found = [
-        Path(dirpath) / name
-        for dirpath, dirnames, filenames in os.walk(directory)
-        for name in filenames
-        if name.endswith(".swift")
-    ]
-    return sorted(p for p in found if ".build" not in p.parts)
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    found = []
+    for dirpath, dirnames, filenames in os.walk(directory, onerror=raise_walk_error):
+        # Only skip build output inside the scanned tree. The checkout itself
+        # may be a dependency under a parent's .build directory.
+        dirnames[:] = [name for name in dirnames if name != ".build"]
+        found.extend(Path(dirpath) / name for name in filenames if name.endswith(".swift"))
+    return sorted(found)
 
 
 def component_for(relative: str) -> str:

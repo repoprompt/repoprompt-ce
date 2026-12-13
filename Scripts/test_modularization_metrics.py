@@ -243,12 +243,9 @@ class RatchetCommandTests(unittest.TestCase):
                 self.assertIn("not gated", result.stdout)
                 expected_line = f"  - {name}: {recorded[name] + 1} > baseline {recorded[name]}"
                 if name == "app_files_over_5000_lines":
-                    self.assertIn(expected_line, result.stderr)
-                else:
-                    self.assertEqual(
-                        result.stderr,
-                        f"modularization ratchets regressed:\n{expected_line}\n",
-                    )
+                    family = "app_type_families_over_5000_lines"
+                    expected_line += f"\n  - {family}: {recorded[family] + 1} > baseline {recorded[family]}"
+                self.assertEqual(result.stderr, f"modularization ratchets regressed:\n{expected_line}\n")
                 self.assertEqual(baseline.read_bytes(), original)
 
     def test_check_missing_baseline_keys_remain_cli_failures(self) -> None:

@@ -73,6 +73,41 @@ class CoreModulePurityTests(unittest.TestCase):
             code = purity.main(list(args))
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_missing_or_empty_module_cannot_clear_the_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / purity.DEFAULT_BASELINE
+            self.assertEqual(self.run_main("update", "--root", tmp)[0], 0)
+            original = baseline.read_bytes()
+            directory = root / "Sources/RepoPromptCoreLegacy"
+            (directory / "Legacy.swift").unlink()
+            for missing in (False, True):
+                if missing:
+                    directory.rmdir()
+                for command in ("check", "update"):
+                    code, _, error = self.run_main(command, "--root", tmp)
+                    self.assertEqual(code, 2)
+                    self.assertIn("RepoPromptCoreLegacy", error)
+                    self.assertEqual(baseline.read_bytes(), original)
+
+    def test_checkout_in_build_directory_retains_executable_interpolations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".build/checkouts/repo"
+            make_fixture(root)
+            write(root, "Sources/RepoPromptCoreClean/.build/Generated.swift", "import SwiftUI\n")
+            write(root, "Sources/RepoPromptCoreClean/More.swift",
+                  'let a = UserDefaults /* comment */\n    .standard\n'
+                  'let b = #"literal Bundle.main \\\\#(notCode)"#\n'
+                  'let c = #"\\#(Bundle.main)"#\n'
+                  'let d = "\\(f("Bundle.main", "\\(UserDefaults.standard)", /* Bundle.main */ 1))"\n'
+                  'let e = #/UserDefaults.standard/#\n'
+                  'let f = "literal \\\\(DispatchSemaphore())"\n')
+            violations, counts, details = purity.collect(root)
+            self.assertEqual(violations, [])
+            self.assertEqual(counts["RepoPromptCoreClean"], {"bundle_main": 1, "userdefaults_standard": 2})
+            self.assertEqual(details["RepoPromptCoreClean"]["bundle_main"], ["Sources/RepoPromptCoreClean/More.swift:4"])
+
     def test_collect_ignores_comments_strings_and_ui_modules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
