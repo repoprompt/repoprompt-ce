@@ -8,7 +8,7 @@ package struct WorkspaceSessionLocation: Equatable {
     package let directory: URL
     let workspaceID: UUID
     private let document: URL?
-    private let sibling: URL?
+    private let secondary: DomainWorkspaceStoragePath.SecondaryHistory?
     private let custom: URL?
     private let root: URL
 
@@ -22,10 +22,8 @@ package struct WorkspaceSessionLocation: Equatable {
         workspaceID = workspace.id
         directory = folder(WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: root))
         document = workspace.isEphemeral ? nil : workspace.registeredDocumentURL?.standardizedFileURL
-        let legacy = self.root.appendingPathComponent(
-            DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id), isDirectory: true
-        ).standardizedFileURL
-        sibling = document != nil && workspace.customStoragePath == nil && legacy.path != directory.path ? legacy : nil
+        secondary = document != nil && custom == nil
+            ? .init(id: workspace.id, name: workspace.name, registered: directory) : nil
     }
 
     package enum Failure: Error {
@@ -44,10 +42,14 @@ package struct WorkspaceSessionLocation: Equatable {
 
     /// While a split folder exists, absence in the registered history cannot authorize cleanup.
     package func hasSecondaryFolder(_ folder: String) throws -> Bool {
-        guard let sibling else { return false }
-        guard sibling.deletingLastPathComponent().path == root.path else { throw Failure.unavailable }
-        guard try Self.entry(sibling, type: mode_t(S_IFDIR)) != nil else { return false }
-        return try Self.entry(sibling.appendingPathComponent(folder), type: mode_t(S_IFDIR)) != nil
+        try hasSecondaryEntry(folder: folder, filename: nil)
+    }
+
+    private func hasSecondaryEntry(folder: String, filename: String?) throws -> Bool {
+        guard let secondary else { return false }
+        guard directory.deletingLastPathComponent().path == root.path else { throw Failure.unavailable }
+        do { return try secondary.contains(folder: folder, filename: filename) }
+        catch { throw Failure.unavailable }
     }
 
     package func validateAgent(_ id: UUID) throws {
@@ -56,6 +58,9 @@ package struct WorkspaceSessionLocation: Equatable {
 
     package func validate(folder: String, filename: String? = nil) throws {
         guard let document else { return }
+        guard DomainWorkspaceStoragePath.SecondaryHistory.validComponent(folder),
+              filename.map(DomainWorkspaceStoragePath.SecondaryHistory.validComponent) != false
+        else { throw Failure.unavailable }
         if custom == nil {
             guard directory.deletingLastPathComponent().path == root.path,
                   try Self.entry(root, type: mode_t(S_IFDIR)) != nil else { throw Failure.unavailable }
@@ -66,7 +71,7 @@ package struct WorkspaceSessionLocation: Equatable {
         guard (custom?.path ?? directory.path) == directory.path,
               document.isFileURL, document.lastPathComponent == "workspace.json",
               document.deletingLastPathComponent().path == directory.path,
-              let primary = try Self.entry(directory, type: mode_t(S_IFDIR)),
+              try Self.entry(directory, type: mode_t(S_IFDIR)) != nil,
               try Self.entry(document, type: mode_t(S_IFREG)) != nil
         else { throw Failure.unavailable }
         let base = directory.appendingPathComponent(folder)
@@ -74,13 +79,7 @@ package struct WorkspaceSessionLocation: Equatable {
         if let filename {
             _ = try Self.entry(base.appendingPathComponent(filename), type: mode_t(S_IFREG))
         }
-        guard let sibling, let filename else { return }
-        guard sibling.deletingLastPathComponent().path == root.path else { throw Failure.unavailable }
-        guard let other = try Self.entry(sibling, type: mode_t(S_IFDIR)),
-              other.st_dev != primary.st_dev || other.st_ino != primary.st_ino else { return }
-        let otherFolder = sibling.appendingPathComponent(folder)
-        guard try Self.entry(otherFolder, type: mode_t(S_IFDIR)) != nil else { return }
-        if try Self.entry(otherFolder.appendingPathComponent(filename), type: mode_t(S_IFREG)) != nil {
+        if let filename, try hasSecondaryEntry(folder: folder, filename: filename) {
             throw Failure.conflictingHistory
         }
     }

@@ -4,42 +4,15 @@ import Foundation
 import RepoPromptWorkspaceCore
 
 package enum DomainWorkspaceStoragePath {
-    /// Only a rename can drop the current name-derived sibling from session conflict checks.
-    /// Inspect that sibling alone, never the full workspace library or transcript contents.
-    package static func permitsRename(id: UUID, name: String, document: URL) -> Bool {
-        let registered = document.deletingLastPathComponent().standardizedFileURL
-        let root = registered.deletingLastPathComponent()
-        let sibling = root.appendingPathComponent(directoryName(name: name, id: id), isDirectory: true).standardizedFileURL
-        if sibling.path == registered.path { return true }
-        guard sibling.deletingLastPathComponent().path == root.path else { return false }
-        let files = FileManager.default
-        func directory(_ url: URL) throws -> [FileAttributeKey: Any]? {
-            do {
-                let attributes = try files.attributesOfItem(atPath: url.path)
-                guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw CocoaError(.fileReadUnknown) }
-                return attributes
-            } catch CocoaError.fileReadNoSuchFile { return nil }
-        }
-        do {
-            guard let other = try directory(sibling) else { return true }
-            if let primary = try directory(registered),
-               let inode = primary[.systemFileNumber] as? NSNumber, inode == other[.systemFileNumber] as? NSNumber,
-               let device = primary[.systemNumber] as? NSNumber, device == other[.systemNumber] as? NSNumber { return true }
-            for (folder, prefix) in [("AgentSessions", "AgentSession-"), ("Chats", "ChatSession-")] {
-                let url = sibling.appendingPathComponent(folder, isDirectory: true)
-                guard try directory(url) != nil else { continue }
-                let names = try files.contentsOfDirectory(atPath: url.path)
-                if names.contains(where: { $0.hasPrefix(prefix) && $0.lowercased().hasSuffix(".json") }) { return false }
-            }
-            return true
-        } catch { return false }
+    package static func rawDirectoryName(name: String, id: UUID) -> String {
+        "Workspace-\(name)-\(id.uuidString)"
     }
 
     package static func directoryName(name: String, id: UUID) -> String {
         let safeName = name
             .replacingOccurrences(of: "/", with: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return "Workspace-\(safeName)-\(id.uuidString)"
+        return rawDirectoryName(name: safeName, id: id)
     }
 }
 

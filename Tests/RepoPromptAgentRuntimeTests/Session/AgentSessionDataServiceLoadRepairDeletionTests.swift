@@ -59,6 +59,53 @@ final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: canonical), before)
     }
 
+    func testRawHistoryVetoesAccessAndLateAbsenceWithoutBecomingASaveTarget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = AgentSessionDataService()
+        await service.test_setWorkspaceRootOverride(root)
+        for (name, sanitized) in [("B/C", "B_C"), (" Edge ", "Edge")] {
+            let id = UUID()
+            let directory = root.appendingPathComponent("Workspace-\(sanitized)-\(id)")
+            let document = directory.appendingPathComponent("workspace.json")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(["id": id]).write(to: document)
+            let target = AgentSessionWorkspaceDescriptor(id: id, name: name, registeredDocumentURL: document)
+            let location = WorkspaceSessionLocation(target, root: root)
+            let session = AgentSession(workspaceID: id, name: "Registered")
+            let filename = "AgentSessions/AgentSession-\(session.id).json"
+            let canonical = directory.appendingPathComponent(filename)
+            let raw = root.appendingPathComponent("Workspace-\(name)-\(id)")
+            let other = raw.appendingPathComponent(filename)
+            XCTAssertTrue(service.confirmsMissingSavedConversation(id: session.id, location: location))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: raw.path))
+            let bytes = try JSONEncoder().encode(session)
+            try FileManager.default.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: other)
+            XCTAssertFalse(service.confirmsMissingSavedConversation(id: session.id, location: location))
+            do {
+                _ = try await service.readSavedConversationProjection(id: session.id, for: target)
+                XCTFail("A historical transcript must not become the export source")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            do {
+                _ = try await service.saveAgentSession(session, for: target)
+                XCTFail("A historical transcript must not be shadowed")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            XCTAssertEqual(try Data(contentsOf: other), bytes)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: canonical.path))
+            let chats = raw.appendingPathComponent("Chats")
+            XCTAssertFalse(try location.hasSecondaryFolder("Chats"))
+            try FileManager.default.createDirectory(at: chats, withIntermediateDirectories: false)
+            XCTAssertTrue(try location.hasSecondaryFolder("Chats"))
+            let chat = "ChatSession-\(UUID()).json"
+            try location.validate(folder: "Chats", filename: chat)
+            try Data().write(to: chats.appendingPathComponent(chat))
+            XCTAssertThrowsError(try location.validate(folder: "Chats", filename: chat)) { error in
+                guard case WorkspaceSessionLocation.Failure.conflictingHistory = error else { return XCTFail("Unexpected failure: \(error)") }
+            }
+        }
+    }
+
     func testQueuedRegisteredWriteRejectsNewConflictAndSecondaryOnlyHistory() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

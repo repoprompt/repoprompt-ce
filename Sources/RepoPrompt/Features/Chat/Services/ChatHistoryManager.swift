@@ -732,8 +732,9 @@ actor ChatDataService {
     }
 
     nonisolated static func isSavedChatAbsenceProofCurrent(_ proof: SavedChatAbsenceProof, workspace: WorkspaceModel) -> Bool {
-        guard proof.workspaceID == workspace.id,
-              resolvedWorkspaceFolderURL(for: workspace).standardizedFileURL == proof.root,
+        let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        guard proof.workspaceID == workspace.id, location.directory == proof.root,
+              (try? location.hasSecondaryFolder("Chats")) == false,
               let currentRoot = try? directoryStamp(proof.root), currentRoot.sameIdentity(as: proof.rootStamp)
         else { return false }
         let folder = proof.root.appendingPathComponent("Chats")

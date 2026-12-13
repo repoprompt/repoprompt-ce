@@ -252,13 +252,13 @@ package actor AgentSessionDataService {
         return normalizedRuntimeSession(record.session, fileURL: record.fileURL)
     }
 
-    /// Recheck the bound file in an already-qualified workspace directory. Existing entries
-    /// and other lookup errors cannot establish absence.
-    package nonisolated func confirmsMissingSavedConversation(id: UUID, directory: URL) -> Bool {
-        guard directory.isFileURL else { return false }
-        let folder = directory.appendingPathComponent("AgentSessions", isDirectory: true).standardizedFileURL
+    /// Recheck both the registered file and any newly appeared historical conflict at removal.
+    package nonisolated func confirmsMissingSavedConversation(id: UUID, location: WorkspaceSessionLocation) -> Bool {
+        guard location.directory.isFileURL else { return false }
+        let folder = location.directory.appendingPathComponent("AgentSessions", isDirectory: true).standardizedFileURL
         let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id))
         do {
+            try location.validateAgent(id)
             try AppProfileLocations.current.validateMetadataFile(fileURL)
         } catch {
             return false

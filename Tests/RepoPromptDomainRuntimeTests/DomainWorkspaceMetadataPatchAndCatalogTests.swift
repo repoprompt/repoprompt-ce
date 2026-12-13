@@ -50,6 +50,48 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertFalse(DomainWorkspaceStoragePath.permitsRename(id: id, name: "B/C:D", document: original.fileURL))
     }
 
+    func testRenameChecksRawHistoryEvenWhenSanitizedDirectoryIsRegistered() throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let files = FileManager.default
+        for (name, sanitized) in [("B/C", "B_C"), (" Edge ", "Edge")] {
+            let id = UUID()
+            let primary = fixture.workspacesRoot.appendingPathComponent("Workspace-\(sanitized)-\(id)")
+            let document = primary.appendingPathComponent("workspace.json")
+            let raw = fixture.workspacesRoot.appendingPathComponent("Workspace-\(name)-\(id)")
+            let own = primary.appendingPathComponent("Chats/ChatSession-\(UUID()).json")
+            try files.createDirectory(at: own.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: own)
+            let history = DomainWorkspaceStoragePath.SecondaryHistory(id: id, name: name, registered: primary)
+            XCTAssertFalse(try history.contains(folder: "Chats"))
+            for (folder, prefix) in [("AgentSessions", "AgentSession"), ("Chats", "ChatSession")] {
+                let other = raw.appendingPathComponent(folder)
+                try files.createDirectory(at: other, withIntermediateDirectories: true)
+                try Data().write(to: other.appendingPathComponent("index.json"))
+                XCTAssertTrue(DomainWorkspaceStoragePath.permitsRename(id: id, name: name, document: document))
+                let file = other.appendingPathComponent("\(prefix)-\(UUID()).json")
+                try Data().write(to: file)
+                XCTAssertFalse(DomainWorkspaceStoragePath.permitsRename(id: id, name: name, document: document))
+                try files.removeItem(at: file)
+            }
+        }
+    }
+
+    func testHistoryRejectsTraversalAndIntermediateLinksEvenWhenLeafIsAbsent() throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let original = try fixture.document(name: "Original")
+        let id = original.workspaceID
+        let link = fixture.workspacesRoot.appendingPathComponent("Workspace-Link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fixture.root)
+        for name in ["B/../C", "B/./C", "B//C", "B/\u{0}/C", "Link/Missing"] {
+            let history = DomainWorkspaceStoragePath.SecondaryHistory(id: id, name: name, registered: original.fileURL.deletingLastPathComponent())
+            XCTAssertThrowsError(try history.contains(folder: "Chats"))
+            XCTAssertThrowsError(try history.contains(folder: "AgentSessions", filename: "AgentSession-\(UUID()).json"))
+            XCTAssertFalse(DomainWorkspaceStoragePath.permitsRename(id: id, name: name, document: original.fileURL))
+        }
+    }
+
     func testRenameCannotLoseSiblingSessionConflictButAllowsIndexOnlyFolders() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }
