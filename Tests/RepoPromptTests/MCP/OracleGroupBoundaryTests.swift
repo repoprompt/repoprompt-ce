@@ -1083,6 +1083,22 @@ final class OracleAttachmentContractTests: XCTestCase {
         }
     }
 
+    func testCanonicalToolSchemaDirectConversionMatchesJSONRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        for definition in MCPDomainCanonicalToolDefinitions.definitions {
+            let direct = try MCPCanonicalToolSchemaCache.schema(from: definition.inputSchema)
+            let roundTripped = try decoder.decode(
+                type(of: direct),
+                from: encoder.encode(definition.inputSchema)
+            )
+            let directValue = try decoder.decode(Value.self, from: encoder.encode(direct))
+            let roundTrippedValue = try decoder.decode(Value.self, from: encoder.encode(roundTripped))
+            XCTAssertEqual(directValue, roundTrippedValue, "Schema mismatch for \(definition.name)")
+        }
+    }
+
     func testAdvertisedLimitsFollowTheLimitsPassedToTheContract() throws {
         let limits = OracleAttachmentLimits(
             maxCount: 3,
