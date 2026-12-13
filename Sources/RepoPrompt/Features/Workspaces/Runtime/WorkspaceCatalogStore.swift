@@ -203,6 +203,15 @@ final class WorkspaceCatalogStore: ObservableObject {
 
     // MARK: - Atomic Metadata Mutations
 
+    private func recordCommittedMetadataOutcome(_ outcome: DomainCommandOutcome) -> DomainCommandOutcome {
+        if let snapshot = outcome.workspace,
+           outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated
+        {
+            upsertEntry(DomainWorkspaceCatalogEntry(from: snapshot), catalogRevision: outcome.catalogRevision)
+        }
+        return outcome
+    }
+
     @discardableResult
     func updateMetadata(
         workspaceID: UUID,
@@ -210,18 +219,13 @@ final class WorkspaceCatalogStore: ObservableObject {
         origin: DomainCommandOrigin = .standalone,
         operationID: UUID = UUID()
     ) async -> DomainCommandOutcome {
-        let envelope = DomainWorkspaceCommandEnvelope(
-            operationID: operationID,
+        let outcome = await store.updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: patch,
             origin: origin,
-            command: .updateWorkspaceMetadata(workspaceID: workspaceID, patch: patch)
+            operationID: operationID
         )
-        let outcome = await store.execute(envelope)
-        if let snapshot = outcome.workspace,
-           outcome.disposition == .applied || outcome.disposition == .unchanged || outcome.disposition == .deduplicated
-        {
-            upsertEntry(DomainWorkspaceCatalogEntry(from: snapshot), catalogRevision: outcome.catalogRevision)
-        }
-        return outcome
+        return recordCommittedMetadataOutcome(outcome)
     }
 
     @discardableResult
@@ -233,12 +237,15 @@ final class WorkspaceCatalogStore: ObservableObject {
         origin: DomainCommandOrigin = .standalone,
         operationID: UUID = UUID()
     ) async -> DomainCommandOutcome {
-        let patch = DomainWorkspaceMetadataPatch(
-            name: .set(newName),
-            dateModified: .set(dateModified),
-            expectedCompatibleNames: expectedCompatibleNames
+        let outcome = await store.renameWorkspace(
+            workspaceID: workspaceID,
+            newName: newName,
+            expectedCompatibleNames: expectedCompatibleNames,
+            dateModified: dateModified,
+            origin: origin,
+            operationID: operationID
         )
-        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+        return recordCommittedMetadataOutcome(outcome)
     }
 
     @discardableResult
@@ -250,14 +257,15 @@ final class WorkspaceCatalogStore: ObservableObject {
         origin: DomainCommandOrigin = .standalone,
         operationID: UUID = UUID()
     ) async -> DomainCommandOutcome {
-        let patch = DomainWorkspaceMetadataPatch(
-            color: .set(color?.rawValue),
-            dateModified: .set(dateModified),
-            rejectSystemWorkspace: true,
-            rejectConsolidatedRecoveryCopy: true,
-            expectedCompatibleColors: expectedCompatibleColors
+        let outcome = await store.setWorkspaceColor(
+            workspaceID: workspaceID,
+            colorRawValue: color?.rawValue,
+            expectedCompatibleColors: expectedCompatibleColors,
+            dateModified: dateModified,
+            origin: origin,
+            operationID: operationID
         )
-        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+        return recordCommittedMetadataOutcome(outcome)
     }
 
     @discardableResult
@@ -269,12 +277,15 @@ final class WorkspaceCatalogStore: ObservableObject {
         origin: DomainCommandOrigin = .standalone,
         operationID: UUID = UUID()
     ) async -> DomainCommandOutcome {
-        let patch = DomainWorkspaceMetadataPatch(
-            isHiddenInMenus: .set(hidden),
-            dateModified: .set(dateModified),
-            expectedConsolidatedIntoWorkspaceID: expectedConsolidatedIntoWorkspaceID
+        let outcome = await store.setWorkspaceHiddenInMenus(
+            workspaceID: workspaceID,
+            hidden: hidden,
+            expectedConsolidatedIntoWorkspaceID: expectedConsolidatedIntoWorkspaceID,
+            dateModified: dateModified,
+            origin: origin,
+            operationID: operationID
         )
-        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+        return recordCommittedMetadataOutcome(outcome)
     }
 
     @discardableResult
@@ -285,11 +296,14 @@ final class WorkspaceCatalogStore: ObservableObject {
         origin: DomainCommandOrigin = .standalone,
         operationID: UUID = UUID()
     ) async -> DomainCommandOutcome {
-        let patch = DomainWorkspaceMetadataPatch(
-            isSavedWorkspace: .set(saved),
-            dateModified: .set(dateModified)
+        let outcome = await store.setWorkspaceLibraryMembership(
+            workspaceID: workspaceID,
+            saved: saved,
+            dateModified: dateModified,
+            origin: origin,
+            operationID: operationID
         )
-        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+        return recordCommittedMetadataOutcome(outcome)
     }
 
     @discardableResult
@@ -299,10 +313,13 @@ final class WorkspaceCatalogStore: ObservableObject {
         origin: DomainCommandOrigin = .standalone,
         operationID: UUID = UUID()
     ) async -> DomainCommandOutcome {
-        let patch = DomainWorkspaceMetadataPatch(
-            lastUsed: .set(date)
+        let outcome = await store.touchWorkspaceLastUsed(
+            workspaceID: workspaceID,
+            date: date,
+            origin: origin,
+            operationID: operationID
         )
-        return await updateMetadata(workspaceID: workspaceID, patch: patch, origin: origin, operationID: operationID)
+        return recordCommittedMetadataOutcome(outcome)
     }
 
     // MARK: - Event Application

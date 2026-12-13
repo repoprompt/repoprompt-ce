@@ -88,6 +88,7 @@ package actor WorkspaceRuntimeRegistry {
         await beginMutation()
 
         var runtimeToTearDown: WorkspaceRuntime?
+        var runtimeToDetachViewport: WorkspaceRuntime?
         if let previousWorkspaceID = workspaceIDByViewport[viewportID],
            previousWorkspaceID != workspaceID,
            var previousEntry = activeByWorkspaceID[previousWorkspaceID]
@@ -98,6 +99,7 @@ package actor WorkspaceRuntimeRegistry {
                 runtimeToTearDown = previousEntry.runtime
             } else {
                 activeByWorkspaceID[previousWorkspaceID] = previousEntry
+                runtimeToDetachViewport = previousEntry.runtime
             }
         }
 
@@ -130,6 +132,9 @@ package actor WorkspaceRuntimeRegistry {
         )
 
         endMutation()
+        if let runtimeToDetachViewport {
+            await runtimeToDetachViewport.detachViewport(viewportID)
+        }
         if let runtimeToTearDown {
             await runtimeToTearDown.tearDown()
         }
@@ -154,6 +159,7 @@ package actor WorkspaceRuntimeRegistry {
         }
 
         var runtimeToTearDown: WorkspaceRuntime?
+        var runtimeToDetachViewport: WorkspaceRuntime?
         if var entry = activeByWorkspaceID[workspaceID] {
             entry.viewportIDs.remove(viewportID)
             if entry.viewportIDs.isEmpty {
@@ -161,11 +167,15 @@ package actor WorkspaceRuntimeRegistry {
                 runtimeToTearDown = entry.runtime
             } else {
                 activeByWorkspaceID[workspaceID] = entry
+                runtimeToDetachViewport = entry.runtime
             }
         }
 
         _ = await domainRegistry.detach(viewportID: viewportID)
         endMutation()
+        if let runtimeToDetachViewport {
+            await runtimeToDetachViewport.detachViewport(viewportID)
+        }
         if let runtimeToTearDown {
             await runtimeToTearDown.tearDown()
         }
@@ -190,6 +200,14 @@ package actor WorkspaceRuntimeRegistry {
         await beginMutation()
         defer { endMutation() }
         return await domainRegistry.updateRoots(workspaceID: workspaceID, rootPaths: rootPaths)
+    }
+
+    /// Headless viewports have no window subscription. Fan out to each shared store once.
+    package func applyCodeMapSettings(_ snapshot: GlobalSettingsStore.CodeMapSettingsSnapshot) async {
+        let stores = activeByWorkspaceID.values.map(\.runtime.fileContextStore)
+        for store in stores {
+            await store.applyCodeMapSettings(snapshot)
+        }
     }
 
     // MARK: - Queries
@@ -226,5 +244,12 @@ package actor WorkspaceRuntimeRegistry {
         for runtime in runtimes {
             await runtime.tearDown()
         }
+    }
+}
+
+package extension WorkspaceFileContextStore {
+    func applyCodeMapSettings(_ snapshot: GlobalSettingsStore.CodeMapSettingsSnapshot) async {
+        await setNonGitCodeMapsEnabled(snapshot.nonGitCodeMapsEnabled, settingsRevision: snapshot.nonGitSettingRevision)
+        await setCodeMapsGloballyDisabled(snapshot.codeMapsGloballyDisabled, settingsRevision: snapshot.globalSettingRevision)
     }
 }

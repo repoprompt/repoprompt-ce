@@ -83,6 +83,14 @@ final class WorkspaceRuntimeRegistryTests: XCTestCase {
         let loadCount = await lease1.runtime.primaryRootLoadCount()
         XCTAssertEqual(loadCount, 1)
 
+        let handoff = try await lease1.runtime.fileContextStore.loadRootForPresentation(
+            path: repoA.path, respectRepoIgnore: true, respectCursorignore: false,
+            skipSymlinks: false, enableHierarchicalIgnores: true
+        )
+        await lease1.runtime.fileContextStore.settleRootPresentation(
+            handoff, attached: true, detachIfUnowned: false, viewportID: .window(1)
+        )
+
         // Releasing Window 1 and Window 2 keeps the runtime & loaded roots alive for the headless viewport.
         _ = await registry.release(viewportID: .window(1))
         _ = await registry.release(viewportID: .window(2))
@@ -90,7 +98,7 @@ final class WorkspaceRuntimeRegistryTests: XCTestCase {
         XCTAssertEqual(countAfterPeerDetach, 1)
         let retainedAfterPeerDetach = await lease3.runtime.retainedRootPaths()
         XCTAssertEqual(retainedAfterPeerDetach.count, 1)
-        let liveRoots = await lease3.runtime.fileContextStore.rootRefs()
+        let liveRoots = await lease3.runtime.fileContextStore.rootRefs(scope: .visibleWorkspace)
         XCTAssertEqual(liveRoots.count, 1)
 
         // Releasing the final viewport tears down the runtime and unloads roots.
@@ -156,5 +164,84 @@ final class WorkspaceRuntimeRegistryTests: XCTestCase {
         await registry.shutdown()
         let activeIDsAfterShutdown = await registry.activeWorkspaceIDs()
         XCTAssertTrue(activeIDsAfterShutdown.isEmpty)
+    }
+
+    func testViewportReleaseDetachesPresentationsAndTearDownClearsLingeringViewportsWhileHonoringRetentions() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WorkspaceRuntimeViewportTeardownTests-\(UUID().uuidString)", isDirectory: true)
+        let repoA = tempRoot.appendingPathComponent("repoA", isDirectory: true)
+        let repoB = tempRoot.appendingPathComponent("repoB", isDirectory: true)
+        for dir in [repoA, repoB] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try "let v = 1".write(to: dir.appendingPathComponent("Main.swift"), atomically: true, encoding: .utf8)
+        }
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let registry = WorkspaceRuntimeRegistry(
+            makeFileContextStore: { WorkspaceFileContextStore() }
+        )
+        let workspaceID = UUID()
+        let windowViewport = DomainWorkspaceViewportID.window(77)
+        let headlessViewport = DomainWorkspaceViewportID.headless(UUID())
+
+        let lease1 = await registry.acquire(workspaceID: workspaceID, viewportID: windowViewport, rootPaths: [repoA.path])
+        let lease2 = await registry.acquire(workspaceID: workspaceID, viewportID: headlessViewport, rootPaths: [repoA.path])
+        let store = lease1.runtime.fileContextStore
+        XCTAssertTrue(store === lease2.runtime.fileContextStore)
+
+        // Attach root presentation for both GUI window and headless viewport.
+        let handoff1 = try await store.loadRootForPresentation(
+            path: repoA.path,
+            respectRepoIgnore: true,
+            respectCursorignore: false,
+            skipSymlinks: false,
+            enableHierarchicalIgnores: true
+        )
+        await store.settleRootPresentation(handoff1, attached: true, detachIfUnowned: false, viewportID: windowViewport)
+        let handoff2 = try await store.loadRootForPresentation(
+            path: repoA.path,
+            respectRepoIgnore: true,
+            respectCursorignore: false,
+            skipSymlinks: false,
+            enableHierarchicalIgnores: true
+        )
+        await store.settleRootPresentation(handoff2, attached: true, detachIfUnowned: false, viewportID: headlessViewport)
+
+        // Releasing the GUI window automatically detaches its presentation while keeping the root live for headlessViewport.
+        _ = await registry.release(viewportID: windowViewport)
+        let rootsAfterFirstRelease = await store.rootRefs()
+        XCTAssertEqual(rootsAfterFirstRelease.count, 1)
+
+        // Acquire an explicit retention lease on repoB via reconcileRoots, then remove repoB while retained.
+        _ = try await lease2.runtime.reconcileRoots([repoA.path, repoB.path])
+        let explicitRetention = try await store.loadOrJoinAndRetainPrimaryRoot(
+            path: repoB.path,
+            fileSystemSettings: WorkspaceRuntime.defaultFileSystemSettings
+        )
+        _ = try await lease2.runtime.reconcileRoots([repoA.path])
+        let rootsWhileRepoBRetained = await store.rootRefs()
+        XCTAssertTrue(
+            rootsWhileRepoBRetained.contains(where: { $0.id == explicitRetention.root.id }),
+            "reconcileRoots must preserve explicitly retained roots"
+        )
+
+        let visibleAfterRemoval = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertFalse(visibleAfterRemoval.contains { $0.id == explicitRetention.root.id })
+        _ = try await lease2.runtime.reconcileRoots([repoA.path, repoB.path])
+        let visibleAfterRejoin = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertTrue(visibleAfterRejoin.contains { $0.id == explicitRetention.root.id })
+        _ = try await lease2.runtime.reconcileRoots([repoA.path])
+
+        // Release final viewport WITHOUT manually detaching headlessViewport's presentation first:
+        // tearDown() must clear lingering presentation markers so repoA unloads, while keeping retained repoB.
+        _ = await registry.release(viewportID: headlessViewport)
+        let rootsAfterFinalRelease = await store.rootRefs()
+        XCTAssertEqual(rootsAfterFinalRelease.map(\.id), [explicitRetention.root.id])
+
+        // Releasing and pruning the explicit retention unloads repoB cleanly.
+        await store.releaseRootRetention(explicitRetention.retention)
+        await store.pruneUnretainedDeferredRoots(ids: [explicitRetention.root.id])
+        let rootsAfterRetentionRelease = await store.rootRefs()
+        XCTAssertTrue(rootsAfterRetentionRelease.isEmpty)
     }
 }

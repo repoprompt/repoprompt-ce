@@ -1341,6 +1341,18 @@ import XCTest
                 XCTAssertEqual(reply.rootsCount, 1)
                 XCTAssertNil(reply.errorCode)
             }
+            let replicaBatchBindings = replica.agentModeViewModel.worktreeBindingStates(forAgentSessionIDs: [shared.session])
+            XCTAssertEqual(replicaBatchBindings[shared.session], .hydrated([]))
+            let replicaResolvedBindings = await replica.agentModeViewModel.resolveWorktreeBindingStateEnsuringOwnership(
+                sessionID: shared.session,
+                tabID: shared.tab
+            )
+            XCTAssertEqual(replicaResolvedBindings, .hydrated([]))
+            let wrongTab = await replica.agentModeViewModel.resolveWorktreeBindingStateEnsuringOwnership(
+                sessionID: shared.session, tabID: UUID()
+            )
+            XCTAssertEqual(wrongTab, .unavailable)
+            XCTAssertEqual(replica.agentModeViewModel.mcpWorktreeBindingState(sessionID: shared.session, tabID: nil), .unavailable)
             XCTAssertNil(replica.agentModeViewModel.sessions[shared.tab])
 
             let tab = ComposeTabState(name: "Other context")
@@ -1353,6 +1365,8 @@ import XCTest
             let switched = await manager.switchWorkspace(to: other, saveState: false)
             XCTAssertTrue(switched.didSwitch)
 
+            let staleBindings = replica.agentModeViewModel.worktreeBindingStates(forAgentSessionIDs: [shared.session])
+            XCTAssertEqual(staleBindings[shared.session], .unavailable)
             let stale = try await roots(in: replica, workspaceID: fixture.workspaceID, tabID: shared.tab)
             XCTAssertNotNil(stale.errorCode, stale.tree)
             XCTAssertEqual(stale.rootsCount, 0)

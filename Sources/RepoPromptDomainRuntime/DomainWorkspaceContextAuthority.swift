@@ -61,6 +61,123 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.execute(command)
     }
 
+    // MARK: - Headless Atomic Metadata Mutations
+
+    @discardableResult
+    package func updateWorkspaceMetadata(
+        workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await execute(
+            DomainWorkspaceCommandEnvelope(
+                operationID: operationID,
+                origin: origin,
+                command: .updateWorkspaceMetadata(workspaceID: workspaceID, patch: patch)
+            )
+        )
+    }
+
+    @discardableResult
+    package func renameWorkspace(
+        workspaceID: UUID,
+        newName: String,
+        expectedCompatibleNames: [String]? = nil,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                name: .set(newName),
+                dateModified: .set(dateModified),
+                expectedCompatibleNames: expectedCompatibleNames
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func setWorkspaceColor(
+        workspaceID: UUID,
+        colorRawValue: String?,
+        expectedCompatibleColors: [String?]? = nil,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                color: .set(colorRawValue),
+                dateModified: .set(dateModified),
+                rejectSystemWorkspace: true,
+                rejectConsolidatedRecoveryCopy: true,
+                expectedCompatibleColors: expectedCompatibleColors
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func setWorkspaceHiddenInMenus(
+        workspaceID: UUID,
+        hidden: Bool,
+        expectedConsolidatedIntoWorkspaceID: DomainWorkspaceMetadataPatchField<UUID?> = .unchanged,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                isHiddenInMenus: .set(hidden),
+                dateModified: .set(dateModified),
+                expectedConsolidatedIntoWorkspaceID: expectedConsolidatedIntoWorkspaceID
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func setWorkspaceLibraryMembership(
+        workspaceID: UUID,
+        saved: Bool,
+        dateModified: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(
+                isSavedWorkspace: .set(saved),
+                dateModified: .set(dateModified)
+            ),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
+    @discardableResult
+    package func touchWorkspaceLastUsed(
+        workspaceID: UUID,
+        date: Date = Date(),
+        origin: DomainCommandOrigin = .standalone,
+        operationID: UUID = UUID()
+    ) async -> DomainCommandOutcome {
+        await updateWorkspaceMetadata(
+            workspaceID: workspaceID,
+            patch: DomainWorkspaceMetadataPatch(lastUsed: .set(date)),
+            origin: origin,
+            operationID: operationID
+        )
+    }
+
     /// A host tool changes one canonical context against its original read revisions. The
     /// nonpersistent authority check runs after the mutation gate, before entering disk IO.
     package func replaceWorkingContext(

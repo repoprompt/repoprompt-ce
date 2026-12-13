@@ -499,6 +499,14 @@ struct MCPPhysicalOracleToolService {
             )
         }
 
+        if let shared = agentModeViewModel.sharedLiveOwnerWorktreeBindingState(forAgentSessionID: storedSessionID, tabID: tabID) {
+            return AgentOracleOwner(
+                agentSessionID: storedSessionID,
+                runID: tabContext?.runID,
+                worktreeBindingState: shared
+            )
+        }
+
         let hydratedSession = await agentModeViewModel.ensureSessionReady(tabID: tabID)
         guard hydratedSession.activeAgentSessionID == storedSessionID else {
             return AgentOracleOwner(
