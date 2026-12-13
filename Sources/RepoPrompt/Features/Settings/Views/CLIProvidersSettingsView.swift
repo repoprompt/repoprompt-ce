@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptProcess
 import RepoPromptSettingsUI
