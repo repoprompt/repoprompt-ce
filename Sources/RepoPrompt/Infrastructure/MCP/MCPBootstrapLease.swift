@@ -192,6 +192,8 @@ actor MCPBootstrapLease {
     /// lease is permanently scoped to one immutable run and releaseRouting is one-shot, this cache
     /// cannot confer routing authority on a successor run.
     private var routingTerminalOutcome: MCPRoutingWaitOutcome?
+    /// Explicit run-owned route binding state machine for the active policy generation.
+    private var routeSession: MCPRunRouteSession?
     // Memoized in-flight cleanup operations backing the joinable clear/teardown (see clearPolicyOnce()).
     private var ownedAcquisitionOperation: Task<Bool, Never>?
     private var policyClearOperation: Task<Void, Never>?
@@ -262,6 +264,12 @@ actor MCPBootstrapLease {
               )
         else { return false }
         cleanupReceipts.append(receipt)
+        routeSession = MCPRunRouteSession(
+            runID: spec.runID,
+            policyID: receipt.policyID,
+            runBindingTicket: receipt.runBindingTicket
+        )
+        routingTerminalOutcome = nil
         return true
     }
 
@@ -301,6 +309,30 @@ actor MCPBootstrapLease {
             await MCPRoutingWaiter.notifyFailed(runID: spec.runID, generation: generation)
         } else {
             await MCPRoutingWaiter.notifyFailed(runID: spec.runID)
+        }
+    }
+
+    /// Explicit run-owned route session for the active policy generation.
+    func currentRouteSession() -> MCPRunRouteSession? {
+        routeSession
+    }
+
+    /// Records that the run's route committed on a verified connection (including when the
+    /// child socket later detached cleanly via `peer_eof` before stream teardown).
+    func recordCommittedRoute(connectionID: UUID) {
+        if let routeSession {
+            _ = routeSession.recordAdmitted(connectionID: connectionID)
+        } else {
+            let session = MCPRunRouteSession(
+                runID: spec.runID,
+                policyID: cleanupReceipts.last?.policyID,
+                runBindingTicket: cleanupReceipts.last?.runBindingTicket
+            )
+            _ = session.recordAdmitted(connectionID: connectionID)
+            routeSession = session
+        }
+        if routingTerminalOutcome == nil {
+            routingTerminalOutcome = .routed
         }
     }
 
@@ -554,6 +586,7 @@ actor MCPBootstrapLease {
         guard routingOwner != nil else { return }
         cleanupRequested = true
         hasReleased = true
+        routeSession?.close()
         let acquisition = ownedAcquisitionOperation
         acquisition?.cancel()
         _ = await acquisition?.value
@@ -609,6 +642,9 @@ actor MCPBootstrapLease {
     func currentRoutingTerminalOutcome() async -> MCPRoutingWaitOutcome? {
         if let routingTerminalOutcome {
             return routingTerminalOutcome
+        }
+        if routeSession?.hasCommittedRoute == true {
+            return .routed
         }
         if routingOwner != nil, routingWaitGeneration == nil { return .failed(.notRegistered) }
         return await MCPRoutingWaiter.currentTerminalOutcome(
@@ -672,6 +708,32 @@ actor MCPBootstrapLease {
         let ownedGateBeforeWait = ownsGate
         let progressLifecycle = progressReporter.map {
             MCPBootstrapRoutingProgressLifecycle(reporter: $0)
+        }
+        if routeSession?.hasCommittedRoute == true {
+            var outcome: MCPRoutingWaitOutcome = .routed
+            if outcome == .routed,
+               let beforeRoutingCleanup,
+               await !beforeRoutingCleanup()
+            {
+                if Task.isCancelled {
+                    outcome = .cancelled
+                    await cancelAndCleanup()
+                } else {
+                    outcome = .failed(.signalled)
+                    await failAndCleanup()
+                }
+            }
+            routingTerminalOutcome = outcome
+            await releaseOwnedGate(reason: outcome.routed ? "routing_completed" : "routing_failed")
+            if !outcome.routed, policyInstalled {
+                await clearPolicyOnce()
+            }
+            if routingRegistered {
+                await cleanupRoutingOnce()
+            }
+            routeSession?.close()
+            await progressLifecycle?.finish(with: outcome)
+            return outcome
         }
         async let pendingReleaseResult = AgentRunCoordinator.shared.releaseGateWhenRouted(
             runID: spec.runID,
@@ -758,6 +820,7 @@ actor MCPBootstrapLease {
         if routingRegistered {
             await cleanupRoutingOnce()
         }
+        routeSession?.close()
 
         await progressLifecycle?.finish(with: outcome)
 
@@ -1086,6 +1149,7 @@ actor MCPBootstrapLease {
         if routingRegistered {
             await cleanupRoutingOnce()
         }
+        routeSession?.close()
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: spec.runID,
@@ -1136,6 +1200,7 @@ actor MCPBootstrapLease {
         if routingRegistered {
             await cleanupRoutingOnce()
         }
+        routeSession?.close()
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: spec.runID,

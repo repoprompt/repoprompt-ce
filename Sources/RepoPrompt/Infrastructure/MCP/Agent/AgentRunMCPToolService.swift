@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
@@ -361,9 +362,13 @@ struct AgentRunMCPToolService {
         expiredResult: (UUID) throws -> StartResult,
         awaitStartedRun: (StartResult) async throws -> Value
     ) async throws -> Value {
-        let defaultExpiry = AgentRunStartExpiry(toolName: toolName, budgetSeconds: Self.startBudgetSeconds(
+        var resolvedStartBudgetSeconds = Self.startBudgetSeconds(
             detach: request.detached, timeoutSeconds: request.timeoutSeconds, capturedDefaultWaitSeconds: request.defaultWaitSeconds
-        ))
+        )
+        if let remainingSafe = MCPInvocationContextBridge.current?.budget?.remainingSafeSeconds() {
+            resolvedStartBudgetSeconds = min(resolvedStartBudgetSeconds, max(1, remainingSafe))
+        }
+        let defaultExpiry = AgentRunStartExpiry(toolName: toolName, budgetSeconds: resolvedStartBudgetSeconds)
         #if DEBUG
             let expiry = testStartExpiryOverride ?? defaultExpiry
         #else
@@ -387,7 +392,8 @@ struct AgentRunMCPToolService {
             sessionID: result.sessionID, read: read, metadata: result.metadata,
             timeoutSeconds: request.timeoutSeconds, stage: "starting",
             message: "Waiting for the started run to finish or request input...",
-            workflow: request.workflow, initialDelivery: result.delivery
+            workflow: request.workflow, initialDelivery: result.delivery,
+            anchorToIngress: false
         )
     }
 

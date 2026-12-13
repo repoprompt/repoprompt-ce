@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptProcess
 
 extension CodexExecAgentConfig {
@@ -142,6 +143,30 @@ private final class CodexExecAppHost: CodexExecAgentHost {
     func pidCallbacks(runID: UUID, replacingProcess: Bool) async throws -> CodexExecPIDCallbacks {
         let callbacks = try await replacingProcess ? retryPID?() ?? expectedPID : expectedPID
         return (started: { await callbacks.register($0, AgentProviderKind.codexMCPClientID, runID) }, terminated: { await callbacks.clear($0, AgentProviderKind.codexMCPClientID, runID) })
+    }
+
+    func attemptLaunchBinding(runID: UUID, replacingProcess: Bool) async throws -> CodexExecAttemptLaunchBinding {
+        let callbacks = try await replacingProcess ? retryPID?() ?? expectedPID : expectedPID
+        let pidCallbacks: CodexExecPIDCallbacks = (
+            started: { await callbacks.register($0, AgentProviderKind.codexMCPClientID, runID) },
+            terminated: { await callbacks.clear($0, AgentProviderKind.codexMCPClientID, runID) }
+        )
+        let additionalArguments: [String]
+        if let ticket = MCPBootstrapProtocol.sanitizedRunBindingTicket(callbacks.runBindingTicket) {
+            let cliComponent = MCPIntegrationHelper.codexCLIPathComponent(
+                forNormalizedServerName: MCPIntegrationHelper.repoPromptMCPServerName
+            )
+            additionalArguments = [
+                "-c",
+                "mcp_servers.\(cliComponent).env.\(MCPBootstrapProtocol.runBindingTicketEnvironmentKey)=\"\(ticket)\""
+            ]
+        } else {
+            additionalArguments = []
+        }
+        return CodexExecAttemptLaunchBinding(
+            pidCallbacks: pidCallbacks,
+            additionalArguments: additionalArguments
+        )
     }
 }
 

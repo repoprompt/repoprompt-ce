@@ -1085,11 +1085,18 @@ actor BootstrapSocketProxy {
     // MARK: - Handshake
 
     private func sendHandshakeRequest() throws {
+        let runBindingTicket = MCPBootstrapProtocol.sanitizedRunBindingTicket(
+            ProcessInfo.processInfo.environment[MCPBootstrapProtocol.runBindingTicketEnvironmentKey]
+        )
+        let protocolVersion = runBindingTicket != nil
+            ? MCPBootstrapProtocol.runBindingTicketVersion
+            : MCPBootstrapProtocol.legacyCompatibleVersion
         let request = MCPBootstrapRequest(
             sessionToken: sessionToken,
             clientPid: Int(getpid()),
             clientName: clientName ?? ProcessInfo.processInfo.processName,
-            protocolVersion: kBootstrapProtocolVersion
+            protocolVersion: protocolVersion,
+            runBindingTicket: runBindingTicket
         )
 
         guard let jsonData = try? JSONEncoder().encode(request) else {

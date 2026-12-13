@@ -163,13 +163,15 @@ private final class BootstrapHandshakeSocket: @unchecked Sendable {
 /// `claimedPID` is handshake metadata used only for compatibility admission heuristics and diagnostics.
 /// `observedKernelPID` is obtained from LOCAL_PEERPID and is the only PID eligible for principal verification.
 package struct BootstrapClientProcessIdentity: Equatable, Sendable {
-    package init(claimedPID: Int, observedKernelPID: Int?) {
+    package init(claimedPID: Int, observedKernelPID: Int?, runBindingTicket: String? = nil) {
         self.claimedPID = claimedPID
         self.observedKernelPID = observedKernelPID
+        self.runBindingTicket = MCPBootstrapProtocol.sanitizedRunBindingTicket(runBindingTicket)
     }
 
     package let claimedPID: Int
     package let observedKernelPID: Int?
+    package let runBindingTicket: String?
 
     package var admissionPID: Int {
         observedKernelPID ?? claimedPID
@@ -836,7 +838,8 @@ package actor BootstrapSocketServer {
 
         let processIdentity = BootstrapClientProcessIdentity(
             claimedPID: request.clientPid,
-            observedKernelPID: peerPIDResolver(clientFD)
+            observedKernelPID: peerPIDResolver(clientFD),
+            runBindingTicket: request.runBindingTicket
         )
         if let observedKernelPID = processIdentity.observedKernelPID,
            observedKernelPID != processIdentity.claimedPID
@@ -848,9 +851,9 @@ package actor BootstrapSocketServer {
 
         bootstrapSocketServerLog("BootstrapSocketServer: handshake from '\(request.clientName ?? "unknown")' session=\(request.sessionToken.prefix(8))...")
 
-        // Validate protocol version
-        guard request.protocolVersion == MCPBootstrapProtocol.currentVersion else {
-            logger.warning("BootstrapSocketServer: protocol version mismatch (got \(request.protocolVersion), expected \(MCPBootstrapProtocol.currentVersion))")
+        // Validate protocol version (accepts both legacy v2 and run-binding ticket v3).
+        guard MCPBootstrapProtocol.supports(request.protocolVersion) else {
+            logger.warning("BootstrapSocketServer: protocol version mismatch (got \(request.protocolVersion), supported \(MCPBootstrapProtocol.supportedVersions))")
             _ = await sendResponseAsync(.rejected(reason: "Protocol version mismatch", errorCode: "protocol_version_mismatch"), to: handshakeSocket)
             return
         }

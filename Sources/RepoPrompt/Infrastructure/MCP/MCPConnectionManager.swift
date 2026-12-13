@@ -787,10 +787,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     var bootstrapClaimedPIDByConnectionID: [UUID: Int] = [:]
     var bootstrapObservedPeerPIDByConnectionID: [UUID: Int] = [:]
+    var bootstrapRunBindingTicketByConnectionID: [UUID: String] = [:]
 
     struct AutomaticAgentAdmission {
         enum Source {
             case pendingPolicy(key: String, id: UUID)
+            case pendingTicket(key: String, id: UUID, ticket: String)
             case liveToken(String)
         }
 
@@ -971,6 +973,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var requiresExpectedAgentPID: Bool
         /// One-shot policies stay queued but unavailable while route installation awaits.
         var reservationConnectionID: UUID?
+        /// Optional one-time run-binding ticket for deterministic app-managed child binding (v3).
+        var runBindingTicket: String?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
     }
 

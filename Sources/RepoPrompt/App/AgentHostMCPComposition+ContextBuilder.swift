@@ -113,7 +113,7 @@ extension AgentSessionRuntimeHost {
             message: "Context Builder is running...",
             invocation: invocation
         ) {
-            try await run.perform(request, destination: destination, contextSource: run.providerContextSource(), makeProvider: run.makeProvider, commitCarrier: run.commitCarrier, validateCommit: run.validateCommit) { execution, mode, prompt in
+            try await run.perform(request, destination: destination, contextSource: run.providerContextSource(), callBudget: invocation.budget, makeProvider: run.makeProvider, commitCarrier: run.commitCarrier, validateCommit: run.validateCommit) { execution, mode, prompt in
                 try await run.generate(execution: execution, mode: mode, prompt: prompt, workspace: workspace, resolver: resolver, settings: settings, invocation: invocation)
             }
         }

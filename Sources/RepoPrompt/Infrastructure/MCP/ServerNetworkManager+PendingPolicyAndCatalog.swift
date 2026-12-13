@@ -315,6 +315,33 @@ extension ServerNetworkManager {
         }
     }
 
+    func pendingPolicyEntry(
+        matchingRunBindingTicket ticket: String
+    ) -> (key: String, index: Int, policy: ClientConnectionPolicy)? {
+        for key in pendingPoliciesByClient.keys.sorted() {
+            pruneExpiredPolicies(for: key)
+            guard let queue = pendingPoliciesByClient[key] else { continue }
+            if let index = queue.firstIndex(where: { $0.runBindingTicket == ticket }) {
+                return (key: key, index: index, policy: queue[index])
+            }
+        }
+        return nil
+    }
+
+    private func expectedDiscoverRunID(
+        forClientName clientName: String,
+        clientPid: Int?
+    ) -> UUID? {
+        guard let clientPid else { return nil }
+        for (runID, state) in runPolicyStateByRunID where state.purpose == .discoverRun {
+            let expectedPIDs = expectedAgentPIDs(for: clientName, runID: runID)
+            if !expectedPIDs.isEmpty, isAncestor(expectedPIDs: expectedPIDs, ofPid: pid_t(clientPid)) {
+                return runID
+            }
+        }
+        return nil
+    }
+
     func canConsumePendingPolicy(
         _ policy: ClientConnectionPolicy,
         clientName: String,
@@ -408,82 +435,208 @@ extension ServerNetworkManager {
         requireRunRouting: Bool = true,
         expectedLifecycleGeneration: UInt64? = nil
     ) async -> PendingPolicyApplicationOutcome {
+        let connectionRunBindingTicket = bootstrapRunBindingTicketByConnectionID[connectionID]
         let initialSessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
         let initialRunID = runIDByConnectionID[connectionID]
             ?? preferredLiveRunAffinity(for: clientName, sessionKey: initialSessionKey)?.runID
-        if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
-            $0.reservationConnectionID != nil
-                && (initialRunID == nil || $0.runID == initialRunID)
-                && canConsumePendingPolicy($0, clientName: clientName, clientPid: clientPid)
-        }) {
-            mcpPolicyLog(
-                "pending policy route installation already reserved client=\(clientName) connection=\(connectionID) reservedConnection=\(reservedEntry.policy.reservationConnectionID?.uuidString ?? "nil") runID=\(reservedEntry.policy.runID?.uuidString ?? "nil")"
-            )
-            return .rejected(runID: reservedEntry.policy.runID, reason: "policy_reserved")
-        }
+        let matchedQueueEntry: (key: String, index: Int, policy: ClientConnectionPolicy)
+        let liveAffinity: LiveRunAffinity?
+        if let connectionRunBindingTicket {
+            // Deterministic v3 ticket binding: match the exact one-time policy ticket without
+            // PID-table polling, and fail closed if the ticket is unknown, reserved, or stale.
+            let boundRunID = await runIDForConnection(connectionID)
+            let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+            liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
+            if let boundRunID, let liveAffinity, boundRunID != liveAffinity.runID {
+                return .rejected(runID: boundRunID, reason: "session_token_bound_to_other_run")
+            }
+            guard let ticketEntry = pendingPolicyEntry(matchingRunBindingTicket: connectionRunBindingTicket) else {
+                mcpPolicyLog(
+                    "rejected connection with invalid or consumed run-binding ticket client=\(clientName) connection=\(connectionID)"
+                )
+                return .rejected(runID: nil, reason: "invalid_run_binding_ticket")
+            }
+            guard ticketEntry.policy.reservationConnectionID == nil else {
+                return .rejected(runID: ticketEntry.policy.runID, reason: "policy_reserved")
+            }
+            let exactRunID = boundRunID ?? liveAffinity?.runID
+            if let exactRunID, let policyRunID = ticketEntry.policy.runID, exactRunID != policyRunID {
+                return .rejected(runID: policyRunID, reason: "session_token_bound_to_other_run")
+            }
+            matchedQueueEntry = ticketEntry
+        } else {
+            if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
+                $0.reservationConnectionID != nil
+                    && (initialRunID == nil || $0.runID == initialRunID)
+                    && canConsumePendingPolicy($0, clientName: clientName, clientPid: clientPid)
+            }) {
+                mcpPolicyLog(
+                    "pending policy route installation already reserved client=\(clientName) connection=\(connectionID) reservedConnection=\(reservedEntry.policy.reservationConnectionID?.uuidString ?? "nil") runID=\(reservedEntry.policy.runID?.uuidString ?? "nil")"
+                )
+                return .rejected(runID: reservedEntry.policy.runID, reason: "policy_reserved")
+            }
 
-        if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
-            $0.reservationConnectionID == nil && $0.requiresExpectedAgentPID
-        }),
-            oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1) == nil
-        {
-            let runID = reservedEntry.policy.runID
-            let ancestorDescription = clientPid.map { pidAncestorChainDescription(from: pid_t($0)) } ?? "nil"
-            let expectedDescription = expectedAgentPIDs(for: clientName, runID: runID)
-                .map(String.init)
-                .sorted()
-                .joined(separator: ",")
-            mcpPolicyLog(
-                "holding pid-gated policy consumption client=\(clientName) bootstrapClient=\(bootstrapClientName ?? "nil") connection=\(connectionID) clientPid=\(clientPid.map(String.init) ?? "nil") ancestorChain=[\(ancestorDescription)] expectedAgentPIDs=[\(expectedDescription)] runID=\(runID?.uuidString ?? "nil") timeout=\(pidGateTimeout)s"
-            )
-            #if DEBUG
-                if let runID {
-                    debugRecordRunRoutingEvent(
-                        runID: runID,
-                        event: "pid_gate_wait_started",
-                        connectionID: connectionID,
-                        fields: [
-                            "client_name": clientName,
-                            "bootstrap_client_name": bootstrapClientName ?? "nil",
-                            "helper_peer_pid": clientPid.map(String.init) ?? "nil",
-                            "ancestor_chain": ancestorDescription,
-                            "expected_pids": expectedDescription,
-                            "pending_policy_key": reservedEntry.key,
-                            "timeout_ms": String(Int((pidGateTimeout * 1000).rounded()))
-                        ]
-                    )
-                }
-            #endif
+            if let reservedEntry = oldestPendingPolicyEntry(for: clientName, where: {
+                $0.reservationConnectionID == nil && $0.requiresExpectedAgentPID
+            }),
+                oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1) == nil
+            {
+                let runID = reservedEntry.policy.runID
+                let ancestorDescription = clientPid.map { pidAncestorChainDescription(from: pid_t($0)) } ?? "nil"
+                let expectedDescription = expectedAgentPIDs(for: clientName, runID: runID)
+                    .map(String.init)
+                    .sorted()
+                    .joined(separator: ",")
+                mcpPolicyLog(
+                    "holding pid-gated policy consumption client=\(clientName) bootstrapClient=\(bootstrapClientName ?? "nil") connection=\(connectionID) clientPid=\(clientPid.map(String.init) ?? "nil") ancestorChain=[\(ancestorDescription)] expectedAgentPIDs=[\(expectedDescription)] runID=\(runID?.uuidString ?? "nil") timeout=\(pidGateTimeout)s"
+                )
+                #if DEBUG
+                    if let runID {
+                        debugRecordRunRoutingEvent(
+                            runID: runID,
+                            event: "pid_gate_wait_started",
+                            connectionID: connectionID,
+                            fields: [
+                                "client_name": clientName,
+                                "bootstrap_client_name": bootstrapClientName ?? "nil",
+                                "helper_peer_pid": clientPid.map(String.init) ?? "nil",
+                                "ancestor_chain": ancestorDescription,
+                                "expected_pids": expectedDescription,
+                                "pending_policy_key": reservedEntry.key,
+                                "timeout_ms": String(Int((pidGateTimeout * 1000).rounded()))
+                            ]
+                        )
+                    }
+                #endif
 
-            let deadline = Date().addingTimeInterval(pidGateTimeout)
-            while oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1) == nil {
-                if Task.isCancelled {
-                    #if DEBUG
-                        if let runID {
-                            debugRecordRunRoutingEvent(
-                                runID: runID,
-                                event: "pid_gate_wait_rejected",
-                                connectionID: connectionID,
-                                fields: ["reason": "cancelled"]
-                            )
-                        }
-                    #endif
-                    return .rejected(runID: runID, reason: "cancelled")
+                let deadline = Date().addingTimeInterval(pidGateTimeout)
+                while oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1) == nil {
+                    if Task.isCancelled {
+                        #if DEBUG
+                            if let runID {
+                                debugRecordRunRoutingEvent(
+                                    runID: runID,
+                                    event: "pid_gate_wait_rejected",
+                                    connectionID: connectionID,
+                                    fields: ["reason": "cancelled"]
+                                )
+                            }
+                        #endif
+                        return .rejected(runID: runID, reason: "cancelled")
+                    }
+                    guard hasPIDGatedPendingPolicy(for: clientName) else {
+                        #if DEBUG
+                            if let runID {
+                                debugRecordRunRoutingEvent(
+                                    runID: runID,
+                                    event: "pid_gate_wait_rejected",
+                                    connectionID: connectionID,
+                                    fields: ["reason": "policy_removed"]
+                                )
+                            }
+                        #endif
+                        return .rejected(runID: runID, reason: "policy_removed")
+                    }
+                    guard Date() < deadline else {
+                        logReservedPendingPolicy(
+                            reservedEntry.policy,
+                            clientName: clientName,
+                            connectionID: connectionID,
+                            clientPid: clientPid,
+                            bootstrapClientName: bootstrapClientName
+                        )
+                        #if DEBUG
+                            if let runID {
+                                debugRecordRunRoutingEvent(
+                                    runID: runID,
+                                    event: "pid_gate_wait_rejected",
+                                    connectionID: connectionID,
+                                    fields: [
+                                        "reason": "ownership_timeout",
+                                        "helper_peer_pid": clientPid.map(String.init) ?? "nil",
+                                        "ancestor_chain": ancestorDescription,
+                                        "expected_pids": expectedAgentPIDs(for: clientName, runID: runID)
+                                            .map(String.init)
+                                            .sorted()
+                                            .joined(separator: ",")
+                                    ]
+                                )
+                            }
+                        #endif
+                        return .rejected(runID: runID, reason: "ownership_timeout")
+                    }
+                    try? await Task.sleep(for: .milliseconds(50))
                 }
-                guard hasPIDGatedPendingPolicy(for: clientName) else {
-                    #if DEBUG
-                        if let runID {
-                            debugRecordRunRoutingEvent(
-                                runID: runID,
-                                event: "pid_gate_wait_rejected",
-                                connectionID: connectionID,
-                                fields: ["reason": "policy_removed"]
-                            )
-                        }
-                    #endif
-                    return .rejected(runID: runID, reason: "policy_removed")
+                #if DEBUG
+                    if let matchedEntry = oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1),
+                       let matchedRunID = matchedEntry.policy.runID
+                    {
+                        debugRecordRunRoutingEvent(
+                            runID: matchedRunID,
+                            event: "pid_gate_wait_completed",
+                            connectionID: connectionID,
+                            fields: [
+                                "helper_peer_pid": clientPid.map(String.init) ?? "nil",
+                                "expected_pids": expectedAgentPIDs(for: clientName, runID: matchedRunID)
+                                    .map(String.init)
+                                    .sorted()
+                                    .joined(separator: ","),
+                                "pending_policy_key": matchedEntry.key
+                            ]
+                        )
+                    }
+                #endif
+            }
+
+            // A PID proves ancestry, not which run a shared provider process is serving.
+            // Prefer the exact connection/token binding before selecting a pending policy;
+            // never assign an unbound peer to an arbitrary run by FIFO.
+            let boundRunID = await runIDForConnection(connectionID)
+            let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+            liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
+            if let boundRunID, let liveAffinity, boundRunID != liveAffinity.runID {
+                return .rejected(runID: boundRunID, reason: "session_token_bound_to_other_run")
+            }
+            let exactRunID = boundRunID ?? liveAffinity?.runID
+            let hasPIDGatedPolicy = hasPIDGatedPendingPolicy(for: clientName)
+            let eligible: (ClientConnectionPolicy) -> Bool = { policy in
+                policy.reservationConnectionID == nil
+                    && (!hasPIDGatedPolicy || policy.requiresExpectedAgentPID)
+                    && self.canConsumePendingPolicy(policy, clientName: clientName, clientPid: clientPid)
+                    && (exactRunID == nil || policy.runID == exactRunID)
+            }
+            if exactRunID == nil,
+               let first = oldestPendingPolicyEntry(for: clientName, where: eligible),
+               first.policy.purpose == .agentModeRun, let firstRunID = first.policy.runID,
+               oldestPendingPolicyEntry(for: clientName, where: {
+                   eligible($0) && $0.runID != nil && $0.runID != firstRunID
+               }) != nil || admittedPolicyRunIDs.contains(where: { otherRunID in
+                   otherRunID != firstRunID
+                       && runPolicyStateByRunID[otherRunID]?.purpose == .agentModeRun
+                       && clientPid.map {
+                           isExpectedAgentDescendant(clientName: clientName, clientPid: $0, runID: otherRunID) == true
+                       } == true
+               })
+            {
+                return .rejected(runID: nil, reason: "ambiguous_run_policy")
+            }
+            guard let resolvedEntry = oldestPendingPolicyEntry(for: clientName, where: eligible) else {
+                if liveAffinity != nil {
+                    await applyRoutingFallback(clientName: clientName, connectionID: connectionID, clientPid: clientPid)
+                    return .fallback
                 }
-                guard Date() < deadline else {
+                #if DEBUG
+                    debugPolicyDiagnostic("pendingPolicyMiss", connectionID: connectionID, extra: [
+                        "clientName": clientName,
+                        "clientPid": clientPid.map(String.init) ?? "nil",
+                        "bootstrapClientName": bootstrapClientName ?? "nil",
+                        "reason": oldestPendingPolicyEntry(for: clientName) == nil ? "no_pending_policy" : "pending_policy_not_consumable"
+                    ])
+                #endif
+                if let reservedEntry = oldestReservedPendingPolicyEntry(for: clientName) {
+                    return .rejected(runID: reservedEntry.policy.runID, reason: "policy_reserved")
+                }
+                if let reservedEntry = oldestPendingPolicyEntry(for: clientName) {
                     logReservedPendingPolicy(
                         reservedEntry.policy,
                         clientName: clientName,
@@ -491,110 +644,20 @@ extension ServerNetworkManager {
                         clientPid: clientPid,
                         bootstrapClientName: bootstrapClientName
                     )
-                    #if DEBUG
-                        if let runID {
-                            debugRecordRunRoutingEvent(
-                                runID: runID,
-                                event: "pid_gate_wait_rejected",
-                                connectionID: connectionID,
-                                fields: [
-                                    "reason": "ownership_timeout",
-                                    "helper_peer_pid": clientPid.map(String.init) ?? "nil",
-                                    "ancestor_chain": ancestorDescription,
-                                    "expected_pids": expectedAgentPIDs(for: clientName, runID: runID)
-                                        .map(String.init)
-                                        .sorted()
-                                        .joined(separator: ",")
-                                ]
-                            )
-                        }
-                    #endif
-                    return .rejected(runID: runID, reason: "ownership_timeout")
+                    return .rejected(runID: reservedEntry.policy.runID, reason: "not_consumable")
                 }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            #if DEBUG
-                if let matchedEntry = oldestPIDGatedPendingPolicyEntry(for: clientName, matching: clientPid ?? -1),
-                   let matchedRunID = matchedEntry.policy.runID
-                {
-                    debugRecordRunRoutingEvent(
-                        runID: matchedRunID,
-                        event: "pid_gate_wait_completed",
-                        connectionID: connectionID,
-                        fields: [
-                            "helper_peer_pid": clientPid.map(String.init) ?? "nil",
-                            "expected_pids": expectedAgentPIDs(for: clientName, runID: matchedRunID)
-                                .map(String.init)
-                                .sorted()
-                                .joined(separator: ","),
-                            "pending_policy_key": matchedEntry.key
-                        ]
+                // Never silently misroute an unrouted Context Builder discovery child to a random
+                // persisted window via `.fallback`; fail closed so discovery retries or reports clearly.
+                if let discoverRunID = expectedDiscoverRunID(forClientName: clientName, clientPid: clientPid) {
+                    mcpPolicyLog(
+                        "rejected unrouted discovery child without pending policy client=\(clientName) connection=\(connectionID) runID=\(discoverRunID.uuidString)"
                     )
+                    return .rejected(runID: discoverRunID, reason: "unrouted_discovery_child")
                 }
-            #endif
-        }
-
-        // A PID proves ancestry, not which run a shared provider process is serving.
-        // Prefer the exact connection/token binding before selecting a pending policy;
-        // never assign an unbound peer to an arbitrary run by FIFO.
-        let boundRunID = await runIDForConnection(connectionID)
-        let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
-        let liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
-        if let boundRunID, let liveAffinity, boundRunID != liveAffinity.runID {
-            return .rejected(runID: boundRunID, reason: "session_token_bound_to_other_run")
-        }
-        let exactRunID = boundRunID ?? liveAffinity?.runID
-        let hasPIDGatedPolicy = hasPIDGatedPendingPolicy(for: clientName)
-        let eligible: (ClientConnectionPolicy) -> Bool = { policy in
-            policy.reservationConnectionID == nil
-                && (!hasPIDGatedPolicy || policy.requiresExpectedAgentPID)
-                && self.canConsumePendingPolicy(policy, clientName: clientName, clientPid: clientPid)
-                && (exactRunID == nil || policy.runID == exactRunID)
-        }
-        if exactRunID == nil,
-           let first = oldestPendingPolicyEntry(for: clientName, where: eligible),
-           first.policy.purpose == .agentModeRun, let firstRunID = first.policy.runID,
-           oldestPendingPolicyEntry(for: clientName, where: {
-               eligible($0) && $0.runID != nil && $0.runID != firstRunID
-           }) != nil || admittedPolicyRunIDs.contains(where: { otherRunID in
-               otherRunID != firstRunID
-                   && runPolicyStateByRunID[otherRunID]?.purpose == .agentModeRun
-                   && clientPid.map {
-                       isExpectedAgentDescendant(clientName: clientName, clientPid: $0, runID: otherRunID) == true
-                   } == true
-           })
-        {
-            return .rejected(runID: nil, reason: "ambiguous_run_policy")
-        }
-        let matchedQueueEntry = oldestPendingPolicyEntry(for: clientName, where: eligible)
-        guard let matchedQueueEntry else {
-            if liveAffinity != nil {
                 await applyRoutingFallback(clientName: clientName, connectionID: connectionID, clientPid: clientPid)
                 return .fallback
             }
-            #if DEBUG
-                debugPolicyDiagnostic("pendingPolicyMiss", connectionID: connectionID, extra: [
-                    "clientName": clientName,
-                    "clientPid": clientPid.map(String.init) ?? "nil",
-                    "bootstrapClientName": bootstrapClientName ?? "nil",
-                    "reason": oldestPendingPolicyEntry(for: clientName) == nil ? "no_pending_policy" : "pending_policy_not_consumable"
-                ])
-            #endif
-            if let reservedEntry = oldestReservedPendingPolicyEntry(for: clientName) {
-                return .rejected(runID: reservedEntry.policy.runID, reason: "policy_reserved")
-            }
-            if let reservedEntry = oldestPendingPolicyEntry(for: clientName) {
-                logReservedPendingPolicy(
-                    reservedEntry.policy,
-                    clientName: clientName,
-                    connectionID: connectionID,
-                    clientPid: clientPid,
-                    bootstrapClientName: bootstrapClientName
-                )
-                return .rejected(runID: reservedEntry.policy.runID, reason: "not_consumable")
-            }
-            await applyRoutingFallback(clientName: clientName, connectionID: connectionID, clientPid: clientPid)
-            return .fallback
+            matchedQueueEntry = resolvedEntry
         }
         var queue = pendingPoliciesByClient[matchedQueueEntry.key] ?? []
         mcpRoutingLog("Applying FIFO policy client=\(clientName) matchedKey=\(matchedQueueEntry.key) connectionID=\(connectionID) queueLength=\(queue.count) policyWindow=\(matchedQueueEntry.policy.windowID)")
@@ -1033,7 +1096,7 @@ extension ServerNetworkManager {
             return expectedLifecycleGeneration == nil
         }
         if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
-            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: routingWaitGeneration)
+            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: routingWaitGeneration, connectionID: connectionID)
         }
         guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {

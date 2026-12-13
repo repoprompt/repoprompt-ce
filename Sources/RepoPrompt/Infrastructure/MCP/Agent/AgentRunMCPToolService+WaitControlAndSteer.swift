@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
@@ -78,7 +79,8 @@ extension AgentRunMCPToolService {
             metadata: metadata,
             timeoutSeconds: timeoutSeconds,
             stage: "waiting",
-            message: "Waiting for the agent run to finish or request input..."
+            message: "Waiting for the agent run to finish or request input...",
+            anchorToIngress: true
         )
     }
 
@@ -147,7 +149,14 @@ extension AgentRunMCPToolService {
             )
         }
 
-        let waitScopeRegistration = await beginAgentRunWait(metadata, Set(sessionIDs), timeoutSeconds)
+        let waitBudget = MCPInvocationContextBridge.current?.budget
+        let resolvedMultiWait: (deadline: ContinuousClock.Instant, cappedByClientBudget: Bool) = if let waitBudget {
+            waitBudget.effectiveWaitDeadline(requestedWaitSeconds: timeoutSeconds, anchorToIngress: true)
+        } else {
+            (ContinuousClock().now.advanced(by: .seconds(timeoutSeconds)), false)
+        }
+        let effectiveScopeTimeoutSeconds = max(0, Self.timeInterval(from: ContinuousClock().now.duration(to: resolvedMultiWait.deadline)))
+        let waitScopeRegistration = await beginAgentRunWait(metadata, Set(sessionIDs), effectiveScopeTimeoutSeconds)
         do {
             let value = try await withHeartbeat(
                 metadata.connectionID,
@@ -158,7 +167,9 @@ extension AgentRunMCPToolService {
                 try await waitForAnyInterestingState(
                     sessionIDs: sessionIDs,
                     read: read,
-                    timeoutSeconds: timeoutSeconds,
+                    deadline: resolvedMultiWait.deadline,
+                    cappedByClientBudget: resolvedMultiWait.cappedByClientBudget,
+                    clientHardAbortSeconds: waitBudget?.clientHardAbortSeconds,
                     initialSnapshots: initialSnapshots,
                     waitConsumerParentRunID: waitScopeRegistration?.parentRunID
                 )
@@ -592,7 +603,8 @@ extension AgentRunMCPToolService {
                     stage: "steering",
                     message: "Waiting for the steered run to finish or request input...",
                     workflow: workflow,
-                    initialDelivery: delivery
+                    initialDelivery: delivery,
+                    anchorToIngress: false
                 )
             }
         }
@@ -819,7 +831,9 @@ extension AgentRunMCPToolService {
         stage: String,
         message: String,
         workflow: AgentWorkflowDefinition? = nil,
-        initialDelivery: AgentModeViewModel.MCPInstructionDispatch? = nil
+        initialDelivery: AgentModeViewModel.MCPInstructionDispatch? = nil,
+        anchorToIngress: Bool = false,
+        budget: MCPToolCallBudget? = MCPInvocationContextBridge.current?.budget
     ) async throws -> Value {
         guard let initialCursor = read.waitCursor(sessionID) else {
             if let unavailable = read.unavailable(sessionID) {
@@ -830,8 +844,20 @@ extension AgentRunMCPToolService {
             throw MCPError.invalidParams(agentRunExpiredHandleRecoveryNote)
         }
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(timeoutSeconds))
-        let waitScopeRegistration = await beginAgentRunWait(metadata, [sessionID], timeoutSeconds)
+        let resolvedWait: (deadline: ContinuousClock.Instant, cappedByClientBudget: Bool) = if let budget {
+            budget.effectiveWaitDeadline(
+                requestedWaitSeconds: timeoutSeconds,
+                anchorToIngress: anchorToIngress,
+                now: clock.now
+            )
+        } else {
+            (clock.now.advanced(by: .seconds(timeoutSeconds)), false)
+        }
+        let deadline = resolvedWait.deadline
+        let cappedByClientBudget = resolvedWait.cappedByClientBudget
+        let clientHardAbortSeconds = budget?.clientHardAbortSeconds
+        let effectiveTimeoutSeconds = max(0, Self.timeInterval(from: clock.now.duration(to: deadline)))
+        let waitScopeRegistration = await beginAgentRunWait(metadata, [sessionID], effectiveTimeoutSeconds)
         let completionBox = WaitScopeCompletionBox()
         let snapshot: Value
         do {
@@ -848,7 +874,12 @@ extension AgentRunMCPToolService {
                     }
                     let remaining = Self.timeInterval(from: clock.now.duration(to: deadline))
                     guard remaining > 0 else {
-                        let value = await timedOutWaitValue(sessionID: sessionID, read: read)
+                        let value = await timedOutWaitValue(
+                            sessionID: sessionID,
+                            read: read,
+                            cappedByClientBudget: cappedByClientBudget,
+                            clientHardAbortSeconds: clientHardAbortSeconds
+                        )
                         let result = Self.waitResult(from: value) ?? "timed_out"
                         completionBox.set(AgentRunWaitScopeCompletion(
                             reason: result == "startup_pending" ? .startupPending : .timedOut,
@@ -914,7 +945,12 @@ extension AgentRunMCPToolService {
                     case let .terminalPublicationRejected(_, reason):
                         throw MCPError.internalError("The agent run terminal state could not be published: \(reason)")
                     case .timedOut:
-                        let value = await timedOutWaitValue(sessionID: sessionID, read: read)
+                        let value = await timedOutWaitValue(
+                            sessionID: sessionID,
+                            read: read,
+                            cappedByClientBudget: cappedByClientBudget,
+                            clientHardAbortSeconds: clientHardAbortSeconds
+                        )
                         let result = Self.waitResult(from: value) ?? "timed_out"
                         completionBox.set(AgentRunWaitScopeCompletion(
                             reason: result == "startup_pending" ? .startupPending : .timedOut,
@@ -983,13 +1019,22 @@ extension AgentRunMCPToolService {
 
     func timedOutWaitValue(
         sessionID: UUID,
-        read: RunReadAccess
+        read: RunReadAccess,
+        cappedByClientBudget: Bool = false,
+        clientHardAbortSeconds: TimeInterval? = nil
     ) async -> Value {
         let snapshot = await read.snapshot(sessionID)
         var object = snapshot.asObject()
-        object["_meta"] = .object([
+        var meta: [String: Value] = [
             "wait_result": .string(snapshot.isStartupPendingForMCPWait ? "startup_pending" : "timed_out")
-        ])
+        ]
+        if cappedByClientBudget {
+            meta["budget_capped"] = .bool(true)
+            if let clientHardAbortSeconds {
+                meta["client_abort_seconds"] = .int(Int(clientHardAbortSeconds.rounded()))
+            }
+        }
+        object["_meta"] = .object(meta)
         return .object(object)
     }
 
@@ -1193,7 +1238,9 @@ extension AgentRunMCPToolService {
     nonisolated func waitForAnyInterestingState(
         sessionIDs: [UUID],
         read: RunReadAccess,
-        timeoutSeconds: TimeInterval,
+        deadline: ContinuousClock.Instant,
+        cappedByClientBudget: Bool = false,
+        clientHardAbortSeconds: TimeInterval? = nil,
         initialSnapshots: [AgentRunMCPSnapshot],
         waitConsumerParentRunID: UUID?
     ) async throws -> Value {
@@ -1219,7 +1266,7 @@ extension AgentRunMCPToolService {
         let result = await Self.waitUntilFirstActionable(
             cursors: cursors,
             fallbackSessionID: sessionIDs[0],
-            timeoutSeconds: timeoutSeconds
+            deadline: deadline
         )
         let snapshots = await collectCurrentSnapshots(sessionIDs: sessionIDs, read: read)
         switch result.disposition {
@@ -1250,13 +1297,23 @@ extension AgentRunMCPToolService {
             throw MCPError.internalError("An agent run terminal state could not be published: \(reason)")
         case .timedOut:
             let representative = snapshots.first(where: \.isStartupPendingForMCPWait) ?? snapshots.first ?? initialSnapshots[0]
-            return decoratedMultiWaitValue(
+            var value = decoratedMultiWaitValue(
                 snapshot: representative,
                 sessionIDs: sessionIDs,
                 result: representative.isStartupPendingForMCPWait ? "startup_pending" : "timed_out",
                 snapshots: snapshots,
                 pendingSessionIDs: pendingSessionIDs(from: snapshots)
             )
+            if cappedByClientBudget, var object = value.objectValue {
+                var meta = object["_meta"]?.objectValue ?? [:]
+                meta["budget_capped"] = .bool(true)
+                if let clientHardAbortSeconds {
+                    meta["client_abort_seconds"] = .int(Int(clientHardAbortSeconds.rounded()))
+                }
+                object["_meta"] = .object(meta)
+                value = .object(object)
+            }
+            return value
         case .expired:
             return decoratedMultiWaitValue(
                 snapshot: Self.agentRunExpiredSnapshot(sessionID: result.sessionID),
@@ -1282,8 +1339,20 @@ extension AgentRunMCPToolService {
         fallbackSessionID: UUID,
         timeoutSeconds: TimeInterval
     ) async -> WaitAnyResult {
+        await waitUntilFirstActionable(
+            cursors: cursors,
+            fallbackSessionID: fallbackSessionID,
+            deadline: ContinuousClock().now.advanced(by: .seconds(timeoutSeconds))
+        )
+    }
+
+    nonisolated static func waitUntilFirstActionable(
+        cursors: [AgentRunSessionStore.WaitCursor],
+        fallbackSessionID: UUID,
+        deadline: ContinuousClock.Instant
+    ) async -> WaitAnyResult {
         let operations: [@Sendable () async -> WaitAnyResult] = cursors.map { cursor in
-            { await Self.waitUntilActionable(cursor: cursor, timeoutSeconds: timeoutSeconds) }
+            { await Self.waitUntilActionable(cursor: cursor, deadline: deadline) }
         }
         return await resolveFirstWaitAny(
             operations: operations,
@@ -1329,9 +1398,18 @@ extension AgentRunMCPToolService {
         cursor initialCursor: AgentRunSessionStore.WaitCursor,
         timeoutSeconds: TimeInterval
     ) async -> WaitAnyResult {
+        await waitUntilActionable(
+            cursor: initialCursor,
+            deadline: ContinuousClock().now.advanced(by: .seconds(timeoutSeconds))
+        )
+    }
+
+    nonisolated static func waitUntilActionable(
+        cursor initialCursor: AgentRunSessionStore.WaitCursor,
+        deadline: ContinuousClock.Instant
+    ) async -> WaitAnyResult {
         let sessionID = initialCursor.registration.sessionID
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(timeoutSeconds))
         var cursor = initialCursor
         while true {
             if Task.isCancelled {

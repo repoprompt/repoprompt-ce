@@ -425,6 +425,9 @@ extension ServerNetworkManager {
         if let observedKernelPID = processIdentity.observedKernelPID {
             bootstrapObservedPeerPIDByConnectionID[connectionID] = observedKernelPID
         }
+        if let runBindingTicket = processIdentity.runBindingTicket {
+            bootstrapRunBindingTicketByConnectionID[connectionID] = runBindingTicket
+        }
         callLimiters[connectionID] = MCPConnectionCallLimiters()
         connectionLifecycleGenerationByID[connectionID] = lifecycleGeneration
         bindSessionToken(sessionToken, to: connectionID)
@@ -843,6 +846,7 @@ extension ServerNetworkManager {
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+            bootstrapRunBindingTicketByConnectionID.removeValue(forKey: id)
             automaticAgentAdmissions.removeValue(forKey: id)
             #if DEBUG
                 debugDomainPeerIdentityByConnectionID.removeValue(forKey: id)

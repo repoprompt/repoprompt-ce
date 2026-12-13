@@ -20,10 +20,34 @@ import Foundation
 
 /// Bootstrap socket protocol versioning.
 public enum MCPBootstrapProtocol {
+    /// Wire version for external/legacy CLI launches without a run-binding ticket.
+    public static let legacyCompatibleVersion = 2
+    /// Wire version that carries an explicit one-time `runBindingTicket` for app-launched children.
+    public static let runBindingTicketVersion = 3
+    /// Supported protocol versions accepted by `BootstrapSocketServer`.
+    public static let supportedVersions: ClosedRange<Int> = legacyCompatibleVersion ... runBindingTicketVersion
     /// Current protocol version.
     /// - v1: Initial bootstrap socket implementation
     /// - v2: Added client identity caching for reconnects, improved retry logic
-    public static let currentVersion = 2
+    /// - v3: Added optional one-time runBindingTicket for deterministic app-managed child binding
+    public static let currentVersion = runBindingTicketVersion
+    /// Environment variable used by app-launched providers to pass a one-time run-binding ticket.
+    public static let runBindingTicketEnvironmentKey = "REPOPROMPT_MCP_RUN_BINDING_TICKET"
+
+    public static func supports(_ version: Int) -> Bool {
+        supportedVersions.contains(version)
+    }
+
+    /// Sanitizes an optional run-binding ticket before transport or admission lookup.
+    public static func sanitizedRunBindingTicket(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= 128,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7E })
+        else { return nil }
+        return trimmed
+    }
 }
 
 // MARK: - Timing
@@ -56,17 +80,22 @@ public struct MCPBootstrapRequest: Codable, Sendable {
     /// Protocol version for compatibility checking.
     public let protocolVersion: Int
 
+    /// Optional one-time run-binding ticket issued by the app for deterministic child binding (v3+).
+    public let runBindingTicket: String?
+
     public init(
         sessionToken: String,
         clientPid: Int,
         clientName: String?,
-        protocolVersion: Int = MCPBootstrapProtocol.currentVersion
+        protocolVersion: Int = MCPBootstrapProtocol.currentVersion,
+        runBindingTicket: String? = nil
     ) {
         type = "connect"
         self.sessionToken = sessionToken
         self.clientPid = clientPid
         self.clientName = clientName
         self.protocolVersion = protocolVersion
+        self.runBindingTicket = MCPBootstrapProtocol.sanitizedRunBindingTicket(runBindingTicket)
     }
 }
 

@@ -212,6 +212,22 @@ enum ContextBuilderExecutionService {
         return reminder + "\n\nOptional later follow-up: " + continuation
     }
 
+    nonisolated static func budgetHandoffFollowUpHint(
+        modeLabel: String?,
+        modeName: String?,
+        discoveryBudgetReached: Bool
+    ) -> String {
+        if discoveryBudgetReached {
+            if let modeLabel, let modeName {
+                return "Context Builder reached the client call budget during discovery, committed the selection gathered so far, and skipped synchronous \(modeLabel) generation so the client would not abort the call. Inspect the committed selection or continue with ask_oracle(mode: \"\(modeName)\", new_chat: true)."
+            }
+            return "Context Builder reached the client call budget during discovery and committed the selection gathered so far so the client would not abort the call. Inspect the committed selection or rerun context_builder to refine it."
+        }
+        let resolvedLabel = modeLabel ?? "response"
+        let resolvedMode = modeName ?? "plan"
+        return "Context Builder discovery completed and committed its selection, but remaining client call budget was below the threshold for synchronous \(resolvedLabel) generation. Continue directly with ask_oracle(mode: \"\(resolvedMode)\", new_chat: true) using the committed context."
+    }
+
     nonisolated static func responseDisposition(
         responseType: ContextBuilderResponseType?,
         terminalDisposition: ContextBuilderRunTerminalOutcome,

@@ -1549,8 +1549,10 @@ package actor DomainAgentSessionLinkAuthority {
                 }
 
                 let timeoutTask = Task { [weak self] in
+                    let clock = ContinuousClock()
+                    let duration = Duration.milliseconds(max(1, Int64((timeoutSeconds * 1000).rounded())))
                     do {
-                        try await Task.sleep(nanoseconds: Self.timeoutNanoseconds(timeoutSeconds))
+                        try await clock.sleep(for: duration, tolerance: .milliseconds(50))
                         await self?.timeoutWaiter(waiterID)
                     } catch {}
                 }

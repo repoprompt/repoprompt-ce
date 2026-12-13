@@ -742,11 +742,11 @@ package actor DomainAgentRunSessionStore {
                     return
                 }
                 let timeoutTask: Task<Void, Never>? = timeoutSeconds.map { timeout in
-                    Task { [weak self] in
+                    let clock = ContinuousClock()
+                    let duration = Duration.milliseconds(max(1, Int64((timeout * 1000).rounded())))
+                    return Task { [weak self] in
                         do {
-                            try await Task.sleep(
-                                nanoseconds: Self.timeoutNanoseconds(timeout)
-                            )
+                            try await clock.sleep(for: duration, tolerance: .milliseconds(50))
                             await self?.timeoutWaiter(sessionID: cursor.registration.sessionID, waiterID: waiterID)
                         } catch {}
                     }

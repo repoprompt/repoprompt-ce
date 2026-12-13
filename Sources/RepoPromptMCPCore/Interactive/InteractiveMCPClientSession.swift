@@ -2371,7 +2371,7 @@ actor InteractiveMCPClientSession {
             sessionToken: sessionToken,
             clientPid: Int(getpid()),
             clientName: clientName,
-            protocolVersion: MCPBootstrapProtocol.currentVersion
+            protocolVersion: MCPBootstrapProtocol.legacyCompatibleVersion
         )
 
         guard let jsonData = try? JSONEncoder().encode(request) else {

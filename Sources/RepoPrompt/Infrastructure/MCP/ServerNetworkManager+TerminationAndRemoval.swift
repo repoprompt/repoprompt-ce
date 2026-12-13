@@ -1013,6 +1013,7 @@ extension ServerNetworkManager {
         runCatalogListSuccessByConnectionID.removeValue(forKey: id)
         bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
         bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+        bootstrapRunBindingTicketByConnectionID.removeValue(forKey: id)
         automaticAgentAdmissions.removeValue(forKey: id)
         connectionTasks.removeValue(forKey: id)
         pendingConnections.removeValue(forKey: id)

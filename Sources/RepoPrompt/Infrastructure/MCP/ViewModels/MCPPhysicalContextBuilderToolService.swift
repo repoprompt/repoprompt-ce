@@ -5,6 +5,7 @@ import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptMCPServer
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -498,50 +499,60 @@ enum MCPPhysicalContextBuilderToolService {
                     }
 
                     let modeLabel = responseType?.generationLabel ?? "question"
-                    await dependencies.execution.sendStageProgress(
-                        connectionID,
-                        MCPWindowToolName.contextBuilder,
-                        "generating",
-                        "Generating \(modeLabel)..."
-                    )
-
-                    let reply = try await withTimelinePhaseCompletion(progressTimeline) {
-                        try await withHeartbeat(
-                            invocationContext: invocationContext,
-                            execution: dependencies.execution,
-                            tool: MCPWindowToolName.contextBuilder,
-                            stage: "generating",
-                            message: "Still generating \(modeLabel)...",
-                            timeline: progressTimeline
-                        ) {
-                            try await dependencies.execution.runMCPPlanOrQuestion(
-                                contextBuilderVM,
-                                resolvedIdentity,
-                                tabResolution.agentModeSessionID,
-                                tabResolution.agentModeRunID,
-                                mode,
-                                execution,
-                                prompt,
-                                sel,
-                                lookupContext,
-                                tabResolution.reviewGitContext,
-                                finalReviewAuthorization,
-                                progressReporter,
-                                activityReporter
-                            )
-                        }
-                    }
-
-                    if mode == .review {
-                        reviewReply = reply
+                    if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(),
+                       remainingSafe < TimeInterval(MCPTimeoutPolicy.contextBuilderMinimumOracleGenerationBudgetSeconds)
+                    {
+                        followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                            modeLabel: modeLabel,
+                            modeName: mode.mcpModeName,
+                            discoveryBudgetReached: false
+                        )
                     } else {
-                        planReply = reply
+                        await dependencies.execution.sendStageProgress(
+                            connectionID,
+                            MCPWindowToolName.contextBuilder,
+                            "generating",
+                            "Generating \(modeLabel)..."
+                        )
+
+                        let reply = try await withTimelinePhaseCompletion(progressTimeline) {
+                            try await withHeartbeat(
+                                invocationContext: invocationContext,
+                                execution: dependencies.execution,
+                                tool: MCPWindowToolName.contextBuilder,
+                                stage: "generating",
+                                message: "Still generating \(modeLabel)...",
+                                timeline: progressTimeline
+                            ) {
+                                try await dependencies.execution.runMCPPlanOrQuestion(
+                                    contextBuilderVM,
+                                    resolvedIdentity,
+                                    tabResolution.agentModeSessionID,
+                                    tabResolution.agentModeRunID,
+                                    mode,
+                                    execution,
+                                    prompt,
+                                    sel,
+                                    lookupContext,
+                                    tabResolution.reviewGitContext,
+                                    finalReviewAuthorization,
+                                    progressReporter,
+                                    activityReporter
+                                )
+                            }
+                        }
+
+                        if mode == .review {
+                            reviewReply = reply
+                        } else {
+                            planReply = reply
+                        }
+                        followUpHint = ContextBuilderExecutionService.generatedResponseFollowUpHint(
+                            modeLabel: modeLabel,
+                            chatID: reply.shortId,
+                            oracleCount: reply.oracleGroup?.result.oracleCount
+                        )
                     }
-                    followUpHint = ContextBuilderExecutionService.generatedResponseFollowUpHint(
-                        modeLabel: modeLabel,
-                        chatID: reply.shortId,
-                        oracleCount: reply.oracleGroup?.result.oracleCount
-                    )
                 }
 
                 await dependencies.execution.sendStageProgress(

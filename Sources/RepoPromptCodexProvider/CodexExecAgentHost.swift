@@ -28,6 +28,24 @@ package protocol CodexExecAgentHost {
     func isRepoPromptServerIdentifier(_ name: String) -> Bool
     var manualLoginGuidanceMessage: String { get }
     func pidCallbacks(runID: UUID, replacingProcess: Bool) async throws -> CodexExecPIDCallbacks
+    func attemptLaunchBinding(runID: UUID, replacingProcess: Bool) async throws -> CodexExecAttemptLaunchBinding
+}
+
+package extension CodexExecAgentHost {
+    func attemptLaunchBinding(runID: UUID, replacingProcess: Bool) async throws -> CodexExecAttemptLaunchBinding {
+        try await CodexExecAttemptLaunchBinding(pidCallbacks: pidCallbacks(runID: runID, replacingProcess: replacingProcess))
+    }
+}
+
+// swiftformat:disable:next redundantSendable
+package struct CodexExecAttemptLaunchBinding: Sendable {
+    package let pidCallbacks: CodexExecPIDCallbacks
+    package let additionalArguments: [String]
+
+    package init(pidCallbacks: CodexExecPIDCallbacks, additionalArguments: [String] = []) {
+        self.pidCallbacks = pidCallbacks
+        self.additionalArguments = additionalArguments
+    }
 }
 
 /// Uses the original continuation and the existing App tracking controller.
