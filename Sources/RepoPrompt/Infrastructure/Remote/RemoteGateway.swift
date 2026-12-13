@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import CryptoKit
 import Foundation
 import OSLog
 import RepoPromptRemoteProtocol
@@ -21,11 +20,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     @Published private(set) var lastSnapshotAt: Date?
     @Published private(set) var pairingStatus: RemoteDesktopPairingStatus = .idle
 
+    @Published private(set) var pairedDevices: [RemotePairedDevice] = []
+
     var isPaired: Bool {
-        if case .paired = pairingStatus {
-            return true
-        }
-        return false
+        pairedDevices.contains { !$0.isExpired }
     }
 
     var phoneReadiness: RemoteIrohPhoneReadiness {
@@ -37,27 +35,29 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     }
 
     @Published var isEnabled: Bool {
-        didSet { UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey) }
+        didSet { defaults.set(isEnabled, forKey: Self.enabledKey) }
     }
 
-    @Published private var workspaceVoiceConsentID: Data?
-
-    var allowsWorkspaceVoiceDataSharing: Bool {
-        get {
-            guard let activePairingConsentID else { return false }
-            return workspaceVoiceConsentID == activePairingConsentID
-        }
-        set {
-            let consentID = newValue ? activePairingConsentID : nil
-            if consentID == nil { workspaceVoice.invalidate() }
-            workspaceVoiceConsentID = consentID
-            UserDefaults.standard.set(consentID, forKey: Self.workspaceVoiceConsentKey)
+    /// Consent follows the credential across renames, never a nickname or a replacement pairing.
+    @Published private var workspaceVoiceConsents: Set<Data> {
+        didSet {
+            defaults.set(Array(workspaceVoiceConsents), forKey: Self.workspaceVoiceConsentKey)
         }
     }
 
-    private var activePairingConsentID: Data? {
-        // A replacement credential needs its own consent, even across a restart.
-        pairingManager.pairedCredential.map { Data(SHA256.hash(data: Data($0.utf8))) }
+    func allowsWorkspaceVoiceDataSharing(deviceID: String) -> Bool {
+        guard let fingerprint = pairingManager.credentialFingerprint(deviceID: deviceID) else { return false }
+        return workspaceVoiceConsents.contains(fingerprint)
+    }
+
+    func setWorkspaceVoiceDataSharing(_ allowed: Bool, deviceID: String) {
+        guard let fingerprint = pairingManager.credentialFingerprint(deviceID: deviceID) else { return }
+        if allowed {
+            workspaceVoiceConsents.insert(fingerprint)
+        } else {
+            workspaceVoiceConsents.remove(fingerprint)
+            workspaceVoice.invalidateIfUnauthorized()
+        }
     }
 
     private static let workspaceVoiceConsentKey = "RepoPrompt.remote.workspaceVoiceOpenAIDataSharing"
@@ -65,10 +65,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private static let defaultAuthorityKey = "RepoPrompt.remote.defaultAuthority"
 
     private weak var windowStatesManager: WindowStatesManager?
-    private var controlService: WindowRemoteAgentControlService?
+    // Each service owns its device's staged uploads, including quota and expiry.
+    private var controlServices: [String: WindowRemoteAgentControlService] = [:]
     private let workspaceVoice = RemoteWorkspaceVoiceService()
     private let workspacePresentation = RemoteWorkspacePresentationController()
-    private let pairingManager = RemotePairingManager()
+    private let defaults: UserDefaults
+    private let pairingManager: RemotePairingManager
     private let irohIdentityStore = RemoteIrohIdentityStore()
     let availabilityController = RemoteAvailabilityController()
     private let replayBuffer = RemoteEventReplayBuffer(capacity: 512)
@@ -101,16 +103,29 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             self?.lastSuccessfulRequestAt = Date()
         }
     )
-    override init() {
-        isEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        workspaceVoiceConsentID = UserDefaults.standard.data(forKey: Self.workspaceVoiceConsentKey)
+
+    override convenience init() {
+        self.init(pairingManager: RemotePairingManager(), defaults: .standard)
+    }
+
+    init(pairingManager: RemotePairingManager, defaults: UserDefaults) {
+        self.pairingManager = pairingManager
+        self.defaults = defaults
+        isEnabled = defaults.bool(forKey: Self.enabledKey)
+        if let legacy = defaults.data(forKey: Self.workspaceVoiceConsentKey) {
+            workspaceVoiceConsents = [legacy]
+        } else {
+            workspaceVoiceConsents = Set(defaults.array(forKey: Self.workspaceVoiceConsentKey) as? [Data] ?? [])
+        }
         super.init()
         refreshPairingStatus()
     }
 
     func configure(windowStatesManager: WindowStatesManager) {
-        self.windowStatesManager = windowStatesManager
-        controlService = WindowRemoteAgentControlService(windowStatesManager: windowStatesManager)
+        if self.windowStatesManager !== windowStatesManager {
+            retainControlServices(for: [])
+            self.windowStatesManager = windowStatesManager
+        }
         if isEnabled, !isRunning {
             Task { [weak self] in
                 try? await self?.start()
@@ -127,12 +142,28 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         return "rpremote://pair?payload=\(payload)"
     }
 
-    var pairedDeviceName: String? {
-        pairingManager.pairedDeviceName
+    private func retainControlServices(for deviceIDs: Set<String>) {
+        // Commands can retain a service across an await. Discard its drafts immediately.
+        for id in controlServices.keys where !deviceIDs.contains(id) {
+            controlServices.removeValue(forKey: id)?.clearAttachmentUploads()
+        }
+    }
+
+    private func controlService(for deviceID: String) -> WindowRemoteAgentControlService? {
+        if let service = controlServices[deviceID] { return service }
+        guard let windowStatesManager else { return nil }
+        let service = WindowRemoteAgentControlService(windowStatesManager: windowStatesManager)
+        controlServices[deviceID] = service
+        return service
+    }
+
+    func renameDevice(id: String, nickname: String) throws {
+        try pairingManager.renameDevice(id: id, nickname: nickname)
+        refreshPairingStatus()
     }
 
     func refreshPairingAdvertisement() {
-        guard isEnabled, isRunning, !pairingManager.isPaired,
+        guard isEnabled, isRunning,
               let server = irohAdapter.currentAddress else { return }
         do {
             let advertisement = try pairingManager.issueAdvertisement(server: server)
@@ -145,10 +176,20 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         }
     }
 
+    func cancelPairing() {
+        do {
+            try pairingManager.cancelPairing()
+            refreshPairingStatus()
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     var defaultAuthority: RemoteAuthorityLevel {
         get {
             RemoteAuthorityLevel(
-                rawValue: UserDefaults.standard.integer(forKey: Self.defaultAuthorityKey)
+                rawValue: defaults.integer(forKey: Self.defaultAuthorityKey)
             ) ?? .observe
         }
         set {
@@ -156,10 +197,10 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 commandGeneration &+= 1
             }
             if !RemoteAuthorizationState(defaultLevel: newValue).allows(.control) {
-                controlService?.clearAttachmentUploads()
+                retainControlServices(for: [])
                 workspaceVoice.invalidate()
             }
-            UserDefaults.standard.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
+            defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
         }
     }
 
@@ -182,8 +223,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         do {
             let identity = try irohIdentityStore.loadOrCreate()
             if identity.origin != .loaded, pairingManager.hasStoredPairing {
-                try pairingManager.revokeDevice()
-                allowsWorkspaceVoiceDataSharing = false
+                try pairingManager.revokeAllDevices()
                 refreshPairingStatus()
             }
             let server = try await irohAdapter.start(
@@ -213,7 +253,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     func stop() {
         commandGeneration &+= 1
         workspaceVoice.invalidate()
-        controlService?.clearAttachmentUploads()
+        retainControlServices(for: [])
         eventPollTask?.cancel()
         eventPollTask = nil
         detachedObservationPublishTask?.cancel()
@@ -231,7 +271,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         availabilityController.releaseSleepAssertion()
     }
 
-    func diagnostics() async -> RemoteDiagnostics {
+    func diagnostics(deviceID: String) async -> RemoteDiagnostics {
         await RemoteDiagnostics(
             gatewayState: isRunning ? "running" : "stopped",
             lastRequestAt: lastRequestAt,
@@ -242,8 +282,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             notificationRegistration: false,
             irohState: irohDiagnostics.state,
             irohEndpointID: irohDiagnostics.endpointID,
-            irohPath: irohDiagnostics.path,
-            irohActivePeerCount: irohDiagnostics.activePeerCount,
+            irohPath: irohDiagnostics.peers[deviceID]?.path ?? .unknown,
+            irohActivePeerCount: irohDiagnostics.peers.count,
             irohLastTransitionAt: irohDiagnostics.lastTransitionAt,
             irohLastError: irohDiagnostics.lastError
         )
@@ -258,34 +298,31 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         }
     }
 
-    func revokePairedDevice() {
+    @discardableResult
+    func revokePairedDevice(id: String) -> RemoteGatewayRevocationResult {
         do {
-            try pairingManager.revokeDevice()
-            publishPairingRevocation()
+            try pairingManager.revokeDevice(id: id)
+            refreshPairingStatus()
+            lastError = nil
+            return .success
         } catch {
             refreshPairingStatus()
             lastError = error.localizedDescription
+            Self.unpairLogger.error("Durable credential revocation failed")
+            return .failed
         }
     }
 
     func resetUnreadablePairingStorage() {
         do {
             try pairingManager.resetUnreadableStorage()
-            publishPairingRevocation()
+            pairingCode = nil
+            refreshPairingStatus()
+            lastError = nil
         } catch {
             refreshPairingStatus()
             lastError = error.localizedDescription
         }
-    }
-
-    private func publishPairingRevocation() {
-        commandGeneration &+= 1
-        allowsWorkspaceVoiceDataSharing = false
-        controlService?.clearAttachmentUploads()
-        irohAdapter.revokePeerSessions()
-        refreshPairingStatus()
-        lastError = nil
-        pairingCode = nil
     }
 
     func retryPairingStorage() {
@@ -301,20 +338,37 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     private func refreshPairingStatus() {
         let updated = pairingManager.status
-        guard pairingStatus != updated else { return }
+        let devices = pairingManager.pairedDevices
+        guard pairingStatus != updated || pairedDevices != devices else { return }
+        if pairedDevices != devices {
+            let activeIDs = Set(devices.filter { !$0.isExpired }.map(\.id))
+            retainControlServices(for: activeIDs)
+            if !pairedDevices.isEmpty {
+                irohAdapter.retainSessions(for: activeIDs)
+                workspaceVoice.invalidateIfUnauthorized()
+            }
+            pairedDevices = devices
+        }
+        if pairingManager.storageError == nil, !workspaceVoiceConsents.isEmpty {
+            let current = devices.compactMap { pairingManager.credentialFingerprint(deviceID: $0.id) }
+            if !workspaceVoiceConsents.isSubset(of: current) {
+                workspaceVoiceConsents.formIntersection(current)
+            }
+        }
         pairingStatus = updated
         pairingExpiryTask?.cancel()
         pairingExpiryTask = nil
-        if case .codeExpired = updated {
+        var deadlines = devices.filter { !$0.isExpired }.map(\.expiresAt)
+        switch updated {
+        case let .codeReady(expiresAt):
+            deadlines.append(expiresAt)
+        case let .pending(_, expiresAt):
+            pairingCode = nil
+            deadlines.append(expiresAt)
+        default:
             pairingCode = nil
         }
-        let expiry: Date
-        switch updated {
-        case let .codeReady(expiresAt), let .pending(_, expiresAt), let .paired(expiresAt):
-            expiry = expiresAt
-        default:
-            return
-        }
+        guard let expiry = deadlines.min() else { return }
         pairingExpiryTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow) + 0.05))
@@ -338,27 +392,14 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                     authenticatedPeerEndpointID: context.endpointID
                 )
             },
-            unpair: { [unowned self] in
-                Self.unpairLogger.info("Authenticated remote Unpair request received")
-                do {
-                    // Delete the durable credential first. Only then invalidate
-                    // Iroh sessions and publish the unpaired UI state.
-                    try pairingManager.revokeDevice()
-                    publishPairingRevocation()
-                    Self.unpairLogger.info("Durable credential revocation succeeded; Iroh sessions invalidated")
-                    return .success
-                } catch {
-                    refreshPairingStatus()
-                    lastError = error.localizedDescription
-                    Self.unpairLogger.error("Durable credential revocation failed: \(error.localizedDescription, privacy: .public)")
-                    return .failed
-                }
+            unpair: { [unowned self] deviceID in
+                revokePairedDevice(id: deviceID)
             },
             snapshot: { [unowned self] in
                 await snapshot()
             },
-            diagnostics: { [unowned self] in
-                await diagnostics()
+            diagnostics: { [unowned self] deviceID in
+                await diagnostics(deviceID: deviceID)
             },
             history: { [unowned self] request in
                 guard let readService = makeReadService() else { return nil }
@@ -411,8 +452,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 authorizationState
             },
             commandGeneration: { [unowned self] in commandGeneration },
-            execute: { [unowned self] command, authorizeDispatch in
-                guard let controlService else { return .unavailable }
+            execute: { [unowned self] command, deviceID, authorizeDispatch in
+                guard let controlService = controlService(for: deviceID) else { return .unavailable }
                 do {
                     return try await .success(controlService.execute(command, authorizeDispatch: authorizeDispatch))
                 } catch let error as RemoteAgentControlServiceError {
@@ -440,7 +481,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                         desktop: desktopSummary
                     )
                     refreshPairingStatus()
-                    if request.attemptID == nil { invalidatePreviousPairingSessions() }
                     pairingCode = nil
                     lastError = nil
                     return .success(response)
@@ -458,23 +498,23 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                     serverEndpointID: irohAdapter.currentAddress?.endpointID ?? ""
                 )
                 if promoted {
-                    invalidatePreviousPairingSessions()
                     pairingCode = nil
                     lastError = nil
                 }
             },
-            bootstrapSnapshot: { [unowned self] in
-                let result = await snapshot(bootstrap: true)
+            bootstrapSnapshot: { [unowned self] deviceID in
+                let result = await snapshot(bootstrap: true, deviceID: deviceID)
                 lastSnapshotAt = Date()
                 return result
             },
-            workspaceVoiceConsent: { [unowned self] in allowsWorkspaceVoiceDataSharing },
+            workspaceVoiceConsent: { [unowned self] in allowsWorkspaceVoiceDataSharing(deviceID: $0) },
             workspaceVoice: { [unowned self] request, context in
                 let generation = commandGeneration
                 let isAuthorized: @MainActor () -> Bool = { [weak self] in
                     guard let self else { return false }
                     return commandGeneration == generation && authorizationState.allows(.control)
                         && requestRouter.isAuthorized(context)
+                        && (request.action != .start || allowsWorkspaceVoiceDataSharing(deviceID: context.deviceID))
                 }
                 return try workspaceVoice.handle(request, peerEndpointID: context.endpointID, isAuthorized: isAuthorized) { [weak self] in
                     guard let self else { throw RemoteWorkspaceVoiceError.unavailable }
@@ -483,7 +523,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                             guard isAuthorized() else { throw RemoteWorkspaceVoiceError.unavailable }
                         }
                     }
-                    return try makeWorkspaceVoiceAccess(workspaceID: request.workspaceID, isCallAuthorized: isAuthorized)
+                    return try makeWorkspaceVoiceAccess(workspaceID: request.workspaceID, deviceID: context.deviceID, isCallAuthorized: isAuthorized)
                 }
             },
             workspacePresentation: { [unowned self] request, authorizeDispatch in
@@ -516,6 +556,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     private func makeWorkspaceVoiceAccess(
         workspaceID: UUID,
+        deviceID: String,
         isCallAuthorized: @escaping @MainActor () -> Bool
     ) throws -> RemoteWorkspaceVoiceAccess {
         guard let workspace = voiceWindows(workspaceID).first?.workspaceManager.activeWorkspace else {
@@ -555,7 +596,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 )
             },
             dispatch: { [weak self] request, leaseIsValid in
-                guard let self, let controlService, isAuthorized(), leaseIsValid() else {
+                guard let self, isAuthorized(), leaseIsValid(), let controlService = controlService(for: deviceID) else {
                     throw RemoteWorkspaceVoiceError.unavailable
                 }
                 let required = RemoteGatewayRequestRouter.requiredAuthority(for: request.operation)
@@ -586,13 +627,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 self?.authorizationState.allows(.danger) == true
             }
         )
-    }
-
-    private func invalidatePreviousPairingSessions() {
-        commandGeneration &+= 1
-        allowsWorkspaceVoiceDataSharing = false
-        controlService?.clearAttachmentUploads()
-        irohAdapter.revokePeerSessions()
     }
 
     private func startEventPolling() {
@@ -876,26 +910,13 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         )
     }
 
-    private var connectionSummary: RemoteConnectionSummary {
-        let state: RemoteConnectionSummary.State = switch phoneReadiness {
-        case .offline: .disconnected
-        case .syncing, .legacyActive: .connecting
-        case .connected: .connected
-        }
-        return .init(
-            state: state,
-            transport: "iroh",
-            lastConnectedAt: irohDiagnostics.lastSyncedActivityAt
-        )
-    }
-
-    private func snapshot(bootstrap: Bool = false) async -> RemoteSnapshot {
+    private func snapshot(bootstrap: Bool = false, deviceID: String? = nil) async -> RemoteSnapshot {
         let authorization = authorizationState
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
         if windows.isEmpty, !RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: []) {
             return await RemoteSnapshot(
                 desktop: desktopSummary,
-                connection: connectionSummary,
+                connection: irohDiagnostics.connectionSummary(deviceID: deviceID),
                 authorization: authorization,
                 eventCursor: replayBuffer.latestCursor(),
                 transcriptRevisionEpoch: transcriptRevisionEpoch
@@ -914,7 +935,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         )
         return await builder.build(
             desktop: desktopSummary,
-            connection: connectionSummary,
+            connection: irohDiagnostics.connectionSummary(deviceID: deviceID),
             authorization: authorization,
             eventCursor: replayBuffer.latestCursor(),
             transcriptRevisionEpoch: transcriptRevisionEpoch,

@@ -248,7 +248,19 @@
             let hiddenMeasurements = recorder.measuredRowCount
             recorder.bodies = [:]
             recorder.counts = [:]
+            // Measure both histories at the window's final size from the first layout.
+            // Intrinsic sizing can change the lazy stack's estimates after the tail appears.
+            fixture.host.sizingOptions = []
+            fixture.host.frame = fixture.window.contentLayoutRect
+            fixture.host.autoresizingMask = [.width, .height]
             fixture.window.contentView = fixture.host
+            // Let AppKit commit the mount before the readiness probes drive layout.
+            await withCheckedContinuation { continuation in
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                    continuation.resume()
+                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
             var lastProgressAt = ProcessInfo.processInfo.systemUptime
             var tailWasAttached = false
             var witnessedScrollView: NSScrollView?

@@ -3,8 +3,8 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 
-/// Stages only the currently paired phone's uncommitted submission. The gateway
-/// clears the buffer when it revokes pairing or stops. Contents never enter logs.
+/// Each paired device has its own staging buffer. Unpairing discards that
+/// device's drafts. Stopping the gateway discards all drafts.
 @MainActor
 struct RemoteAttachmentUploads {
     struct File {
