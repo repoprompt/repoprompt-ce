@@ -90,8 +90,8 @@ struct RemoteGatewayRoutingServices {
     var confirmIroh: (RemotePairingConfirmation, String) throws -> Void
     var unpair: (String) -> RemoteGatewayRevocationResult
     var snapshot: () async -> RemoteSnapshot?
-    var bootstrapSnapshot: () async -> RemoteSnapshot?
-    var diagnostics: () async -> RemoteDiagnostics?
+    var bootstrapSnapshot: (String) async -> RemoteSnapshot?
+    var diagnostics: (String) async -> RemoteDiagnostics?
     var history: (RemoteHistoryRPCRequest) async throws -> RemoteHistoryPage?
     var transcript: (RemoteGatewayTranscriptRequest) async -> RemoteGatewayTranscriptResult
     var imageAttachment: (RemoteImageAttachmentRequest) async throws -> RemoteImageAttachmentChunk?
@@ -108,7 +108,7 @@ struct RemoteGatewayRoutingServices {
         authorize: @escaping (RemoteGatewayRequestContext) -> Bool,
         unpair: @escaping (String) -> RemoteGatewayRevocationResult,
         snapshot: @escaping () async -> RemoteSnapshot?,
-        diagnostics: @escaping () async -> RemoteDiagnostics?,
+        diagnostics: @escaping (String) async -> RemoteDiagnostics?,
         history: @escaping (RemoteHistoryRPCRequest) async throws -> RemoteHistoryPage?,
         transcript: @escaping (RemoteGatewayTranscriptRequest) async -> RemoteGatewayTranscriptResult,
         replay: @escaping (UInt64?) async -> RemoteEventReplayResult,
@@ -123,7 +123,7 @@ struct RemoteGatewayRoutingServices {
         confirmIroh: @escaping (RemotePairingConfirmation, String) throws -> Void = { _, _ in
             throw RemoteGatewayRouterError.irohUnavailable
         },
-        bootstrapSnapshot: (() async -> RemoteSnapshot?)? = nil,
+        bootstrapSnapshot: ((String) async -> RemoteSnapshot?)? = nil,
         workspaceVoiceConsent: @escaping (String) -> Bool = { _ in false },
         workspaceVoice: @escaping (RemoteWorkspaceVoiceRequest, RemoteGatewayRequestContext) throws -> RemoteWorkspaceVoiceStatus = { _, _ in
             throw RemoteWorkspaceVoiceError.unavailable
@@ -137,7 +137,7 @@ struct RemoteGatewayRoutingServices {
         self.pairIroh = pairIroh
         self.unpair = unpair
         self.snapshot = snapshot
-        self.bootstrapSnapshot = bootstrapSnapshot ?? snapshot
+        self.bootstrapSnapshot = bootstrapSnapshot ?? { _ in await snapshot() }
         self.diagnostics = diagnostics
         self.history = history
         self.transcript = transcript
@@ -220,11 +220,11 @@ final class RemoteGatewayRequestRouter {
             return encode(RemoteUnpairResponse())
 
         case .snapshot:
-            guard let snapshot = await services.bootstrapSnapshot() else { return unavailableReadResponse() }
+            guard let snapshot = await services.bootstrapSnapshot(context.deviceID) else { return unavailableReadResponse() }
             return encodeSnapshot(snapshot)
 
         case .diagnostics:
-            guard let diagnostics = await services.diagnostics() else { return unavailableReadResponse() }
+            guard let diagnostics = await services.diagnostics(context.deviceID) else { return unavailableReadResponse() }
             return encode(diagnostics)
 
         case .workspaces:

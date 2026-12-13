@@ -188,7 +188,7 @@ struct RemotePendingPairing: Codable, Equatable {
     let secretDigest: Data
     let serverEndpointID: String
     let expiresAt: Date
-    let credential: RemoteStoredDeviceCredential
+    var credential: RemoteStoredDeviceCredential
 }
 
 /// One Keychain item is the transaction boundary for prepare, promotion and revocation.
@@ -408,11 +408,19 @@ final class RemotePairingManager {
         guard let index = storedState.devices.firstIndex(where: { $0.deviceID == id }) else {
             throw RemoteGatewaySecurityError.deviceCredentialUnavailable
         }
-        guard !storedState.devices.contains(where: { $0.deviceID != id && Self.namesMatch($0.deviceName, name) }),
-              storedState.pending.map({ now() >= $0.expiresAt || !Self.namesMatch($0.credential.deviceName, name) }) ?? true
-        else { throw RemoteGatewaySecurityError.duplicateNickname }
+        let endpoint = storedState.devices[index].irohPeerEndpointID
+        let replacing = storedState.pending?.credential.irohPeerEndpointID == endpoint
+        if storedState.devices.contains(where: { $0.deviceID != id && Self.namesMatch($0.deviceName, name) }) {
+            throw RemoteGatewaySecurityError.duplicateNickname
+        }
+        if !replacing, let pending = storedState.pending, now() < pending.expiresAt,
+           Self.namesMatch(pending.credential.deviceName, name)
+        {
+            throw RemoteGatewaySecurityError.duplicateNickname
+        }
         var updated = storedState
         updated.devices[index].deviceName = name
+        if replacing { updated.pending?.credential.deviceName = name }
         try save(updated)
     }
 
@@ -553,7 +561,10 @@ final class RemotePairingManager {
             throw RemoteGatewaySecurityError.confirmationRejected
         }
         guard now() < pending.expiresAt else { throw RemoteGatewaySecurityError.pairingSecretExpired }
-        try activate(pending.credential)
+        // Version 1 could stage a duplicate name before upgrading to multiple devices.
+        var credential = pending.credential
+        credential.deviceName = availableNickname(credential.deviceName, endpoint: credential.irohPeerEndpointID)
+        try activate(credential)
         return true
     }
 
@@ -673,32 +684,33 @@ final class RemotePairingManager {
         storedState = state
     }
 
+    private func availableNickname(_ deviceName: String, endpoint: String) -> String {
+        if let previous = storedState.devices.first(where: { $0.irohPeerEndpointID == endpoint }) {
+            return previous.deviceName
+        }
+        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bounded = String(trimmedName.prefix(Self.maximumDeviceNameCharacters)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseName = bounded.isEmpty ? "Remote device" : bounded
+        var proposed = baseName
+        var number = 2
+        while storedState.devices.contains(where: { Self.namesMatch($0.deviceName, proposed) }) {
+            let suffix = " (\(number))"
+            proposed = String(baseName.prefix(Self.maximumDeviceNameCharacters - suffix.count)) + suffix
+            number += 1
+        }
+        return proposed
+    }
+
     private func createCredential(
         deviceName: String,
         irohPeerEndpointID: String,
         attemptID: UUID?
     ) throws -> RemoteStoredDeviceCredential {
-        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bounded = String(trimmedName.prefix(Self.maximumDeviceNameCharacters)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseName = bounded.isEmpty ? "Remote device" : bounded
-        let nickname: String
-        if let previous = storedState.devices.first(where: { $0.irohPeerEndpointID == irohPeerEndpointID }) {
-            nickname = previous.deviceName
-        } else {
-            var proposed = baseName
-            var number = 2
-            while storedState.devices.contains(where: { Self.namesMatch($0.deviceName, proposed) }) {
-                let suffix = " (\(number))"
-                proposed = String(baseName.prefix(Self.maximumDeviceNameCharacters - suffix.count)) + suffix
-                number += 1
-            }
-            nickname = proposed
-        }
-        return try RemoteStoredDeviceCredential(
+        try RemoteStoredDeviceCredential(
             deviceID: UUID().uuidString,
             credential: remoteBase64URL(randomBytes(48)),
             expiresAt: now().addingTimeInterval(Self.credentialLifetime),
-            deviceName: nickname,
+            deviceName: availableNickname(deviceName, endpoint: irohPeerEndpointID),
             irohPeerEndpointID: irohPeerEndpointID,
             pairingAttemptID: attemptID
         )

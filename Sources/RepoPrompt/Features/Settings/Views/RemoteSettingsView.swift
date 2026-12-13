@@ -66,9 +66,11 @@ struct RemoteSettingsView: View {
                 if gateway.isEnabled {
                     LabeledContent("Listener", value: listenerStatus)
                 }
-                if gateway.pairedDevices.count == 1, gateway.isPhoneConnected, gateway.irohDiagnostics.path != .unknown {
+                if gateway.pairedDevices.count == 1, let device = gateway.pairedDevices.first,
+                   let peer = gateway.irohDiagnostics.peers[device.id], peer.readiness == .connected, peer.path != .unknown
+                {
                     LabeledContent("Iroh path") {
-                        Text(gateway.irohDiagnostics.path.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
+                        Text(peer.path.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
                     }
                 }
 
@@ -103,7 +105,7 @@ struct RemoteSettingsView: View {
 
     private var gatewayStatus: String {
         if gateway.isPaired {
-            let count = gateway.irohDiagnostics.readinessByDevice.values.count(where: { $0 == .connected })
+            let count = gateway.irohDiagnostics.peers.values.count(where: { $0.readiness == .connected })
             return count == 0 ? "Paired" : "\(count) connected"
         }
         return switch gateway.pairingStatus {
@@ -323,7 +325,7 @@ private struct RemoteDeviceRow: View {
 
     private var status: String {
         if device.isExpired { return "Expired" }
-        return switch gateway.irohDiagnostics.readinessByDevice[device.id] ?? .offline {
+        return switch gateway.irohDiagnostics.peers[device.id]?.readiness ?? .offline {
         case .offline: "Offline"
         case .syncing: "Syncing"
         case .connected: "Connected"

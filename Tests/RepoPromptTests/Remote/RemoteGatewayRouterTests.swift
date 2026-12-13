@@ -158,7 +158,10 @@ final class RemoteGatewayRouterTests: XCTestCase {
             kind: .rpcResponse, messageID: UUID(), encoding: RemoteRPCResponse(result: fullJSON, syncTicket: UUID())
         )
         XCTAssertThrowsError(try oldFrame.validateEncodedLimit(direction: .serverResponse))
-        let router = makeRouter(snapshot: { full }, bootstrapSnapshot: { await snapshot(bootstrap: true) })
+        let router = makeRouter(snapshot: { full }, bootstrapSnapshot: { deviceID in
+            XCTAssertEqual(deviceID, "device")
+            return await snapshot(bootstrap: true)
+        })
         let context = RemoteGatewayRequestContext.testPeer(authorizationHeader: "Bearer valid")
         let reply = await router.route(.snapshot, context: context)
         XCTAssertEqual(reply.status, 200)
@@ -204,7 +207,7 @@ final class RemoteGatewayRouterTests: XCTestCase {
         let builder = RemoteSnapshotBuilder(
             workspaceCatalog: workspaces, sessionQuery: sessions, workflowCatalog: StaticRemoteCatalogService()
         )
-        let router = makeRouter(bootstrapSnapshot: {
+        let router = makeRouter(bootstrapSnapshot: { _ in
             await builder.build(
                 desktop: .init(instanceID: "desktop", displayName: "Mac", appVersion: "test", isAvailable: true),
                 connection: .init(state: .connecting), authorization: .init(), bootstrap: true
@@ -238,7 +241,7 @@ final class RemoteGatewayRouterTests: XCTestCase {
             )],
             eventCursor: 73, transcriptRevisionEpoch: epoch
         )
-        let router = makeRouter(bootstrapSnapshot: { snapshot })
+        let router = makeRouter(bootstrapSnapshot: { _ in snapshot })
         let reply = await router.route(.snapshot, context: .testPeer(authorizationHeader: "Bearer valid"))
         XCTAssertEqual(reply.status, 200)
         let data = try json(from: reply)
@@ -649,7 +652,7 @@ final class RemoteGatewayRouterTests: XCTestCase {
         pairIroh: @escaping (RemoteIrohPairingRequest, String) -> Result<RemoteIrohPairingResponse, Error> = { _, _ in
             .failure(TestFailure.unexpectedResponse)
         },
-        bootstrapSnapshot: (() async -> RemoteSnapshot?)? = nil,
+        bootstrapSnapshot: ((String) async -> RemoteSnapshot?)? = nil,
         workspaceVoiceConsent: @escaping (String) -> Bool = { _ in false },
         workspaceVoice: @escaping (RemoteWorkspaceVoiceRequest, RemoteGatewayRequestContext) throws -> RemoteWorkspaceVoiceStatus = { _, _ in
             throw TestFailure.unexpectedResponse
@@ -662,7 +665,7 @@ final class RemoteGatewayRouterTests: XCTestCase {
             authorize: authorize,
             unpair: unpair,
             snapshot: snapshot,
-            diagnostics: { nil },
+            diagnostics: { _ in nil },
             history: { _ in nil },
             transcript: { _ in .unavailable },
             replay: replay,
@@ -903,7 +906,8 @@ final class RemoteIrohSecurityTests: XCTestCase {
             deviceName: "Old phone", irohPeerEndpointID: endpointID("b")
         )
         let decoded = try RemoteStoredPairingState.decode(JSONEncoder().encode(legacy))
-        let manager = makeManager(clock: clock, storedState: decoded)
+        var disk = decoded
+        let manager = makeManager(clock: clock, storedState: decoded, persist: { disk = $0 })
         XCTAssertTrue(manager.isPaired)
         let additional = try manager.issueAdvertisement(server: .init(endpointID: endpointID("a")))
         XCTAssertThrowsError(try prepare(pairingRequest(secret: additional.oneTimeSecret), on: manager))
@@ -913,7 +917,38 @@ final class RemoteIrohSecurityTests: XCTestCase {
         let issued = try manager.issueAdvertisement(server: .init(endpointID: endpointID("a")))
         let receipt = try prepare(pairingRequest(secret: issued.oneTimeSecret), on: manager)
         XCTAssertFalse(manager.isPaired)
-        XCTAssertTrue(try confirm(confirmation(for: receipt), on: manager))
+        try manager.renameDevice(id: legacy.deviceID, nickname: "Old phone")
+        try manager.renameDevice(id: legacy.deviceID, nickname: "Travel")
+        XCTAssertEqual(disk.pending?.credential.deviceName, "Travel")
+        let reopened = try makeManager(clock: clock, storedState: RemoteStoredPairingState.decode(JSONEncoder().encode(disk)))
+        XCTAssertTrue(try confirm(confirmation(for: receipt), on: reopened))
+        XCTAssertEqual(reopened.pairedDevices.map(\.nickname), ["Travel"])
+        XCTAssertTrue(isAuthorized(receipt, on: reopened))
+    }
+
+    func testVersionOnePendingConfirmationDisambiguatesAnExpiredDevicesName() throws {
+        struct Legacy: Encodable {
+            let version = 1
+            let active: RemoteStoredDeviceCredential
+            let pending: RemotePendingPairing
+        }
+        let clock = TestClock(Date(timeIntervalSince1970: 5050))
+        var disk = RemoteStoredPairingState()
+        let manager = makeManager(clock: clock, persist: { disk = $0 })
+        let code = try manager.issueAdvertisement(server: .init(endpointID: endpointID("a")))
+        let receipt = try prepare(pairingRequest(secret: code.oneTimeSecret), on: manager)
+        let legacy = try Legacy(
+            active: .init(
+                deviceID: "expired", credential: "old", expiresAt: clock.date,
+                deviceName: "phone", irohPeerEndpointID: endpointID("c")
+            ),
+            pending: XCTUnwrap(disk.pending)
+        )
+        let restored = try RemoteStoredPairingState.decode(JSONEncoder().encode(legacy))
+        let reopened = makeManager(clock: clock, storedState: restored)
+        XCTAssertTrue(try confirm(confirmation(for: receipt), on: reopened))
+        XCTAssertEqual(reopened.pairedDevices.map(\.nickname), ["phone", "Phone (2)"])
+        XCTAssertTrue(isAuthorized(receipt, on: reopened))
     }
 
     func testAddingDevicePreservesAuthorizationAndRevocationIsIndependentAcrossRestarts() throws {
@@ -1062,6 +1097,23 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertThrowsError(try prepare(request, on: manager, peer: "invalid-endpoint"))
         _ = try prepare(request, on: manager)
         XCTAssertEqual(disk.pending?.credential.deviceName.count, RemotePairingManager.maximumDeviceNameCharacters)
+    }
+
+    func testSyncingDeviceDoesNotInheritAnotherDevicesConfirmedConnection() {
+        let date = Date(timeIntervalSince1970: 6000)
+        var diagnostics = RemoteIrohGatewayDiagnostics()
+        diagnostics.peers = [
+            "phone": .init(readiness: .connected, path: .relay, lastSyncedActivityAt: date),
+            "tablet": .init(readiness: .syncing, path: .localDirect, lastSyncedActivityAt: nil)
+        ]
+        XCTAssertEqual(diagnostics.connectionSummary(deviceID: nil).state, .connected)
+        XCTAssertEqual(diagnostics.connectionSummary(deviceID: "phone").lastConnectedAt, date)
+        let tablet = diagnostics.connectionSummary(deviceID: "tablet")
+        XCTAssertEqual(tablet.state, .connecting)
+        XCTAssertNil(tablet.lastConnectedAt)
+        diagnostics.peers.removeValue(forKey: "phone")
+        XCTAssertEqual(diagnostics.connectionSummary(deviceID: "phone").state, .disconnected)
+        XCTAssertEqual(diagnostics.phoneReadiness, .syncing)
     }
 
     func testFailedFirstSyncDoesNotReportConnected() throws {

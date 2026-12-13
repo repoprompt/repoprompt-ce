@@ -13,16 +13,40 @@ enum RemoteIrohPhoneReadiness: Equatable {
 struct RemoteIrohGatewayDiagnostics: Equatable {
     var state = "stopped"
     var endpointID: String?
-    var path: RemoteIrohPathKind = .unknown
-    var readinessByDevice: [String: RemoteIrohPhoneReadiness] = [:]
-    var activePeerCount: Int {
-        readinessByDevice.count
+    struct Peer: Equatable {
+        let readiness: RemoteIrohPhoneReadiness
+        let path: RemoteIrohPathKind
+        let lastSyncedActivityAt: Date?
     }
 
-    var phoneReadiness: RemoteIrohPhoneReadiness = .offline
+    var peers: [String: Peer] = [:]
+    var phoneReadiness: RemoteIrohPhoneReadiness {
+        if peers.values.contains(where: { $0.readiness == .connected }) { return .connected }
+        if peers.values.contains(where: { $0.readiness == .syncing }) { return .syncing }
+        return peers.isEmpty ? .offline : .legacyActive
+    }
+
+    func connectionSummary(deviceID: String?) -> RemoteConnectionSummary {
+        let readiness: RemoteIrohPhoneReadiness
+        let lastConnectedAt: Date?
+        if let deviceID {
+            let peer = peers[deviceID]
+            readiness = peer?.readiness ?? .offline
+            lastConnectedAt = peer?.lastSyncedActivityAt
+        } else {
+            readiness = phoneReadiness
+            lastConnectedAt = peers.values.compactMap(\.lastSyncedActivityAt).max()
+        }
+        let state: RemoteConnectionSummary.State = switch readiness {
+        case .offline: .disconnected
+        case .syncing, .legacyActive: .connecting
+        case .connected: .connected
+        }
+        return .init(state: state, transport: "iroh", lastConnectedAt: lastConnectedAt)
+    }
+
     var lastTransitionAt: Date?
     var lastError: String?
-    var lastSyncedActivityAt: Date?
 }
 
 /// Production framed-QUIC adapter. Rust owns Iroh/QUIC and reports the
@@ -88,6 +112,7 @@ final class RemoteIrohGatewayAdapter {
         let deviceID: String
         let authorizationHeader: String
         var sync: SyncState
+        var path: RemoteIrohPathKind
 
         func context(endpointID: String) -> RemoteGatewayRequestContext {
             .init(endpointID: endpointID, deviceID: deviceID, authorizationHeader: authorizationHeader)
@@ -191,10 +216,7 @@ final class RemoteIrohGatewayAdapter {
         activeGeneration = nil
         update {
             $0.state = "stopped"
-            $0.readinessByDevice = [:]
-            $0.phoneReadiness = .offline
-            $0.lastSyncedActivityAt = nil
-            $0.path = .unknown
+            $0.peers = [:]
         }
         if let stopping {
             Task { try? await stopping.shutdown() }
@@ -241,7 +263,6 @@ final class RemoteIrohGatewayAdapter {
         requestReceived()
         let path = request.path
         update {
-            $0.path = path
             $0.lastError = nil
         }
 
@@ -273,6 +294,7 @@ final class RemoteIrohGatewayAdapter {
             let response = try await response(
                 to: frame,
                 peerEndpointID: peerEndpointID,
+                path: path,
                 pairing: &pairing
             )
             pairing?.failure = .encodeResponse
@@ -302,6 +324,7 @@ final class RemoteIrohGatewayAdapter {
                response.kind != .streamError,
                var session = try? authenticatedSession(peerEndpointID, sessionID: frame.sessionID)
             {
+                session.path = path
                 session.sync.recordActivity()
                 sessions[peerEndpointID] = session
                 publishSessionCount()
@@ -343,6 +366,7 @@ final class RemoteIrohGatewayAdapter {
     private func response(
         to frame: RemoteWireFrame,
         peerEndpointID: String,
+        path: RemoteIrohPathKind,
         pairing: inout SentryTelemetryBootstrap.PairingContext?
     ) async throws -> RemoteWireFrame {
         guard frame.wireVersion == RemoteWireProtocol.currentVersion else {
@@ -389,6 +413,7 @@ final class RemoteIrohGatewayAdapter {
             guard session.sync.confirm(ticket) else {
                 throw RemoteIrohGatewayAdapterError.syncRequired
             }
+            session.path = path
             sessions[peerEndpointID] = session
             publishSessionCount()
             return try RemoteWireFrame(kind: .syncConfirmed, messageID: frame.messageID, encoding: ticket)
@@ -423,7 +448,7 @@ final class RemoteIrohGatewayAdapter {
             sessions[peerEndpointID] = Session(
                 deviceID: hello.deviceID,
                 authorizationHeader: "Bearer \(hello.credential)",
-                sync: sync
+                sync: sync, path: path
             )
             publishSessionCount()
             let accepted = RemoteHelloAccepted(
@@ -694,29 +719,17 @@ final class RemoteIrohGatewayAdapter {
 
     private func publishSessionCount() {
         let now = Date()
-        let active = sessions.values.filter { $0.sync.readiness(at: now) != .offline }
-        var readinessByDevice: [String: RemoteIrohPhoneReadiness] = [:]
-        for session in active {
-            readinessByDevice[session.deviceID] = session.sync.readiness(at: now)
+        var peers: [String: RemoteIrohGatewayDiagnostics.Peer] = [:]
+        for session in sessions.values {
+            let readiness = session.sync.readiness(at: now)
+            guard readiness != .offline else { continue }
+            peers[session.deviceID] = .init(
+                readiness: readiness, path: session.path,
+                lastSyncedActivityAt: session.sync.hasConfirmedSync ? session.sync.lastActivityAt : nil
+            )
         }
-        let lastSyncedActivity = active.filter(\.sync.hasConfirmedSync).compactMap(\.sync.lastActivityAt).max()
-        let readiness = if lastSyncedActivity != nil {
-            RemoteIrohPhoneReadiness.connected
-        } else if active.contains(where: { $0.sync.sessionID != nil }) {
-            RemoteIrohPhoneReadiness.syncing
-        } else {
-            active.isEmpty ? RemoteIrohPhoneReadiness.offline : .legacyActive
-        }
-        guard diagnostics.readinessByDevice != readinessByDevice || diagnostics.phoneReadiness != readiness
-            || diagnostics.lastSyncedActivityAt != lastSyncedActivity
-        else {
-            return
-        }
-        update {
-            $0.readinessByDevice = readinessByDevice
-            $0.phoneReadiness = readiness
-            $0.lastSyncedActivityAt = lastSyncedActivity
-        }
+        guard diagnostics.peers != peers else { return }
+        update { $0.peers = peers }
     }
 }
 

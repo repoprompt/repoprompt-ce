@@ -123,7 +123,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     func configure(windowStatesManager: WindowStatesManager) {
         if self.windowStatesManager !== windowStatesManager {
-            controlServices.removeAll()
+            retainControlServices(for: [])
             self.windowStatesManager = windowStatesManager
         }
         if isEnabled, !isRunning {
@@ -140,6 +140,13 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             .replacingOccurrences(of: "/", with: "_")
             .trimmingCharacters(in: CharacterSet(charactersIn: "="))
         return "rpremote://pair?payload=\(payload)"
+    }
+
+    private func retainControlServices(for deviceIDs: Set<String>) {
+        // Commands can retain a service across an await. Discard its drafts immediately.
+        for id in controlServices.keys where !deviceIDs.contains(id) {
+            controlServices.removeValue(forKey: id)?.clearAttachmentUploads()
+        }
     }
 
     private func controlService(for deviceID: String) -> WindowRemoteAgentControlService? {
@@ -190,7 +197,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 commandGeneration &+= 1
             }
             if !RemoteAuthorizationState(defaultLevel: newValue).allows(.control) {
-                controlServices.removeAll()
+                retainControlServices(for: [])
                 workspaceVoice.invalidate()
             }
             defaults.set(newValue.rawValue, forKey: Self.defaultAuthorityKey)
@@ -246,7 +253,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     func stop() {
         commandGeneration &+= 1
         workspaceVoice.invalidate()
-        controlServices.removeAll()
+        retainControlServices(for: [])
         eventPollTask?.cancel()
         eventPollTask = nil
         detachedObservationPublishTask?.cancel()
@@ -264,7 +271,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         availabilityController.releaseSleepAssertion()
     }
 
-    func diagnostics() async -> RemoteDiagnostics {
+    func diagnostics(deviceID: String) async -> RemoteDiagnostics {
         await RemoteDiagnostics(
             gatewayState: isRunning ? "running" : "stopped",
             lastRequestAt: lastRequestAt,
@@ -275,8 +282,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             notificationRegistration: false,
             irohState: irohDiagnostics.state,
             irohEndpointID: irohDiagnostics.endpointID,
-            irohPath: irohDiagnostics.path,
-            irohActivePeerCount: irohDiagnostics.activePeerCount,
+            irohPath: irohDiagnostics.peers[deviceID]?.path ?? .unknown,
+            irohActivePeerCount: irohDiagnostics.peers.count,
             irohLastTransitionAt: irohDiagnostics.lastTransitionAt,
             irohLastError: irohDiagnostics.lastError
         )
@@ -335,7 +342,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         guard pairingStatus != updated || pairedDevices != devices else { return }
         if pairedDevices != devices {
             let activeIDs = Set(devices.filter { !$0.isExpired }.map(\.id))
-            controlServices = controlServices.filter { activeIDs.contains($0.key) }
+            retainControlServices(for: activeIDs)
             if !pairedDevices.isEmpty {
                 irohAdapter.retainSessions(for: activeIDs)
                 workspaceVoice.invalidateIfUnauthorized()
@@ -391,8 +398,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             snapshot: { [unowned self] in
                 await snapshot()
             },
-            diagnostics: { [unowned self] in
-                await diagnostics()
+            diagnostics: { [unowned self] deviceID in
+                await diagnostics(deviceID: deviceID)
             },
             history: { [unowned self] request in
                 guard let readService = makeReadService() else { return nil }
@@ -495,8 +502,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                     lastError = nil
                 }
             },
-            bootstrapSnapshot: { [unowned self] in
-                let result = await snapshot(bootstrap: true)
+            bootstrapSnapshot: { [unowned self] deviceID in
+                let result = await snapshot(bootstrap: true, deviceID: deviceID)
                 lastSnapshotAt = Date()
                 return result
             },
@@ -903,26 +910,13 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         )
     }
 
-    private var connectionSummary: RemoteConnectionSummary {
-        let state: RemoteConnectionSummary.State = switch phoneReadiness {
-        case .offline: .disconnected
-        case .syncing, .legacyActive: .connecting
-        case .connected: .connected
-        }
-        return .init(
-            state: state,
-            transport: "iroh",
-            lastConnectedAt: irohDiagnostics.lastSyncedActivityAt
-        )
-    }
-
-    private func snapshot(bootstrap: Bool = false) async -> RemoteSnapshot {
+    private func snapshot(bootstrap: Bool = false, deviceID: String? = nil) async -> RemoteSnapshot {
         let authorization = authorizationState
         let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
         if windows.isEmpty, !RemoteDetachedCanonicalHostResolver.hasDetachedHosts(windows: []) {
             return await RemoteSnapshot(
                 desktop: desktopSummary,
-                connection: connectionSummary,
+                connection: irohDiagnostics.connectionSummary(deviceID: deviceID),
                 authorization: authorization,
                 eventCursor: replayBuffer.latestCursor(),
                 transcriptRevisionEpoch: transcriptRevisionEpoch
@@ -941,7 +935,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         )
         return await builder.build(
             desktop: desktopSummary,
-            connection: connectionSummary,
+            connection: irohDiagnostics.connectionSummary(deviceID: deviceID),
             authorization: authorization,
             eventCursor: replayBuffer.latestCursor(),
             transcriptRevisionEpoch: transcriptRevisionEpoch,
