@@ -798,53 +798,59 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
     }
 
     func testCancellationDuringOracleCloneReopensTheConfiguredFork() async throws {
-        for delegated in [false, true] {
-            try await withFixture(bindSource: true) { fixture in
-                let manager = fixture.window.workspaceManager
-                let workspace = try XCTUnwrap(manager.activeWorkspace)
-                let cutoff = try XCTUnwrap(fixture.sourceSession.items.last?.id)
-                fixture.viewModel.test_setAgentSessionSaver { session, workspace, count in
-                    try await AgentSessionDataService.shared.saveAgentSession(
-                        session, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
-                    )
-                }
-                var clonedID: UUID?
-                fixture.viewModel.test_afterHandoffChatClone = { destination in
-                    clonedID = manager.composeTab(with: destination.tabID)?.activeAgentSessionID
-                    XCTAssertEqual(clonedID, destination.activeAgentSessionID)
-                    XCTAssertTrue(destination.qualifiedRestorationReadiness.isAuthoritative)
-                    withUnsafeCurrentTask { $0?.cancel() }
-                }
-                let authorization: (@MainActor () -> Bool)? = delegated ? { true } : nil
-                let fork = Task { @MainActor in
-                    try await fixture.viewModel.prepareHandoffToNewTab(
-                        upToItemID: cutoff, destinationAgent: fixture.sourceSession.selectedAgent,
-                        destinationModelRaw: fixture.sourceSession.selectedModelRaw,
-                        destinationReasoningEffortRaw: fixture.sourceSession.selectedReasoningEffortRaw,
-                        activateDestination: false, inheritOversightLinks: false, isStillAuthorized: authorization
-                    )
-                }
-                let tabID = try await fork.value
-                let sessionID = try XCTUnwrap(clonedID)
-                let saved = try await AgentSessionDataService.shared.readSavedConversation(id: sessionID, for: workspace)
-                let payload = try XCTUnwrap(saved)
-                XCTAssertEqual(payload.pendingHandoffSourceItemID, cutoff)
-                XCTAssertNotNil(payload.pendingHandoffPayload)
-                XCTAssertNil(payload.pendingHandoffExecutionLocationFailure)
-                XCTAssertEqual(payload.worktreeBindings, fixture.sourceSession.worktreeBindings)
-                await drainFixtureSaves(fixture.viewModel)
-                let replacement = AgentModeViewModel.TabSession(tabID: tabID)
-                fixture.viewModel.test_replaceSessionForDeferredHydration(tabID: tabID, with: replacement)
-                _ = fixture.viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: replacement, updateWorkspaceMetadata: false)
-                let reopened = await fixture.viewModel.ensureSessionReady(tabID: tabID)
-                XCTAssertTrue(reopened === replacement)
-                XCTAssertTrue(reopened.qualifiedRestorationReadiness.isAuthoritative)
-                XCTAssertEqual(reopened.pendingHandoff.payload, payload.pendingHandoffPayload)
-                XCTAssertEqual(reopened.worktreeBindings, payload.worktreeBindings)
-                XCTAssertFalse(reopened.items.isEmpty)
-                XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
-            }
+        try await withFixture(bindSource: true) { fixture in
+            try await assertReopensAfterCloneCancellation(fixture, authorization: nil)
         }
+        try await withFixture(bindSource: true) { fixture in
+            try await assertReopensAfterCloneCancellation(fixture, authorization: { true })
+        }
+    }
+
+    private func assertReopensAfterCloneCancellation(
+        _ fixture: Fixture, authorization: (@MainActor () -> Bool)?
+    ) async throws {
+        let manager = fixture.window.workspaceManager
+        let workspace = try XCTUnwrap(manager.activeWorkspace)
+        let cutoff = try XCTUnwrap(fixture.sourceSession.items.last?.id)
+        fixture.viewModel.test_setAgentSessionSaver { session, workspace, count in
+            try await AgentSessionDataService.shared.saveAgentSession(
+                session, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+            )
+        }
+        var clonedID: UUID?
+        fixture.viewModel.test_afterHandoffChatClone = { destination in
+            clonedID = manager.composeTab(with: destination.tabID)?.activeAgentSessionID
+            XCTAssertEqual(clonedID, destination.activeAgentSessionID)
+            XCTAssertTrue(destination.qualifiedRestorationReadiness.isAuthoritative)
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let fork = Task<UUID, Error> { @MainActor in
+            try await fixture.viewModel.prepareHandoffToNewTab(
+                upToItemID: cutoff, destinationAgent: fixture.sourceSession.selectedAgent,
+                destinationModelRaw: fixture.sourceSession.selectedModelRaw,
+                destinationReasoningEffortRaw: fixture.sourceSession.selectedReasoningEffortRaw,
+                activateDestination: false, inheritOversightLinks: false, isStillAuthorized: authorization
+            )
+        }
+        let tabID = try await fork.value
+        let sessionID = try XCTUnwrap(clonedID)
+        let saved = try await AgentSessionDataService.shared.readSavedConversation(id: sessionID, for: workspace)
+        let payload = try XCTUnwrap(saved)
+        XCTAssertEqual(payload.pendingHandoffSourceItemID, cutoff)
+        XCTAssertNotNil(payload.pendingHandoffPayload)
+        XCTAssertNil(payload.pendingHandoffExecutionLocationFailure)
+        XCTAssertEqual(payload.worktreeBindings, fixture.sourceSession.worktreeBindings)
+        await drainFixtureSaves(fixture.viewModel)
+        let replacement = AgentModeViewModel.TabSession(tabID: tabID)
+        fixture.viewModel.test_replaceSessionForDeferredHydration(tabID: tabID, with: replacement)
+        _ = fixture.viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: replacement, updateWorkspaceMetadata: false)
+        let reopened = await fixture.viewModel.ensureSessionReady(tabID: tabID)
+        XCTAssertTrue(reopened === replacement)
+        XCTAssertTrue(reopened.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertEqual(reopened.pendingHandoff.payload, payload.pendingHandoffPayload)
+        XCTAssertEqual(reopened.worktreeBindings, payload.worktreeBindings)
+        XCTAssertFalse(reopened.items.isEmpty)
+        XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
     }
 
     func testHandoffUsesOriginalSourceSettingsOrRejectsPostCloneSourceChanges() async throws {

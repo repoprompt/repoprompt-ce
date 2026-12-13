@@ -907,7 +907,7 @@ extension AgentTranscriptIO {
             logHandoffDebug("block kind=\(block.kind) rows=\(block.rows.count) groupedSections=\(block.groupedHistory?.sections.count ?? 0) activityIDs=\(block.activityIDs.count)")
             if block.kind == .groupedHistory {
                 if let summary = block.groupedHistory?.summary,
-                   let summaryItem = groupedHistorySummaryItem(for: block, summary: summary)
+                   let summaryItem = groupedHistorySummaryItem(for: block, summary: summary, turnStart: turnsByID[block.turnID]?.startedAt)
                 {
                     logHandoffDebug("groupedHistory summary hiddenTools=\(summary.hiddenToolCardCount) hiddenAssistant=\(summary.hiddenAssistantCount) hiddenProgress=\(summary.hiddenProgressCount) hiddenNotes=\(summary.hiddenNoteCount)")
                     entries.append(HandoffExportEntry(
@@ -1200,7 +1200,7 @@ extension AgentTranscriptIO {
 
     static func groupedHistorySummaryItem(
         for block: AgentTranscriptRenderBlock,
-        summary: AgentTranscriptGroupedHistorySummary
+        summary: AgentTranscriptGroupedHistorySummary, turnStart: Date? = nil
     ) -> AgentChatItem? {
         let text = AgentTranscriptSummaryTextFormatter.groupedHistoryHandoffText(summary: summary)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1208,7 +1208,7 @@ extension AgentTranscriptIO {
         let childRows = block.groupedHistory?.sections
             .flatMap(\.childBlocks)
             .flatMap(\.rows) ?? []
-        let timestamp = childRows.map(\.timestamp).min() ?? Date()
+        let timestamp = childRows.map(\.timestamp).min() ?? turnStart ?? Date()
         let sequenceIndex = childRows.map(\.sequenceIndex).min() ?? Int.max
         return AgentChatItem(
             timestamp: timestamp,

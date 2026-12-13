@@ -309,7 +309,7 @@ actor ChatDataService {
 
     // MARK: - Lightweight decode helpers
 
-    private struct ChatSessionHeader: Decodable {
+    struct ChatSessionHeader: Decodable {
         struct StoredMessageHeader: Decodable {
             let id: UUID
         }
@@ -846,6 +846,23 @@ actor ChatDataService {
         }
         guard session.id == id else { throw ChatToolError.invalidParams("Chat file identity changed") }
         return session
+    }
+
+    /// Read UUIDs without materializing message bodies or applying chat retention.
+    func handoffHeaders(for workspace: WorkspaceModel) async throws -> [ChatSessionHeader] {
+        let folder = workspaceFolder(for: workspace).appendingPathComponent("Chats")
+        guard let revision = Self.settledFileRevision(folder: folder) else { return [] }
+        let files = try await chatSessionFiles(for: workspace)
+        var result: [ChatSessionHeader] = []
+        for file in files {
+            try Task.checkCancellation()
+            try AppProfileLocations.current.validateMetadataFile(file)
+            let header = try decoder.decode(ChatSessionHeader.self, from: Data(contentsOf: file, options: .mappedIfSafe))
+            guard header.workspaceID == workspace.id else { continue }
+            guard file.lastPathComponent == "ChatSession-\(header.id.uuidString).json" else { return [] }
+            result.append(header)
+        }
+        return Self.settledFileRevision(folder: folder) == revision ? result : []
     }
 
     /// Oracle reads must never trigger history-limit deletion.

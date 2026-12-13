@@ -396,14 +396,18 @@ package extension AgentSessionDataService {
             }
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
-        let receipt = try await writeDataAtomically(encodedData, to: fileURL)
+        let receipt = if durability == .createIfAbsent {
+            try await diskWriter.createIfAbsent(data: encodedData, url: fileURL)
+        } else {
+            try await writeDataAtomically(encodedData, to: fileURL)
+        }
         #if DEBUG
             if let testAfterSessionWriteHook {
                 await testAfterSessionWriteHook(fileURL)
             }
         #endif
         try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
-        if durability == .requireOwnCommit, receipt == nil { throw StrictSaveError.superseded }
+        if durability != .allowCoalescing, receipt == nil { throw StrictSaveError.superseded }
         if let receipt {
             let record = AgentSessionMetadataRecord.record(
                 from: session, fileURL: fileURL,
