@@ -445,6 +445,7 @@ extension WorkspaceManagerViewModel {
             workspaceID: workspaceID, source: .agentSessionLifecycleAdmission, publishWorkingCapture: false
         )
         guard let stored = await durableWorkspaceForMutationReadback(workspaceID: workspaceID),
+              !stored.composeTabsDecodeWasLossy, stored.consolidatedIntoWorkspaceID == nil,
               activeWorkspaceID == workspaceID,
               activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID
         else { return false }

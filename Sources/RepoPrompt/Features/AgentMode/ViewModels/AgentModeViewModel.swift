@@ -1282,6 +1282,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             set { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement = newValue }
         }
 
+        var test_persistHandoffCarrier: (@MainActor (AgentSessionCreationHandle) async -> Bool)?
         var test_afterHandoffDestinationCreation: (@MainActor (TabSession) async -> Void)?
         var test_afterHandoffChatClone: (@MainActor (TabSession) async -> Void)?
         var test_updateBindingsCallCount: Int = 0

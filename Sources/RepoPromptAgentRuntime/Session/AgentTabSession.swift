@@ -1819,7 +1819,19 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// The fresh writer owns an unbound tab until the first acknowledged transcript.
     /// Only this creation owner may publish its ID, including on a configured retry.
-    package var unpublishedCarrier: (ownerID: UUID, displayName: String)?
+    package struct PendingCarrier {
+        package let ownerID: UUID
+        package let displayName: String
+        package var installed = false
+        var configuredPayloadSaved = false
+
+        package init(ownerID: UUID, displayName: String) {
+            self.ownerID = ownerID
+            self.displayName = displayName
+        }
+    }
+
+    package var unpublishedCarrier: PendingCarrier?
 
     #if DEBUG
         package var test_beforeQuietMetadataSeal: (() -> Void)?

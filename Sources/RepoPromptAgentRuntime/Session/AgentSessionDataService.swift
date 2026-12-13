@@ -155,7 +155,6 @@ package actor AgentSessionDataService {
     package enum SaveDurability {
         case allowCoalescing
         case requireOwnCommit
-        case createIfAbsent
     }
 
     package enum StrictSaveError: Error {
@@ -176,7 +175,7 @@ package actor AgentSessionDataService {
         guard !session.subscriptionAccountBinding.blocksProviderOperations else {
             throw StrictSaveError.accountBindingNotWritable
         }
-        if durability != .allowCoalescing { try Task.checkCancellation() }
+        if durability == .requireOwnCommit { try Task.checkCancellation() }
         let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
 
         let filename = "AgentSession-\(session.id.uuidString).json"

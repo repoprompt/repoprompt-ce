@@ -861,8 +861,7 @@ extension AgentModeViewModel {
                         )
                     }
                 #endif
-                let missing = await applySidebarIndexCompletion(token: token, inspectMissing: explicitOwner != nil)
-                await migrateMissingHandoffs(workspace: workspace, owner: owner, missing: missing)
+                await applySidebarIndexCompletion(token: token)
             } catch {
                 guard !Task.isCancelled else { return }
                 #if DEBUG
@@ -1048,15 +1047,12 @@ extension AgentModeViewModel {
         sessionIndexStore.setSessionListCacheReady(ready, for: token.owner)
     }
 
-    private func applySidebarIndexCompletion(token: SessionIndexRefreshToken, inspectMissing: Bool) -> [UUID: UUID] {
+    private func applySidebarIndexCompletion(token: SessionIndexRefreshToken) {
         guard activeSessionIndexRefreshToken == token,
               sessionIndexStore.isOwnerCurrent(token.owner)
         else {
-            return [:]
+            return
         }
-        let missing = inspectMissing ? activeSessionIndexRefreshBoundSessionIDByTabID.filter {
-            activeSessionIndexRefreshFullEntries[$0.value] == nil
-        } : [:]
         finishSessionIndexRefresh(
             token: token,
             entries: activeSessionIndexRefreshFullEntries,
@@ -1072,7 +1068,6 @@ extension AgentModeViewModel {
         activeSessionIndexRefreshPrioritizedEntries.removeAll()
         activeSessionIndexRefreshFullEntries.removeAll()
         activeSessionIndexRefreshHasPublishedFullBatch = false
-        return missing
     }
 
     private func applySidebarIndexFailure(token: SessionIndexRefreshToken) {

@@ -102,17 +102,6 @@ package actor AgentSessionDiskWriter {
         }
     }
 
-    /// Serialize legacy imports with normal writes. The exclusive move also protects
-    /// against an independent process creating a real transcript between lookup and commit.
-    func createIfAbsent(data: Data, url: URL) throws -> Receipt? {
-        let url = url.standardizedFileURL
-        guard pendingByURL[url] == nil else { return nil }
-        try Task.checkCancellation()
-        try WorkspaceFileWrite.atomicallyWithoutOverwriting(data, to: url)
-        sequence += 1
-        return Self.receipt(sequence: sequence, data: data, url: url)
-    }
-
     /// A decoded snapshot may publish metadata only while it still describes the current bytes.
     /// Pending writers fail closed; checking and capturing the signature never suspend this owner.
     package func metadataReceiptIfUnchanged(data: Data, url: URL) -> Receipt? {
