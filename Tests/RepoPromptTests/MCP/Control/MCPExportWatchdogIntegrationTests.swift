@@ -1202,7 +1202,6 @@ import XCTest
             let runID: UUID
             let sessionID: UUID
             let originalName: String
-            let fileURL: URL
         }
 
         private func assertQueuedSessionAdminPolicy(
@@ -1242,9 +1241,6 @@ import XCTest
                         await manager.cleanupRunRoutingState(for: agent.runID, windowID: agent.host.routeID)
                     }
                     await fixture.cleanup()
-                    for agent in agents {
-                        try await AgentSessionDataService.shared.deleteAgentSessionFile(agent.fileURL)
-                    }
                     try await fixture.assertCleanedUp()
                 }
 
@@ -1472,7 +1468,7 @@ import XCTest
             configuredWorkspace.composeTabs[tabIndex].activeAgentSessionID = sessionID
             let name = configuredWorkspace.composeTabs[tabIndex].name
             let workspace = try await fixture.commitCanonicalAgentWorkspace(configuredWorkspace, in: context)
-            let fileURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+            _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
                 id: sessionID, workspaceID: workspace.id, composeTabID: context.tabID,
                 name: name, agentKind: AgentProviderKind.claudeCode.rawValue, autoEditEnabled: false,
                 autoWakeOnOversightUpdates: false
@@ -1511,7 +1507,7 @@ import XCTest
                 OpenWindowsDelegationProvenanceSource().placement(for: sessionID)?.workspaceID == context.workspaceID
             }
             XCTAssertTrue(placementReady, "Restored fixture placement must be published by the real workspace index")
-            return QueuedSessionAdminAgent(context: context, endpoint: endpoint, host: host, runID: runID, sessionID: sessionID, originalName: name, fileURL: fileURL)
+            return QueuedSessionAdminAgent(context: context, endpoint: endpoint, host: host, runID: runID, sessionID: sessionID, originalName: name)
         }
 
         private func withReadyRunCatalogAgent(
@@ -1537,7 +1533,7 @@ import XCTest
                     configuredWorkspace.composeTabs[tabIndex].activeAgentSessionID = sessionID
                     let name = configuredWorkspace.composeTabs[tabIndex].name
                     let workspace = try await fixture.commitCanonicalAgentWorkspace(configuredWorkspace, in: context)
-                    let fileURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
                         id: sessionID, workspaceID: workspace.id, composeTabID: context.tabID,
                         name: name, agentKind: AgentProviderKind.claudeCode.rawValue, autoEditEnabled: false,
                         autoWakeOnOversightUpdates: false
@@ -1575,7 +1571,7 @@ import XCTest
                     )
                     let agent = QueuedSessionAdminAgent(
                         context: context, endpoint: endpoint, host: host,
-                        runID: runID, sessionID: sessionID, originalName: name, fileURL: fileURL
+                        runID: runID, sessionID: sessionID, originalName: name
                     )
                     preparedAgent = agent
                     let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
@@ -1598,7 +1594,6 @@ import XCTest
                     if let preparedReceipt { await manager.cleanupRunRoutingState(ownedBy: preparedReceipt) }
                     if let preparedAgent {
                         await Self.cleanupEndpoint(preparedAgent.endpoint, manager: manager)
-                        try? FileManager.default.removeItem(at: preparedAgent.fileURL)
                     }
                     await manager.setEnabled(wasEnabled)
                     await fixture.cleanup()
@@ -1610,7 +1605,6 @@ import XCTest
                 if let preparedReceipt { await manager.cleanupRunRoutingState(ownedBy: preparedReceipt) }
                 if let preparedAgent {
                     await Self.cleanupEndpoint(preparedAgent.endpoint, manager: manager)
-                    try? FileManager.default.removeItem(at: preparedAgent.fileURL)
                 }
                 await manager.setEnabled(wasEnabled)
                 await fixture.cleanup()
@@ -6297,12 +6291,13 @@ import XCTest
             await contextB.window.tearDown()
             await contextA.window.tearDown()
             for (id, fixture) in canonicalAgentWorkspaces {
+                await AgentSessionDataService.shared.test_drainWorkspaceSidecarIO(
+                    forAgentSessionsFolder: fixture.directory.appendingPathComponent("AgentSessions", isDirectory: true)
+                )
+                await ChatDataService.test_drainFileSaveQueue()
                 let outcome = await fixture.authority.delete(workspaceID: id, expectedCatalogRevision: nil, expectedWorkspaceRevision: nil)
                 XCTAssertEqual(outcome.disposition, .applied)
-                if FileManager.default.fileExists(atPath: fixture.directory.path) {
-                    do { try FileManager.default.removeItem(at: fixture.directory) }
-                    catch { XCTFail("Remove canonical Agent fixture storage: \(error)") }
-                }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.path))
             }
             canonicalAgentWorkspaces.removeAll()
             await contextA.window.mcpServer.shutdownListener()
@@ -6422,20 +6417,28 @@ import XCTest
             precondition(candidate.id == context.workspaceID && canonicalAgentWorkspaces[candidate.id] == nil)
             var workspace = candidate
             workspace.isEphemeral = false
-            workspace = storage.track(workspace)
+            workspace.customStoragePath = nil
+            let sandbox = try WorkspaceTestProcessSandbox.validate()
+            let runtime = AppDomainRuntimeComposition.shared.runtime
+            let root = runtime.configuration.workspaceStorageDirectory
             let window = context.window
+            // Durable admission requires the document and its sidecars to share the registered directory.
+            let fileURL = window.workspaceManager.workspaceFileURL(for: workspace, baseRoot: root)
+            let directory = fileURL.deletingLastPathComponent()
+            let agentRoot = await AgentSessionDataService.shared.test_workspaceRootURL()
+            let sidecars = window.workspaceManager.workspaceDirectory(for: workspace, baseRoot: agentRoot)
+            guard directory.resolvingSymlinksInPath().path.hasPrefix(sandbox.path + "/"),
+                  sidecars.standardizedFileURL.path == directory.standardizedFileURL.path,
+                  !FileManager.default.fileExists(atPath: directory.path)
+            else { throw MCPError.internalError("Agent fixture requires a fresh, sandboxed authority directory shared with its sidecars.") }
             let authority = DomainWorkspaceAuthorityClient(
-                store: AppDomainRuntimeComposition.shared.runtime.workspaceStore, windowID: window.windowID
+                store: runtime.workspaceStore, windowID: window.windowID, metadataPathPolicy: runtime.configuration.metadataPathPolicy
             )
-            // Keep the document in the configured authority root and the sidecars in fixture storage.
-            var documentLocation = workspace
-            documentLocation.customStoragePath = nil
-            let fileURL = window.workspaceManager.workspaceFileURL(for: documentLocation)
             let committed = try await authority.create(workspace, fileURL: fileURL)
             guard committed.disposition == .applied else {
                 throw MCPError.internalError("Agent fixture workspace commit refused: \(committed.diagnostic ?? committed.disposition.rawValue)")
             }
-            canonicalAgentWorkspaces[workspace.id] = (authority, fileURL.deletingLastPathComponent())
+            canonicalAgentWorkspaces[workspace.id] = (authority, directory)
             window.workspaceManager.workspaces.removeAll { $0.id == workspace.id && $0.isEphemeral }
             let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
             let refreshed = await projection.refreshForAgentAdmission()
