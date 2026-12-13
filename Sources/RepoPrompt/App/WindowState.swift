@@ -678,9 +678,6 @@ class WindowState: ObservableObject {
         workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
-        workspaceAccent.onSelectColor = { [weak self] workspaceID, color in
-            self?.setTitleWorkspaceColor(color, expectedWorkspaceID: workspaceID)
-        }
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,
                   WindowStatesManager.shared.allWindows.contains(where: { $0.windowID == self.windowID })

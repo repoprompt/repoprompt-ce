@@ -105,6 +105,7 @@ struct CoherentWindowTitlePresentation: Equatable {
 struct ActiveWorkspaceTitleFacts: Equatable {
     let name: String
     let color: WorkspaceColor?
+    let acceptsWorkspaceColor: Bool
 
     static func publisher(
         workspaces: some Publisher<[WorkspaceModel], Never>,
@@ -115,7 +116,7 @@ struct ActiveWorkspaceTitleFacts: Equatable {
             .map { workspaces, activeWorkspaceID in
                 activeWorkspaceID
                     .flatMap { id in workspaces.first { $0.id == id } }
-                    .map { ActiveWorkspaceTitleFacts(name: $0.name, color: $0.workspaceColor) }
+                    .map { ActiveWorkspaceTitleFacts(name: $0.name, color: $0.workspaceColor, acceptsWorkspaceColor: $0.acceptsWorkspaceColor) }
             }
             .removeDuplicates()
             .eraseToAnyPublisher()

@@ -73,24 +73,22 @@ final class WorkspaceAccentModel: ObservableObject {
     }
 
     @Published private(set) var state = State()
-    private var workspaceGeneration = UUID()
-    var onSelectColor: (UUID, WorkspaceColor?) -> Void = { _, _ in }
+    private var activation: UInt64?
+    private(set) var menuAction: ((WorkspaceColor?) -> Void)?
 
-    func update(workspaceID: UUID?, color: WorkspaceColor?) {
+    func update(
+        workspaceID: UUID?,
+        color: WorkspaceColor?,
+        activation: UInt64,
+        menuAction: ((WorkspaceColor?) -> Void)?
+    ) {
         let next = State(workspaceID: workspaceID, color: workspaceID == nil ? nil : color)
-        if state.workspaceID != workspaceID { workspaceGeneration = UUID() }
-        if next != state {
-            state = next
-        }
-    }
-
-    /// Capture the title's identity when the menu is built. WindowState rechecks it at dispatch.
-    var menuAction: ((WorkspaceColor?) -> Void)? {
-        guard let id = state.workspaceID else { return nil }
-        return { [weak self, workspaceGeneration] color in
-            guard let self, self.workspaceGeneration == workspaceGeneration else { return }
-            onSelectColor(id, color)
-        }
+        // A rapid switch away and back can leave the title unchanged. Refresh the
+        // captured menu even then, without invalidating the rest of the window.
+        guard next != state || self.activation != activation || (self.menuAction == nil) != (menuAction == nil) else { return }
+        self.activation = activation
+        self.menuAction = menuAction
+        state = next
     }
 }
 

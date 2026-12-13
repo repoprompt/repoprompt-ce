@@ -691,12 +691,14 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                     let survivingSession = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabBID])
                     _ = fixture.viewModel.updatePermissionBindingState(from: survivingSession, syncUI: false)
                     fixture.viewModel.test_flushPendingUIRefresh()
-                    let activationSave = await fixture.viewModel.persistenceRuntime.flushSaveRequired(
-                        for: fixture.tabBID, workspaceID: fixture.workspaceID
-                    )
-                    if case let .failure(failure) = activationSave { XCTFail("\(failure)") }
+                    // Switching tabs can also leave Alpha's outgoing save in flight. Drain
+                    // both writers before intentionally invalidating Alpha's ownership.
+                    let runtime = fixture.viewModel.persistenceRuntime
+                    for tabID in [fixture.tabBID, fixture.tabAID] {
+                        try await runtime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID).get()
+                    }
                     XCTAssertNil(survivingSession.saveDebounceTask)
-                    XCTAssertFalse(try fixture.viewModel.persistenceRuntime.queue.hasPendingSave(sessionID: XCTUnwrap(survivingSession.activeAgentSessionID)))
+                    XCTAssertFalse(try runtime.queue.hasPendingSave(sessionID: XCTUnwrap(survivingSession.activeAgentSessionID)))
                     let session = fixture.sessionA
                     let peerScope = AgentSessionRuntimeStore.shared.makeScope()
                     defer { peerScope.replaceSessions([:]) }
@@ -715,21 +717,20 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                         ))
                         session.recordRestorationAuthoritative(.persistedPayloadApplied)
                     }
-                    session.saveDebounceTask?.cancel()
-                    session.saveDebounceTask = nil
-                    session.saveDebounceRequestID = nil
+                    XCTAssertNil(session.saveDebounceTask)
+                    XCTAssertNil(session.saveDebounceRequestID)
                     session.isDirty = dirty
                     XCTAssertNil(session.persistedLoadTask)
                     XCTAssertFalse(fixture.viewModel.persistenceRuntime.queue.hasPendingSave(sessionID: fixture.sessionAID))
-                    var writes = 0
-                    fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] _, _, _ in
-                        writes += 1
+                    var writes: [UUID] = []
+                    fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] payload, _, _ in
+                        writes.append(payload.id)
                         return root
                     }
 
                     let report = await fixture.window.promptManager.closeComposeTabs(withIDs: [fixture.tabAID])
                     withExtendedLifetime(peerScope) {}
-                    XCTAssertEqual(writes, 0, "\(ownership), dirty=\(dirty)")
+                    XCTAssertEqual(writes, [], "\(ownership), dirty=\(dirty)")
                     if dirty {
                         XCTAssertNotNil(fixture.tab(fixture.tabAID))
                         XCTAssertTrue(fixture.viewModel.sessions[fixture.tabAID] === session)
@@ -1393,7 +1394,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
             repainted.fulfill()
         }
-        window.setTitleWorkspaceColor(.teal, expectedWorkspaceID: target.id)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.teal)
         await fulfillment(of: [repainted], timeout: 5)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .teal))
         XCTAssertEqual(window.workspaceManager.activeWorkspace?.color, "teal")
@@ -1401,7 +1403,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         _ = await window.workspaceManager.exitToEmptyWorkspace(saveState: false, reason: "titleColorEmpty")
         await resolveTitle(window)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: nil, color: nil))
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: target.id)
+        XCTAssertNil(window.workspaceAccent.menuAction)
+        choose(.red)
         XCTAssertEqual(window.workspaceManager.workspace(withID: target.id)?.color, "teal")
     }
 
@@ -1428,7 +1431,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
             repainted.fulfill()
         }
-        window.setTitleWorkspaceColor(.violet, expectedWorkspaceID: target.id)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.violet)
         await fulfillment(of: [repainted], timeout: 5)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .violet))
         XCTAssertEqual(windowPublishes, 0)
@@ -1447,18 +1451,35 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         _ = await window.workspaceManager.switchWorkspace(to: first, saveState: false, reason: "titleColorStaleFirst")
         await resolveTitle(window)
         let stale = try XCTUnwrap(window.workspaceAccent.menuAction)
+        let stalePicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
 
         _ = await window.workspaceManager.switchWorkspace(to: second, saveState: false, reason: "titleColorStaleSecond")
         await resolveTitle(window)
         XCTAssertEqual(window.workspaceAccent.state.workspaceID, second.id)
         stale(.red)
 
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: first.id)
+        stalePicker(.red)
+        XCTAssertNil(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
         XCTAssertNil(window.workspaceManager.workspace(withID: second.id)?.color)
 
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: second.id)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.red)
         XCTAssertEqual(window.workspaceManager.workspace(withID: second.id)?.color, "red")
+
+        _ = await window.workspaceManager.switchWorkspace(to: first, saveState: false, reason: "titleColorReturn")
+        await resolveTitle(window)
+        stale(.teal)
+        stalePicker(.teal)
+        XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: second.id)?.color, "red")
+        let currentPicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
+        // A same-workspace refresh invalidates root reads without switching the menu target.
+        window.workspaceManager.cancelRootReconciliationForLifecycleTransition()
+        currentPicker(.lime)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: first.id)?.color, "lime")
+        let clear = try XCTUnwrap(window.workspaceAccent.menuAction)
+        clear(nil)
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
     }
 
@@ -1467,27 +1488,47 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let id = UUID()
         for width: CGFloat in [260, 1024] {
             for color: WorkspaceColor? in [nil, .red, nil] {
-                model.update(workspaceID: id, color: color)
+                model.update(workspaceID: id, color: color, activation: 1, menuAction: nil)
                 let host = NSHostingView(rootView: WorkspaceAccentLine(model: model).frame(width: width))
                 XCTAssertEqual(host.fittingSize, NSSize(width: width, height: color == nil ? 0 : 2))
             }
         }
     }
 
-    func testSystemHasNoAccentOrColorMenuAndRetiredMenuCannotWrite() throws {
-        let model = WorkspaceAccentModel()
-        var writes = 0
-        model.onSelectColor = { _, _ in writes += 1 }
-        let id = UUID()
-        model.update(workspaceID: id, color: .red)
-        let choose = try XCTUnwrap(model.menuAction)
-        model.update(workspaceID: nil, color: .red)
-        XCTAssertNil(model.state.color)
-        XCTAssertNil(model.menuAction)
+    func testSystemAndConsolidatedWorkspacesHaveNoColorActions() async throws {
+        let fixture = try await makeFixture(systemNumber: 1)
+        let window = fixture.window
+        let manager = window.workspaceManager
+        let id = fixture.outgoing.id
+        await resolveTitle(window)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
         choose(.teal)
-        model.update(workspaceID: id, color: .red)
-        choose(.teal)
-        XCTAssertEqual(writes, 0)
+        await resolveTitle(window)
+        let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == id })
+        let original = manager.workspaces[index]
+        for system in [true, false] {
+            XCTAssertEqual(window.workspaceAccent.state.color, .teal)
+            let repainted = expectation(description: "eligibility change retires the title action")
+            window.setWindowTitleResolutionDidCompleteHandlerForTesting {
+                guard window.workspaceAccent.state.workspaceID == nil else { return }
+                window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
+                repainted.fulfill()
+            }
+            var workspace = original
+            workspace.isSystemWorkspace = system
+            workspace.consolidatedIntoWorkspaceID = system ? nil : UUID()
+            manager.workspaces[index] = workspace
+            await fulfillment(of: [repainted], timeout: 5)
+            window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
+            XCTAssertNil(window.workspaceAccent.state.workspaceID)
+            XCTAssertNil(window.workspaceAccent.state.color)
+            XCTAssertNil(window.workspaceAccent.menuAction)
+            XCTAssertNil(manager.activeWorkspaceColorAction(for: id))
+            choose(.red)
+            XCTAssertEqual(manager.workspace(withID: id)?.color, "teal")
+            manager.workspaces[index] = original
+            await resolveTitle(window)
+        }
     }
 
     /// Registration during a held switch assigns the target through the manager's established
@@ -2017,7 +2058,7 @@ private func awaitWindowTitleResolution(
 }
 
 /// About 40 windows each subscribe to their active workspace's title facts; only a change to that
-/// workspace's name or colour may re-resolve a window's title.
+/// workspace's name, colour or colour eligibility may re-resolve a window's title.
 final class ActiveWorkspaceTitleFactsTests: XCTestCase {
     func testOnlyChangesToTheActiveWorkspaceFactsEmit() {
         let x = WorkspaceModel(name: "X", repoPaths: [])
@@ -2030,7 +2071,7 @@ final class ActiveWorkspaceTitleFactsTests: XCTestCase {
             activeWorkspaceID: activeWorkspaceID
         ).sink { emitted.append($0) }
         defer { subscription.cancel() }
-        XCTAssertEqual(emitted, [ActiveWorkspaceTitleFacts(name: "Y", color: nil)])
+        XCTAssertEqual(emitted, [ActiveWorkspaceTitleFacts(name: "Y", color: nil, acceptsWorkspaceColor: true)])
 
         var coloredX = x
         coloredX.color = "red"
@@ -2048,9 +2089,13 @@ final class ActiveWorkspaceTitleFactsTests: XCTestCase {
         workspaces.send([coloredX, coloredY])
         workspaces.send([coloredX, coloredY])
         XCTAssertEqual(emitted, [
-            ActiveWorkspaceTitleFacts(name: "Y", color: nil),
-            ActiveWorkspaceTitleFacts(name: "Y", color: .teal)
+            ActiveWorkspaceTitleFacts(name: "Y", color: nil, acceptsWorkspaceColor: true),
+            ActiveWorkspaceTitleFacts(name: "Y", color: .teal, acceptsWorkspaceColor: true)
         ], "the active workspace's own change emits exactly once")
+        coloredY.isSystemWorkspace = true
+        workspaces.send([coloredX, coloredY])
+        XCTAssertEqual(emitted.count, 3)
+        XCTAssertEqual(emitted.last.flatMap(\.self)?.acceptsWorkspaceColor, false)
     }
 }
 

@@ -93,12 +93,11 @@ struct WorkspacePickerMenu<Label: View>: View {
             divider
 
             if let workspace = workspaceManager.activeWorkspace,
-               !workspace.isSystemWorkspace, workspace.consolidatedIntoWorkspaceID == nil
+               let select = workspaceManager.activeWorkspaceColorAction(for: workspace.id)
             {
                 Menu {
                     WorkspaceColorMenuSection(selection: workspace.workspaceColor) { color in
-                        guard workspaceManager.activeWorkspaceID == workspace.id else { return }
-                        workspaceManager.setWorkspaceColor(workspace, color: color)
+                        select(color)
                         isPresented = false
                     }
                 } label: {

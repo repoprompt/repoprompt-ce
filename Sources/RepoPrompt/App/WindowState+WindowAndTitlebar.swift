@@ -679,27 +679,27 @@ extension WindowState {
             title: displayedWindowTitle,
             showsChatOptions: currentAgentTitlebarChatOptionsTarget() != nil
         )
+        let workspaceID = titleColorableWorkspace()?.id
         workspaceAccent.update(
-            workspaceID: titleColorableWorkspace()?.id,
-            color: coherentTitlePresentation.workspaceColor
+            workspaceID: workspaceID,
+            color: coherentTitlePresentation.workspaceColor,
+            activation: workspaceManager.workspaceColorMenuGeneration,
+            menuAction: workspaceID.flatMap { titleWorkspaceColorAction(for: $0) }
         )
     }
 
     /// The workspace the installed title shows, when it can be coloured.
     func titleColorableWorkspace() -> WorkspaceModel? {
-        guard let workspaceID = coherentTitlePresentation.workspaceID,
-              let workspace = workspaceManager.workspace(withID: workspaceID)
-        else { return nil }
-        return workspace
+        workspaceManager.colorableWorkspace(withID: coherentTitlePresentation.workspaceID)
     }
 
     /// Apply a menu choice only while the title still represents the same workspace.
-    func setTitleWorkspaceColor(_ color: WorkspaceColor?, expectedWorkspaceID: UUID) {
-        guard !isClosing,
-              let workspace = titleColorableWorkspace(),
-              workspace.id == expectedWorkspaceID
-        else { return }
-        workspaceManager.setWorkspaceColor(workspace, color: color)
+    private func titleWorkspaceColorAction(for workspaceID: UUID) -> ((WorkspaceColor?) -> Void)? {
+        guard let select = workspaceManager.activeWorkspaceColorAction(for: workspaceID) else { return nil }
+        return { [weak self] color in
+            guard let self, !isClosing, coherentTitlePresentation.workspaceID == workspaceID else { return }
+            select(color)
+        }
     }
 
     func toggleAgentChatPinFromTitlebar(target: AgentChatOptionsMenuTarget) {
