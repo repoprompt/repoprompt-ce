@@ -1,0 +1,72 @@
+{
+  "description": "Per-module purity ceilings for non-UI core SwiftPM targets. Unlisted modules and rules have an implicit ceiling of 0. AppKit/SwiftUI imports are unconditionally banned. Tighten after cleanup with `python3 Scripts/core_module_purity_guardrails.py update`.",
+  "rules": [
+    "import_combine",
+    "import_core_graphics",
+    "import_uniform_type_identifiers",
+    "import_security",
+    "userdefaults_standard",
+    "bundle_main",
+    "dispatch_semaphore",
+    "main_actor"
+  ],
+  "ceilings": {
+    "RepoPromptACPProviders": {
+      "main_actor": 6
+    },
+    "RepoPromptAgentProviderContracts": {
+      "main_actor": 2
+    },
+    "RepoPromptAgentRuntime": {
+      "import_combine": 7,
+      "import_core_graphics": 1,
+      "main_actor": 386,
+      "userdefaults_standard": 3
+    },
+    "RepoPromptClaudeProvider": {
+      "main_actor": 2
+    },
+    "RepoPromptDomainRuntime": {
+      "dispatch_semaphore": 1,
+      "import_core_graphics": 2,
+      "import_security": 1,
+      "import_uniform_type_identifiers": 6,
+      "userdefaults_standard": 1
+    },
+    "RepoPromptFileSystem": {
+      "import_combine": 2
+    },
+    "RepoPromptInstrumentation": {
+      "main_actor": 2
+    },
+    "RepoPromptMCPCore": {
+      "userdefaults_standard": 2
+    },
+    "RepoPromptMCPServer": {
+      "dispatch_semaphore": 7
+    },
+    "RepoPromptPersistence": {
+      "import_security": 1,
+      "main_actor": 2
+    },
+    "RepoPromptProviderQuota": {
+      "main_actor": 1
+    },
+    "RepoPromptSecureStorage": {
+      "bundle_main": 3,
+      "import_security": 3
+    },
+    "RepoPromptSettingsCore": {
+      "bundle_main": 1,
+      "import_combine": 4,
+      "main_actor": 18
+    },
+    "RepoPromptShared": {
+      "userdefaults_standard": 4
+    },
+    "RepoPromptWorkspaceContext": {
+      "import_combine": 21,
+      "main_actor": 12
+    }
+  }
+}
