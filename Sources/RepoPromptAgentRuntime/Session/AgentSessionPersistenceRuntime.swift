@@ -539,7 +539,11 @@ package final class AgentSessionPersistenceRuntime {
         // Build the persisted session only for the binding generation captured below.
         let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
         func displayName(in workspace: any AgentSessionWorkspaceTarget) -> String {
-            composition?.displayName(for: tabID, in: workspace) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+            if let pending = session.unpublishedCarrier, pending.ownerID == creationOwnerID {
+                return composition?.canonicalDisplayName?(workspace, tabID)
+                    ?? AgentSessionRestoreSupport.normalizedSessionTitle(pending.displayName)
+            }
+            return composition?.displayName(for: tabID, in: workspace) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
         }
         let sessionName = displayName(in: workspace)
         var lastValidatedWorkspace = workspace

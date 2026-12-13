@@ -123,7 +123,10 @@ extension AgentModeViewModel {
               sessionIndexStore.isOwnerCurrent(owner),
               let stored = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID),
               sessionIndexStore.isOwnerCurrent(owner), !Task.isCancelled,
-              manager.qualifiedUnavailableTabDocument(for: stored)?.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
+              stored.consolidatedIntoWorkspaceID == nil, !stored.isEphemeral,
+              WorkspaceSessionSidecarMigration.workspaceDirectory(
+                  for: stored, root: AgentSessionDataService.defaultWorkspaceRootURL()
+              ).standardizedFileURL.path == directory.standardizedFileURL.path
         else { return false }
         let tabs = stored.composeTabs + stored.stashedTabs.map(\.tab)
         for (tab, session) in [(tabID, id), (source.tabID, source.sessionID)] {
@@ -141,8 +144,13 @@ extension AgentModeViewModel {
     }
 
     private func reloadMigratedHandoff(tabID: UUID, id: UUID, owner: SessionIndexOwner) async {
-        guard sessionIndexStore.isOwnerCurrent(owner), let session = sessions[tabID],
-              session.activeAgentSessionID == id, session.qualifiedRestorationReadiness.terminalFailure == .missingPayload else { return }
+        guard sessionIndexStore.isOwnerCurrent(owner), let session = sessions[tabID], session.activeAgentSessionID == id else { return }
+        // An earlier read can observe ENOENT and still be returning to the main actor.
+        let binding = session.currentRestorationBindingToken
+        await session.persistedLoadTask?.value
+        guard sessionIndexStore.isOwnerCurrent(owner), sessions[tabID] === session,
+              session.currentRestorationBindingToken == binding,
+              session.qualifiedRestorationReadiness.terminalFailure == .missingPayload else { return }
         await retrySessionRestoration(tabID: tabID, expectedSession: session)
     }
 }

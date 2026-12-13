@@ -836,6 +836,7 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
         let sessionID = try XCTUnwrap(clonedID)
         let saved = try await AgentSessionDataService.shared.readSavedConversation(id: sessionID, for: workspace)
         let payload = try XCTUnwrap(saved)
+        XCTAssertEqual(payload.name, manager.composeTab(with: tabID)?.name)
         XCTAssertEqual(payload.pendingHandoffSourceItemID, cutoff)
         XCTAssertNotNil(payload.pendingHandoffPayload)
         XCTAssertNil(payload.pendingHandoffExecutionLocationFailure)

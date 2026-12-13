@@ -658,7 +658,7 @@ extension AgentModeViewModel {
         )
         guard let handle = claim.creationHandle,
               session.creationHandleIsCurrent(handle) else { return nil }
-        if tab.activeAgentSessionID == nil { session.unpublishedCarrierOwnerID = handle.ownerID }
+        if tab.activeAgentSessionID == nil { session.unpublishedCarrier = (handle.ownerID, tab.name) }
         installRuntimeSession(session)
         markSessionAsFreshlyCreated(session)
         return handle
@@ -670,7 +670,7 @@ extension AgentModeViewModel {
               creation.session.currentRestorationBindingToken == creation.bindingToken,
               let carrier = workspaceManager?.uniqueSessionCarrier(tabID: creation.session.tabID),
               carrier.workspaceID == creation.workspaceID else { return false }
-        let unpublished = creation.session.unpublishedCarrierOwnerID == creation.ownerID
+        let unpublished = creation.session.unpublishedCarrier?.ownerID == creation.ownerID
         guard carrier.tab.activeAgentSessionID == (unpublished ? nil : creation.bindingToken.bindingIdentity.sessionID) else { return false }
         return creation.session.creationHandleIsCurrent(creation)
             || creation.session.qualifiedRestorationReadiness == .authoritative(
@@ -790,14 +790,14 @@ extension AgentModeViewModel {
         _ handle: AgentSessionCreationHandle, result: AgentSessionSaveCoreResult
     ) async -> AgentSessionSaveCoreResult {
         guard case let .durablySaved(token) = result,
-              handle.session.unpublishedCarrierOwnerID == handle.ownerID else { return result }
+              handle.session.unpublishedCarrier?.ownerID == handle.ownerID else { return result }
         let binding = handle.bindingToken.bindingIdentity
         guard token == handle.bindingToken, freshSessionCreationIsCurrent(handle), let workspaceManager,
               workspaceManager.compareAndSetActiveAgentSessionID(
                   expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: handle.workspaceID
               )
         else { return .deferred("The destination changed before its saved transcript could be linked.") }
-        handle.session.unpublishedCarrierOwnerID = nil
+        handle.session.unpublishedCarrier = nil
         if runtimeHost.workspaceActivation != nil, workspaceManager.activeWorkspace?.isEphemeral == false {
             guard await workspaceManager.persistAgentCarrier(binding), freshSessionCreationIsCurrent(handle) else {
                 return .deferred("The conversation was saved but its workspace binding could not be confirmed.")

@@ -412,7 +412,10 @@ extension AgentModeViewModel {
             )
         }
 
-        let needsDurableExecutionGate = isStillAuthorized != nil && !sourceWorktreeSnapshot.bindings.isEmpty
+        // Canonical worktree admission requires the durable tab binding. Publish it only
+        // after saving the transcript with the same send blocker as delegated forks.
+        let needsDurableExecutionGate = !sourceWorktreeSnapshot.bindings.isEmpty
+            && (sourceHost.workspaceActivation != nil || isStillAuthorized != nil)
         if needsDurableExecutionGate {
             // Save the recovery marker before awaiting mapping installation. If installation or a
             // later write fails, the last acknowledged record already blocks sends after restart.
@@ -441,7 +444,7 @@ extension AgentModeViewModel {
         if !sourceWorktreeSnapshot.bindings.isEmpty {
             // Transcript/payload mutation above already armed the ordinary autosave debounce.
             // Disarm it before awaiting installation. The configured save includes the mappings. The
-            // delegated path already saved an inert recovery record with a durable send blocker.
+            // canonical and delegated paths already saved the transcript with a durable send blocker.
             // The background tab is visible, so also hold the existing initial-worktree send gate:
             // the destination must not start a provider turn on the primary checkout mid-install.
             destSession.isInstallingHandoffWorktreeBindings = true

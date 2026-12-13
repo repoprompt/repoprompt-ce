@@ -553,19 +553,17 @@ extension PromptViewModel {
     /// Create a fork-duplicate tab in the background (without switching to it).
     /// Copies all compose tab state (selection, prompt, expansions, overrides, etc.)
     /// but replaces agent and chat bindings so the forked tab gets fresh sessions.
-    /// A creation owner may provide its allocated Agent identity before the tab is published.
+    /// The fork stays unbound until its transcript writer acknowledges the first save.
     /// - Parameter sourceTabID: The specific tab to duplicate. Avoids racing with active-tab changes.
     @MainActor
     func createBackgroundForkComposeTab(
         sourceTabID: UUID, named name: String? = nil,
-        freshAgentSessionID: UUID? = nil,
         schedulesWorkspaceSave: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ComposeTabState? {
         await createBackgroundComposeTab(
             strategy: .forkDuplicate(sourceTabID: sourceTabID), name: name,
-            freshAgentSessionID: freshAgentSessionID,
             schedulesWorkspaceSave: schedulesWorkspaceSave,
             isMutationContextCurrent: isMutationContextCurrent,
             onCreated: onCreated
