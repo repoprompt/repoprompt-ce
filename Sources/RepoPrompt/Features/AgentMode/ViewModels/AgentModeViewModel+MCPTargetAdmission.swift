@@ -906,9 +906,7 @@ extension AgentModeViewModel {
             return existingSessionID
         }
         guard let workspaceManager,
-              let owningWorkspaceID = workspaceManager.workspaces.first(where: {
-                  $0.composeTabs.contains(where: { $0.id == session.tabID })
-              })?.id,
+              let owningWorkspaceID = workspaceManager.storedBindingCandidate(forContextID: session.tabID)?.workspaceID,
               owningWorkspaceID == expectedWorkspaceID
         else {
             throw MCPError.invalidParams(

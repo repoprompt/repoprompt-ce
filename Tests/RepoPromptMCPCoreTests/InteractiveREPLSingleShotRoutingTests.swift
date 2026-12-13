@@ -78,7 +78,20 @@ import XCTest
             XCTAssertNil(calls.first?.arguments?["context_id"])
         }
 
-        private func makeFixture() async throws -> InteractiveREPLSingleShotRoutingFixture {
+        func testAuthorityRefusalDoesNotSelectOrExportTheRequestedContext() async throws {
+            let fixture = try await makeFixture(refuseBinding: true)
+            addTeardownBlock { await fixture.cleanup() }
+            do {
+                try await fixture.session.establishStartupRouting(contextID: fixture.namedTabContextID, tabID: nil, windowID: 7)
+                XCTFail("A retained binding is not a successful bind")
+            } catch let InteractiveSessionError.handshakeFailed(reason) {
+                XCTAssertEqual(reason, "Workspace file authority unavailable")
+            }
+            let selected = await fixture.session.selectedContextID
+            XCTAssertNil(selected)
+        }
+
+        private func makeFixture(refuseBinding: Bool = false) async throws -> InteractiveREPLSingleShotRoutingFixture {
             let transports = await InMemoryTransport.createConnectedPair()
             let recorder = InteractiveREPLToolCallRecorder()
             let namedTabContextID = "EC558D4B-0292-4935-AD42-CEFC6121A31A"
@@ -100,6 +113,10 @@ import XCTest
                 } else if params.name == "bind_context", params.arguments?["op"] == .string("list") {
                     """
                     {"windows":[{"window_id":7,"workspace":null,"tabs":[{"context_id":"\(namedTabContextID)","name":"Review Tab"}]}],"binding":{"binding_kind":"unbound","window_id":null,"context_id":null,"workspace_name":null}}
+                    """
+                } else if params.name == "bind_context", refuseBinding {
+                    """
+                    {"binding":{"binding_kind":"unbound"},"changed":false,"error":"Workspace file authority unavailable","error_code":"workspace_authority_unavailable"}
                     """
                 } else if params.name == "bind_context",
                           case let .string(contextID)? = params.arguments?["context_id"]

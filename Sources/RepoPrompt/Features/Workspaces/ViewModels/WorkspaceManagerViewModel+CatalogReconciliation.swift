@@ -1047,36 +1047,17 @@ extension WorkspaceManagerViewModel {
         captureActiveUIState: Bool,
         flushPendingUISelection: Bool
     ) -> (workspaceID: UUID, snapshot: ComposeTabState)? {
-        let workspaceIndex: Int? = if let requestedWorkspaceID {
-            workspaces.firstIndex(where: { $0.id == requestedWorkspaceID })
-        } else {
-            workspaces.firstIndex { workspace in
-                workspace.composeTabs.contains(where: { $0.id == tabID })
-            }
-        }
-
-        guard let workspaceIndex,
-              workspaces.indices.contains(workspaceIndex),
-              let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tabID })
-        else {
-            return nil
-        }
-
-        let workspace = workspaces[workspaceIndex]
-        let base = workspace.composeTabs[tabIndex]
-        let isActiveTab = workspace.id == activeWorkspaceID && tabID == promptViewModel.activeComposeTabID
-        guard isActiveTab, captureActiveUIState else {
-            return (workspace.id, base)
-        }
-
-        var snapshot = collectComposeTabSnapshot(name: base.name, base: base)
-        if flushPendingUISelection,
+        guard let route = resolveComposeTabRoutingSnapshot(
+            for: tabID, workspaceID: requestedWorkspaceID, captureActiveUIState: captureActiveUIState
+        ) else { return nil }
+        var snapshot = route.snapshot
+        if route.usesLiveUIState, flushPendingUISelection,
            let activeSelectionSnapshot = selectionCoordinator?.activeSelectionSnapshot(flushPendingUI: true),
            activeSelectionSnapshot.tabID == tabID
         {
             snapshot.selection = activeSelectionSnapshot.selection
         }
-        return (workspace.id, snapshot)
+        return (route.workspaceID, snapshot)
     }
 
     /// Returns the current expanded folder paths for creating a new tab.

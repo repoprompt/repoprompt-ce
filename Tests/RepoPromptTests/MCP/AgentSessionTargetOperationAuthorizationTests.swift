@@ -457,6 +457,60 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
+    func testColdTranscriptReadsIgnoreRetiredCopiesAndNeverExportMissingPayloads() async throws {
+        for recoveryFirst in [true, false] {
+            let window = try await makeWindow(waitForInitialization: true)
+            defer { WindowStatesManager.shared.unregisterWindowState(window) }
+            let manager = window.workspaceManager
+            let vm = window.agentModeViewModel
+            vm.test_setSuppressesAgentSessionPersistence(false)
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            let id = UUID()
+            let tab = ComposeTabState(name: "Canonical", activeAgentSessionID: id)
+            let missing = ComposeTabState(name: "Missing", activeAgentSessionID: UUID())
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspace.id })
+            manager.workspaces[index].composeTabs.append(contentsOf: [tab, missing])
+            var retiredTab = tab
+            retiredTab.name = "Old copy"
+            let retired = WorkspaceModel(
+                name: "Recovery", repoPaths: [], ephemeralFlag: true, consolidatedIntoWorkspaceID: workspace.id,
+                composeTabs: [retiredTab] + (0 ..< 1000).map { ComposeTabState(name: "Other \($0)") }
+            )
+            manager.workspaces.insert(retired, at: recoveryFirst ? 0 : manager.workspaces.count)
+            let saved = AgentSession(
+                id: id, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name,
+                items: [AgentChatItemPersist(from: .user("Canonical transcript", sequenceIndex: 0))]
+            )
+            _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+            manager.test_sessionCarrierRowsVisited = 0
+            let live = vm.session(for: tab.id)
+            XCTAssertEqual(live.persistentSessionBindingIdentity?.workspaceID, workspace.id)
+            XCTAssertEqual(manager.composeTabName(with: tab.id), tab.name)
+            XCTAssertEqual(manager.resolveComposeTabRoutingSnapshot(for: tab.id)?.workspaceID, workspace.id)
+            XCTAssertLessThan(manager.test_sessionCarrierRowsVisited, 20)
+            let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+            let absent = vm.session(for: missing.id)
+            for (op, field) in [("extract_handoff", "handoff_xml"), ("get_log", "transcript_xml")] {
+                let reply = try await admin.execute(args: ["op": .string(op), "session_id": .string(id.uuidString)])
+                XCTAssertTrue(reply.objectValue?[field]?.stringValue?.contains("Canonical transcript") == true)
+                XCTAssertTrue(live.qualifiedRestorationReadiness.isAuthoritative)
+                do {
+                    _ = try await admin.execute(args: ["op": .string(op), "session_id": .string(XCTUnwrap(missing.activeAgentSessionID).uuidString)])
+                    XCTFail("An unavailable session must not export a successful empty transcript")
+                } catch let MCPError.invalidParams(message) {
+                    XCTAssertEqual(message, absent.restorationAdmissionFailureMessage)
+                    XCTAssertEqual(absent.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+                }
+            }
+            XCTAssertEqual(manager.workspace(withID: retired.id), retired)
+            var conflicting = retired
+            conflicting.consolidatedIntoWorkspaceID = nil
+            manager.workspaces = try [XCTUnwrap(manager.activeWorkspace), conflicting]
+            XCTAssertNil(manager.uniqueSessionCarrier(tabID: tab.id))
+            XCTAssertNil(manager.resolveComposeTabRoutingSnapshot(for: tab.id))
+        }
+    }
+
     func testCleanupSessionsAuthorizesEveryTargetBeforeAnyMutation() async throws {
         let window = try await makeWindow()
         defer { WindowStatesManager.shared.unregisterWindowState(window) }

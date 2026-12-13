@@ -171,16 +171,13 @@ extension AgentModeViewModel {
         if let sessionID = sessions[tabID]?.activeAgentSessionID {
             return sessionID
         }
-        if let tabSessionID = workspaceManager?.composeTab(with: tabID)?.activeAgentSessionID {
-            return tabSessionID
-        }
-        if let tabSessionID = workspaceManager?.activeAgentSessionID(forTabID: tabID) {
-            return tabSessionID
+        if let carrier = workspaceManager?.firstTabCarrier(tabID: tabID, includeStashed: true) {
+            return carrier.tab.activeAgentSessionID
         }
         let canUseWorkspaceSnapshot = workspaceSwitchInFlight
             || workspaceManager?.isSwitchingWorkspace == true
             || workspaceManager == nil
-        guard canUseWorkspaceSnapshot else {
+        guard canUseWorkspaceSnapshot, lastKnownWorkspaceSnapshot?.consolidatedIntoWorkspaceID == nil else {
             return nil
         }
         if let tabSessionID = lastKnownWorkspaceSnapshot?.composeTabs.first(where: { $0.id == tabID })?.activeAgentSessionID {
@@ -652,17 +649,11 @@ extension AgentModeViewModel {
             removePendingUIRefresh(for: session.tabID)
         }
         _ = session.beginPersistentBindingTransition()
-        let bindingWorkspaceID: UUID?
-        switch mutationTarget {
+        let bindingWorkspaceID: UUID? = switch mutationTarget {
         case let .compareAndSet(workspaceID):
-            bindingWorkspaceID = workspaceID
+            workspaceID
         case .runtimeOnly:
-            let carriers = workspaceManager?.workspaces.filter { workspace in
-                workspace.composeTabs.contains { $0.id == session.tabID }
-                    || workspace.stashedTabs.contains { $0.tab.id == session.tabID }
-            } ?? []
-            let workspaceIDs = Set(carriers.map(\.id))
-            bindingWorkspaceID = freshCreation?.workspaceID ?? (workspaceIDs.count == 1 ? workspaceIDs.first : nil)
+            freshCreation?.workspaceID ?? workspaceManager?.uniqueSessionCarrier(tabID: session.tabID)?.workspaceID
         }
         let binding = sessionID.map {
             AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: $0, workspaceID: bindingWorkspaceID)
@@ -748,10 +739,7 @@ extension AgentModeViewModel {
         } else if let snapshotWorkspaceID = lastKnownWorkspaceSnapshot?.id {
             snapshotWorkspaceID
         } else {
-            workspaceManager.workspaces.first(where: { workspace in
-                workspace.composeTabs.contains(where: { $0.id == session.tabID })
-                    || workspace.stashedTabs.contains(where: { $0.tab.id == session.tabID })
-            })?.id
+            workspaceManager.uniqueSessionCarrier(tabID: session.tabID)?.workspaceID
         }
         guard let workspaceID else { return nil }
         return installPersistentSessionBinding(
@@ -880,7 +868,7 @@ extension AgentModeViewModel {
         var composeTabIDs = Set<UUID>()
 
         let workspaces = workspaceManager?.workspaces ?? lastKnownWorkspaceSnapshot.map { [$0] } ?? []
-        for workspace in workspaces {
+        for workspace in workspaces where workspace.consolidatedIntoWorkspaceID == nil {
             for tab in workspace.composeTabs {
                 if workspaceManager != nil {
                     composeTabIDs.insert(tab.id)

@@ -521,20 +521,8 @@ package actor AgentSessionDataService {
         reference: String,
         for workspace: some AgentSessionWorkspaceTarget
     ) async throws -> UUID? {
-        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard let uuid = UUID(uuidString: trimmed) else { return nil }
-        return try await loadAgentSession(id: uuid, for: workspace) != nil ? uuid : nil
-    }
-
-    package func loadAgentSession(
-        reference: String,
-        for workspace: some AgentSessionWorkspaceTarget
-    ) async throws -> AgentSession? {
-        guard let sessionID = try await resolveAgentSessionID(reference: reference, for: workspace) else {
-            return nil
-        }
-        return try await loadAgentSession(id: sessionID, for: workspace)
+        guard let id = UUID(uuidString: reference.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return try readSavedConversation(id: id, for: workspace)?.id
     }
 
     /// Load an agent session by ID without scanning the session directory.

@@ -1081,54 +1081,29 @@ extension AgentManageMCPToolService {
         ])
     }
 
+    /// Shared by get_log and extract_handoff, after authorization. An ended load task
+    /// can also mean missing, interrupted or failed. Only the original ready writer can export.
     func resolveTranscript(
-        reference: String,
-        workspace: WorkspaceModel,
-        agentModeVM: AgentModeViewModel
-    ) async throws -> (sessionID: UUID, parentSessionID: UUID?, name: String?, transcript: AgentTranscript) {
-        let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referenceUUID = UUID(uuidString: normalizedReference)
-        if let referenceUUID,
-           let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
-           let sessionID = liveSession.activeAgentSessionID
-        {
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
-            let liveName = agentModeVM.sessionIndex[sessionID]?.name
-            return (sessionID, hydrated.parentSessionID, liveName, hydrated.transcript)
-        }
-        if let referenceUUID,
-           let (writer, _) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
-               sessionID: referenceUUID, agentModeVM: agentModeVM
-           )
-        {
-            let session = writer.session
-            return (
-                referenceUUID,
-                session.parentSessionID,
-                AgentMCPCanonicalSessionResolver.displayName(for: writer),
-                session.transcript
-            )
-        }
-        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
-        }
-        return (persisted.id, persisted.parentSessionID, persisted.name, persisted.transcript ?? .empty)
-    }
-
-    func resolveHandoffSession(
         reference: String,
         workspace: WorkspaceModel,
         targetWindow: WindowState,
         agentModeVM: AgentModeViewModel
     ) async throws -> HandoffSessionInfo {
         let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referenceUUID = UUID(uuidString: normalizedReference)
-        if let referenceUUID,
-           let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
+        guard let referenceUUID = UUID(uuidString: normalizedReference) else {
+            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
+        }
+        if let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
            let sessionID = liveSession.activeAgentSessionID
         {
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
-            let liveName = targetWindow.workspaceManager.composeTab(with: hydrated.tabID)?.name
+            let binding = liveSession.currentRestorationBindingToken
+            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID, expectedWorkspaceID: workspace.id)
+            guard hydrated === liveSession, binding == hydrated.currentRestorationBindingToken,
+                  binding?.bindingIdentity.workspaceID == workspace.id, hydrated.permitsBoundOperationAndSave
+            else {
+                throw MCPError.invalidParams(liveSession.restorationAdmissionFailureMessage ?? "The session changed while loading its transcript.")
+            }
+            let liveName = targetWindow.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: hydrated.tabID)?.name
                 ?? agentModeVM.sessionIndex[sessionID]?.name
                 ?? "Agent Session"
             return HandoffSessionInfo(
@@ -1146,12 +1121,13 @@ extension AgentManageMCPToolService {
                 isLive: true
             )
         }
-        if let referenceUUID,
-           let (writer, _) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
-               sessionID: referenceUUID, agentModeVM: agentModeVM
-           )
-        {
+        if let (writer, _) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+            sessionID: referenceUUID, agentModeVM: agentModeVM
+        ) {
             let session = writer.session
+            guard session.permitsBoundOperationAndSave else {
+                throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The background session transcript is unavailable.")
+            }
             let liveName = AgentMCPCanonicalSessionResolver.displayName(for: writer)
             return HandoffSessionInfo(
                 sessionID: referenceUUID,
@@ -1169,7 +1145,7 @@ extension AgentManageMCPToolService {
             )
         }
 
-        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
+        guard let persisted = try await AgentSessionDataService.shared.readSavedConversation(id: referenceUUID, for: workspace) else {
             throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
         }
         let agentKind = persisted.agentKind.flatMap { AgentProviderKind(rawValue: $0) }
@@ -1187,7 +1163,7 @@ extension AgentManageMCPToolService {
         }()
         let transcript = persisted.transcript
             ?? AgentTranscriptIO.importLegacyItems(persisted.items.map { $0.toItem() })
-        let sourceTabName = persisted.composeTabID.flatMap { targetWindow.workspaceManager.composeTab(with: $0)?.name }
+        let sourceTabName = persisted.composeTabID.flatMap { targetWindow.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: $0)?.name }
             ?? persisted.name
         return HandoffSessionInfo(
             sessionID: persisted.id,
