@@ -649,11 +649,20 @@ extension AgentModeViewModel {
             removePendingUIRefresh(for: session.tabID)
         }
         _ = session.beginPersistentBindingTransition()
-        let bindingWorkspaceID: UUID? = switch mutationTarget {
+        let bindingWorkspaceID: UUID?
+        switch mutationTarget {
         case let .compareAndSet(workspaceID):
-            workspaceID
+            bindingWorkspaceID = workspaceID
         case .runtimeOnly:
-            freshCreation?.workspaceID ?? workspaceManager?.uniqueSessionCarrier(tabID: session.tabID)?.workspaceID
+            // Multiple physical claims can identify one workspace. Keep them all for
+            // mutation admission, which must still refuse an ambiguous tab.
+            if let freshCreation {
+                bindingWorkspaceID = freshCreation.workspaceID
+            } else {
+                let claims = workspaceManager?.sessionCarriers(sessionIDs: [], tabIDs: [session.tabID]) ?? []
+                let owner = claims.first?.workspaceID
+                bindingWorkspaceID = claims.allSatisfy { $0.workspaceID == owner } ? owner : nil
+            }
         }
         let binding = sessionID.map {
             AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: $0, workspaceID: bindingWorkspaceID)
