@@ -47,6 +47,8 @@ enum LegacyWorkspaceSessionMigration {
                 }
             }
         }
+        // A retired target, including a member of a cycle, is never the final owner.
+        guard merges[target] == nil else { return [:] }
         var result: [UUID: URL] = [:]
         for (id, links) in merges where id != target {
             var seen = Set<UUID>()
@@ -65,38 +67,53 @@ enum LegacyWorkspaceSessionMigration {
     static func sources(
         folders: [UUID: URL], eligible: Set<UUID>, target: WorkspaceModel, missing: Set<UUID>
     ) -> [Source] {
+        guard !target.composeTabsDecodeWasLossy else { return [] }
         let tabs = target.composeTabs + target.stashedTabs.map(\.tab)
         let targetTabs = Set(tabs.map(\.id))
         let bindings = Set(tabs.compactMap(\.activeAgentSessionID))
-        let candidates = folders.compactMap { id, folder -> Source? in
-            guard !Task.isCancelled, id != target.id, eligible.contains(id),
-                  let pairs = try? source(in: folder, id: id, target: target, targetTabs: targetTabs, bindings: bindings, missing: missing)
-            else { return nil }
-            return pairs
+        var claims: [UUID: Int] = [:]
+        var candidates: [Source] = []
+        for (id, folder) in folders where id != target.id {
+            guard !Task.isCancelled else { return [] }
+            let sessions = folder.appendingPathComponent("AgentSessions", isDirectory: true)
+            let files: [URL]
+            do {
+                guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
+                      try sessions.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { return [] }
+                files = try WorkspaceSessionSidecarMigration.sessionFileURLs(in: sessions, prefix: "AgentSession-")
+            } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                continue
+            } catch {
+                // An unreadable folder cannot establish that its sessions are unclaimed.
+                return []
+            }
+            // A stale document or an ineligible owner cannot disambiguate two copies of a session.
+            let ids = files.compactMap { UUID(uuidString: String($0.deletingPathExtension().lastPathComponent.dropFirst("AgentSession-".count))) }
+            for session in ids {
+                claims[session, default: 0] += 1
+            }
+            let unique = Set(ids)
+            guard eligible.contains(id), unique.count == files.count, !unique.isDisjoint(with: missing),
+                  unique.isSubset(of: bindings),
+                  let candidate = try? source(in: folder, id: id, target: target, targetTabs: targetTabs, files: files, ids: unique)
+            else { continue }
+            candidates.append(candidate)
         }
-        let counts = Dictionary(grouping: candidates.flatMap(\.bindings.values), by: { $0 })
-        return candidates.filter { candidate in candidate.bindings.values.allSatisfy { counts[$0]?.count == 1 } }
+        return candidates.filter { candidate in candidate.bindings.values.allSatisfy { claims[$0] == 1 } }
     }
 
     private static func source(
-        in folder: URL, id: UUID, target: WorkspaceModel, targetTabs: Set<UUID>, bindings: Set<UUID>, missing: Set<UUID>
+        in folder: URL, id: UUID, target: WorkspaceModel, targetTabs: Set<UUID>, files: [URL], ids: Set<UUID>
     ) throws -> Source? {
-        let sessions = folder.appendingPathComponent("AgentSessions", isDirectory: true)
         let document = folder.appendingPathComponent("workspace.json")
-        guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false,
-              try sessions.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { return nil }
-        let files = try WorkspaceSessionSidecarMigration.sessionFileURLs(in: sessions, prefix: "AgentSession-")
-        let ids = Set(files.compactMap { UUID(uuidString: String($0.deletingPathExtension().lastPathComponent.suffix(36))) })
-        guard !ids.isDisjoint(with: missing), ids.count == files.count, ids.isSubset(of: bindings),
-              try document.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-        else { return nil }
+        guard try document.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { return nil }
         try AppProfileLocations.current.validateMetadataFile(document)
         for file in files {
             guard try file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else { return nil }
             try AppProfileLocations.current.validateMetadataFile(file)
         }
         let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
-        guard workspace.id == id, workspace.customStoragePath == nil, !workspace.isEphemeral, !workspace.isSystemWorkspace,
+        guard !workspace.composeTabsDecodeWasLossy, workspace.id == id, workspace.customStoragePath == nil, !workspace.isEphemeral, !workspace.isSystemWorkspace,
               workspace.consolidatedIntoWorkspaceID == nil, !workspace.repoPaths.isEmpty, workspace.repoPaths == target.repoPaths,
               WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: folder.deletingLastPathComponent()).standardizedFileURL.path == folder.standardizedFileURL.path
         else { return nil }
@@ -112,15 +129,41 @@ enum LegacyWorkspaceSessionMigration {
     }
 
     /// A retry may verify a file already published by the same migration. Never replace it.
-    static func validate(_ batch: WorkspaceSessionSidecarPreparedBatch, source: Source) throws -> Bool {
+    static func validate(_ batch: WorkspaceSessionSidecarPreparedBatch, source: Source, absent: [UUID: UUID]) throws -> Bool {
         guard batch.copies.count == source.bindings.count, batch.copies.contains(where: \.destinationState.requiresWrite) else { return false }
+        var remaining = source.bindings
         for copy in batch.copies {
-            if case .replace = copy.destinationState { return false }
             let session = try JSONDecoder().decode(AgentSession.self, from: copy.expectedSourceData)
             guard session.workspaceID == source.workspace.id, let tab = session.composeTabID,
-                  source.bindings[tab] == session.id else { return false }
+                  remaining.removeValue(forKey: tab) == session.id,
+                  copy.destinationURL.lastPathComponent == "AgentSession-\(session.id.uuidString).json" else { return false }
+            switch copy.destinationState {
+            case .replace: return false
+            case .absent:
+                guard absent[tab] == session.id else { return false }
+            case .verifyOnly: continue
+            }
         }
         return true
+    }
+
+    /// A background writer in another scope is invisible to the selected tab's local session map.
+    @MainActor
+    static func permitsRestore(
+        tabID: UUID, sessionID: UUID, workspaceID: UUID, in scope: AgentSessionRuntimeStore.Scope
+    ) -> Bool {
+        guard !scope.isRetiring, !scope.isAwaitingWorkspaceAdoption else { return false }
+        switch scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID) {
+        case .unavailable(.absent):
+            return scope.sessions[tabID] == nil
+        case let .unique(writer):
+            let live = writer.session
+            return writer.scope === scope && scope.sessions[tabID] === live && scope.permitsBinding(sessionID, on: live)
+                && !live.isDirty && !live.runState.isActive
+                && !live.qualifiedRestorationReadiness.isCreating && !live.qualifiedRestorationReadiness.isAuthoritative
+        case .conflicting, .unavailable:
+            return false
+        }
     }
 }
 
@@ -143,7 +186,7 @@ extension AgentModeViewModel {
             do {
                 let id = source.workspace.id
                 guard let batch = try await service.prepareWorkspaceSessionRehome(from: source.workspace, to: workspace),
-                      try LegacyWorkspaceSessionMigration.validate(batch, source: source),
+                      try LegacyWorkspaceSessionMigration.validate(batch, source: source, absent: absent),
                       await authority.legacyWorkspaceCandidates([id]).contains(id),
                       await permitsImport(
                           owner: owner,

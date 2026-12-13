@@ -3,6 +3,48 @@ import Foundation
 import XCTest
 
 final class AgentSessionDiskPersistenceTests: XCTestCase {
+    func testSidecarCommitFailureWithdrawsOnlyThePublishedFiles() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        try manager.createDirectory(at: source, withIntermediateDirectories: true)
+        try manager.createDirectory(at: destination, withIntermediateDirectories: true)
+        let original = Data("existing".utf8)
+        let updated = Data("migrated".utf8)
+        func copy(_ name: String, to url: URL, state: WorkspaceSessionSidecarPreparedDestinationState) throws -> WorkspaceSessionSidecarPreparedCopy {
+            let file = source.appendingPathComponent("AgentSession-\(name).json")
+            try updated.write(to: file)
+            return .init(
+                sourceURL: file, expectedSourceData: updated, destinationURL: url, data: updated,
+                modificationDate: nil, destinationState: state
+            )
+        }
+        let added = destination.appendingPathComponent("added.json")
+        let replaced = destination.appendingPathComponent("replaced.json")
+        let existing = destination.appendingPathComponent("existing.json")
+        try original.write(to: replaced)
+        try original.write(to: existing)
+        // The final path is absent at preflight, but its parent is a regular file.
+        let batch = try WorkspaceSessionSidecarPreparedBatch(
+            sourceFolder: source, destinationFolder: destination, filenamePrefix: "AgentSession-",
+            copies: [
+                copy("first", to: added, state: .absent),
+                copy("second", to: replaced, state: .replace(expectedData: original)),
+                copy("third", to: existing, state: .verifyOnly(expectedData: original)),
+                copy("last", to: existing.appendingPathComponent("blocked.json"), state: .absent)
+            ]
+        )
+        try WorkspaceSessionSidecarMigration.validatePreparedSources(batch)
+        try WorkspaceSessionSidecarMigration.validatePreparedCopies(batch.copies)
+        XCTAssertThrowsError(try WorkspaceSessionSidecarMigration.commitPreparedBatch(batch))
+        XCTAssertFalse(manager.fileExists(atPath: added.path))
+        XCTAssertEqual(try Data(contentsOf: replaced), original)
+        XCTAssertEqual(try Data(contentsOf: existing), original)
+        try WorkspaceSessionSidecarMigration.validatePreparedSources(batch)
+    }
+
     func testRetirementReadsSessionDirectoryCreatedDuringAbsenceCheck() throws {
         let manager = FileManager.default
         let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

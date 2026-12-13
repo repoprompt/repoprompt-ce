@@ -82,6 +82,7 @@ package enum WorkspaceSessionSidecarMigrationError: LocalizedError {
     case destinationChanged(URL)
     case sourceWriteInProgress(URL)
     case destinationWriteInProgress(URL)
+    case rollbackIncomplete([URL])
 
     package var errorDescription: String? {
         switch self {
@@ -104,6 +105,8 @@ package enum WorkspaceSessionSidecarMigrationError: LocalizedError {
             "The source session has a pending write: \(url.lastPathComponent)"
         case let .destinationWriteInProgress(url):
             "The destination session has a pending write: \(url.lastPathComponent)"
+        case let .rollbackIncomplete(urls):
+            "Failed to withdraw migrated session files: \(urls.map(\.lastPathComponent).joined(separator: ", "))"
         }
     }
 }
@@ -290,24 +293,31 @@ package enum WorkspaceSessionSidecarMigration {
             at: batch.destinationFolder,
             withIntermediateDirectories: true
         )
-        for copy in batch.copies {
-            switch copy.destinationState {
-            case .absent:
-                try WorkspaceFileWrite.atomicallyWithoutOverwriting(
-                    copy.data,
-                    to: copy.destinationURL
-                )
-            case .replace:
-                try copy.data.write(to: copy.destinationURL, options: .atomic)
-            case .verifyOnly:
-                continue
+        var published: [WorkspaceSessionSidecarPreparedCopy] = []
+        do {
+            for copy in batch.copies {
+                switch copy.destinationState {
+                case .absent:
+                    try WorkspaceFileWrite.atomicallyWithoutOverwriting(copy.data, to: copy.destinationURL)
+                case .replace:
+                    try copy.data.write(to: copy.destinationURL, options: .atomic)
+                case .verifyOnly:
+                    continue
+                }
+                // Include the write even if preserving its timestamp fails. Never withdraw
+                // a racing destination that defeated our exclusive move.
+                published.append(copy)
+                if let modificationDate = copy.modificationDate {
+                    try FileManager.default.setAttributes(
+                        [.modificationDate: modificationDate],
+                        ofItemAtPath: copy.destinationURL.path
+                    )
+                }
             }
-            if let modificationDate = copy.modificationDate {
-                try FileManager.default.setAttributes(
-                    [.modificationDate: modificationDate],
-                    ofItemAtPath: copy.destinationURL.path
-                )
-            }
+        } catch {
+            let unresolved = rollbackPreparedCopies(published)
+            guard unresolved.isEmpty else { throw WorkspaceSessionSidecarMigrationError.rollbackIncomplete(unresolved) }
+            throw error
         }
     }
 
@@ -324,8 +334,12 @@ package enum WorkspaceSessionSidecarMigration {
     package static func rollbackPreparedBatch(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) -> [URL] {
+        rollbackPreparedCopies(batch.copies)
+    }
+
+    private static func rollbackPreparedCopies(_ copies: [WorkspaceSessionSidecarPreparedCopy]) -> [URL] {
         var unresolved: [URL] = []
-        for copy in batch.copies {
+        for copy in copies.reversed() {
             let currentData = try? Data(contentsOf: copy.destinationURL, options: .mappedIfSafe)
             switch copy.destinationState {
             case .verifyOnly:
