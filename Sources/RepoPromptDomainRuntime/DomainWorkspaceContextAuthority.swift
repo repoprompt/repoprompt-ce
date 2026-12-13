@@ -2529,6 +2529,12 @@ actor DomainWorkspaceContextAuthority {
                 )
             }
 
+            if record.document.metadata.name != patchedDocument.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(id: record.document.workspaceID, name: record.document.metadata.name, document: record.document.fileURL)
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
+            }
             if patchedDocument.contentDigest == record.document.contentDigest,
                record.revisions.dirtyRevision == nil
             {
@@ -2714,6 +2720,12 @@ actor DomainWorkspaceContextAuthority {
             var record = current
             guard record.health.acceptsMutations else {
                 return healthRejectionOutcome(envelope, fingerprint: fingerprint, record: record)
+            }
+            if record.document.metadata.name != document.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(id: record.document.workspaceID, name: record.document.metadata.name, document: record.document.fileURL)
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
             }
             if isDurableReplay,
                record.document.metadata.consolidatedIntoWorkspaceID

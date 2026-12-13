@@ -6,6 +6,178 @@ import XCTest
 private let issue863GateWatchdogNanoseconds: UInt64 = 5_000_000_000
 
 final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
+    private struct RenamedTarget: AgentSessionWorkspaceTarget {
+        let id: UUID
+        let name = "Renamed"
+        let isEphemeral = false
+        let customStoragePath: URL? = nil
+        let registeredDocumentURL: URL?
+    }
+
+    func testRegisteredSessionSurvivesRenameAndConflictingSiblingIsNeverOverwritten() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let directory = root.appendingPathComponent("Workspace-Original-\(id)")
+        let document = directory.appendingPathComponent("workspace.json")
+        let target = RenamedTarget(id: id, registeredDocumentURL: document)
+        let service = AgentSessionDataService()
+        await service.test_setWorkspaceRootOverride(root)
+        let session = AgentSession(workspaceID: id, name: "Original")
+        let filename = "AgentSessions/AgentSession-\(session.id).json"
+        let canonical = directory.appendingPathComponent(filename)
+        let sibling = root.appendingPathComponent("Workspace-Renamed-\(id)").appendingPathComponent(filename)
+        try FileManager.default.createDirectory(at: canonical.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(["id": id]).write(to: document)
+        let original = try JSONEncoder().encode(session)
+        try original.write(to: canonical)
+        let projection = try await service.readSavedConversationProjection(id: session.id, for: target)
+        XCTAssertEqual(projection?.name, "Original")
+        XCTAssertEqual(try Data(contentsOf: canonical), original)
+        let loaded = try await service.loadAgentSession(id: session.id, for: target)
+        XCTAssertEqual(loaded?.name, "Original")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sibling.deletingLastPathComponent().path))
+        try FileManager.default.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var other = session
+        other.name = "Divergent"
+        let divergent = try JSONEncoder().encode(other)
+        try divergent.write(to: sibling)
+        let before = try Data(contentsOf: canonical)
+        do {
+            _ = try await service.readSavedConversationProjection(id: session.id, for: target)
+            XCTFail("Conflicting history was exported")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        do {
+            _ = try await service.loadAgentSession(id: session.id, for: target)
+            XCTFail("Conflicting history was presented")
+        } catch {}
+        do {
+            _ = try await service.saveAgentSession(session, for: target)
+            XCTFail("Conflicting history was overwritten")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: sibling), divergent)
+        XCTAssertEqual(try Data(contentsOf: canonical), before)
+    }
+
+    func testQueuedRegisteredWriteRejectsNewConflictAndSecondaryOnlyHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let directory = root.appendingPathComponent("Workspace-Original-\(id)")
+        let document = directory.appendingPathComponent("workspace.json")
+        let target = AgentSessionWorkspaceDescriptor(RenamedTarget(id: id, registeredDocumentURL: document))
+        let service = AgentSessionDataService()
+        await service.test_setWorkspaceRootOverride(root)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["id": id]).write(to: document)
+        let session = AgentSession(workspaceID: id, name: "First")
+        let canonical = try await service.saveAgentSession(session, for: target)
+        XCTAssertEqual(canonical.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        let original = try Data(contentsOf: canonical)
+        let other = root.appendingPathComponent("Workspace-Renamed-\(id)/AgentSessions")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let sibling = other.appendingPathComponent(canonical.lastPathComponent)
+        var next = session
+        next.name = "Second"
+        let conflict = try JSONEncoder().encode(next)
+        await service.test_setBeforeSessionWriteHook { _ in try? conflict.write(to: sibling) }
+        do {
+            _ = try await service.saveAgentSession(next, for: target)
+            XCTFail("Queued write ignored a new conflict")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        XCTAssertEqual(try Data(contentsOf: canonical), original)
+        XCTAssertEqual(try Data(contentsOf: sibling), conflict)
+        await service.test_setBeforeSessionWriteHook(nil)
+        try FileManager.default.removeItem(at: canonical)
+        do {
+            _ = try await service.saveAgentSession(session, for: target)
+            XCTFail("Secondary-only history must not be shadowed")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: canonical.path))
+        XCTAssertEqual(try Data(contentsOf: sibling), conflict)
+    }
+
+    func testLoadRepairRechecksSiblingAndRejectsRedirectedStorage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let directory = root.appendingPathComponent("Workspace-Original-\(id)")
+        let document = directory.appendingPathComponent("workspace.json")
+        let target = RenamedTarget(id: id, registeredDocumentURL: document)
+        let service = AgentSessionDataService()
+        await service.test_setWorkspaceRootOverride(root)
+        let legacy = AgentSession(serializationVersion: 1, workspaceID: id)
+        let filename = "AgentSession-\(legacy.id).json"
+        let folder = directory.appendingPathComponent("AgentSessions")
+        let secondary = root.appendingPathComponent("Workspace-Renamed-\(id)/AgentSessions")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: secondary, withIntermediateDirectories: true)
+        try JSONEncoder().encode(["id": id]).write(to: document)
+        let file = folder.appendingPathComponent(filename)
+        let original = try JSONEncoder().encode(legacy)
+        try original.write(to: file)
+        let other = secondary.appendingPathComponent(filename)
+        await service.test_setBeforeLoadRepairWriteHook { _ in try? original.write(to: other) }
+        do {
+            _ = try await service.loadAgentSession(id: legacy.id, for: target)
+            XCTFail("A suspended repair must not split two identical copies")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(try Data(contentsOf: other), original)
+        await service.test_setBeforeLoadRepairWriteHook(nil)
+        // Simulate offline archival of the secondary outside the active namespace.
+        try FileManager.default.moveItem(at: secondary, to: root.appendingPathComponent("Backup"))
+        let recovered = try await service.loadAgentSession(id: legacy.id, for: target)
+        XCTAssertEqual(recovered?.id, legacy.id)
+        try FileManager.default.moveItem(at: folder, to: root.appendingPathComponent("Held"))
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: root.appendingPathComponent("Backup"))
+        do {
+            _ = try await service.saveAgentSession(legacy, for: target)
+            XCTFail("Redirected session directory accepted")
+        } catch WorkspaceSessionLocation.Failure.unavailable {}
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Backup").appendingPathComponent(filename)), original)
+    }
+
+    func testStaleLoadRepairCannotDisplaceQueuedSave() async throws {
+        let workspace = makeTemporaryWorkspace()
+        let root = try XCTUnwrap(workspace.customStoragePath)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = AgentSessionDataService()
+        let legacy = AgentSession(serializationVersion: 1, workspaceID: workspace.id)
+        let file = try await service.saveAgentSession(legacy, for: workspace)
+        try JSONEncoder().encode(legacy).write(to: file)
+        let gate = Issue863TestAsyncGate()
+        let watchdog = makeGateWatchdog(for: gate)
+        defer { watchdog.cancel() }
+        await service.test_setBeforeSessionWriteHook { _ in await gate.wait() }
+        func save(_ name: String) async throws {
+            var session = legacy
+            session.name = name
+            _ = try await service.saveAgentSession(session, for: workspace)
+        }
+        let first = Task { try await save("First") }
+        guard await gate.waitUntilEntered() else { return XCTFail("First save did not start") }
+        let second = Task { try await save("Second") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await service.test_pendingSessionWriteCount(for: file) < 2 {
+            guard ContinuousClock.now < deadline else { return XCTFail("Second save did not queue") }
+            await Task.yield()
+        }
+        // On the broken writer the repair becomes waiter three. A refused repair returns immediately.
+        let release = Task {
+            while !Task.isCancelled, await service.test_pendingSessionWriteCount(for: file) < 3 {
+                await Task.yield()
+            }
+            await gate.open()
+        }
+        _ = try? await service.loadAgentSession(id: legacy.id, for: workspace)
+        release.cancel()
+        await release.value
+        _ = await first.result
+        _ = await second.result
+        XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file)).name, "Second")
+    }
+
     func testLoadReconciliationDoesNotResurrectAfterDeletion() async throws {
         let service = AgentSessionDataService()
         let workspace = makeTemporaryWorkspace()

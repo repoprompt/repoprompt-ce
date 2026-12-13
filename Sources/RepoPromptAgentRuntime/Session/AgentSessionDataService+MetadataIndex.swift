@@ -636,6 +636,7 @@ package extension AgentSessionDataService {
     func ownedSubagentHeader(
         sessionID: UUID, ownerID: UUID, workspace: some AgentSessionWorkspaceTarget
     ) async throws -> AgentSession? {
+        try WorkspaceSessionLocation(workspace, root: workspaceRootURL()).validateAgent(sessionID)
         guard sessionID != ownerID, let folder = try existingAgentSessionsFolder(for: workspace),
               let candidate = canonicalAgentSessionFile(agentSessionFileURL(id: sessionID, in: folder), in: folder)
         else { return nil }
@@ -645,6 +646,7 @@ package extension AgentSessionDataService {
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws -> AgentSessionMetadataRecord? {
+        try WorkspaceSessionLocation(workspace, root: workspaceRootURL()).validateAgent(id)
         // Exact metadata lookup is a read, including for a workspace with no sessions directory.
         // Oversight uses it before consent; it must not create folders or normalize saved state.
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")

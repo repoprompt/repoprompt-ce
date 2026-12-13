@@ -87,7 +87,7 @@ final class AgentSessionRuntimeHost {
         }
         let storage = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspaceID) { id in
             guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed,
-                  let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
                   workspace.id == id else { return nil }
             return workspace
         }

@@ -116,6 +116,9 @@ package enum WorkspaceSessionSidecarMigration {
         if workspace.isEphemeral {
             return WorkspaceEphemeralStorage.directory(for: workspace.id)
         }
+        if let document = workspace.registeredDocumentURL {
+            return document.standardizedFileURL.deletingLastPathComponent()
+        }
         if let customStoragePath = workspace.customStoragePath {
             return customStoragePath.standardizedFileURL
         }

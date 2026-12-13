@@ -1272,7 +1272,7 @@ extension WorkspaceManagerViewModel {
                 droppedComposeTabCount: workspace.composeTabsDroppedDuringDecode
             )
         }
-        return workspace
+        return workspace.registered(at: fileURL)
     }
 
     nonisolated static func loadWorkspaceFromFileResult(
@@ -1326,7 +1326,7 @@ extension WorkspaceManagerViewModel {
         }
 
         return WorkspaceFileLoadResult(
-            workspace: cachedResult.workspace,
+            workspace: cachedResult.workspace.registered(at: fileURL),
             cacheHit: cachedResult.cacheHit,
             composeTabsNormalized: cachedResult.composeTabsNormalized,
             normalizationSaveTask: normalizationSaveTask

@@ -1990,7 +1990,8 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         )
         workspace.composeTabs = [ComposeTabState()]
         workspace.composeTabs[0].activeAgentSessionID = activeSessionID
-        let workspaceURL = runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        // Register the same document that owns this fixture's Agent and Chat sidecars.
+        let workspaceURL = try XCTUnwrap(workspace.customStoragePath).appendingPathComponent("workspace.json")
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(workspace, fileURL: workspaceURL)
         XCTAssertEqual(created.disposition, .applied)

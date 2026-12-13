@@ -208,6 +208,53 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         XCTAssertTrue(result.deleted.isEmpty)
     }
 
+    func testOwnedCleanupPreservesConflictingTranscriptsAndImagesAtAdmissionAndCommit() async throws {
+        for lateConflict in [false, true] {
+            let fixture = try makeFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+            let root = fixture.storageURL
+            await fixture.service.test_setWorkspaceRootOverride(root)
+            let id = UUID()
+            let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+            let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+            try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(workspace).write(to: document)
+            let owner = UUID()
+            let child = AgentSession(workspaceID: id, ownedSubagentOf: owner)
+            let file = try await fixture.service.saveAgentSession(child, for: workspace)
+            let folder = file.deletingLastPathComponent()
+            let index = folder.appendingPathComponent("AgentSessionIndex.json")
+            let original = try Data(contentsOf: file)
+            let originalIndex = try Data(contentsOf: index)
+            let other = root.appendingPathComponent("Workspace-Renamed-\(id)/AgentSessions")
+            let sibling = other.appendingPathComponent(file.lastPathComponent)
+            let different = try JSONEncoder().encode(AgentSession(id: child.id, workspaceID: id, name: "Other", ownedSubagentOf: owner))
+            let images = [folder, other].map { $0.appendingPathComponent("attachments/\(child.id)/image.png") }
+            let image = Data([1, 2, 3])
+            for url in images {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try image.write(to: url)
+            }
+            if !lateConflict { try different.write(to: sibling) }
+            let result = try await fixture.service.deleteOwnedSubagents(
+                [child.id], ownerID: owner, workspace: workspace,
+                deadline: ContinuousClock().now.advanced(by: .seconds(10)),
+                commitIsCurrent: { _ in
+                    if lateConflict { try different.write(to: sibling) }
+                    return true
+                }, canUnlink: { _ in true }
+            )
+            XCTAssertEqual(result.failedSessionID, child.id)
+            XCTAssertTrue(result.deleted.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertEqual(try Data(contentsOf: index), originalIndex)
+            XCTAssertEqual(try Data(contentsOf: sibling), different)
+            for url in images {
+                XCTAssertEqual(try Data(contentsOf: url), image)
+            }
+        }
+    }
+
     func testOwnedSubagentExpiredDeadlineDoesNotAdmitUnlinkOrIndexWrite() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.storageURL) }

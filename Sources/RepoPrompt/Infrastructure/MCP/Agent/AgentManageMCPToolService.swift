@@ -347,8 +347,12 @@ struct AgentManageMCPToolService {
         let frozenCarriers = carriers
         let frozenWriters = writers
         let callerBindingIsCurrent: @MainActor @Sendable () -> Bool = {
-            !window.isClosing && window.workspaceManager.activeWorkspaceID == workspaceID
-                && window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID) == endpoint
+            guard !window.isClosing, let current = window.workspaceManager.activeWorkspace,
+                  current.id == workspaceID, current.name == workspace.name,
+                  current.registeredDocumentURL == workspace.registeredDocumentURL,
+                  current.customStoragePath == workspace.customStoragePath, current.isEphemeral == workspace.isEphemeral
+            else { return false }
+            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID) == endpoint
         }
         let authority: @MainActor @Sendable () async -> Bool = {
             guard !Task.isCancelled, clock.now < deadline,

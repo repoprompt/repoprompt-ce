@@ -15,6 +15,29 @@ import XCTest
 
 @MainActor
 final class AgentOraclePillRoutingTests: XCTestCase {
+    func testRenamedWorkspaceRoutesChatAndAttachmentsToRegisteredDocument() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = WorkspaceModel(name: "Renamed", repoPaths: [])
+        let directory = root.appendingPathComponent("Workspace-Original-\(workspace.id)")
+        let document = directory.appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bytes = try JSONEncoder().encode(workspace)
+        try bytes.write(to: document)
+        let registered = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(documentBytes: bytes, fileURL: document)
+        let chat = ChatSession(workspaceID: workspace.id, composeTabID: UUID(), name: "History", messages: [])
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let file = try await service.saveChatSession(chat, for: registered)
+        XCTAssertEqual(file.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        let read = try await service.oracleSession(id: chat.id, workspace: registered)
+        XCTAssertEqual(read?.id, chat.id)
+        let retained = try XCTUnwrap(AgentSessionStorageInputs.retainedAttachmentsRoot(workspace: registered, isSuppressed: false))
+        XCTAssertEqual(retained.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Workspace-Renamed-\(workspace.id)").path))
+        let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: JSONEncoder().encode(registered))
+        XCTAssertNil(decoded.registeredDocumentURL)
+    }
+
     func testSingleOracleModelNameTracksRequestNotPreviousAnswer() {
         let previous = AIChatMessage(content: "old", isUser: false, modelName: "Previous")
         var reply = AIChatMessage(content: "", isUser: false, modelName: "Recorded Model")

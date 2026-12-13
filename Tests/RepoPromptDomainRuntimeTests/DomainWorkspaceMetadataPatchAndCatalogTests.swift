@@ -38,6 +38,52 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: original.fileURL), external.documentBytes)
     }
 
+    func testRenameChecksSanitizedSlashAndColonSibling() throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let original = try fixture.document(name: "Original")
+        let id = original.workspaceID
+        let folder = fixture.workspacesRoot.appendingPathComponent("Workspace-B_C:D-\(id)/AgentSessions")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertTrue(DomainWorkspaceStoragePath.permitsRename(id: id, name: "B/C:D", document: original.fileURL))
+        try Data().write(to: folder.appendingPathComponent("AgentSession-\(UUID()).json"))
+        XCTAssertFalse(DomainWorkspaceStoragePath.permitsRename(id: id, name: "B/C:D", document: original.fileURL))
+    }
+
+    func testRenameCannotLoseSiblingSessionConflictButAllowsIndexOnlyFolders() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "A")
+        let id = original.workspaceID
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(original)))
+        XCTAssertEqual(created.disposition, .applied)
+        func rename(_ name: String) async -> DomainCommandOutcome {
+            await authority.execute(.init(
+                operationID: UUID(),
+                origin: .standalone,
+                command: .updateWorkspaceMetadata(workspaceID: id, patch: .init(name: .set(name)))
+            ))
+        }
+        let initial = await rename("B")
+        XCTAssertEqual(initial.disposition, .applied)
+        let sibling = fixture.workspacesRoot.appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: "B", id: id))
+        for (directory, prefix) in [("AgentSessions", "AgentSession"), ("Chats", "ChatSession")] {
+            let folder = sibling.appendingPathComponent(directory)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: folder.appendingPathComponent("\(prefix)Index.json"))
+            let file = folder.appendingPathComponent("\(prefix)-\(UUID()).json")
+            try Data("unresolved".utf8).write(to: file)
+            let refused = await rename("C")
+            XCTAssertEqual(refused.disposition, .conflict)
+            let current = await authority.canonicalWorkspaceSnapshot(id)
+            XCTAssertEqual(current?.document.metadata.name, "B")
+            try FileManager.default.removeItem(at: file)
+        }
+        let allowed = await rename("C")
+        XCTAssertEqual(allowed.disposition, .applied)
+    }
+
     func testExternalRenameRechecksPreconditionsBeforeRetryingMetadataPatch() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }

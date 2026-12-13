@@ -25,6 +25,8 @@ package actor AgentSessionDiskWriter {
         let sequence: UInt64
         let data: Data
         let protectsSubscriptionBinding: Bool
+        let location: WorkspaceSessionLocation?
+        let validate: @Sendable () throws -> Void
     }
 
     private struct FileStamp: Equatable {
@@ -58,6 +60,8 @@ package actor AgentSessionDiskWriter {
     }
 
     private struct BindingHeader: Decodable {
+        let id: UUID
+        let workspaceID: UUID?
         let subscriptionAccountBinding: AgentSessionSubscriptionBinding
     }
 
@@ -81,10 +85,13 @@ package actor AgentSessionDiskWriter {
     #endif
 
     /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
-    package func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false) async throws -> Receipt? {
+    package func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false, location: WorkspaceSessionLocation? = nil, isLoadRepair: Bool = false, validate: @escaping @Sendable () throws -> Void = {}) async throws -> Receipt? {
         let url = url.standardizedFileURL
+        // A repair observes older bytes. Never let it replace a queued save, even if
+        // the repair would later refuse to commit because those bytes changed.
+        if isLoadRepair, pendingByURL[url] != nil { throw AgentSessionDataService.StrictSaveError.superseded }
         sequence += 1
-        let write = Write(sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding)
+        let write = Write(sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding, location: location, validate: validate)
         return try await withCheckedThrowingContinuation { continuation in
             var pending = pendingByURL[url] ?? PendingWrite(
                 pendingWrite: nil,
@@ -219,10 +226,18 @@ package actor AgentSessionDiskWriter {
                     {
                         let existing = try Data(contentsOf: url, options: .mappedIfSafe)
                         let header = try JSONDecoder().decode(BindingHeader.self, from: existing)
+                        if let location = write.location {
+                            guard header.workspaceID == nil || header.workspaceID == location.workspaceID,
+                                  url.lastPathComponent == "AgentSession-\(header.id.uuidString).json"
+                            else {
+                                throw WorkspaceSessionLocation.Failure.unavailable
+                            }
+                        }
                         guard !header.subscriptionAccountBinding.blocksProviderOperations else {
                             throw ProtectedDestinationError.subscriptionAccountBinding
                         }
                     }
+                    try write.validate()
                     try write.data.write(to: url, options: .atomic)
                     let stamp = write.protectsSubscriptionBinding ? (try? FileStamp.read(url)) : nil
                     return .success((Self.receipt(sequence: write.sequence, data: write.data, url: url), stamp))
