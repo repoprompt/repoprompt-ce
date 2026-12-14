@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -8,6 +9,61 @@ import XCTest
 
 @MainActor
 final class AgentRepromptSubmissionTests: XCTestCase {
+    func testHiddenRepromptPublishesConfigurationAndKeepsEnabledUnavailableIntentReachable() async throws {
+        let files = WorkspaceFilesViewModel()
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let api = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
+        )
+        let prompt = PromptViewModel(
+            fileManager: files, apiSettingsViewModel: api, windowID: -1,
+            settingsManager: WindowSettingsManager(windowID: -1), refreshAvailableModelsOnInit: false
+        )
+        let fixture = try await AgentRepromptTestFixture(promptManager: prompt)
+        defer { fixture.cleanUp() }
+        let viewModel = fixture.viewModel
+        let button = OptionalToolbarButton.reprompt
+        func isVisible() -> Bool {
+            AgentStatusPillsRow.showsRepromptButton(viewModel.ui.statusPills.snapshot.reprompt, in: fixture.store.shownOptionalToolbarButtons)
+        }
+        XCTAssertFalse(isVisible())
+
+        var modelAvailable = false
+        viewModel.repromptAvailability = { modelAvailable && $0 == .gpt61SolLow }
+        viewModel.setRepromptModelRaw(AIModel.gpt61SolLow.rawValue)
+        XCTAssertNil(viewModel.ui.statusPills.snapshot.reprompt.resolvedModel)
+        modelAvailable = true
+        prompt.setAvailableModels([.gpt61SolLow])
+        try await AsyncTestWait.waitUntil("hidden Re-prompt resolves updated catalog", timeout: 5) {
+            viewModel.ui.statusPills.snapshot.reprompt.resolvedModel == .gpt61SolLow
+        }
+        fixture.store.setOptionalToolbarButton(button, shown: true)
+        XCTAssertTrue(isVisible())
+        XCTAssertTrue(viewModel.validateRepromptPillDisclosure(viewModel.ui.statusPills.snapshot.reprompt))
+        let receiptKey = AgentRepromptDisclosure.key + viewModel.repromptAutomaticRecipient(for: .gpt61SolLow)
+        let previousReceipt = UserDefaults.standard.object(forKey: receiptKey)
+        defer { UserDefaults.standard.set(previousReceipt, forKey: receiptKey) }
+        viewModel.setRepromptEnabled(true)
+
+        fixture.store.setOptionalToolbarButton(button, shown: false)
+        modelAvailable = false
+        prompt.setAvailableModels([])
+        try await AsyncTestWait.waitUntil("enabled Re-prompt observes lost model", timeout: 5) {
+            !viewModel.ui.statusPills.snapshot.reprompt.isAvailable
+        }
+        let unavailable = viewModel.ui.statusPills.snapshot.reprompt
+        XCTAssertTrue(unavailable.enabledIntent)
+        XCTAssertFalse(unavailable.isAvailable)
+        XCTAssertFalse(viewModel.validateRepromptPillDisclosure(unavailable))
+        XCTAssertTrue(isVisible())
+        viewModel.setRepromptEnabled(false)
+        XCTAssertFalse(viewModel.ui.statusPills.snapshot.reprompt.enabledIntent)
+        XCTAssertFalse(isVisible())
+    }
+
     func testNextReturnUsesPreparedDraftWithoutATimingWindowAndOnlyInItsTab() {
         let store = AgentRepromptUIStore()
         let tabID = UUID(), otherTabID = UUID()

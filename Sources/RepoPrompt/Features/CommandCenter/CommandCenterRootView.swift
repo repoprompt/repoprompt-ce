@@ -38,7 +38,7 @@ struct CommandCenterRootView: View {
                 ContentUnavailableView(
                     "Command Center is disabled",
                     systemImage: "rectangle.split.2x1",
-                    description: Text("Enable Command Center (experimental) at the bottom of Settings → Overview.")
+                    description: Text("Enable Command Center in Settings → Experimental.")
                 )
             }
         }

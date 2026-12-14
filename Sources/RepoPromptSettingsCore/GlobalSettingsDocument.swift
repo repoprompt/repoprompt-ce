@@ -888,6 +888,12 @@ package struct GlobalScalarPreferences: Codable, Equatable {
         package var showTooltips: Bool?
         package var experimentalAttributedTextEditor: Bool?
         package var experimentalCommandCenter: Bool?
+        package var showInterviewButton: Bool?
+        package var showRepromptButton: Bool?
+        package var showModelRouterButton: Bool?
+        package var showAutoEffortButton: Bool?
+        package var showCodeMapButtons: Bool?
+        package var showComputerUseButton: Bool?
         package var fileMentionPickerStyle: String?
         package var enableKeyboardShortcuts: Bool?
         package var fontScaleBodySize: Double?

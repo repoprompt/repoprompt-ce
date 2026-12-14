@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
@@ -135,7 +136,7 @@ extension AgentModeViewModel {
         updateRepromptPreferences { $0.agentRepromptIncludesRecentChat = enabled ? nil : false }
     }
 
-    private func repromptAutomaticRecipient(for model: AIModel) -> String {
+    func repromptAutomaticRecipient(for model: AIModel) -> String {
         let route = ClaudeCodeAIModelCatalog.compatibleBackendDescriptor(for: model).map { String(describing: $0.backendID) }
             ?? String(describing: model.providerType)
         return route + (repromptIncludesRecentChat ? ".recent-chat" : ".no-chat")
@@ -152,6 +153,7 @@ extension AgentModeViewModel {
         let resolution = repromptModelResolution(configured: configured)
         let model = resolution.model
         return .init(
+            enabledIntent: repromptEnabled,
             isOn: repromptEnabled && (model.map { repromptCanRewriteOnSend(model: $0) } ?? true),
             isAvailable: model != nil, isPreparing: repromptOperation?.phase.isStreaming == true,
             modelDisplayName: model?.displayName ?? "Choose a model", unavailableReason: resolution.unavailableReason,
@@ -229,5 +231,34 @@ extension AgentModeViewModel {
         kept.draftAtInvalidation = recovery.text
         repromptUIStore.recoveries[tabID] = kept
         return true
+    }
+}
+
+extension AgentModeViewModel {
+    /// Keep availability current even while the optional button is hidden.
+    func observeRepromptModelCatalog() {
+        availableModelChanges
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                guard let self else { return }
+                ui.statusPills.update(makeStatusPillsSnapshot())
+            }
+            .store(in: &cancellables)
+    }
+
+    private var availableModelChanges: AnyPublisher<Void, Never> {
+        guard let promptManager else { return Empty().eraseToAnyPublisher() }
+        let models = promptManager.$availableModels.map { _ in () }.eraseToAnyPublisher()
+        guard let api = promptManager.apiSettingsViewModel else { return models }
+        // Key validation can fail without publishing a new model list.
+        let readiness = Publishers.MergeMany([
+            api.$isAnthropicKeyValid, api.$isOpenAIKeyValid, api.$isGeminiKeyValid,
+            api.$isAzureKeyValid, api.$isOpenRouterKeyValid, api.$isOllamaURLValid,
+            api.$isOllamaModelValid, api.$isDeepSeekKeyValid, api.$isFireworksKeyValid,
+            api.$isCustomProviderValid, api.$isGrokKeyValid, api.$isGroqKeyValid,
+            api.$isZaiKeyValid, api.$isAntigravityCLIInstalled
+        ].map { $0.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher() })
+        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }, readiness)
+            .eraseToAnyPublisher()
     }
 }
