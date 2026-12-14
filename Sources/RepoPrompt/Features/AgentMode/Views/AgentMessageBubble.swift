@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
@@ -187,10 +188,13 @@ struct AgentMessageBubble: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    if item.codexGoalMode != nil || item.workflow != nil || item.crossSessionAttribution != nil {
+                    if item.codexGoalMode != nil || item.workflow != nil || item.hasNonLocalProvenance {
                         HStack(spacing: 6) {
                             if let attribution = item.crossSessionAttribution {
                                 AgentCrossSessionAttributionBadge(attribution: attribution, fontPreset: fontPreset)
+                            }
+                            if let metadata = item.externalInputMetadata {
+                                externalClientBadge(metadata)
                             }
                             if let codexGoalMode = item.codexGoalMode {
                                 codexGoalModeBadge(codexGoalMode, hasWorkflow: item.workflow != nil)
@@ -202,6 +206,11 @@ struct AgentMessageBubble: View {
                     }
                     if !item.taggedFileAttachments.isEmpty {
                         TaggedFilesBadge(attachments: item.taggedFileAttachments)
+                    }
+                    if let context = item.externalInputMetadata?.context, !context.isEmpty {
+                        externalClientContext(context)
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                            .foregroundColor(.secondary)
                     }
                     MarkdownTextView(
                         text: displayText,
@@ -217,6 +226,48 @@ struct AgentMessageBubble: View {
                 .cornerRadius(20)
 
                 MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true, handoffConfig: handoffConfig, hasHandoffButton: handoffConfig != nil)
+            }
+        }
+    }
+
+    private func externalClientBadge(_ metadata: AgentExternalInputMetadata) -> some View {
+        let label = metadata.clientLabel.map { "From \($0)" } ?? "Local client"
+        let tooltip = "Delivered by an external local client (caller unverified)."
+        return HStack(spacing: 4) {
+            Image(systemName: "arrow.up.right.square")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+            Text(verbatim: label)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundColor(.teal)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Color.teal.opacity(0.15))
+        .clipShape(Capsule())
+        .hoverTooltip(tooltip)
+        .accessibilityHint(Text(tooltip))
+    }
+
+    @ViewBuilder
+    private func externalClientContext(_ context: String) -> some View {
+        if context.count <= 100, !context.contains(where: \.isNewline) {
+            HStack(spacing: 6) {
+                Rectangle().fill(Color.teal.opacity(0.5)).frame(width: 2, height: 14)
+                Text(verbatim: context)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            DisclosureGroup {
+                Text(verbatim: context)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(6)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+            } label: {
+                Text(verbatim: "Context  " + String(context.prefix(100)).components(separatedBy: .newlines).joined(separator: " "))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
     }

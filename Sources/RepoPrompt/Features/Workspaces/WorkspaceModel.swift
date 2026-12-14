@@ -159,14 +159,20 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         return title.isEmpty ? nil : String(title.prefix(80))
     }
 
-    /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
-    var hasDefaultName: Bool {
+    /// Matches empty, placeholder, and T-number titles eligible for automatic naming.
+    static func isDefaultName(_ name: String) -> Bool {
         if ChatSession.isPlaceholderName(name) { return true }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
+        if lowered == "agent session" || lowered == "new session" { return true }
         guard trimmed.count >= 2 else { return false }
         let prefix = trimmed.prefix(1)
         guard prefix == "T" || prefix == "t" else { return false }
         return Int(trimmed.dropFirst()) != nil
+    }
+
+    var hasDefaultName: Bool {
+        Self.isDefaultName(name)
     }
 
     init(
@@ -324,6 +330,10 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 
     var workspaceColor: WorkspaceColor? {
         WorkspaceColor.resolve(color)
+    }
+
+    var acceptsWorkspaceColor: Bool {
+        !isSystemWorkspace && consolidatedIntoWorkspaceID == nil
     }
 
     var presets: [WorkspacePreset]

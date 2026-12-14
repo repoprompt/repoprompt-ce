@@ -415,6 +415,8 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 let unparentedID = UUID()
                 let unparented = ComposeTabState(name: "Independent saved tab", activeAgentSessionID: unparentedID)
                 var stashedTab = fixture.tab
+                let defaultHistoricalName = scenario == .linkedWorktree
+                if defaultHistoricalName { stashedTab.name = "Displayed chat" }
                 stashedTab.contextOverrides.useOverridePrompt = true
                 stashedTab.contextOverrides.overridePromptText = "Stale override"
                 stashedTab.contextBuilder.instructions = "Use code review evidence from the saved tab."
@@ -427,7 +429,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
                 let created = try await authority.create(workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace))
                 XCTAssertEqual(created.disposition, .applied)
-                try await fixture.save(agentKind: "openCode", agentModel: "model-a")
+                try await fixture.save(
+                    agentKind: "openCode", agentModel: "model-a", name: defaultHistoricalName ? "T1" : "Saved target"
+                )
                 let expiredChildID = try XCTUnwrap(visible.activeAgentSessionID)
                 _ = try await fixture.service.saveAgentSession(.init(
                     id: expiredChildID, workspaceID: workspace.id, composeTabID: visible.id,
@@ -595,6 +599,30 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         await writer.session.agentTask?.value
                         break scenarioChecks
                     }
+                    let namingActivation = try XCTUnwrap(host.workspaceActivation)
+                    if defaultHistoricalName {
+                        let cancelled = Task<Void, Error> { @MainActor in
+                            _ = try await namingActivation.commitHostTabNameIfDefault(
+                                "Cancelled name", command: command, connectionID: connectionID,
+                                validatesOrigin: {
+                                    withUnsafeCurrentTask { $0?.cancel() }
+                                    return true
+                                }
+                            )
+                        }
+                        do {
+                            try await cancelled.value
+                            XCTFail("Cancelled naming must lose its authority")
+                        } catch {
+                            XCTAssertTrue(cancelled.isCancelled)
+                        }
+                        XCTAssertNil(namingActivation.savedTitle)
+                    }
+                    let naming = try await invoke(MCPWindowToolName.setStatus, [
+                        "session_name": .string(defaultHistoricalName ? "Saved target" : "Do not replace")
+                    ])
+                    XCTAssertEqual(naming.objectValue?["session_name_applied"], .bool(defaultHistoricalName))
+                    XCTAssertEqual(namingActivation.savedTitle, defaultHistoricalName ? "Saved target" : nil)
                     let attemptID = try XCTUnwrap(writer.session.activeRunAttemptID)
                     let connection = try host.route.fileReadConnection(metadata: metadata)
                     XCTAssertFalse(host.route.renewAdoptedProviderAttempt(
@@ -1446,6 +1474,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     try await placement.persisted()
                     let persisted = try await fixture.service.loadAgentSession(id: fixture.sessionID, for: workspace)
                     XCTAssertEqual(persisted?.organizationalParentID, parent)
+                    XCTAssertEqual(persisted?.name, "Saved target", "The saved title survives a differently bound tab")
                     let transcript = try XCTUnwrap(persisted).workingSourceItems()
                     XCTAssertTrue(
                         transcript.contains(where: { $0.kind == .assistant && $0.text.contains(assistantText) }),
@@ -2265,9 +2294,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
             scope.attachments.configuration = storage.attachmentConfiguration()
         }
 
-        func save(agentKind: String? = nil, agentModel: String? = nil) async throws {
+        func save(agentKind: String? = nil, agentModel: String? = nil, name: String = "Saved target") async throws {
             _ = try await service.saveAgentSession(.init(
-                id: sessionID, workspaceID: placement.workspace.id, composeTabID: tab.id, name: "Saved target",
+                id: sessionID, workspaceID: placement.workspace.id, composeTabID: tab.id, name: name,
                 items: [
                     AgentChatItem(kind: .user, text: "Saved request", sequenceIndex: 0),
                     AgentChatItem(kind: .assistant, text: "Saved response", sequenceIndex: 1)

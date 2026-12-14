@@ -179,7 +179,6 @@ package struct GitDiffSnapshotStore {
     }
 
     package func writeCurrentSnapshotID(_ snapshotID: String, workspaceDirectory: URL) throws {
-        let root = snapshotsRoot(workspaceDirectory: workspaceDirectory)
         let pointerURL = currentPointerURL(workspaceDirectory: workspaceDirectory)
         let fileManager = FileManager.default
         if fileManager.fileExists(atPath: pointerURL.path) {

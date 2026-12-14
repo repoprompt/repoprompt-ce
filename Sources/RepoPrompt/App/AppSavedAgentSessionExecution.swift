@@ -242,7 +242,7 @@ enum AppSavedAgentSessionExecution {
         }
         let storage = AgentSessionStorageInputs(
             workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
-            displayName: { _ in target.entry.name }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
+            displayName: { [weak host] _ in host?.workspaceActivation?.savedTitle ?? target.entry.name }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         host.scope.persistence.composition = storage.persistenceComposition(scope: host.scope, canonicalStorage: canonicalStorage)
@@ -293,7 +293,7 @@ enum AppSavedAgentSessionExecution {
             }
             pendingRetentions.removeAll()
             guard isStillAuthorized(), !Task.isCancelled else { throw AgentSavedSessionTargetLoader.Failure.changed }
-            try host.installHostRunExecution(sessionTitle: { _ in target.entry.name }, settings: settings, perf: perf, diagnostics: diagnostics)
+            try host.installHostRunExecution(sessionTitle: { [weak activation] _ in activation?.savedTitle ?? target.entry.name }, settings: settings, perf: perf, diagnostics: diagnostics)
             try await installRoute(host)
             var catalog = catalog
             let validateCatalog = catalog.validateCanonicalTarget

@@ -7,12 +7,11 @@ import XCTest
 /// republish that content, unredacted, into a log file that the sanitizer never sees and that no
 /// response-shape test inspects.
 ///
-/// The shipped surface emits none of these facilities, so this guard pins that property rather than
-/// trying to prove that some future log line happens to be redacted. If a diagnostic is genuinely
+/// The lane refusal diagnostic below is the only allowed use of these facilities. If another diagnostic is genuinely
 /// needed here, add it deliberately and extend this test with the exact allowed call and the reason
 /// its arguments cannot carry overseen content.
 ///
-/// One facility is deliberately allowed: the debug-only, opt-in `WorkspaceRestorePerfLog` shared with
+/// The debug-only, opt-in `WorkspaceRestorePerfLog` is also allowed. It is shared with
 /// window/workspace restore. Its oversight call sites are compiled behind `#if DEBUG` and pass only
 /// enum-like outcome labels, counts, window IDs, and `shortID` identifier prefixes — never a
 /// transcript item, a session or workspace name, a delivered message, a worktree/backup path, or a
@@ -65,7 +64,25 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
 
         var violations: [String] = []
         for url in sources {
-            let code = try Self.strippingComments(String(contentsOf: url, encoding: .utf8))
+            var code = try Self.strippingComments(String(contentsOf: url, encoding: .utf8))
+            if RepoRoot.relativePath(for: url, relativeTo: root) ==
+                "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLaneModelRefusalDiagnostic.swift"
+            {
+                // Only the two closed categories can reach this sink. Keep scanning every other call.
+                let allowed = #"""
+                    static func record(
+                        stage: Stage, reason: Reason,
+                        emit: (String) -> Void = { os_log("%{public}@", log: log, type: .default, $0) }
+                    ) {
+                        emit("Lane model refused stage=\(stage.rawValue) reason=\(reason.code)")
+                    }
+                """#
+                if let range = code.range(of: allowed) {
+                    code.removeSubrange(range)
+                } else {
+                    XCTFail("Review the lane refusal diagnostic for content safety before changing its log format")
+                }
+            }
             for call in Self.forbiddenCalls where Self.containsCall(call, in: code) {
                 violations.append("\(RepoRoot.relativePath(for: url, relativeTo: root)) calls \(call)(")
             }

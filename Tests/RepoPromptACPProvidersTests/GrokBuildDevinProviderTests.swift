@@ -773,7 +773,7 @@ extension GrokBuildDevinProviderTests {
             }
             try await waitUntil {
                 collector.types.count >= 1
-                    && FileManager.default.fileExists(atPath: root.appendingPathComponent("pid").path)
+                    && FileManager.default.fileExists(atPath: root.appendingPathComponent("launch_arguments.json").path)
             }
             consumer.cancel()
             _ = await consumer.result
@@ -889,12 +889,9 @@ extension GrokBuildDevinProviderTests {
 
         mode = os.environ["FAKE_ACP_MODE"]
         wire_path = os.environ["FAKE_ACP_WIRE"]
-        pid_path = os.environ["FAKE_ACP_PID"]
         obs_sessions = os.environ["FAKE_ACP_OBS_SESSIONS"]
         gate_path = os.environ.get("FAKE_ACP_GATE", "")
 
-        with open(pid_path, "w") as f:
-            f.write(str(os.getpid()))
         with open(obs_sessions, "w") as f:
             f.write(os.environ.get("DEVIN_SESSIONS_DIR", ""))
         with open(os.path.join(os.path.dirname(wire_path), "launch_arguments.json"), "w") as f:
@@ -1021,7 +1018,10 @@ extension GrokBuildDevinProviderTests {
             printf 'Run as an ACP server over stdio\\n'
             exit 0
         fi
-        FAKE_ACP_MODE='\(mode)' FAKE_ACP_WIRE='\(wirePath)' FAKE_ACP_PID='\(pidPath)' FAKE_ACP_OBS_SESSIONS='\(obsSessionsPath)' FAKE_ACP_GATE='\(gatePath)' exec /usr/bin/python3 -u '\(serverPy.path)' "$@"
+        # Record the child before cold Python startup can consume the request deadline.
+        # exec preserves the PID. The help probe above is a separate process.
+        printf '%s\\n' "$$" > '\(pidPath)' || exit 1
+        FAKE_ACP_MODE='\(mode)' FAKE_ACP_WIRE='\(wirePath)' FAKE_ACP_OBS_SESSIONS='\(obsSessionsPath)' FAKE_ACP_GATE='\(gatePath)' exec /usr/bin/python3 -u '\(serverPy.path)' "$@"
         """, at: executable)
         return executable
     }

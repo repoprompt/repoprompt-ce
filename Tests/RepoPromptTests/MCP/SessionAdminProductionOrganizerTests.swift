@@ -2249,7 +2249,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 await window.joinDomainWorkspaceBridgeForTesting()
             }
             await window.tearDown()
-            if let runtime { await runtime.shutdown() }
+            if let runtime { _ = await runtime.shutdown() }
             try? FileManager.default.removeItem(at: directory)
         }
     }
