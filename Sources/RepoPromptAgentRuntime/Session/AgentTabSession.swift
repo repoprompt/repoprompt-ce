@@ -202,7 +202,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var uiState = AgentTabSessionUIState()
     private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
 
-    private var hasDraftIntake: Bool {
+    package var hasDraftIntake: Bool {
         guard let draftIntake else { return false }
         return draftIntake.binding == persistentSessionBindingIdentity && draftIntake.generation == bindingTransitionGeneration
     }
@@ -793,6 +793,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var mcpFollowUpRunPending: Bool = false {
         didSet {
             selfWorktreeRelocationFollowUpOwner = nil
+            // A direct write transfers the pending flag, even when the value stays true.
+            runLifecycle.invalidateQueuedFollowUpReservation()
             if oldValue != mcpFollowUpRunPending {
                 mcpFollowUpRunPendingUpdatedAt = Date()
                 noteMonitorObservationInputsChanged()
@@ -1794,7 +1796,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     /// Persistence
     /// Synchronous derived-index maintenance for the runtime store owning this live object.
-    package var persistentSessionBindingDidChange: (() -> Void)?
+    package var persistentSessionBindingDidChange: ((_ discardedRecovery: Bool) -> Void)?
     /// Process-local Oracle lifetime is independent of run attempts and parent provider teardown.
     package var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     package var oracleBackgroundDrain: Task<Void, Never>?

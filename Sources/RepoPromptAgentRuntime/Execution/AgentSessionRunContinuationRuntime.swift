@@ -42,13 +42,15 @@ package final class AgentSessionRunContinuationRuntime {
     package func makeRunHooks(prepareSessionLaunch: @escaping (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
         .init(
             startFollowUpRun: { [self] session, instruction in
-                if session.selectedAgent.acpProviderID != nil {
+                if instruction.queuedTurn == nil, session.selectedAgent.acpProviderID != nil {
                     scheduleTypedACPFollowUp(session: session, instruction: instruction, launch: prepareSessionLaunch(session))
                 } else {
                     let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
                     guard let owner = scope else { return }
+                    let originalMembership = owner.membership(of: session)
                     let launch = prepareSessionLaunch(session)
                     enqueue(owner: owner, session: session) { [self] in
+                        guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
                         await performFollowUp(session: session, instruction: instruction, launch: launch)
                     }
                 }
@@ -181,7 +183,9 @@ package final class AgentSessionRunContinuationRuntime {
     ) async {
         guard let owner = scope else { return }
         let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
+        let originalMembership = owner.membership(of: session)
         await enqueue(owner: owner, session: session) { [self] in
+            guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
             await performFollowUp(session: session, instruction: instruction, launch: launch)
         }.value
     }
@@ -203,6 +207,10 @@ package final class AgentSessionRunContinuationRuntime {
             return
         }
         let fence = instruction.stopFence ?? AgentRunStartStopFence(session: session)
+        if let turn = instruction.queuedTurn {
+            await dispatchQueuedTurn(turn, instruction: instruction, fence: fence, session: session, owner: owner, launch: launch)
+            return
+        }
         let outcome = AgentRunStartOutcomeRecorder()
         let admitted = !owner.isRetiring && fence.permitsStart(of: session) && launch != nil
         if admitted {
@@ -225,6 +233,62 @@ package final class AgentSessionRunContinuationRuntime {
             owner.presentation.bindingChanged(session)
             owner.persistence.scheduleSave(for: session)
         }
+    }
+
+    /// The prior turn has published its terminal state. Only now should the queued input
+    /// start a transcript row and a fresh elapsed-time anchor.
+    private func dispatchQueuedTurn(
+        _ turn: AgentQueuedComposerTurn, instruction: AgentRunPendingInstruction, fence: AgentRunStartStopFence,
+        session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope, launch: Launch?
+    ) async {
+        let membership = owner.membership(of: session)
+        func isCurrent() -> Bool {
+            membership?.isCurrent == true && session.persistentSessionBindingIdentity == fence.binding
+        }
+        func recover(_ reason: String? = nil) {
+            guard isCurrent() else { return }
+            session.mcpFollowUpRunPending = false
+            if owner.drafts.recoverRetiringTurn(instruction, for: session) {
+                owner.appHooks.onObservedMCPStateChange(session)
+                return
+            }
+            owner.drafts.restoreRejectedSubmission(
+                session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""),
+                attachments: [], taggedFiles: turn.tags,
+                workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration,
+                message: reason ?? "Restored a queued message that could not start"
+            )
+            owner.appHooks.onObservedMCPStateChange(session)
+        }
+        guard let launch, !Task.isCancelled, !owner.isRetiring, isCurrent(), fence.permitsStart(of: session),
+              !session.runState.isActive, !session.isComposerSubmissionInFlight
+        else {
+            recover()
+            return
+        }
+        let row = AgentChatItem(
+            id: turn.id, kind: .user, text: turn.displayText, taggedFileAttachments: turn.tags,
+            sequenceIndex: session.nextSequenceIndex, workflow: turn.workflow
+        )
+        let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let outcome = AgentRunStartOutcomeRecorder(allowsStartup: {
+            !Task.isCancelled && !owner.isRetiring && isCurrent() && fence.permitsStart(of: session)
+        })
+        if outcome.allowsStartup() { await launch.start(session, instruction, outcome) }
+        guard isCurrent() else { return }
+        session.settleLocalComposerOrigin(candidate, disposition: outcome.outcome.didStart ? .retained : .rolledBack)
+        if case let .startFailed(reason) = outcome.outcome {
+            if let index = session.items.firstIndex(where: { $0.id == row.id }) {
+                _ = session.removeItem(at: index)
+            }
+            owner.turnTiming.rollbackAgentTurnUserAnchor(rollback, session: session)
+            recover(reason)
+        }
+        session.isDirty = true
+        owner.presentation.bindingChanged(session)
+        owner.persistence.scheduleSave(for: session)
     }
 
     private func restore(_ draft: String, session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope, reason: String) {

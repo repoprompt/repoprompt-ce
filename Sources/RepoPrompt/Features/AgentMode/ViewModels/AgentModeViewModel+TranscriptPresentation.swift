@@ -1226,8 +1226,13 @@ extension AgentModeViewModel {
                   let command = try? runtimeCommand(sessionID: id), command.writer.session === session else { return }
         }
         let session = session(for: tabID)
+        let priorRecovery = session.composerState.recoveredQueue
         session.userWorkflowSelectionMutationGeneration &+= 1
         session.selectedWorkflow = workflow
+        if session.composerState.recoveredQueue != priorRecovery {
+            session.isDirty = true
+            persistenceRuntime.scheduleSave(for: session)
+        }
         if tabID == currentTabID {
             selectedWorkflow = workflow
             syncComposerUIState(tabID: tabID)

@@ -453,10 +453,13 @@ package final class AgentSessionRuntimeStore {
                 reference.value?.appHooks.applyPermissionProfileChange(session)
             }
         }
-        session.persistentSessionBindingDidChange = { [weak self, weak session] in
+        session.persistentSessionBindingDidChange = { [weak self, weak session] discardedRecovery in
             guard let self, let session else { return }
             for reference in scopes.values {
                 guard let scope = reference.value, scope.sessions[session.tabID] === session else { continue }
+                if discardedRecovery {
+                    scope.drafts.ledger.retireRecovery(tabID: session.tabID)
+                }
                 scope.updateLiveSessionBindingIndex(tabID: session.tabID)
             }
         }
@@ -622,7 +625,20 @@ package final class AgentSessionRuntimeStore {
 
         /// Called before yielding to teardown. This does not invalidate originating IO tokens.
         package func beginRetirement() {
+            guard !isRetiring else { return }
             isRetiring = true
+            // No successor can start in this scope. Park only user-queued turns before
+            // cancellation or a failed run can strand them behind the drain's start barrier.
+            for session in sessions.values {
+                let drafts = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+                let changed = drafts != session.composerState.recoveredQueue
+                session.composerState.retire(with: drafts)
+                if session.runLifecycle.queuedFollowUpReservation?.composerTurnID != nil {
+                    session.mcpFollowUpRunPending = false
+                }
+                session.pendingInstructions.removeAll { $0.queuedTurn != nil }
+                if changed { session.isDirty = true }
+            }
         }
 
         /// Legacy prepared-owner compatibility. Its existing callers have not installed the

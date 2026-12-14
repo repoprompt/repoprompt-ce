@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import KeyboardShortcuts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -11,7 +12,7 @@ import SwiftUI
 /// These names live in the Settings catalog like every other binding, but the coordinator keeps them
 /// unregistered and the owning view matches the current assignment itself.
 enum LocalKeyboardShortcut {
-    static let names: [KeyboardShortcuts.Name] = [.repromptDraft, .repromptSendOriginal]
+    static let names: [KeyboardShortcuts.Name] = [.repromptDraft, .repromptSendOriginal, .queueMessage]
 
     /// Local bindings honor the Settings master switch like every other catalog row.
     @MainActor
@@ -53,7 +54,23 @@ enum LocalKeyboardShortcut {
     }
 }
 
+/// Limit shortcut remap updates to the hint instead of invalidating the editor.
+private struct LocalShortcutTooltip: ViewModifier {
+    let title: String
+    let name: KeyboardShortcuts.Name
+    @ObservedObject var display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+
+    func body(content: Content) -> some View {
+        let key = display.localLabel(for: name)
+        content.hoverTooltip(key.isEmpty ? title : "\(title) (\(key))")
+    }
+}
+
 extension View {
+    func localShortcutTooltip(_ title: String, for name: KeyboardShortcuts.Name) -> some View {
+        modifier(LocalShortcutTooltip(title: title, name: name))
+    }
+
     /// Applies the current assignment of a local binding; no shortcut when cleared.
     /// Callers re-render on `KeyboardShortcutBindingDisplay` changes so remaps take effect live.
     @ViewBuilder

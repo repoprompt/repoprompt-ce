@@ -295,8 +295,12 @@ package final class AgentRunTerminalCommitBarrier {
             queuedInstruction == nil || providerSuccessor == nil,
             "Generic and provider-specific successors must not drain from the same terminal commit"
         )
+        let commitID = UUID()
         if queuedInstruction != nil || providerSuccessor != nil {
             binding.setFollowUpPending(true)
+            if let queuedInstruction {
+                lifecycle.reserveQueuedFollowUp(commitID: commitID, composerTurnID: queuedInstruction.queuedTurn?.id)
+            }
         }
 
         let reviewCancellationReason = switch request.terminalState {
@@ -327,6 +331,10 @@ package final class AgentRunTerminalCommitBarrier {
               binding.providerDrainGeneration == request.providerDrainGeneration,
               request.providerBuffersAreDrained()
         else {
+            if lifecycle.queuedFollowUpReservation?.commitID == commitID {
+                lifecycle.invalidateQueuedFollowUpReservation()
+                binding.setFollowUpPending(false)
+            }
             lifecycle.abortTerminalCommit()
             recordTerminalBarrierState(false, request: request)
             recordRejection("ownership_or_drain_changed_before_commit", request: request)
@@ -371,7 +379,7 @@ package final class AgentRunTerminalCommitBarrier {
         // before the revision is stored, so the reason is threaded explicitly.
         let failureReason = resolveTerminalFailureReason(request: request, binding: binding)
         let revision = AgentRunTerminalCommitRevision(
-            commitID: UUID(),
+            commitID: commitID,
             ownership: request.ownership,
             terminalState: request.terminalState,
             failureReason: failureReason,
@@ -502,6 +510,8 @@ package final class AgentRunTerminalCommitBarrier {
     ) -> AgentRunPendingInstruction? {
         guard revision.successorKind != nil,
               revision.providerSuccessorID == nil,
+              let reservation = binding.lifecycle.queuedFollowUpReservation,
+              reservation.commitID == revision.commitID,
               let publicationResult
         else { return nil }
         switch publicationResult {
@@ -513,11 +523,17 @@ package final class AgentRunTerminalCommitBarrier {
         case .rejected:
             return nil
         case .stale:
-            _ = binding.removeFirstQueuedFollowUp()
+            break
+        }
+        // Neither a duplicate callback nor a fresh binding can take the next sibling
+        // or clear a reservation transferred to another producer during publication.
+        binding.lifecycle.invalidateQueuedFollowUpReservation()
+        guard let first = binding.queuedFollowUp, first.queuedTurn?.id == reservation.composerTurnID else {
             binding.setFollowUpPending(false)
             return nil
         }
-        guard binding.queuedFollowUp != nil else {
+        if case .stale = publicationResult {
+            binding.discardStaleFollowUp()
             binding.setFollowUpPending(false)
             return nil
         }

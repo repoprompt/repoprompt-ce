@@ -1408,6 +1408,113 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { $0 === host })
     }
 
+    func testDuplicateTerminalCommitCannotTakeATransferredComposerTurn() async throws {
+        let (host, f, _, provider, _, _, _) = try await hostStartupFixture()
+        host.scope.retainExecutableHost()
+        let execution = try XCTUnwrap(host.scope.execution)
+        let session = f.session
+        let owner = session.beginRunAttempt(source: "transferred-composer-turn")
+        session.runState = .running
+        let turn = AgentQueuedComposerTurn(displayText: "later", tags: [], workflow: nil, workflowGeneration: 0)
+        session.pendingInstructions = [
+            .init(providerText: "expanded", localDraftText: "later", stopFence: .init(session: session), queuedTurn: turn)
+        ]
+        var publications = 0
+        host.scope.mcp.test_terminalPublicationOverride = { _, _, _ in
+            publications += 1
+            XCTAssertTrue(session.mcpFollowUpRunPending)
+            session.mcpFollowUpRunPending = true
+            return .accepted(successorEpoch: nil)
+        }
+        let barrier = AgentRunTerminalCommitBarrier()
+        for _ in 0 ..< 2 {
+            let result = await barrier.commit(.init(
+                binding: execution.hooks.bindTerminalSession(session),
+                ownership: owner, expectedRunID: session.runID, terminalState: .completed,
+                source: "test.transferred", attachmentDisposition: .deleteFiles,
+                finalizeNonCodexUsage: false, supportsFollowUp: true, notifyTurnComplete: false,
+                providerDrainGeneration: session.providerTerminalDrainGeneration
+            ))
+            XCTAssertEqual(result?.successorKind, .relatedFollowUp)
+            XCTAssertTrue(session.mcpFollowUpRunPending)
+            XCTAssertEqual(session.pendingInstructions.first?.queuedTurn?.id, turn.id)
+        }
+        host.scope.mcp.test_terminalPublicationOverride = nil
+        XCTAssertEqual(publications, 1)
+        session.mcpFollowUpRunPending = false
+        let result = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+        XCTAssertEqual(result, [.released])
+        XCTAssertTrue(provider.promptedMessages.isEmpty)
+    }
+
+    func testRetirementDuringTerminalPublicationReleasesOnlyItsComposerReservation() async throws {
+        for transferred in [false, true] {
+            let (host, f, _, provider, _, _, _) = try await hostStartupFixture()
+            host.scope.retainExecutableHost()
+            let execution = try XCTUnwrap(host.scope.execution)
+            let session = f.session
+            _ = session.beginRunAttempt(source: "retiring-composer-turn")
+            session.runState = .running
+            let turn = AgentQueuedComposerTurn(displayText: "later", tags: [], workflow: nil, workflowGeneration: 0)
+            session.pendingInstructions = [
+                .init(providerText: "expanded", localDraftText: "later", stopFence: .init(session: session), queuedTurn: turn)
+            ]
+            var retiring: AgentSessionHostDrainRuntime?
+            host.scope.mcp.test_terminalPublicationOverride = { _, successor, publishing in
+                XCTAssertTrue(publishing === session)
+                XCTAssertEqual(successor, .relatedFollowUp)
+                XCTAssertTrue(session.terminalCommitInProgress)
+                XCTAssertTrue(session.mcpFollowUpRunPending)
+                if transferred { session.mcpFollowUpRunPending = true }
+                retiring = host.beginFinalShutdown()
+                XCTAssertEqual(session.mcpFollowUpRunPending, transferred)
+                XCTAssertTrue(session.pendingInstructions.isEmpty)
+                return .accepted(successorEpoch: nil)
+            }
+            await execution.test_publishNaturalCompletion(session, supportsFollowUp: true)
+            host.scope.mcp.test_terminalPublicationOverride = nil
+            let drain = try XCTUnwrap(retiring)
+            XCTAssertEqual(session.mcpFollowUpRunPending, transferred)
+            if transferred { session.mcpFollowUpRunPending = false }
+            XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), ["later"])
+            let result = await AgentSessionHostDrainRuntime.shutdown([drain])
+            XCTAssertEqual(result, [.released])
+            XCTAssertTrue(provider.promptedMessages.isEmpty)
+        }
+    }
+
+    func testFailedRunRetiresQueuedComposerTurnsBeforeFinalSave() async throws {
+        let (host, f, _, provider, _, _, _) = try await hostStartupFixture()
+        host.scope.retainExecutableHost()
+        let session = f.session
+        session.runState = .failed
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        let expected = ["first", "second"].map { AgentQueuedDraft(text: $0, tags: [tag], workflow: nil) }
+        session.pendingInstructions = expected.map { draft in
+            .init(
+                providerText: "expanded", localDraftText: draft.text, stopFence: .init(session: session),
+                queuedTurn: .init(displayText: draft.text, tags: draft.tags, workflow: nil, workflowGeneration: 0)
+            )
+        }
+        session.isDirty = false
+        let save = host.scope.persistence.saver
+        var saved: [AgentQueuedDraft]?
+        host.scope.persistence.saver = { payload, workspace, count in
+            let url = try await save(payload, workspace, count)
+            saved = payload.pendingComposerQueueRecovery
+            return url
+        }
+        let drain = host.beginFinalShutdown()
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(host.beginFinalShutdown() === drain)
+        session.draftText = "unrelated editor update"
+        let result = await AgentSessionHostDrainRuntime.shutdown([drain])
+        XCTAssertEqual(result, [.released])
+        XCTAssertEqual(saved, expected)
+        XCTAssertTrue(host.scope.hasReleasedWriterClaims)
+        XCTAssertTrue(provider.promptedMessages.isEmpty)
+    }
+
     func testAuthorizedRetirementStartsRetainedDrainBeforeWaiting() async throws {
         let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
         host.scope.retainExecutableHost()

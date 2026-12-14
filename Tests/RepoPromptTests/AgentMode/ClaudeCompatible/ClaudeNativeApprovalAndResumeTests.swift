@@ -4442,7 +4442,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             let prepGate = Gate()
             installCooperativePreparationGate(prepGate, for: session, harness: h)
 
-            var b1Current = false
+            let b1Current = false
             var b2Current = true
             // Hold flush while both B1 and B2 are queued so both acquire cooperative holds via production admission.
             session.isMCPInstructionDispatchInProgress = true

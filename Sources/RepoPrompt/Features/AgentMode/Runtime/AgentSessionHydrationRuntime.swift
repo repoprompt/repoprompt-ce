@@ -376,6 +376,22 @@ enum AgentSessionHydrationRuntime {
         )
         if payload.needsReloadMigrationSave { session.isDirty = true }
         session.selectedClaudeEffortRaw = session.selectedAgent.usesClaudeTooling ? persisted.agentReasoningEffort : nil
+        guard attempt.ownsBinding else { return nil }
+        // A saved queue is editable recovery only. Reopening a session never schedules a send.
+        if let entries = payload.persistedSession.pendingComposerQueueRecovery, !entries.isEmpty,
+           session.pendingInstructions.isEmpty, session.composerState.recoveredQueue.isEmpty
+        {
+            let workflow = entries.count == 1 && session.selectedWorkflow == nil ? entries.first?.workflowID.flatMap { id in
+                AgentWorkflowStore.shared.allWorkflows.first { $0.id == id }
+            } : nil
+            guard attempt.writer.scope.drafts.restoreRejectedSubmission(
+                session: session, draftText: entries.map { $0.reviewText(selecting: workflow?.id) }.joined(separator: "\n"),
+                attachments: [], taggedFiles: entries.flatMap(\.tags), workflow: workflow,
+                workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
+                message: "Recovered queued messages for review"
+            ), attempt.ownsBinding else { return nil }
+            session.composerState.recoveredQueue = entries
+        }
         // No suspension separates currency verification and the full field application.
         // The caller retains this proof while completing synchronous provider repairs.
         return AppliedPayload(attempt: attempt)

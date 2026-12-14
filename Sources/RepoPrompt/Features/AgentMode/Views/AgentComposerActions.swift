@@ -44,6 +44,7 @@ extension AgentComposerActions {
         // Composer props carry the source session identity in submitTarget, so replacing
         // an idle session also invalidates the equatable view's retained actions.
         let cursorSession = active ? agentModeVM.activeSession : exactSession
+        let queueBinding = cursorSession?.persistentSessionBindingIdentity
         let attachmentAdmission: @MainActor (UUID) -> Bool = { [weak agentModeVM, weak composerUI] tabID in
             guard let agentModeVM, let composerUI, isCurrent() else { return false }
             return !composerUI.hasPendingSubmission(tabID: tabID)
@@ -55,6 +56,22 @@ extension AgentComposerActions {
                 if !active { return false }
                 return agentModeVM.prepareRepromptForComposerSend(target: target, text: text)
             },
+            queueMessage: { tabID, rawDraftSnapshot in
+                guard isCurrent(), cursorSession === agentModeVM.sessions[tabID],
+                      !composerUI.hasPendingSubmission(tabID: tabID) else { return .notEligible }
+                guard cursorSession?.persistentSessionBindingIdentity == queueBinding else {
+                    return .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
+                }
+                return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot)
+            },
+            cancelQueuedMessage: { tabID, id in
+                guard isCurrent() else { return false }
+                return agentModeVM.cancelQueuedComposerMessage(tabID: tabID, id: id)
+            },
+            promoteQueuedMessage: { tabID, id in
+                guard isCurrent() else { return .blocked(message: AgentModeViewModel.staleComposerSubmitTargetMessage) }
+                return agentModeVM.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id)
+            },
             toggleComputerUse: { tabID, identity in guard isCurrent() else { return }
                 if !active, agentModeVM.currentTabID != tabID { openInWorkspace()
                     return
@@ -63,6 +80,7 @@ extension AgentComposerActions {
             },
             storeDraft: { tabID, text, sequence in
                 guard isCurrent() else { return }
+                guard sequence >= (agentModeVM.draftRuntime.ledger.tabs[tabID]?.replacementSequence ?? 0) else { return }
                 // A departing current-tab editor can deliver a delayed draft write after selection
                 // changes. It no longer has edit authority over a running rewrite's draft.
                 if active, tabID != agentModeVM.currentTabID, agentModeVM.repromptOperations[tabID]?.phase.isBusy == true {

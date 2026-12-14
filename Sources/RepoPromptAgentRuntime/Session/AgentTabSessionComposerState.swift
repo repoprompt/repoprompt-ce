@@ -7,12 +7,23 @@ import RepoPromptDomainRuntime
 @MainActor
 package struct AgentTabSessionComposerState {
     var hasDraft: Bool {
-        !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty
+        !draftText.isEmpty || !pendingFileAttachments.isEmpty || !pendingTaggedFileAttachments.isEmpty || !recoveredQueue.isEmpty
+    }
+
+    package var recoveredQueue: [AgentQueuedDraft] = []
+    private var isRetiring = false
+
+    /// A closing editor can still receive teardown callbacks. Keep its final save independent
+    /// of later changes to ordinary draft text, tags and workflow selection.
+    mutating func retire(with drafts: [AgentQueuedDraft]) {
+        isRetiring = true
+        recoveredQueue = drafts
     }
 
     package var draftText: String = "" {
         didSet {
             guard draftText != oldValue else { return }
+            updateRecoveredDraft()
             draftMutationGeneration &+= 1
         }
     }
@@ -20,13 +31,34 @@ package struct AgentTabSessionComposerState {
     package private(set) var draftMutationGeneration: UInt64 = 0
 
     /// Selected workflow template for next message.
-    package var selectedWorkflow: AgentWorkflowDefinition?
+    package var selectedWorkflow: AgentWorkflowDefinition? {
+        didSet {
+            if selectedWorkflow?.id != oldValue?.id { updateRecoveredDraft() }
+        }
+    }
+
     package var userWorkflowSelectionMutationGeneration: UInt64 = 0
 
     /// Pending image and tagged-file attachments for the next user turn.
     package var pendingFileAttachments: [AgentFileAttachment] = []
     package var attachmentNotice: (id: UUID, message: String, generation: UInt64)?
-    package var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
+    package var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = [] {
+        didSet {
+            if pendingTaggedFileAttachments != oldValue { updateRecoveredDraft() }
+        }
+    }
+
+    /// Editing a recovered draft replaces its original snapshots. A plain draft
+    /// that was never queued does not opt in to transcript persistence.
+    private mutating func updateRecoveredDraft() {
+        guard !isRetiring, !recoveredQueue.isEmpty else { return }
+        if draftText.isEmpty, pendingTaggedFileAttachments.isEmpty, selectedWorkflow == nil {
+            recoveredQueue.removeAll()
+        } else {
+            recoveredQueue = [.init(text: draftText, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow)]
+        }
+    }
+
     package var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
     package var attachmentTurnState: AgentAttachmentTurnState = .idle
     /// `AgentSessions/attachments` of the workspace this turn was sent from, captured when its
