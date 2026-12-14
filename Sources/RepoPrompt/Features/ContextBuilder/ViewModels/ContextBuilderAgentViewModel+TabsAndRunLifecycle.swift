@@ -1235,17 +1235,17 @@ extension ContextBuilderAgentViewModel {
                 let streamOutcome = try await record.runDiscoveryStream(routeIsCurrent: {
                     if await lease.currentRoutingTerminalOutcome()?.routed == true { return true }
                     return await lease.resolveRouteAuthorityAtProviderCompletion() == .committed
-                }) { [self] in
-                    guard acceptsEvents(from: record) else { return .cancelled }
+                }) { [owner = self] in
+                    guard owner.acceptsEvents(from: record) else { return .cancelled }
                     let stream = try await provider.streamAgentMessage(message, runID: runID)
                     try Task.checkCancellation()
-                    guard acceptsEvents(from: record) else { return .cancelled }
+                    guard owner.acceptsEvents(from: record) else { return .cancelled }
                     session.recordRunProgress(
                         ownership: record.ownership,
                         kind: .stageTransition,
                         stage: .running
                     )
-                    return await consumeContextBuilderProviderStreamWhileAwaitingRoute(
+                    return await owner.consumeContextBuilderProviderStreamWhileAwaitingRoute(
                         stream, record: record, lease: lease
                     )
                 }
