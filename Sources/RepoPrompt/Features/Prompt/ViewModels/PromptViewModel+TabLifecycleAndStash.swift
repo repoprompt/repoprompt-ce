@@ -1096,6 +1096,7 @@ extension PromptViewModel {
             }
             var snapshot = manager.collectComposeTabSnapshot(name: baseName, base: manager.workspaces[workspaceIndex].composeTabs[activeIdx])
             snapshot.id = UUID()
+            snapshot.isForegroundAgentDraft = false
             snapshot.name = baseName
             snapshot.lastModified = Date()
             snapshot.isPinned = false
@@ -1107,14 +1108,18 @@ extension PromptViewModel {
             }
             var snapshot = manager.collectComposeTabSnapshot(name: baseName, base: manager.workspaces[workspaceIndex].composeTabs[sourceIdx])
             snapshot.id = UUID()
+            snapshot.isForegroundAgentDraft = false
             snapshot.name = baseName
             snapshot.lastModified = Date()
             snapshot.isPinned = false
             snapshot.activeAgentSessionID = freshAgentSessionID
             snapshot.activeChatSessionID = nil
             return snapshot
-        case .blank:
+        case .blank, .foregroundAgentDraft:
             var blank = ComposeTabState(name: baseName, activeAgentSessionID: freshAgentSessionID)
+            if case .foregroundAgentDraft = strategy, freshAgentSessionID == nil {
+                blank.isForegroundAgentDraft = true
+            }
             blank.id = UUID()
             blank.lastModified = Date()
             blank.selection = StoredSelection()

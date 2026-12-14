@@ -65,14 +65,8 @@ enum WorkspaceAgentAdmissionDocument {
                 let fallbackIndex = min(tabIndex, recovered.composeTabs.count - 1)
                 recovered.activeComposeTabID = recovered.composeTabs[fallbackIndex].id
             }
-        case .clearBinding:
-            recovered.composeTabs[tabIndex].activeAgentSessionID = nil
-            recovered.composeTabs[tabIndex].lastModified = modificationDate
-        case let .clearBindingRestoringName(appliedName, originalName):
-            recovered.composeTabs[tabIndex].activeAgentSessionID = nil
-            if recovered.composeTabs[tabIndex].name == appliedName {
-                recovered.composeTabs[tabIndex].name = originalName
-            }
+        case let .clearBinding(restore):
+            restore.apply(to: &recovered.composeTabs[tabIndex])
             recovered.composeTabs[tabIndex].lastModified = modificationDate
         }
         recovered.dateModified = modificationDate

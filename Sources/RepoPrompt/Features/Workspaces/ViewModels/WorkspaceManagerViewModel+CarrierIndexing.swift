@@ -200,6 +200,7 @@ extension WorkspaceManagerViewModel {
         else {
             rebuildSessionCarrierIndexes()
             pruneUnpublishedComposeTabEdits()
+            pruneLocalUnpublishedComposeTabs()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
@@ -215,6 +216,7 @@ extension WorkspaceManagerViewModel {
         case .carriers:
             replaceSessionCarrierIndexes(publication)
             pruneUnpublishedComposeTabEdits()
+            pruneLocalUnpublishedComposeTabs()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
@@ -550,6 +552,7 @@ extension WorkspaceManagerViewModel {
         for (tabIndex, value) in updates {
             let previous = workspace.composeTabs[tabIndex]
             value.apply(to: &workspace.composeTabs[tabIndex])
+            recordDraftPresentation(workspace.composeTabs[tabIndex], replacing: previous, workspaceID: workspaceID)
             recordUnpublishedComposeTabEdit(workspace.composeTabs[tabIndex], replacing: previous, workspaceID: workspaceID)
         }
         composeTabPresentationPublication = (workspaceID, changed)

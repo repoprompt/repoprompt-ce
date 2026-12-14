@@ -695,6 +695,7 @@ extension WorkspaceManagerViewModel {
             projectedDigestsByWorkspaceID: digestsByWorkspaceID
         )
         var reconciledWorkspaces = recoveryOverlay.workspaces
+        preserveLocalUnpublishedComposeTabs(in: &reconciledWorkspaces)
         applyVisibleComposeTabSelection(to: &reconciledWorkspaces)
         for projected in reconciledWorkspaces
             where decodedWorkspaceIDs.contains(projected.id) && !staleWorkspaceIDs.contains(projected.id)
@@ -862,6 +863,22 @@ extension WorkspaceManagerViewModel {
         for (tabID, edit) in write.acknowledgedComposeTabEdits {
             let identity = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
             if unpublishedComposeTabEdits[identity] == edit { unpublishedComposeTabEdits.removeValue(forKey: identity) }
+        }
+        for (tabID, revision) in write.acknowledgedDraftPresentations {
+            let key = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
+            if pendingDraftPresentations[key]?.revision == revision {
+                pendingDraftPresentations.removeValue(forKey: key)
+            }
+        }
+        if !write.acknowledgedLocalUnpublishedComposeTabIDs.isEmpty,
+           var pendingTabIDs = localUnpublishedComposeTabIDs[write.workspaceID]
+        {
+            pendingTabIDs.subtract(write.acknowledgedLocalUnpublishedComposeTabIDs)
+            if pendingTabIDs.isEmpty {
+                localUnpublishedComposeTabIDs.removeValue(forKey: write.workspaceID)
+            } else {
+                localUnpublishedComposeTabIDs[write.workspaceID] = pendingTabIDs
+            }
         }
     }
 

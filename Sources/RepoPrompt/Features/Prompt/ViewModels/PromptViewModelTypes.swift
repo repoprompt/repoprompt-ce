@@ -307,6 +307,7 @@ extension PromptViewModel {
     enum ComposeTabCreationStrategy {
         case duplicateCurrent
         case blank
+        case foregroundAgentDraft
         case preset(WorkspacePreset)
         /// Like `duplicateCurrent` but clears session bindings (agent + chat)
         /// so the forked tab gets fresh sessions instead of aliasing the source.

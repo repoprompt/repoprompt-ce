@@ -370,12 +370,20 @@ extension WorkspaceManagerViewModel {
                 }
             }
         }
+        var acknowledgedLocalUnpublishedComposeTabIDs: Set<UUID> = []
+        if let unpublishedTabIDs = localUnpublishedComposeTabIDs[workspace.id], !unpublishedTabIDs.isEmpty {
+            for tab in workspace.composeTabs where unpublishedTabIDs.contains(tab.id) {
+                acknowledgedLocalUnpublishedComposeTabIDs.insert(tab.id)
+            }
+        }
         let pending = PendingFullDocumentWrite(
             workspaceID: workspace.id, baseline: baseline,
             resultingRevision: baseline.workingRevision &+ (digest == baseline.contentDigest ? 0 : 1),
             contentDigest: digest,
             requiredLocalProposal: permitsLocalDescendants ? nil : workspace,
-            acknowledgedComposeTabEdits: acknowledgedComposeTabEdits
+            acknowledgedComposeTabEdits: acknowledgedComposeTabEdits,
+            acknowledgedLocalUnpublishedComposeTabIDs: acknowledgedLocalUnpublishedComposeTabIDs,
+            acknowledgedDraftPresentations: draftPresentationsIncluded(in: workspace)
         )
         for operationID in operationIDs {
             pendingFullDocumentWrites[operationID] = pending

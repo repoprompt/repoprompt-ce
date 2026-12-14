@@ -448,7 +448,12 @@ import XCTest
             XCTAssertFalse(ComposeTabState.isDefaultName("Existing empty tab"))
             XCTAssertFalse(ComposeTabState.isDefaultName("Fix tab naming"))
 
-            let defaultEmptyTab = ComposeTabState(id: UUID(), name: "T4", promptText: "Draft on T4")
+            let defaultEmptyTab: ComposeTabState = {
+                var tab = ComposeTabState(id: UUID(), name: "T4", promptText: "Draft on T4")
+                tab.isForegroundAgentDraft = true
+                tab.isPinned = true
+                return tab
+            }()
             let customEmptyTab = ComposeTabState(id: UUID(), name: "Existing empty tab", promptText: "Custom draft")
             let workspace = WorkspaceModel(
                 name: "Empty Tab Reuse Naming",
@@ -543,6 +548,8 @@ import XCTest
             let afterDefaultDiscard = try await Self.canonicalTab(tabID: defaultEmptyTab.id, in: workspace.id, authority: authority)
             XCTAssertNil(afterDefaultDiscard.activeAgentSessionID)
             XCTAssertEqual(afterDefaultDiscard.name, "T4")
+            XCTAssertTrue(afterDefaultDiscard.isForegroundAgentDraft)
+            XCTAssertTrue(afterDefaultDiscard.isPinned)
 
             // 2. Custom-named empty tab keeps its existing title on publish and discard.
             let customSessionID = UUID()
@@ -574,6 +581,7 @@ import XCTest
             _ = await customAdmission.discard(customClaim, ownsWriter: { true })
             let afterCustomDiscard = try await Self.canonicalTab(tabID: customEmptyTab.id, in: workspace.id, authority: authority)
             XCTAssertNil(afterCustomDiscard.activeAgentSessionID)
+            XCTAssertFalse(afterCustomDiscard.isForegroundAgentDraft)
             XCTAssertEqual(afterCustomDiscard.name, "Existing empty tab")
         }
 

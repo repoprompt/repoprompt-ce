@@ -120,18 +120,19 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
     /// Chat Options offers only session actions, with or
     /// without Copy Session ID, and no submenu.
     func testChatOptionsMenuOffersNoWorkspaceColor() {
+        let sessionID = UUID()
         let target = AgentChatOptionsMenuTarget(
             windowID: 7,
             workspaceID: UUID(),
             tabID: UUID(),
-            agentSessionID: UUID(),
+            agentSessionID: sessionID,
             tabName: "Captured"
         )
         let capture = AgentSessionCopyIDTarget(
             windowID: target.windowID,
             workspaceID: target.workspaceID,
             tabID: target.tabID,
-            sessionID: target.agentSessionID,
+            sessionID: sessionID,
             persistentBindingGeneration: UUID(),
             bindingTransitionGeneration: 1
         )
@@ -149,11 +150,12 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
     }
 
     func testCopySessionIDItemAppearsOnlyWithAGenerationBearingCaptureAndPassesItThrough() throws {
+        let sessionID = UUID()
         let target = AgentChatOptionsMenuTarget(
             windowID: 7,
             workspaceID: UUID(),
             tabID: UUID(),
-            agentSessionID: UUID(),
+            agentSessionID: sessionID,
             tabName: "Captured"
         )
 
@@ -168,7 +170,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             windowID: target.windowID,
             workspaceID: target.workspaceID,
             tabID: target.tabID,
-            sessionID: target.agentSessionID,
+            sessionID: sessionID,
             persistentBindingGeneration: UUID(),
             bindingTransitionGeneration: 4
         )
@@ -340,7 +342,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             tabName: "Line 1\n\"quoted\" \\ path — 日本語 👨‍👩‍👧‍👦 \u{85}\u{2028}\u{2029}"
         )
 
-        let prompt = AgentSessionHandoffPrompt.render(target: target, cliCommandName: "rpce-cli-debug")
+        let prompt = try XCTUnwrap(AgentSessionHandoffPrompt.render(target: target, cliCommandName: "rpce-cli-debug"))
         let lines = prompt.split(separator: "\n", omittingEmptySubsequences: false)
 
         XCTAssertEqual(
@@ -377,7 +379,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             tabName: "Captured"
         )
         let instructions = "  Lead with this\n\nKeep the blank line\t"
-        let legacyPrompt = AgentSessionHandoffPrompt.render(target: target, cliCommandName: "rpce-cli-debug")
+        let legacyPrompt = try XCTUnwrap(AgentSessionHandoffPrompt.render(target: target, cliCommandName: "rpce-cli-debug"))
 
         XCTAssertEqual(
             AgentSessionHandoffPrompt.render(
@@ -398,7 +400,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             tabName: "Captured"
         )
         let instructions = " \n\t"
-        let legacyPrompt = AgentSessionHandoffPrompt.render(target: target, cliCommandName: "rpce-cli")
+        let legacyPrompt = try XCTUnwrap(AgentSessionHandoffPrompt.render(target: target, cliCommandName: "rpce-cli"))
 
         XCTAssertEqual(
             AgentSessionHandoffPrompt.render(
@@ -988,6 +990,82 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             XCTAssertNil(fixture.tab(fixture.tabAID))
             XCTAssertTrue(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.contains { $0.tab.id == fixture.tabAID } == true)
             XCTAssertFalse(deleted.contains(fixture.sessionAID), "Keyboard close archives; it must not invent a scope ending")
+        }
+    }
+
+    func testUnsentForegroundDraftAllowsPinningOnCreationInTitlebarAndSidebarAndFailsClosedOnceBound() async throws {
+        try await withFixture { fixture in
+            let window = fixture.window
+            let creation = await window.promptManager.createBlankComposeTab(
+                schedulesWorkspaceSave: false,
+                onAgentDraftCreated: { tab in
+                    let draft = fixture.viewModel.makeSession(for: tab.id)
+                    draft.initializeUnboundConversation(isForegroundDraft: true)
+                    fixture.viewModel.installRuntimeSession(draft)
+                    return true
+                }
+            )
+            guard case let .created(draftTab) = creation else {
+                return XCTFail("Expected blank foreground draft tab creation to succeed")
+            }
+            fixture.viewModel.test_setCurrentTabIDOverride(draftTab.id)
+            _ = await awaitWindowTitleResolution(window)
+
+            XCTAssertTrue(window.agentChatTitleCluster.state.showsChatOptions)
+            let snapshot = try XCTUnwrap(window.agentChatTitleClusterMenuSnapshot())
+            XCTAssertEqual(snapshot.target.tabID, draftTab.id)
+            XCTAssertNil(snapshot.target.agentSessionID)
+            XCTAssertFalse(snapshot.isPinned)
+            XCTAssertNil(snapshot.copySessionIDTarget)
+            XCTAssertNil(AgentSessionHandoffPrompt.render(target: snapshot.target, cliCommandName: "rpce-cli-debug"))
+
+            let menu = AgentChatOptionsMenuPresenter.makeMenu(
+                snapshot: snapshot,
+                actions: Self.noopActions()
+            )
+            XCTAssertEqual(menu.items.map(\.title), ["Pin", "Rename", "", "Delete"])
+
+            // Sidebar includes the unsent foreground draft row even when unbound MCP tabs are hidden.
+            let initialRows = fixture.viewModel.sidebarSessions(for: window.promptManager.currentComposeTabs)
+            let initialDraftRow = try XCTUnwrap(initialRows.first { $0.tabID == draftTab.id })
+            XCTAssertNil(initialDraftRow.sessionID)
+            XCTAssertFalse(initialDraftRow.isPinned)
+
+            // Pinning via the titlebar shortcut works immediately before sending a message.
+            window.performAgentChatShortcut(.pin)
+            XCTAssertEqual(fixture.tab(draftTab.id)?.isPinned, true)
+            let pinnedSnapshot = try XCTUnwrap(window.agentChatTitleClusterMenuSnapshot())
+            XCTAssertTrue(pinnedSnapshot.isPinned)
+            let pinnedRows = fixture.viewModel.sidebarSessions(for: window.promptManager.currentComposeTabs)
+            XCTAssertEqual(pinnedRows.first { $0.tabID == draftTab.id }?.isPinned, true)
+
+            // Handoff and Stash fail closed on an unsent draft target.
+            var clipboardWrites = 0
+            XCTAssertEqual(
+                window.performAgentChatHandoffCopy(
+                    target: snapshot.target,
+                    instructions: "",
+                    copyToClipboard: { _ in clipboardWrites += 1 }
+                ),
+                .staleTarget
+            )
+            XCTAssertEqual(clipboardWrites, 0)
+
+            // Once the draft binds to a real Agent session, the captured nil-sessionID target fails closed.
+            let boundSessionID = UUID()
+            XCTAssertTrue(window.workspaceManager.compareAndSetActiveAgentSessionID(
+                expected: nil,
+                replacement: boundSessionID,
+                forTabID: draftTab.id,
+                inWorkspaceID: fixture.workspaceID
+            ))
+            fixture.viewModel.sessions[draftTab.id]?.testInstallPersistentSessionBinding(sessionID: boundSessionID)
+            XCTAssertFalse(window.agentChatTitleClusterMenuTargetIsValid(snapshot.target))
+            window.toggleAgentChatPinFromTitlebar(target: snapshot.target)
+            XCTAssertEqual(fixture.tab(draftTab.id)?.isPinned, true, "Stale draft target must not toggle pin after binding")
+
+            let boundSnapshot = try XCTUnwrap(window.agentChatTitleClusterMenuSnapshot())
+            XCTAssertEqual(boundSnapshot.target.agentSessionID, boundSessionID)
         }
     }
 
@@ -2277,8 +2355,9 @@ final class KeyboardShortcutCoverageTests: XCTestCase {
     }
 
     func testSessionShortcutsForwardExactCapturedTargetsAndRequireCopyIDCapture() {
-        let target = AgentChatOptionsMenuTarget(windowID: 7, workspaceID: UUID(), tabID: UUID(), agentSessionID: UUID(), tabName: "Captured")
-        let capture = AgentSessionCopyIDTarget(windowID: target.windowID, workspaceID: target.workspaceID, tabID: target.tabID, sessionID: target.agentSessionID, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 4)
+        let sessionID = UUID()
+        let target = AgentChatOptionsMenuTarget(windowID: 7, workspaceID: UUID(), tabID: UUID(), agentSessionID: sessionID, tabName: "Captured")
+        let capture = AgentSessionCopyIDTarget(windowID: target.windowID, workspaceID: target.workspaceID, tabID: target.tabID, sessionID: sessionID, persistentBindingGeneration: UUID(), bindingTransitionGeneration: 4)
         var calls: [String] = []
         let record: (String, AgentChatOptionsMenuTarget) -> Void = { action, received in
             XCTAssertEqual(received, target)

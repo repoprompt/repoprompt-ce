@@ -166,7 +166,7 @@ extension WorkspaceManagerViewModel {
     func recoverProvisionalAgentSessionBinding(
         _ identity: AgentProvisionalAdmissionIdentity
     ) async -> AgentAdmissionRecoveryOutcome {
-        await recoverProvisionalAgentAdmission(identity, mutation: .clearBinding)
+        await recoverProvisionalAgentAdmission(identity, mutation: .clearBinding(.init()))
     }
 
     func recoverProvisionalAgentAdmission(
@@ -251,7 +251,7 @@ extension WorkspaceManagerViewModel {
                 guard let prepared = promptViewModel.prepareProvisionalAgentAdmissionProjectionRemoval(identity)
                 else { return nil }
                 promptMutation = .remove(prepared)
-            case .clearBinding, .clearBindingRestoringName:
+            case .clearBinding:
                 var live = workspaces[index]
                 live.composeTabs = promptViewModel.currentComposeTabs
                 live.stashedTabs = promptViewModel.currentStashedTabs
@@ -476,6 +476,7 @@ extension WorkspaceManagerViewModel {
             stateVersionByWorkspaceID[identity.workspaceID, default: 0] == $0.stateVersion
         } == true
         var appliedCanonicalToUnchangedState = false
+        var localMatchesCanonical = false
         if stateVersionUnchanged,
            let index = removal?.workspaceIndex,
            workspaces.indices.contains(index),
@@ -490,8 +491,12 @@ extension WorkspaceManagerViewModel {
                mutation: mutation
            )
         {
-            workspaces[index] = canonical
+            let reconciled = reconcilingDraftsAfterAdmission(
+                in: canonical, from: workspaces[index], excluding: identity.tabID
+            )
+            workspaces[index] = reconciled
             appliedCanonicalToUnchangedState = true
+            localMatchesCanonical = reconciled == canonical
         } else if removal != nil {
             _ = removeProvisionalAdmissionFromMemory(identity, mutation: mutation)
         }
@@ -512,7 +517,7 @@ extension WorkspaceManagerViewModel {
             )
         }
         if let removal,
-           appliedCanonicalToUnchangedState,
+           localMatchesCanonical,
            snapshot.revisions.dirtyRevision == nil
         {
             lastSavedVersionByWorkspaceID[identity.workspaceID] = removal.stateVersion
@@ -611,8 +616,13 @@ extension WorkspaceManagerViewModel {
             stateVersionByWorkspaceID[identity.workspaceID, default: 0] == $0.stateVersion
         } == true
         let managerProjection: WorkspaceModel
+        let localMatchesCanonical: Bool
         if stateVersionUnchanged {
-            managerProjection = canonical
+            let reconciled = reconcilingDraftsAfterAdmission(
+                in: canonical, from: workspaces[index], excluding: identity.tabID
+            )
+            managerProjection = reconciled
+            localMatchesCanonical = reconciled == canonical
         } else {
             guard let merged = Self.reconcilingCanonicalAdmissionSuccessor(
                 in: workspaces[index],
@@ -620,6 +630,7 @@ extension WorkspaceManagerViewModel {
                 identity: identity
             ) else { return false }
             managerProjection = merged
+            localMatchesCanonical = false
         }
 
         var promptProjection: WorkspaceModel?
@@ -656,7 +667,7 @@ extension WorkspaceManagerViewModel {
                 fileURL: snapshot.document.fileURL
             )
         }
-        if stateVersionUnchanged,
+        if localMatchesCanonical,
            snapshot.revisions.dirtyRevision == nil,
            let removal
         {
@@ -748,7 +759,10 @@ extension WorkspaceManagerViewModel {
                workspaces.indices.contains(currentRemoval.workspaceIndex),
                workspaces[currentRemoval.workspaceIndex].id == identity.workspaceID
             {
-                workspaces[currentRemoval.workspaceIndex] = verified
+                let reconciled = reconcilingDraftsAfterAdmission(
+                    in: verified, from: workspaces[currentRemoval.workspaceIndex], excluding: identity.tabID
+                )
+                workspaces[currentRemoval.workspaceIndex] = reconciled
                 if let promptMutation = currentRemoval.promptMutation {
                     switch promptMutation {
                     case let .remove(promptRemoval):
@@ -757,8 +771,10 @@ extension WorkspaceManagerViewModel {
                         promptViewModel.loadComposeTabsFromWorkspace(workspace)
                     }
                 }
-                lastSavedVersionByWorkspaceID[identity.workspaceID] = removalBeforeWrite.stateVersion
-                markLocalModelMatchesSavedCanonical(workspaceID: identity.workspaceID)
+                if reconciled == verified {
+                    lastSavedVersionByWorkspaceID[identity.workspaceID] = removalBeforeWrite.stateVersion
+                    markLocalModelMatchesSavedCanonical(workspaceID: identity.workspaceID)
+                }
             } else if applyProvisionalAdmissionRemovalFromMemory(
                 currentRemoval,
                 identity: identity
