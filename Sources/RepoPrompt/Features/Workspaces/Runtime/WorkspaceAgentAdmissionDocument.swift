@@ -4,11 +4,6 @@ import RepoPromptDomainRuntime
 /// The same identity checks and revision-fenced writes apply to recovery started by
 /// a workspace presenter and by a canonical execution host.
 enum WorkspaceAgentAdmissionDocument {
-    enum RecoveryMutation: Hashable {
-        case removeTab
-        case clearBinding
-    }
-
     enum RecoveryProjection {
         case absent(WorkspaceModel)
         case removed(WorkspaceModel)
@@ -25,7 +20,7 @@ enum WorkspaceAgentAdmissionDocument {
     static func recoveryProjection(
         in workspace: WorkspaceModel,
         identity: AgentProvisionalAdmissionIdentity,
-        mutation: RecoveryMutation = .removeTab,
+        mutation: AgentProvisionalAdmissionClaim.RecoveryMutation = .removeTab,
         modificationDate: Date = Date()
     ) -> RecoveryProjection {
         guard workspace.id == identity.workspaceID else { return .conflict }
@@ -43,7 +38,7 @@ enum WorkspaceAgentAdmissionDocument {
             }) else { return .conflict }
             return mutation == .removeTab ? .absent(workspace) : .conflict
         }
-        if mutation == .clearBinding,
+        if mutation.isClearBinding,
            workspace.composeTabs[tabIndex].activeAgentSessionID == nil,
            !workspace.composeTabs.enumerated().contains(where: { index, tab in
                index != tabIndex && tab.activeAgentSessionID == identity.sessionID
@@ -72,6 +67,12 @@ enum WorkspaceAgentAdmissionDocument {
             }
         case .clearBinding:
             recovered.composeTabs[tabIndex].activeAgentSessionID = nil
+            recovered.composeTabs[tabIndex].lastModified = modificationDate
+        case let .clearBindingRestoringName(appliedName, originalName):
+            recovered.composeTabs[tabIndex].activeAgentSessionID = nil
+            if recovered.composeTabs[tabIndex].name == appliedName {
+                recovered.composeTabs[tabIndex].name = originalName
+            }
             recovered.composeTabs[tabIndex].lastModified = modificationDate
         }
         recovered.dateModified = modificationDate
