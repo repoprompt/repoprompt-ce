@@ -37,9 +37,8 @@ enum CommandCenterSubmissionHost {
         let census = AgentSessionCarrierResolver.capture(
             windows: WindowStatesManager.shared.allWindows, sessionIDs: [id.sessionID], includeRuntimeOwners: true
         )
-        guard !census.ambiguousSessionIDs.contains(id.sessionID), !census.replicatedSessionIDs.contains(id.sessionID),
-              census.isCurrent(), let owner = census.uniqueRuntimeOwners[id.sessionID],
-              owner.location.workspaceID == id.workspaceID, SessionAdminWindows.isCurrent(owner) else { return nil }
+        guard let owner = census.presenter(sessionID: id.sessionID, workspaceID: id.workspaceID),
+              SessionAdminWindows.isCurrent(owner) else { return nil }
         return owner
     }
 
@@ -93,17 +92,11 @@ enum CommandCenterSubmissionHost {
     }
 
     static func endpoint(_ owner: AgentSessionCarrierResolver.RuntimeOwner) -> CommandCenterSendCoordinator.Endpoint {
-        let window = owner.location.window
-        let vm = window.agentModeViewModel
-        let session = owner.session
         let id = CommandCenterSessionRow.ID(workspaceID: owner.location.workspaceID, sessionID: owner.location.sessionID)
         let current = CommandCenterConversationHost.source(for: owner).isCurrent
         return .init(id: id, isCurrent: current, submit: { text in
-            guard current(), let target = vm.makeComposerSubmitTarget(tabID: session.tabID, session: session),
-                  target.route == .existingAgentSession else { return .blocked(message: "The session changed before Send.") }
-            // This existing human submit overload claims the exact writer without active-tab
-            // ownership. A nil creator closes its only activating fallback; no noncomposer bypass.
-            return await vm.submitUserTurnCreatingSessionIfNeeded(text: text, target: target, createAndActivateSessionTab: { nil })
+            guard current() else { return .blocked(message: "The session changed before Send.") }
+            return await owner.submitHumanTurn(text, draftOrigin: .commandCenter)
         })
     }
 

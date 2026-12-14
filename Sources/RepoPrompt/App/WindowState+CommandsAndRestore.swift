@@ -69,7 +69,7 @@ extension WindowState {
             completion?()
             return
         }
-        guard !entry.isEphemeral else {
+        guard !entry.isEphemeral, !entry.isSystemWorkspace else {
             completion?()
             return
         }
@@ -193,21 +193,10 @@ extension WindowState {
                     "restore.window workspaceResolved windowID=\(windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(target.id)) workspaceName=\(target.name) entryWorkspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID))"
                 )
             #endif
-            if target.isSystemWorkspace, workspaceManager.activeWorkspaceID == target.id,
-               !workspaceManager.isSwitchingWorkspace
-            {
-                // Startup may already have selected this exact accepted System identity.
-                // The switch API reports an already-active target as blocked, not switched.
-                restoreLifetime.releaseProtection(forDispatchedAcceptance: acceptanceSequence)
-                return
-            }
             let result = await workspaceManager.requestWorkspaceSwitch(
                 to: target, saveState: true, reason: "restore"
             )
             switchOutcome = StartupPhaseLog.SwitchOutcome(result)
-            if result.didSwitch, target.isSystemWorkspace {
-                restoreLifetime.releaseProtection(forDispatchedAcceptance: acceptanceSequence)
-            }
             #if DEBUG
                 if let restoreStartMS {
                     WorkspaceRestorePerfLog.log(
@@ -240,15 +229,15 @@ extension WindowState {
         workspaceManager.reportWindowRestoreFailure(error, workspaceID: entry.workspaceID)
     }
 
-    /// Clear on an actual published departure, not a later capture/switch-flag observation. A
-    /// System/ephemeral/unloaded stop must not resurrect an older persistent identity on return.
+    /// Clear on an actual published departure, not a later capture/switch-flag observation. An
+    /// ephemeral/unloaded stop must not resurrect an older persistent identity on return.
     func noteActiveWorkspacePublishedForCapture(_ workspaceID: UUID?) {
         guard let workspaceID else {
             lastCoherentSessionEntry = nil
             return
         }
         if let workspace = workspaceManager.workspaces.first(where: { $0.id == workspaceID }),
-           workspace.isSystemWorkspace || workspace.isEphemeral
+           workspace.isEphemeral
         {
             lastCoherentSessionEntry = nil
         }
@@ -260,7 +249,7 @@ extension WindowState {
             windowKind: kind,
             workspaceID: workspace.id,
             workspaceName: workspace.name,
-            isSystemWorkspace: workspace.isSystemWorkspace,
+            isSystemWorkspace: false,
             isEphemeral: workspace.isEphemeral,
             primaryRepoPath: workspace.repoPaths.first.map { ($0 as NSString).expandingTildeInPath },
             lastFocused: manager.isWindowDurablyLastFocused(windowID) ?? isCurrentlyFocused,
@@ -291,7 +280,7 @@ extension WindowState {
     /// the next switch. Nil during termination leaves the last complete persistent entry intact.
     func refreshCoherentSessionEntry() {
         guard let workspace = workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace, !workspace.isEphemeral
+              !workspace.isEphemeral
         else {
             lastCoherentSessionEntry = nil
             return
@@ -308,7 +297,6 @@ extension WindowState {
         let selection: WindowRestoreLifetime.LiveSelection = switch workspace {
         case nil: .none
         case let workspace? where workspace.isEphemeral: .ephemeral
-        case let workspace? where workspace.isSystemWorkspace: .system
         case .some: .persistent
         }
 
@@ -322,7 +310,7 @@ extension WindowState {
             guard let workspace else {
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
             }
-            if !workspace.isSystemWorkspace, !workspace.isEphemeral,
+            if !workspace.isEphemeral,
                workspaceInstanceNumber(for: workspace.id) == nil
             {
                 guard var retained = lastCoherentSessionEntry else {
@@ -347,12 +335,13 @@ extension WindowState {
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: retained)
             }
             let entry = makeLiveSessionEntry(for: workspace)
-            lastCoherentSessionEntry = workspace.isSystemWorkspace || workspace.isEphemeral ? nil : entry
+            lastCoherentSessionEntry = workspace.isEphemeral ? nil : entry
             return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
         }
     }
 
     func resolveWorkspace(for entry: WindowSessionEntry) -> WorkspaceModel? {
+        guard !entry.isSystemWorkspace else { return nil }
         // A saved UUID is authoritative. Paths and names are legacy hints, never substitutes
         // for a missing identity (especially when a same-named recovery copy survives).
         if let id = entry.workspaceID {
@@ -360,15 +349,9 @@ extension WindowState {
             return workspaceManager.workspace(withID: id)
         }
 
-        let workspaces = workspaceManager.workspaces.filter {
+        let candidates = workspaceManager.workspaces.filter {
             workspaceManager.isWorkspaceAvailableForWindowRestoration($0.id)
         }
-        if entry.isSystemWorkspace {
-            let matches = workspaces.filter(\.isSystemWorkspace)
-            return matches.count == 1 ? matches.first : nil
-        }
-
-        let candidates = workspaces.filter { !$0.isSystemWorkspace }
         if let path = entry.primaryRepoPath {
             let expanded = (path as NSString).expandingTildeInPath
             let matches = candidates.filter { workspace in

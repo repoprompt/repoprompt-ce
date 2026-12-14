@@ -827,6 +827,8 @@ enum SettingsTab: String, CaseIterable {
                 "phone",
                 "mobile",
                 "pairing",
+                "devices",
+                "nickname",
                 "qr code",
                 "bonjour",
                 "local network",

@@ -325,6 +325,54 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertNil(WindowRestoreCoordinator.preferredEntryIndex(in: []))
     }
 
+    func testLegacySystemEntriesAreDecodedAndFilteredFromRestore() async throws {
+        let legacySystemID = UUID()
+        let persistentID = UUID()
+        let legacyJSON = """
+        {
+          "version": 4,
+          "windows": [
+            {
+              "windowKind": "standard",
+              "workspaceID": "\(legacySystemID.uuidString)",
+              "workspaceName": "Default",
+              "isSystemWorkspace": true,
+              "isEphemeral": false,
+              "lastFocused": true
+            },
+            {
+              "windowKind": "standard",
+              "workspaceID": "\(persistentID.uuidString)",
+              "workspaceName": "Real Workspace",
+              "isSystemWorkspace": false,
+              "isEphemeral": false,
+              "lastFocused": false
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.windows.count, 2)
+        XCTAssertTrue(decoded.windows[0].isSystemWorkspace)
+
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        var appliedWorkspaceIDs: [UUID] = []
+        coordinator.applyEntry = { _, entry, _, completion in
+            if let id = entry.workspaceID {
+                appliedWorkspaceIDs.append(id)
+            }
+            completion()
+        }
+        coordinator.beginLoading()
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: decoded.windows, policy: .allSavedWindows)
+
+        try await waitUntil("coordinator settles complete") {
+            coordinator.phase == .settled(.complete)
+        }
+        XCTAssertEqual(appliedWorkspaceIDs, [persistentID], "Legacy system entries must be skipped while persistent entries restore")
+    }
+
     // MARK: - Multi-window opening & foreground-first
 
     func testPersistedThreeWindowsWithOneInitialRegistrationOpensMissingTwoAndFocusesLastActive() async throws {
@@ -508,6 +556,68 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         )
     }
 
+    func testConcurrentNavigationRechecksTheFirstDestinationAndIgnoresCancelledRequests() async {
+        let navigation = WorkspaceWindowNavigation()
+        let first = UUID()
+        let other = UUID()
+        var openCount = 0
+        var existing = false
+        func focusOrOpen() async {
+            guard await navigation.begin(first) else { return }
+            defer { navigation.end(first) }
+            if !existing {
+                openCount += 1
+                await Task.yield()
+                existing = true
+            }
+        }
+        let acquired = await navigation.begin(first)
+        XCTAssertTrue(acquired)
+        let second = Task { @MainActor in await focusOrOpen() }
+        let third = Task { @MainActor in await focusOrOpen() }
+        let cancelled = Task { @MainActor in await navigation.begin(first) }
+        let independent = await navigation.begin(other)
+        XCTAssertTrue(independent)
+        navigation.end(other)
+        cancelled.cancel()
+        let granted = await cancelled.value
+        XCTAssertFalse(granted)
+        XCTAssertEqual(openCount, 0)
+        navigation.end(first)
+        await second.value
+        await third.value
+        XCTAssertEqual(openCount, 1)
+    }
+
+    func testSupersededNavigationWaitsForAttachmentAndNeverDiscardsRestoredOrExplicitWindows() async {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: file)
+        let request = UUID()
+        let provisional = WindowState(openIntentOverride: .some(.mcp(requestID: request)), windowStatesManager: manager)
+        let manual = WindowState(openIntentOverride: .some(.empty), windowStatesManager: manager)
+        for window in [provisional, manual] {
+            manager.registerWindowState(window)
+            await window.workspaceManager.awaitInitialized()
+            window.discardUnusedNavigationWindow()
+        }
+        XCTAssertNil(manual.unusedNavigationRequest)
+        XCTAssertEqual(provisional.unusedNavigationRequest, request)
+        XCTAssertFalse(manual.takeNavigationCloseIfReady(attached: true))
+        XCTAssertTrue(provisional.takeNavigationCloseIfReady(attached: true))
+        XCTAssertFalse(provisional.takeNavigationCloseIfReady(attached: true))
+        provisional.discardUnusedNavigationWindow()
+        _ = provisional.restoreLifetime.accept(makeEntry(name: "Intentional restore"), completion: nil)
+        XCTAssertFalse(provisional.takeNavigationCloseIfReady(attached: true))
+        XCTAssertNil(provisional.unusedNavigationRequest)
+        XCTAssertTrue(provisional.restoreLifetime.hasPendingEntry)
+        for window in [provisional, manual] {
+            window.beginClose()
+            await window.tearDown()
+            manager.unregisterWindowState(window)
+        }
+    }
+
     func testScopedWorkspaceDeepLinkCanClaimOnlyExactMatchingSlot() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .milliseconds(80)))
         var appliedByWindow: [Int: UUID] = [:]
@@ -544,6 +654,195 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         ))
         XCTAssertEqual(appliedByWindow[21], wsB)
         XCTAssertTrue(coordinator.preservedEntries.isEmpty)
+    }
+
+    @MainActor
+    private final class Deadlines {
+        var pending: [CheckedContinuation<Void, Never>] = []
+        var delivered = 0
+
+        func sleep(for duration: Duration) async {
+            guard !Task.isCancelled else { return }
+            XCTAssertEqual(duration, .seconds(90))
+            // Deliver even cancelled sleeps to exercise the wake-up race.
+            await withCheckedContinuation { pending.append($0) }
+            delivered += 1
+        }
+
+        func drain() {
+            for wake in pending {
+                wake.resume()
+            }
+            pending.removeAll()
+        }
+    }
+
+    func testProgressPastOriginalDeadlineRestoresAll51Windows() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        let entries = (1 ... 51).map { makeEntry(name: "Project \($0)") }
+        var applied: [UUID?] = []
+        var pending: [@MainActor () -> Void] = []
+        coordinator.openWindow = { [weak coordinator] slot in
+            coordinator?.windowRegistered(windowID: applied.count + 1, intent: .restore(slotID: slot))
+        }
+        coordinator.applyEntry = { _, entry, _, finish in
+            applied.append(entry.workspaceID)
+            pending.append(finish)
+            XCTAssertLessThanOrEqual(pending.count, 2)
+        }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: entries)
+        XCTAssertFalse(coordinator.shouldPersistNow(reason: "startup"))
+        try await waitUntil("initial deadline") { !deadlines.pending.isEmpty }
+        for count in 2 ... 51 {
+            try await waitUntil("window \(count)") { applied.count >= count }
+            if count == 29 {
+                let original = try XCTUnwrap(deadlines.pending.first)
+                deadlines.pending.removeFirst()
+                original.resume()
+                try await waitUntil("original deadline delivered") { deadlines.delivered == 1 }
+                guard coordinator.phase == .opening else {
+                    return XCTFail("Stopped after \(applied.count) windows with \(coordinator.preservedEntries.count) unopened")
+                }
+                XCTAssertNil(coordinator.takeFlushableDeferredReason())
+            }
+            try XCTUnwrap(pending.first)()
+            pending.removeFirst()
+        }
+        try XCTUnwrap(pending.first)()
+        XCTAssertEqual(coordinator.phase, .settled(.complete))
+        XCTAssertEqual(applied, entries.map(\.workspaceID))
+        XCTAssertTrue(coordinator.unclaimedEntries.isEmpty)
+        XCTAssertEqual(coordinator.takeFlushableDeferredReason(), "startup")
+        XCTAssertNil(coordinator.takeFlushableDeferredReason())
+    }
+
+    func testStalledRestorePreservesUnopenedEntriesDespiteDuplicateAndLateCompletions() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        let entries = (1 ... 51).map { makeEntry(name: "Project \($0)") }
+        var completions: [@MainActor () -> Void] = []
+        coordinator.openWindow = { [weak coordinator] slot in
+            coordinator?.windowRegistered(windowID: completions.count + 1, intent: .restore(slotID: slot))
+        }
+        coordinator.applyEntry = { _, _, _, finish in completions.append(finish) }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: entries)
+        try await waitUntil("initial pair") { completions.count == 2 && deadlines.pending.count == 1 }
+        let first = try XCTUnwrap(completions.first)
+        first()
+        try await waitUntil("replacement and refreshed deadline") {
+            completions.count == 3 && deadlines.pending.count == 2
+        }
+        XCTAssertFalse(coordinator.shouldPersistNow(reason: "stall"))
+        first()
+        coordinator.windowUnregistered(windowID: 999)
+        deadlines.drain()
+        try await waitUntil("both timers delivered") { deadlines.delivered == 2 }
+        XCTAssertEqual(coordinator.phase, .settled(.incomplete(unopened: 48)))
+        XCTAssertEqual(coordinator.takeFlushableDeferredReason(), "stall")
+        for finish in completions {
+            finish()
+        }
+        XCTAssertEqual(coordinator.unclaimedEntries.map(\.workspaceID), entries.dropFirst(3).map(\.workspaceID))
+        XCTAssertEqual(coordinator.preservedEntries.map(\.restoreFailureCount), Array(repeating: 1, count: 48))
+        XCTAssertNil(coordinator.takeFlushableDeferredReason())
+        XCTAssertTrue(coordinator.shouldPersistNow(reason: "after"))
+    }
+
+    func testClosingAnApplyingWindowGivesItsReplacementAFreshDeadline() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        var finishes: [@MainActor () -> Void] = []
+        coordinator.openWindow = { [weak coordinator] slot in
+            coordinator?.windowRegistered(windowID: finishes.count + 1, intent: .restore(slotID: slot))
+        }
+        coordinator.applyEntry = { _, _, _, finish in finishes.append(finish) }
+        let entries = (1 ... 4).map { makeEntry(name: "Window \($0)") }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: entries)
+        try await waitUntil("first pair") { finishes.count == 2 && deadlines.pending.count == 1 }
+        coordinator.windowUnregistered(windowID: 1)
+        try await waitUntil("replacement timer") { finishes.count == 3 && deadlines.pending.count == 2 }
+        guard deadlines.pending.count == 2 else { return }
+        deadlines.pending.removeFirst().resume()
+        try await waitUntil("cancelled timer") { deadlines.delivered == 1 }
+        XCTAssertEqual(coordinator.phase, .opening)
+        try XCTUnwrap(finishes.first)()
+        coordinator.windowUnregistered(windowID: 1)
+        deadlines.drain()
+        try await waitUntil("replacement timer") { deadlines.delivered == 2 }
+        XCTAssertEqual(coordinator.phase, .settled(.incomplete(unopened: 1)))
+        XCTAssertEqual(coordinator.unclaimedEntries.map(\.workspaceID), [entries[3].workspaceID])
+    }
+
+    func testTerminationFencesProgressAndFocusOfLastWindow() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        var finish: (@MainActor () -> Void)?
+        var focused: [Int] = []
+        var updates = 0
+        coordinator.focusWindow = { focused.append($0) }
+        coordinator.onRestoreProgress = { updates += 1 }
+        coordinator.applyEntry = { _, _, _, completion in finish = completion }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [makeEntry(name: "A")])
+        try await waitUntil("sole window deadline") { deadlines.pending.count == 1 }
+        coordinator.cancelForTermination()
+        let before = updates
+        try XCTUnwrap(finish)()
+        coordinator.windowUnregistered(windowID: 1)
+        deadlines.drain()
+        try await waitUntil("cancelled timer") { deadlines.delivered == 1 }
+        XCTAssertEqual(updates, before)
+        XCTAssertTrue(focused.isEmpty)
+        XCTAssertEqual(coordinator.phase, .opening)
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 2, intent: nil))
+    }
+
+    func testTerminationKeepsDeadlineCancelledAfterLateCompletion() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        var finish: (@MainActor () -> Void)?
+        coordinator.applyEntry = { _, _, _, completion in finish = completion }
+        coordinator.isOpenerAvailable = { false }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        let unopened = makeEntry(name: "B")
+        coordinator.finishLoading(entries: [makeEntry(name: "A"), unopened])
+        try await waitUntil("deadline armed") { deadlines.pending.count == 1 }
+        coordinator.cancelForTermination()
+        try XCTUnwrap(finish)()
+        deadlines.drain()
+        try await waitUntil("cancelled deadline delivered") { deadlines.delivered == 1 }
+        XCTAssertTrue(deadlines.pending.isEmpty)
+        XCTAssertEqual(coordinator.phase, .opening)
+        XCTAssertEqual(coordinator.unclaimedEntries, [unopened])
     }
 
     func testConcurrentApplyLimitHoldsUntilCapacityFrees() async throws {
@@ -974,38 +1273,20 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             windowStatesManager: manager,
             domainRuntime: runtime
         )
-        let initGate = AsyncStream<Void>.makeStream()
-        window.workspaceManager.initialDefaultResolutionHandlerForTesting = {
-            for await _ in initGate.stream {
-                break
-            }
-            return .proceed
-        }
+        XCTAssertTrue(window.workspaceManager.isInitialized)
+        XCTAssertNil(window.workspaceManager.activeWorkspaceID)
 
         var completedCount = 0
         window.applyWindowRestoreEntry(makeEntry(id: available.id, name: available.name)) {
             completedCount += 1
         }
 
-        // Wait until the accepted incomplete catalog arrives while `isInitialized` is still held.
-        try await waitUntil("accepted incomplete catalog arrives") {
-            window.workspaceManager.hasAcceptedDomainCatalogForRestoration
-                && window.workspaceManager.workspaceChooserPresentation.failure != nil
-        }
-
-        XCTAssertFalse(window.workspaceManager.isInitialized)
-        XCTAssertEqual(
-            completedCount,
-            0,
-            "An accepted incomplete catalog must not prematurely release restore completion before initialization"
-        )
-        XCTAssertTrue(window.hasUnfinishedRestoreExecution)
-
-        // Release initialization -> restore dispatches, switches to `available`, and completes once.
-        initGate.continuation.finish()
-        try await waitUntil("restore completes after initialization") {
+        // Wait until the accepted incomplete catalog arrives and restore dispatches directly to `available`.
+        try await waitUntil("restore completes with accepted incomplete catalog") {
             completedCount == 1
         }
+        XCTAssertTrue(window.workspaceManager.hasAcceptedDomainCatalogForRestoration)
+        XCTAssertNotNil(window.workspaceManager.workspaceChooserPresentation.failure)
         XCTAssertEqual(window.workspaceManager.activeWorkspaceID, available.id)
 
         window.beginClose()

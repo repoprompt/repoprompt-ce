@@ -15,172 +15,24 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceManagerViewModel {
-    // MARK: - Initial Default activation ownership
+    // MARK: - Workspace activation ownership
 
-    @MainActor
-    final class InitialDefaultActivationAttempt {
-        /// Monotonic: explicit intent or close revokes startup permission for good.
-        var isSuperseded = false
-        /// Linked only after actual switch admission.
-        var switchOperationID: UUID?
-        /// Set in the same MainActor turn as the startup-owned active-ID assignment.
-        var didPublishSelection = false
-    }
-
-    private func initialDefaultActivationMayProceed(_ attempt: InitialDefaultActivationAttempt) -> Bool {
-        !attempt.isSuperseded
-            && !Task.isCancelled
-            && !isPreparingForWindowClose
-            && !hasEstablishedWorkspaceSelection
-    }
-
-    func initialDefaultAttempt(owning operationID: UUID) -> InitialDefaultActivationAttempt? {
-        guard let attempt = initialDefaultActivationAttempt,
-              attempt.switchOperationID == operationID
-        else { return nil }
-        return attempt
-    }
-
-    func markInitialDefaultActivationSuperseded() {
-        guard let attempt = initialDefaultActivationAttempt, !attempt.isSuperseded else { return }
-        attempt.isSuperseded = true
-        #if DEBUG
-            initialDefaultActivationDidSupersedeHandlerForTesting?()
-        #endif
-    }
-
-    /// Explicit (non-startup) activation entry: revoke startup first, then let Window retire any
-    /// not-yet-dispatched restore. Harmless when repeated by wrapper entry points.
+    /// Explicit (non-startup) activation entry: let Window retire any not-yet-dispatched restore.
+    /// Harmless when repeated by wrapper entry points.
     func noteNonStartupWorkspaceActivationRequested() {
-        markInitialDefaultActivationSuperseded()
         onNonStartupWorkspaceActivationRequested?()
     }
 
-    /// Joins startup only when its recorded operation currently owns the switch. An unresolved
-    /// Default lookup never delays explicit activation.
-    func joinAdmittedInitialDefaultActivationIfNeeded() async {
-        guard let attempt = initialDefaultActivationAttempt,
-              let task = initialDefaultActivationTask,
-              let operationID = attempt.switchOperationID,
-              activeWorkspaceSwitch?.operationID == operationID
-        else { return }
-        await task.value
+    func explicitActivationCancellation(for workspace: WorkspaceModel) -> WorkspaceSwitchResult? {
+        explicitActivationCancellation(targetName: workspace.name)
     }
 
-    func explicitActivationCancellation(for workspace: WorkspaceModel) -> WorkspaceSwitchResult? {
+    func explicitActivationCancellation(targetName: String) -> WorkspaceSwitchResult? {
         if isPreparingForWindowClose {
-            return .cancelled("Workspace switch to \"\(workspace.name)\" was cancelled because the window is closing.")
+            return .cancelled("Workspace switch to \"\(targetName)\" was cancelled because the window is closing.")
         }
         guard Task.isCancelled else { return nil }
-        return .cancelled("Workspace switch to \"\(workspace.name)\" was cancelled before admission.")
-    }
-
-    func preAdmissionInterruption(
-        for workspace: WorkspaceModel,
-        initialDefaultAttempt: InitialDefaultActivationAttempt?
-    ) -> WorkspaceSwitchResult? {
-        if let initialDefaultAttempt {
-            guard initialDefaultActivationMayProceed(initialDefaultAttempt) else {
-                return .cancelled("Initial workspace activation was superseded before admission.")
-            }
-            return nil
-        }
-        return explicitActivationCancellation(for: workspace)
-    }
-
-    func runInitialDefaultActivation(attempt: InitialDefaultActivationAttempt) async {
-        let initialSwitchSpan = StartupPhaseLog.begin(.initialDefaultSwitch, window: promptViewModel.windowID)
-        defer {
-            initialSwitchSpan.end()
-            finishInitialDefaultActivation()
-        }
-        guard initialDefaultActivationMayProceed(attempt) else { return }
-        #if DEBUG
-            if let initialDefaultResolutionHandlerForTesting {
-                guard await initialDefaultResolutionHandlerForTesting() == .proceed else { return }
-                guard initialDefaultActivationMayProceed(attempt) else { return }
-            }
-        #endif
-        guard let candidate = await findOrCreatePublishedDefaultWorkspace(),
-              initialDefaultActivationMayProceed(attempt)
-        else { return }
-        // Recheck System identity after the awaited authority lookup before activation.
-        guard candidate.isSystemWorkspace,
-              workspace(withID: candidate.id)?.isSystemWorkspace == true
-        else {
-            reportInitialDefaultNonSystemCandidate(workspaceID: candidate.id)
-            return
-        }
-        _ = await performDirectWorkspaceSwitch(
-            to: candidate,
-            saveState: false,
-            reason: "internal",
-            deletionToken: nil,
-            initialDefaultAttempt: attempt
-        )
-    }
-
-    /// Clears one-shot startup ownership before initialization callbacks, with no suspension between,
-    /// so a queued restore released here never mistakes finished startup for an admitted switch.
-    private func finishInitialDefaultActivation() {
-        initialDefaultActivationAttempt = nil
-        initialDefaultActivationTask = nil
-        completeInitialization()
-    }
-
-    private func reportInitialDefaultNonSystemCandidate(workspaceID: UUID) {
-        reportDomainAuthorityFailure(
-            InitialDefaultSelectionError.nonSystemCandidate(workspaceID: workspaceID),
-            workspaceID: workspaceID,
-            operation: "initial_default_selection"
-        )
-    }
-
-    /// Startup-only publication fence, evaluated after the existing authority checks and DEBUG
-    /// gate. Marks publication in the same MainActor turn as the caller's assignment.
-    func initialDefaultPublicationRejection(
-        operationID: UUID,
-        workspaceID: UUID
-    ) -> WorkspaceSwitchResult? {
-        guard let attempt = initialDefaultAttempt(owning: operationID) else { return nil }
-        // Closing fences startup recovery too; supersession does not (recovery is not a new
-        // startup publication).
-        if isPreparingForWindowClose {
-            return .cancelled("Initial workspace activation was cancelled because the window is closing.")
-        }
-        guard recoveringWorkspaceSwitchOperationID != operationID else { return nil }
-        guard ownsWorkspaceSwitchOperation(operationID),
-              initialDefaultActivationMayProceed(attempt)
-        else {
-            return .cancelled("Initial workspace activation was superseded before publication.")
-        }
-        guard workspace(withID: workspaceID)?.isSystemWorkspace == true else {
-            reportInitialDefaultNonSystemCandidate(workspaceID: workspaceID)
-            return .cancelled("Initial workspace activation rejected a non-System candidate.")
-        }
-        attempt.didPublishSelection = true
-        if let model = workspace(withID: workspaceID), Self.isSyntheticFallbackWorkspace(model),
-           !model.normalizationRequiresSave, !model.composeTabsDecodeWasLossy,
-           model.composeTabs.count == 1, model.stashedTabs.isEmpty,
-           let tab = model.composeTabs.first, tab.id == model.activeComposeTabID,
-           tab.activeAgentSessionID == nil, tab.activeChatSessionID == nil,
-           model.currentPromptText?.isEmpty != false, tab.promptText.isEmpty,
-           tab.selection == .init(), tab.expandedFolders.isEmpty, tab.selectedMetaPromptIDs.isEmpty,
-           stateVersionByWorkspaceID[workspaceID, default: 0] == 0,
-           !hasUnsavedWorkingPublication(workspaceID: workspaceID),
-           let revisions = domainWorkspaceRevisionsByID[workspaceID], revisions.dirtyRevision == nil,
-           let digest = domainWorkspaceDigestsByID[workspaceID]
-        {
-            startupDefaultDeparture = (model, digest)
-        }
-        return nil
-    }
-
-    /// Lifecycle join of owned startup work; never mutates selection or retries.
-    func awaitInitialWorkspaceActivationCompletion() async {
-        if let initialDefaultActivationTask {
-            await initialDefaultActivationTask.value
-        }
+        return .cancelled("Workspace switch to \"\(targetName)\" was cancelled before admission.")
     }
 
     /// Returns the workspace with the given identifier, if loaded.
@@ -327,10 +179,6 @@ extension WorkspaceManagerViewModel {
     #if DEBUG
         func setWorkspacePersistenceOutcomeOverrideForTesting(_ outcome: WorkspacePersistenceOutcome?) {
             workspacePersistenceOutcomeOverrideForTesting = outcome
-        }
-
-        func setDuplicateCleanupBackupDirectoryForTesting(_ directoryURL: URL?) {
-            duplicateCleanupBackupDirectoryOverrideForTesting = directoryURL
         }
     #endif
 
@@ -581,9 +429,8 @@ extension WorkspaceManagerViewModel {
         currentBaseRoot.appendingPathComponent("workspacesIndex.json")
     }
 
-    func shouldShowWorkspaceSwitchOverlay(for workspace: WorkspaceModel) -> Bool {
-        guard isInitialized else { return false }
-        return !workspace.isSystemWorkspace
+    func shouldShowWorkspaceSwitchOverlay(for _: WorkspaceModel) -> Bool {
+        isInitialized
     }
 
     func showWorkspaceSwitchOverlay(for workspace: WorkspaceModel) {
@@ -1151,4 +998,256 @@ extension WorkspaceManagerViewModel {
             try fm.createDirectory(at: baseRoot, withIntermediateDirectories: true)
         }
     }
+
+    #if DEBUG
+        /// Joins scheduled saves before an isolated fixture tears down its authority/storage.
+        func debugDrainScheduledSaves() async {
+            while !scheduledWorkspaceSaveTasks.isEmpty {
+                let tasks = scheduledWorkspaceSaveTasks.values.flatMap(\.values)
+                for task in tasks {
+                    await task.value
+                }
+            }
+        }
+
+        /// Cancels a workspace's scheduled saves the way window close and recovery drains do,
+        /// leaving any already-published working document without a successor save. With
+        /// `join: false` the tasks stay tracked so `debugDrainScheduledSaves` can join them after a
+        /// test releases a gate the cancelled save is suspended on.
+        @discardableResult
+        func debugCancelScheduledSaves(workspaceID: UUID, join: Bool = true) async -> Int {
+            guard let scheduled = scheduledWorkspaceSaveTasks[workspaceID] else { return 0 }
+            scheduled.values.forEach { $0.cancel() }
+            guard join else { return scheduled.count }
+            scheduledWorkspaceSaveTasks.removeValue(forKey: workspaceID)
+            for task in scheduled.values {
+                await task.value
+            }
+            return scheduled.count
+        }
+
+        func debugPerformPollTimerSave() async {
+            await performPollTimerSave()
+        }
+
+        func debugOwnWorkingCommitRevision(_ workspaceID: UUID) -> UInt64? {
+            ownWorkingCommitProvenanceByWorkspaceID[workspaceID]?.workingRevision
+        }
+
+        func setWorkspaceSaveConflictHandlerForTesting(_ handler: (([String: String]) -> Void)?) {
+            workspaceSaveConflictHandlerForTesting = handler
+        }
+
+        struct ApplyEditsRebaseProbeSelectionSnapshot: Equatable {
+            let workspaceID: UUID
+            let tabID: UUID
+            let selectionRevision: UInt64
+            let ranges: [LineRange]
+        }
+
+        func debugStateVersionForWorkspace(_ workspaceID: UUID) -> Int {
+            stateVersionByWorkspaceID[workspaceID, default: 0]
+        }
+
+        func debugLastSavedVersionForWorkspace(_ workspaceID: UUID) -> Int? {
+            lastSavedVersionByWorkspaceID[workspaceID]
+        }
+
+        /// True while an own capture or own working commit is not known to be covered by a save.
+        func debugHasUnsavedWorkingPublication(_ workspaceID: UUID) -> Bool {
+            needsOwnWorkingPublicationResolution(workspaceID: workspaceID)
+        }
+
+        /// Reproduces a save capture whose save never completes (cancelled scheduled save or an
+        /// early-returning refresh): capture/publish the working document, settle it, no save.
+        func debugCaptureActiveWorkspaceWithoutSave(_ workspaceID: UUID) async {
+            guard let index = workspaceIndex(for: workspaceID) else { return }
+            captureActiveTabSnapshotForWorkspaceIndex(index)
+            await debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspaceID)
+        }
+
+        func debugRepoPathBaselineForWorkspace(_ workspaceID: UUID) -> [String]? {
+            lastSyncedRepoPathsByWorkspaceID[workspaceID]
+        }
+
+        func debugDomainAuthorityBaseline(
+            for workspaceID: UUID
+        ) -> (revisions: DomainRevisionState?, digest: String?, health: DomainAuthorityHealth?) {
+            (
+                domainWorkspaceRevisionsByID[workspaceID],
+                domainWorkspaceDigestsByID[workspaceID],
+                domainWorkspaceHealthByID[workspaceID]
+            )
+        }
+
+        func debugAgentAdmissionRecoveryOwns(
+            _ identity: AgentProvisionalAdmissionIdentity
+        ) -> Bool {
+            agentAdmissionRecoveryOwners.contains(identity)
+        }
+
+        func debugPublishWorkingDocumentToDomainAuthority(_ workspace: WorkspaceModel) async {
+            publishWorkingDocumentToDomainAuthority(workspace)
+            await debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
+        }
+
+        func debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: UUID) async {
+            await domainWorkingCommitTasks[workspaceID]?.value
+        }
+
+        func cancelNextWorkingCommitAfterAuthorityOutcomeForTesting(workspaceID: UUID) {
+            cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting.insert(workspaceID)
+        }
+
+        func setWorkspaceSavePreparationDidFinishHandlerForTesting(
+            _ handler: (@Sendable (UUID, URL, Int) async -> Void)?
+        ) {
+            workspaceSavePreparationDidFinishHandlerForTesting = handler
+        }
+
+        func setComposeTabFastStateDidApplyHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> Void)?
+        ) {
+            composeTabFastStateDidApplyHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryWorkingCommitHandlerForTesting(
+            _ handler: (@MainActor (UUID, AgentAdmissionRecoveryWorkingCommit) async -> Bool)?
+        ) {
+            agentAdmissionRecoveryWorkingCommitHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoverySaveResponseHandlerForTesting(
+            _ handler: (@MainActor (UUID, DomainCommandOutcome) async -> Bool)?
+        ) {
+            agentAdmissionRecoverySaveResponseHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryDidCoalesceHandlerForTesting(
+            _ handler: (@MainActor (AgentProvisionalAdmissionIdentity) async -> Void)?
+        ) {
+            agentAdmissionRecoveryDidCoalesceHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryReplacementPreparationHandlerForTesting(
+            _ handler: (@MainActor (UUID) -> Bool)?
+        ) {
+            agentAdmissionRecoveryReplacementPreparationHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryReplacementResponseHandlerForTesting(
+            _ handler: (@MainActor (UUID, DomainCommandOutcome) async -> Bool)?
+        ) {
+            agentAdmissionRecoveryReplacementResponseHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryReplacementDispatchHandlerForTesting(
+            _ handler: (@MainActor (UUID, UInt64) async -> DomainCommandOutcome?)?
+        ) {
+            agentAdmissionRecoveryReplacementDispatchHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> Bool)?
+        ) {
+            agentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryFailureCategoryHandlerForTesting(
+            _ handler: (@MainActor (UUID) -> WorkspacePersistenceFailureCategory?)?
+        ) {
+            agentAdmissionRecoveryFailureCategoryHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionPersistenceVerificationHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> Bool)?
+        ) {
+            agentAdmissionPersistenceVerificationHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionCanonicalSnapshotHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> DomainWorkspaceSnapshot?)?
+        ) {
+            agentAdmissionCanonicalSnapshotHandlerForTesting = handler
+        }
+
+        static func replacingWorkspaceProjectionForTesting(
+            _ workspace: WorkspaceModel,
+            in snapshot: DomainWorkspaceSnapshot
+        ) throws -> DomainWorkspaceSnapshot {
+            let documentBytes = try JSONEncoder().encode(workspace)
+            let replacement = try DomainWorkspaceSnapshotEncoding(
+                document: DomainWorkspaceDocument.decode(
+                    documentBytes: documentBytes,
+                    fileURL: snapshot.document.fileURL
+                ),
+                revisions: snapshot.revisions,
+                health: snapshot.health,
+                contexts: snapshot.contexts
+            )
+            return try JSONDecoder().decode(
+                DomainWorkspaceSnapshot.self,
+                from: JSONEncoder().encode(replacement)
+            )
+        }
+
+        func setWorkspaceSaveAfterAuthoritySnapshotHandlerForTesting(
+            _ handler: (@Sendable (UUID) async -> Void)?
+        ) {
+            workspaceSaveAfterAuthoritySnapshotHandlerForTesting = handler
+        }
+
+        func resetWorkspaceSaveDiagnosticsForTesting() {
+            workspaceSaveAttemptCountByWorkspaceIDForTesting.removeAll()
+            workspaceSaveCapturePublicationCountByWorkspaceIDForTesting.removeAll()
+            savePathComposeTabReloadCountForTesting = 0
+        }
+
+        func hasPendingWorkspaceRenameIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceRenameIntentByID[workspaceID] != nil
+        }
+
+        func hasPendingWorkspaceHiddenIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceHiddenIntentByID[workspaceID] != nil
+        }
+
+        func hasPendingWorkspaceColorIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceColorIntentByID[workspaceID] != nil
+        }
+
+        func workspaceSaveDiagnosticsForTesting(workspaceID: UUID) -> (
+            attemptCount: Int,
+            capturePublicationCount: Int,
+            composeTabReloadCount: Int
+        ) {
+            (
+                attemptCount: workspaceSaveAttemptCountByWorkspaceIDForTesting[workspaceID, default: 0],
+                capturePublicationCount: workspaceSaveCapturePublicationCountByWorkspaceIDForTesting[
+                    workspaceID,
+                    default: 0
+                ],
+                composeTabReloadCount: savePathComposeTabReloadCountForTesting
+            )
+        }
+
+        @MainActor
+        func debugApplyEditsRebaseProbeSelectionSnapshot(
+            workspaceID: UUID?,
+            tabID: UUID,
+            candidatePaths: [String]
+        ) -> ApplyEditsRebaseProbeSelectionSnapshot? {
+            guard let workspaceID,
+                  let tab = composeTab(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
+            else { return nil }
+            let slices = StoredSelectionPathNormalization.standardizedSlices(tab.selection.slices)
+            let candidates = candidatePaths.compactMap(StoredSelectionPathNormalization.standardizedPath)
+            let ranges = candidates.lazy.compactMap { slices[$0] }.first ?? []
+            return ApplyEditsRebaseProbeSelectionSnapshot(
+                workspaceID: workspaceID,
+                tabID: tabID,
+                selectionRevision: selectionRevisionForMCP(workspaceID: workspaceID, tabID: tabID),
+                ranges: ranges
+            )
+        }
+    #endif
 }

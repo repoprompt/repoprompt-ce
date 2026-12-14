@@ -988,7 +988,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionMultipleBindingsRefuseUnqualifiedAndRelativeCallsBeforeMutation() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime), (fixture.beta, fixture.betaPrime)])
                 let original = fixture.session.worktreeBindings
                 for args: [String: Value] in [
@@ -1073,7 +1073,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let driver = fixture.driver
                 let workspace = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id))
                 for root in fixture.roots {
-                    await driver.files.unloadRootFolderPath(root.path)
+                    try await driver.removePrimaryRootForReplacement(at: root.path)
                 }
                 for root in [fixture.beta, fixture.gamma] {
                     try await driver.files.loadFolder(at: root, for: workspace)
@@ -1518,12 +1518,13 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let vm = driver.window.agentModeViewModel
                 let workspaceID = driver.fixture.workspace.id
                 let workspace = try XCTUnwrap(driver.manager.workspace(withID: workspaceID))
-                if requiresCanonicalMutation {
-                    _ = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
-                }
+                // The first workspace adoption loads roots even for read-only election tests.
+                // Finish it before the fixture unloads and reinstalls those root lifetimes.
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+                XCTAssertTrue(adopted)
                 if adversarialOrder {
                     for root in roots {
-                        await driver.files.unloadRootFolderPath(root.path)
+                        try await driver.removePrimaryRootForReplacement(at: root.path)
                     }
                     for root in [roots[1], roots[2], roots[0]] {
                         try await driver.files.loadFolder(at: root, for: workspace)

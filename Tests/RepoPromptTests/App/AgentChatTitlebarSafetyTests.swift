@@ -117,7 +117,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         XCTAssertEqual(invocations.map(\.1), Array(repeating: target, count: 5))
     }
 
-    /// Workspace colour moved to the sticker: Chat Options offers only session actions, with or
+    /// Chat Options offers only session actions, with or
     /// without Copy Session ID, and no submenu.
     func testChatOptionsMenuOffersNoWorkspaceColor() {
         let target = AgentChatOptionsMenuTarget(
@@ -458,65 +458,24 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         }
     }
 
-    /// The sticker shows the title's workspace; its picker writes only to the workspace it opened
-    /// for, and collapsing the sidebar (which moves the sticker) closes it.
-    func testWorkspaceStickerFollowsTitleWorkspaceAndPickerWritesToIt() async throws {
+    func testTitleColorMenuSetsAndClearsWorkspaceColorAcrossSidebarLayouts() async throws {
         try await withFixture { fixture in
             let window = fixture.window
             await awaitWindowTitleResolution(window)
-            XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: fixture.workspaceID, color: nil))
-
-            window.setTitleWorkspaceColor(.red, expectedWorkspaceID: UUID())
-            XCTAssertNil(window.workspaceManager.workspace(withID: fixture.workspaceID)?.color)
-
-            window.workspaceSticker.togglePicker(from: .sidebarToolbar)
-            let presentation = try XCTUnwrap(window.workspaceSticker.picker)
-            XCTAssertEqual(presentation.workspaceID, fixture.workspaceID)
-            XCTAssertEqual(presentation.host, .sidebarToolbar)
-            window.workspaceSticker.select(.lime, in: presentation)
+            XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: fixture.workspaceID, color: nil))
+            let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+            choose(.lime)
             XCTAssertEqual(window.workspaceManager.workspace(withID: fixture.workspaceID)?.color, "lime")
-            XCTAssertEqual(window.workspaceSticker.picker, presentation, "choosing leaves the picker open")
-
             window.setAgentSidebarCollapsed(true)
-            XCTAssertNil(window.workspaceSticker.picker)
+            let clear = try XCTUnwrap(window.workspaceAccent.menuAction)
+            clear(nil)
+            XCTAssertNil(window.workspaceManager.workspace(withID: fixture.workspaceID)?.color)
         }
     }
 
-    /// Leaving Agent mode (or entering System) hides the titlebar accessory and closes an open
-    /// sticker picker, so returning to the same workspace does not reopen it.
-    func testLeavingAgentModeClosesWorkspaceStickerPicker() async throws {
-        try await withFixture { fixture in
-            let window = fixture.window
-            await awaitWindowTitleResolution(window)
-            window.workspaceSticker.togglePicker(from: .sidebarToolbar)
-            XCTAssertEqual(window.workspaceSticker.picker?.workspaceID, fixture.workspaceID)
-            XCTAssertEqual(window.workspaceSticker.picker?.host, .sidebarToolbar)
-
-            window.setAgentTitlebarAccessoryVisible(false)
-            XCTAssertNil(window.workspaceSticker.picker)
-            XCTAssertFalse(window.workspaceSticker.isPickerPresented(in: .sidebarToolbar))
-        }
-    }
-
-    /// Collapsing the sidebar moves compose and the sticker beside the traffic lights, after the
-    /// toggle; System shows no sticker there either.
-    func testCollapsedTitlebarAccessoryIncludesWorkspaceSticker() {
-        XCTAssertEqual(
-            AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: true, showsWorkspaceSticker: true),
-            [.sidebarToggle, .newSession, .workspaceSticker]
-        )
-        XCTAssertEqual(
-            AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: true, showsWorkspaceSticker: false),
-            [.sidebarToggle, .newSession]
-        )
-        XCTAssertEqual(
-            AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: false, showsWorkspaceSticker: true),
-            [.sidebarToggle]
-        )
-        XCTAssertEqual(
-            AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: false, showsWorkspaceSticker: false),
-            [.sidebarToggle]
-        )
+    func testTitlebarAccessoryMovesOnlyComposeWhenCollapsed() {
+        XCTAssertEqual(AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: true), [.sidebarToggle, .newSession])
+        XCTAssertEqual(AgentModeTitlebarLeadingItem.items(isSidebarCollapsed: false), [.sidebarToggle])
     }
 
     func testSnapshotAndTargetValidationFailClosedAcrossLifecycleChanges() async throws {
@@ -732,12 +691,14 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                     let survivingSession = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabBID])
                     _ = fixture.viewModel.updatePermissionBindingState(from: survivingSession, syncUI: false)
                     fixture.viewModel.test_flushPendingUIRefresh()
-                    let activationSave = await fixture.viewModel.persistenceRuntime.flushSaveRequired(
-                        for: fixture.tabBID, workspaceID: fixture.workspaceID
-                    )
-                    if case let .failure(failure) = activationSave { XCTFail("\(failure)") }
+                    // Switching tabs can also leave Alpha's outgoing save in flight. Drain
+                    // both writers before intentionally invalidating Alpha's ownership.
+                    let runtime = fixture.viewModel.persistenceRuntime
+                    for tabID in [fixture.tabBID, fixture.tabAID] {
+                        try await runtime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID).get()
+                    }
                     XCTAssertNil(survivingSession.saveDebounceTask)
-                    XCTAssertFalse(try fixture.viewModel.persistenceRuntime.queue.hasPendingSave(sessionID: XCTUnwrap(survivingSession.activeAgentSessionID)))
+                    XCTAssertFalse(try runtime.queue.hasPendingSave(sessionID: XCTUnwrap(survivingSession.activeAgentSessionID)))
                     let session = fixture.sessionA
                     let peerScope = AgentSessionRuntimeStore.shared.makeScope()
                     defer { peerScope.replaceSessions([:]) }
@@ -756,21 +717,20 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
                         ))
                         session.recordRestorationAuthoritative(.persistedPayloadApplied)
                     }
-                    session.saveDebounceTask?.cancel()
-                    session.saveDebounceTask = nil
-                    session.saveDebounceRequestID = nil
+                    XCTAssertNil(session.saveDebounceTask)
+                    XCTAssertNil(session.saveDebounceRequestID)
                     session.isDirty = dirty
                     XCTAssertNil(session.persistedLoadTask)
                     XCTAssertFalse(fixture.viewModel.persistenceRuntime.queue.hasPendingSave(sessionID: fixture.sessionAID))
-                    var writes = 0
-                    fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] _, _, _ in
-                        writes += 1
+                    var writes: [UUID] = []
+                    fixture.viewModel.test_setAgentSessionSaver { [root = fixture.rootURL] payload, _, _ in
+                        writes.append(payload.id)
                         return root
                     }
 
                     let report = await fixture.window.promptManager.closeComposeTabs(withIDs: [fixture.tabAID])
                     withExtendedLifetime(peerScope) {}
-                    XCTAssertEqual(writes, 0, "\(ownership), dirty=\(dirty)")
+                    XCTAssertEqual(writes, [], "\(ownership), dirty=\(dirty)")
                     if dirty {
                         XCTAssertNotNil(fixture.tab(fixture.tabAID))
                         XCTAssertTrue(fixture.viewModel.sessions[fixture.tabAID] === session)
@@ -1185,6 +1145,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             name: "Labelled \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
         let outgoingTitle = await resolveTitle(window)
+        let outgoingLabel = window.workspaceDisplayName
         var atAssignment: (number: Int?, displayed: String, label: String)?
         let token = window.workspaceManager.addWorkspaceDidSwitchListener(label: "issue1112LabelProbe") { workspace in
             guard workspace?.id == target.id else { return }
@@ -1196,7 +1157,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let probe = try XCTUnwrap(atAssignment)
         XCTAssertEqual(probe.number, 1)
         XCTAssertEqual(probe.displayed, outgoingTitle)
-        XCTAssertEqual(probe.label, WindowTitleFormatter.defaultTitle)
+        XCTAssertEqual(probe.label, outgoingLabel)
         await resolveTitle(window)
         XCTAssertEqual(window.workspaceDisplayName, target.name)
     }
@@ -1248,8 +1209,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
     }
 
-    /// Cancelled before publication, recovery settles without notifying switch listeners; the
-    /// switch finish alone reevaluates the title, which resolves System's existing number.
+    /// Cancelled before publication, recovery exits cleanly to the empty chooser and settles at
+    /// switch finish with the default window title.
     func testRecoveryWithoutSwitchNotificationSettlesAtSwitchFinish() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
@@ -1257,10 +1218,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let target = manager.createWorkspace(
             name: "Abandoned \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
-        let outgoingTitle = await resolveTitle(window)
-        var notifications = 0
-        let token = manager.addWorkspaceDidSwitchListener(label: "issue1112RecoveryProbe") { _ in notifications += 1 }
-        defer { manager.removeWorkspaceDidSwitchListener(token) }
+        _ = await resolveTitle(window)
         let gate = TitleGapGate()
         manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
             guard id == target.id else { return }
@@ -1271,17 +1229,16 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             _ = await manager.switchWorkspace(to: target, saveState: false, reason: "titleRecovery")
         }
         await gate.waitUntilHeld()
-        await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+        await manager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
 
         let naturalTitle = await titleResolvedAfterSwitchFinish(window) {
             await gate.release()
             await switchTask.value
         }
-        XCTAssertEqual(notifications, 0)
-        XCTAssertEqual(manager.activeWorkspace?.isSystemWorkspace, true)
-        XCTAssertEqual(window.workspaceInstanceNumber, 6)
-        XCTAssertEqual(naturalTitle, outgoingTitle)
-        XCTAssertEqual(fixture.nsWindow.title, outgoingTitle)
+        XCTAssertNil(manager.activeWorkspaceID)
+        XCTAssertNil(window.workspaceInstanceNumber)
+        XCTAssertEqual(naturalTitle, WindowTitleFormatter.defaultTitle)
+        XCTAssertEqual(fixture.nsWindow.title, WindowTitleFormatter.defaultTitle)
     }
 
     /// With no switch listener to assign a number, the finished switch settles the workspace as
@@ -1324,7 +1281,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         return await iterator.next()
     }
 
-    /// A switch cancelled while held recovers System, which resolves its existing assignment again.
+    /// A switch cancelled while held returns cleanly to the empty chooser without ever showing the target title.
     func testCancelledSwitchRecoversOutgoingAssignmentWithoutMixedTitle() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
@@ -1332,7 +1289,6 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             name: "Cancelled \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
         await resolveTitle(window)
-        let coherentTitle = window.displayedWindowTitle
         var published: [String] = []
         let observation = window.$displayedWindowTitle.sink { published.append($0) }
         defer { observation.cancel() }
@@ -1345,15 +1301,15 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "titleCancel")
         }
         await gate.waitUntilHeld()
-        await window.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+        await window.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
         await gate.release()
         await switchTask.value
         window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting(nil)
         await resolveTitle(window)
 
-        XCTAssertEqual(window.workspaceManager.activeWorkspace?.isSystemWorkspace, true)
-        XCTAssertEqual(window.workspaceInstanceNumber, 6)
-        XCTAssertEqual(window.displayedWindowTitle, coherentTitle)
+        XCTAssertNil(window.workspaceManager.activeWorkspaceID)
+        XCTAssertNil(window.workspaceInstanceNumber)
+        XCTAssertEqual(window.displayedWindowTitle, WindowTitleFormatter.defaultTitle)
         XCTAssertFalse(published.contains { $0.hasPrefix(target.name) }, "\(published)")
     }
 
@@ -1404,9 +1360,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await resolveTitle(window)
         XCTAssertEqual(window.displayedWindowTitle, "\(renamed) — Renamed chat")
 
-        // Production tab loading projects the outgoing (System) selection while this workspace stays active.
-        let system = try XCTUnwrap(window.workspaceManager.workspaces.first(where: \.isSystemWorkspace))
-        window.promptManager.loadComposeTabsFromWorkspace(system, syncPromptText: false)
+        // Production tab loading projects a foreign workspace's selection while this workspace stays active.
+        window.promptManager.loadComposeTabsFromWorkspace(fixture.outgoing, syncPromptText: false)
         let foreignID = try XCTUnwrap(window.promptManager.activeComposeTabID)
         XCTAssertFalse(activeModel.composeTabs.contains { $0.id == foreignID })
         var selectionAtResolution: UUID?
@@ -1421,9 +1376,9 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(foreignTitle, renamed)
     }
 
-    /// A same-ID colour edit on the active workspace repaints the sticker with no explicit title
-    /// request; System has no sticker.
-    func testActiveWorkspaceColorChangeRepaintsStickerWithoutExplicitRequest() async throws {
+    /// A same-ID colour edit on the active workspace repaints the line with no explicit title
+    /// request; System has no line.
+    func testActiveWorkspaceColorChangeRepaintsLineWithoutExplicitRequest() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
         let target = window.workspaceManager.createWorkspace(
@@ -1431,30 +1386,29 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         )
         _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "titleColor")
         await resolveTitle(window)
-        XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: nil))
+        XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: nil))
 
         let repainted = expectation(description: "title re-resolved for the colour change")
         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
-            guard window.workspaceSticker.state.color == .teal else { return }
+            guard window.workspaceAccent.state.color == .teal else { return }
             window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
             repainted.fulfill()
         }
-        window.setTitleWorkspaceColor(.teal, expectedWorkspaceID: target.id)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.teal)
         await fulfillment(of: [repainted], timeout: 5)
-        XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: .teal))
+        XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .teal))
         XCTAssertEqual(window.workspaceManager.activeWorkspace?.color, "teal")
 
-        let system = try XCTUnwrap(window.workspaceManager.workspaces.first(where: \.isSystemWorkspace))
-        _ = await window.workspaceManager.switchWorkspace(to: system, saveState: false, reason: "titleColorSystem")
+        _ = await window.workspaceManager.exitToEmptyWorkspace(saveState: false, reason: "titleColorEmpty")
         await resolveTitle(window)
-        XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: nil, color: nil))
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: system.id)
-        XCTAssertNil(window.workspaceManager.workspace(withID: system.id)?.color)
+        XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: nil, color: nil))
+        XCTAssertNil(window.workspaceAccent.menuAction)
+        choose(.red)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: target.id)?.color, "teal")
     }
 
-    /// The colour has no window-level or title presentation (the former edge line reserved space at
-    /// the window root, and the title no longer shows a dot): a colour change repaints the sticker
-    /// and publishes nothing on the window state the root view observes or on the title cluster.
+    /// Colour changes repaint the line without invalidating the window or title cluster.
     /// Other observers of the workspace list may still re-render; this test does not cover them.
     func testWorkspaceColorChangePublishesNothingOnWindowState() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
@@ -1473,19 +1427,18 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         defer { titleSubscription.cancel() }
         let repainted = expectation(description: "title re-resolved for the colour change")
         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
-            guard window.workspaceSticker.state.color == .violet else { return }
+            guard window.workspaceAccent.state.color == .violet else { return }
             window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
             repainted.fulfill()
         }
-        window.setTitleWorkspaceColor(.violet, expectedWorkspaceID: target.id)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.violet)
         await fulfillment(of: [repainted], timeout: 5)
-        XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: .violet))
+        XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .violet))
         XCTAssertEqual(windowPublishes, 0)
         XCTAssertEqual(titlePublishes, 0, "the title cluster carries no colour")
     }
 
-    /// A picker opened on one workspace closes when the title switches to another, and a choice
-    /// bound to the first workspace writes nothing to either; the current workspace's ID still applies.
     func testTitleWorkspaceColorWithStaleExpectedWorkspaceWritesNothing() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
@@ -1497,237 +1450,85 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         )
         _ = await window.workspaceManager.switchWorkspace(to: first, saveState: false, reason: "titleColorStaleFirst")
         await resolveTitle(window)
-        window.workspaceSticker.togglePicker(from: .sidebarToolbar)
-        let stale = try XCTUnwrap(window.workspaceSticker.picker)
-        XCTAssertEqual(stale.workspaceID, first.id)
-        XCTAssertEqual(stale.host, .sidebarToolbar)
+        let stale = try XCTUnwrap(window.workspaceAccent.menuAction)
+        let stalePicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
 
         _ = await window.workspaceManager.switchWorkspace(to: second, saveState: false, reason: "titleColorStaleSecond")
         await resolveTitle(window)
-        XCTAssertNil(window.workspaceSticker.picker, "the switch closes the picker")
-        XCTAssertEqual(window.workspaceSticker.state.workspaceID, second.id)
-        window.workspaceSticker.select(.red, in: stale)
+        XCTAssertEqual(window.workspaceAccent.state.workspaceID, second.id)
+        stale(.red)
 
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: first.id)
+        stalePicker(.red)
+        XCTAssertNil(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
         XCTAssertNil(window.workspaceManager.workspace(withID: second.id)?.color)
 
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: second.id)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.red)
         XCTAssertEqual(window.workspaceManager.workspace(withID: second.id)?.color, "red")
+
+        _ = await window.workspaceManager.switchWorkspace(to: first, saveState: false, reason: "titleColorReturn")
+        await resolveTitle(window)
+        stale(.teal)
+        stalePicker(.teal)
+        XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: second.id)?.color, "red")
+        let currentPicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
+        // A same-workspace refresh invalidates root reads without switching the menu target.
+        window.workspaceManager.cancelRootReconciliationForLifecycleTransition()
+        currentPicker(.lime)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: first.id)?.color, "lime")
+        let clear = try XCTUnwrap(window.workspaceAccent.menuAction)
+        clear(nil)
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
     }
 
-    /// Detaching the live window or replacing it removes the sticker's anchors, so an open picker
-    /// closes; attaching the same window again keeps it, and a true close publishes nothing.
-    func testLiveWindowDetachOrReplacementClosesStickerPicker() async throws {
-        let fixture = try await makeFixture(systemNumber: 6)
-        let window = fixture.window
-        let target = window.workspaceManager.createWorkspace(
-            name: "Anchored \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
-        )
-        _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "stickerAnchor")
-        await resolveTitle(window)
-        let sticker = window.workspaceSticker
-
-        sticker.togglePicker(from: .titlebarAccessory)
-        let opened = try XCTUnwrap(sticker.picker)
-        window.attachWindow(fixture.nsWindow)
-        XCTAssertEqual(sticker.picker, opened, "attaching the same window keeps the picker")
-
-        let replacement = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: true
-        )
-        replacement.isReleasedWhenClosed = false
-        window.attachWindow(replacement)
-        XCTAssertNil(sticker.picker, "a replacement window does not inherit the picker")
-
-        sticker.togglePicker(from: .titlebarAccessory)
-        XCTAssertNotNil(sticker.picker)
-        window.attachWindow(nil)
-        XCTAssertNil(sticker.picker, "a live detach closes the picker")
-
-        window.attachWindow(fixture.nsWindow)
-        sticker.togglePicker(from: .sidebarToolbar)
-        let beforeClose = try XCTUnwrap(sticker.picker)
-        var publishes = 0
-        let subscription = sticker.objectWillChange.sink { publishes += 1 }
-        defer { subscription.cancel() }
-        window.beginClose()
-        window.attachWindow(nil)
-        XCTAssertEqual(publishes, 0, "a true close publishes nothing on the sticker")
-        XCTAssertEqual(sticker.picker, beforeClose)
-    }
-
-    /// The sticker picker binds the workspace it opened for: same-ID updates keep it open, a switch
-    /// closes it and later choices go nowhere. Each host presents only its own picker, and only a
-    /// visibility flip asks the host to re-measure.
-    func testWorkspaceStickerModelBindsPickerToOpenedWorkspaceAndHost() throws {
-        let model = WorkspaceStickerModel()
-        var chosen: [(UUID, WorkspaceColor?)] = []
-        model.onSelectColor = { chosen.append(($0, $1)) }
-        let first = UUID()
-        let second = UUID()
-
-        // System or no workspace: no sticker, so nothing opens and nothing is forwarded.
-        model.togglePicker(from: .sidebarToolbar)
-        XCTAssertNil(model.picker)
-        XCTAssertFalse(model.update(workspaceID: nil, color: .red), "no flip while still hidden")
-        XCTAssertEqual(model.state, .init(workspaceID: nil, color: nil), "no colour without a workspace")
-
-        XCTAssertTrue(model.update(workspaceID: first, color: nil), "hidden to shown flips")
-        XCTAssertFalse(model.update(workspaceID: first, color: nil), "duplicate update")
-        XCTAssertFalse(model.update(workspaceID: first, color: .teal), "colour change is not a flip")
-        XCTAssertFalse(model.update(workspaceID: second, color: .teal), "workspace change is not a flip")
-        XCTAssertFalse(model.update(workspaceID: first, color: .teal))
-
-        model.togglePicker(from: .sidebarToolbar)
-        let sidebar = try XCTUnwrap(model.picker)
-        XCTAssertEqual(sidebar.workspaceID, first)
-        XCTAssertEqual(sidebar.host, .sidebarToolbar)
-        XCTAssertEqual(model.presentation(in: .sidebarToolbar), sidebar)
-        XCTAssertNil(model.presentation(in: .titlebarAccessory))
-        XCTAssertTrue(model.isPickerPresented(in: .sidebarToolbar))
-        XCTAssertFalse(model.isPickerPresented(in: .titlebarAccessory))
-
-        model.select(.lime, in: sidebar)
-        model.select(nil, in: sidebar)
-        XCTAssertEqual(chosen.map(\.0), [first, first])
-        XCTAssertEqual(chosen.map(\.1), [.lime, nil])
-        XCTAssertEqual(model.picker, sidebar, "choosing leaves the picker open")
-
-        model.update(workspaceID: first, color: .lime)
-        XCTAssertEqual(model.picker, sidebar, "same-ID update keeps it open")
-
-        // The other host takes over rather than both presenting; toggling the same host closes.
-        model.togglePicker(from: .titlebarAccessory)
-        XCTAssertEqual(model.picker?.workspaceID, first)
-        XCTAssertEqual(model.picker?.host, .titlebarAccessory)
-        XCTAssertFalse(model.isPickerPresented(in: .sidebarToolbar))
-        model.togglePicker(from: .titlebarAccessory)
-        XCTAssertNil(model.picker)
-
-        model.togglePicker(from: .sidebarToolbar)
-        let beforeSwitch = try XCTUnwrap(model.picker)
-        model.update(workspaceID: second, color: nil)
-        XCTAssertNil(model.picker, "a switch closes the picker")
-        chosen.removeAll()
-        model.select(.red, in: beforeSwitch)
-        XCTAssertTrue(chosen.isEmpty, "a choice after the switch goes nowhere")
-
-        // A dismissal from an earlier opening leaves a later one open; its own closes it.
-        model.togglePicker(from: .sidebarToolbar)
-        let earlier = try XCTUnwrap(model.picker)
-        model.togglePicker(from: .sidebarToolbar)
-        model.togglePicker(from: .sidebarToolbar)
-        let later = try XCTUnwrap(model.picker)
-        model.dismissPicker(earlier)
-        XCTAssertEqual(model.picker, later)
-        model.dismissPicker(later)
-        XCTAssertNil(model.picker)
-
-        model.togglePicker(from: .sidebarToolbar)
-        model.dismissPicker()
-        XCTAssertNil(model.picker)
-
-        model.togglePicker(from: .sidebarToolbar)
-        XCTAssertTrue(model.update(workspaceID: nil, color: nil), "shown to hidden flips")
-        XCTAssertNil(model.picker)
-    }
-
-    /// A swatch action belongs to the opening that rendered it. Once that opening is replaced (by
-    /// another workspace's picker, by the other host, or by closing and reopening on the same
-    /// workspace and host), the retained action forwards nothing; the current opening still applies,
-    /// including None.
-    func testRetiredSwatchActionCannotWriteThroughNewPresentation() throws {
-        let model = WorkspaceStickerModel()
-        var chosen: [(UUID, WorkspaceColor?)] = []
-        model.onSelectColor = { chosen.append(($0, $1)) }
-        let first = UUID()
-        let second = UUID()
-
-        func assertOnlyCurrentForwards(
-            retired: WorkspaceStickerModel.PickerPresentation,
-            _ message: String,
-            line: UInt = #line
-        ) throws {
-            let current = try XCTUnwrap(model.picker, message, line: line)
-            XCTAssertNotEqual(current.id, retired.id, message, line: line)
-            chosen.removeAll()
-            model.select(.red, in: retired)
-            model.select(nil, in: retired)
-            XCTAssertTrue(chosen.isEmpty, "retired action forwarded: \(message)", line: line)
-            model.select(.teal, in: current)
-            model.select(nil, in: current)
-            XCTAssertEqual(chosen.map(\.0), [current.workspaceID, current.workspaceID], message, line: line)
-            XCTAssertEqual(chosen.map(\.1), [.teal, nil], message, line: line)
+    func testWorkspaceLineFillsProposedWidthOnlyWhenColored() {
+        let model = WorkspaceAccentModel()
+        let id = UUID()
+        for width: CGFloat in [260, 1024] {
+            for color: WorkspaceColor? in [nil, .red, nil] {
+                model.update(workspaceID: id, color: color, activation: 1, menuAction: nil)
+                let host = NSHostingView(rootView: WorkspaceAccentLine(model: model).frame(width: width))
+                XCTAssertEqual(host.fittingSize, NSSize(width: width, height: color == nil ? 0 : 2))
+            }
         }
-
-        // (a) Another workspace's picker replaces the first opening.
-        model.update(workspaceID: first, color: nil)
-        model.togglePicker(from: .sidebarToolbar)
-        let onFirst = try XCTUnwrap(model.picker)
-        model.update(workspaceID: second, color: nil)
-        model.togglePicker(from: .sidebarToolbar)
-        XCTAssertEqual(model.picker?.workspaceID, second)
-        try assertOnlyCurrentForwards(retired: onFirst, "another workspace's picker")
-
-        // (b) The other host takes over the same workspace's picker.
-        model.togglePicker(from: .sidebarToolbar)
-        model.togglePicker(from: .sidebarToolbar)
-        let inSidebar = try XCTUnwrap(model.picker)
-        model.togglePicker(from: .titlebarAccessory)
-        XCTAssertEqual(model.picker?.workspaceID, second)
-        XCTAssertEqual(model.picker?.host, .titlebarAccessory)
-        try assertOnlyCurrentForwards(retired: inSidebar, "the other host")
-
-        // (c) Closing and reopening on the same workspace and host.
-        model.togglePicker(from: .titlebarAccessory)
-        XCTAssertNil(model.picker)
-        model.togglePicker(from: .titlebarAccessory)
-        let reopenedOnce = try XCTUnwrap(model.picker)
-        model.dismissPicker()
-        model.togglePicker(from: .titlebarAccessory)
-        XCTAssertEqual(model.picker?.workspaceID, reopenedOnce.workspaceID)
-        XCTAssertEqual(model.picker?.host, reopenedOnce.host)
-        try assertOnlyCurrentForwards(retired: reopenedOnce, "close and reopen on the same workspace and host")
     }
 
-    /// The actions a sticker view captures for one opening (swatches and popover dismissal) do
-    /// nothing once that opening is retired, so a stale popover can neither recolour nor close a
-    /// newer picker.
-    func testRetiredOpeningActionsCannotSelectOrDismissNewerPicker() throws {
-        let model = WorkspaceStickerModel()
-        var chosen: [(UUID, WorkspaceColor?)] = []
-        model.onSelectColor = { chosen.append(($0, $1)) }
-        let workspaceID = UUID()
-        model.update(workspaceID: workspaceID, color: nil)
-
-        XCTAssertNil(model.actions(in: .sidebarToolbar), "no actions while the host shows no picker")
-        model.togglePicker(from: .sidebarToolbar)
-        let retired = try XCTUnwrap(model.actions(in: .sidebarToolbar))
-        XCTAssertNil(model.actions(in: .titlebarAccessory))
-
-        // Retire the opening, then reopen on the same workspace and host.
-        model.togglePicker(from: .sidebarToolbar)
-        model.togglePicker(from: .sidebarToolbar)
-        let current = try XCTUnwrap(model.actions(in: .sidebarToolbar))
-        XCTAssertNotEqual(current.presentation.id, retired.presentation.id)
-
-        retired.select(.red)
-        retired.dismiss()
-        XCTAssertTrue(chosen.isEmpty, "a retired swatch must not forward")
-        XCTAssertEqual(model.picker, current.presentation, "a retired dismissal must not close the newer picker")
-
-        current.select(.teal)
-        XCTAssertEqual(chosen.map(\.0), [workspaceID])
-        XCTAssertEqual(chosen.map(\.1), [.teal])
-        current.dismiss()
-        XCTAssertNil(model.picker)
-        current.select(.red)
-        XCTAssertEqual(chosen.count, 1, "actions of a closed opening do nothing")
+    func testSystemAndConsolidatedWorkspacesHaveNoColorActions() async throws {
+        let fixture = try await makeFixture(systemNumber: 1)
+        let window = fixture.window
+        let manager = window.workspaceManager
+        let id = fixture.outgoing.id
+        await resolveTitle(window)
+        let choose = try XCTUnwrap(window.workspaceAccent.menuAction)
+        choose(.teal)
+        await resolveTitle(window)
+        let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == id })
+        let original = manager.workspaces[index]
+        for system in [true, false] {
+            XCTAssertEqual(window.workspaceAccent.state.color, .teal)
+            let repainted = expectation(description: "eligibility change retires the title action")
+            window.setWindowTitleResolutionDidCompleteHandlerForTesting {
+                guard window.workspaceAccent.state.workspaceID == nil else { return }
+                window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
+                repainted.fulfill()
+            }
+            var workspace = original
+            workspace.isSystemWorkspace = system
+            workspace.consolidatedIntoWorkspaceID = system ? nil : UUID()
+            manager.workspaces[index] = workspace
+            await fulfillment(of: [repainted], timeout: 5)
+            window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil)
+            XCTAssertNil(window.workspaceAccent.state.workspaceID)
+            XCTAssertNil(window.workspaceAccent.state.color)
+            XCTAssertNil(window.workspaceAccent.menuAction)
+            XCTAssertNil(manager.activeWorkspaceColorAction(for: id))
+            choose(.red)
+            XCTAssertEqual(manager.workspace(withID: id)?.color, "teal")
+            manager.workspaces[index] = original
+            await resolveTitle(window)
+        }
     }
 
     /// Registration during a held switch assigns the target through the manager's established
@@ -1736,7 +1537,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let fixture = try await makeFixture(systemNumber: 6, register: false)
         let window = fixture.window
         await resolveTitle(window)
-        XCTAssertEqual(window.displayedWindowTitle, WindowTitleFormatter.defaultTitle)
+        XCTAssertTrue(window.displayedWindowTitle.hasPrefix(fixture.outgoing.name), window.displayedWindowTitle)
         let target = window.workspaceManager.createWorkspace(
             name: "Registered \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
@@ -1803,7 +1604,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertTrue(queued.pending, "precondition: real adoption queued after the number was assigned")
         XCTAssertEqual(queued.number, 1)
         XCTAssertEqual(queued.displayed, outgoingTitle)
-        XCTAssertEqual(queued.label, WindowTitleFormatter.defaultTitle)
+        XCTAssertEqual(queued.label, "\(fixture.outgoing.name) (6)")
         XCTAssertFalse(publications.contains { $0.pending && $0.title.hasPrefix(target.name) }, "\(publications)")
         let installed = try XCTUnwrap(viewModel.currentPaneOwner)
         XCTAssertEqual(installed.workspaceID, target.id)
@@ -2156,9 +1957,10 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let window: WindowState
         let nsWindow: NSWindow
         let rootURL: URL
+        let outgoing: WorkspaceModel
     }
 
-    /// Registers a fresh window on System with exactly `systemNumber`, seeded from an empty
+    /// Registers a fresh window on an outgoing workspace with exactly `systemNumber`, seeded from an empty
     /// allocator by reserved window IDs; the process-wide allocator state is restored afterwards.
     private func makeFixture(systemNumber: Int, register: Bool = true) async throws -> Fixture {
         _ = try WorkspaceTestProcessSandbox.validate()
@@ -2187,20 +1989,22 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         }
 
         await window.workspaceManager.awaitInitialized()
-        let system = try XCTUnwrap(window.workspaceManager.workspaces.first(where: \.isSystemWorkspace))
+        let outgoing = window.workspaceManager.createWorkspace(
+            name: "Outgoing \(UUID().uuidString.prefix(6))",
+            repoPaths: [],
+            ephemeral: true
+        )
         for _ in 1 ..< systemNumber {
-            WindowStatesManager.shared.recordWorkspaceSwitch(forWindowID: WindowState.reserveWindowIDForTesting(), to: system)
+            WindowStatesManager.shared.recordWorkspaceSwitch(forWindowID: WindowState.reserveWindowIDForTesting(), to: outgoing)
         }
         if register {
             WindowStatesManager.shared.registerWindowState(window)
         }
-        if window.workspaceManager.activeWorkspaceID != system.id {
-            _ = await window.workspaceManager.switchWorkspace(
-                to: system, saveState: false, reason: "workspaceRestorationTitleTests"
-            )
-        }
+        _ = await window.workspaceManager.switchWorkspace(
+            to: outgoing, saveState: false, reason: "workspaceRestorationTitleTests"
+        )
         window.attachWindow(nsWindow)
-        return Fixture(window: window, nsWindow: nsWindow, rootURL: rootURL)
+        return Fixture(window: window, nsWindow: nsWindow, rootURL: rootURL, outgoing: outgoing)
     }
 
     @discardableResult
@@ -2254,7 +2058,7 @@ private func awaitWindowTitleResolution(
 }
 
 /// About 40 windows each subscribe to their active workspace's title facts; only a change to that
-/// workspace's name or colour may re-resolve a window's title.
+/// workspace's name, colour or colour eligibility may re-resolve a window's title.
 final class ActiveWorkspaceTitleFactsTests: XCTestCase {
     func testOnlyChangesToTheActiveWorkspaceFactsEmit() {
         let x = WorkspaceModel(name: "X", repoPaths: [])
@@ -2267,7 +2071,7 @@ final class ActiveWorkspaceTitleFactsTests: XCTestCase {
             activeWorkspaceID: activeWorkspaceID
         ).sink { emitted.append($0) }
         defer { subscription.cancel() }
-        XCTAssertEqual(emitted, [ActiveWorkspaceTitleFacts(name: "Y", color: nil)])
+        XCTAssertEqual(emitted, [ActiveWorkspaceTitleFacts(name: "Y", color: nil, acceptsWorkspaceColor: true)])
 
         var coloredX = x
         coloredX.color = "red"
@@ -2285,9 +2089,13 @@ final class ActiveWorkspaceTitleFactsTests: XCTestCase {
         workspaces.send([coloredX, coloredY])
         workspaces.send([coloredX, coloredY])
         XCTAssertEqual(emitted, [
-            ActiveWorkspaceTitleFacts(name: "Y", color: nil),
-            ActiveWorkspaceTitleFacts(name: "Y", color: .teal)
+            ActiveWorkspaceTitleFacts(name: "Y", color: nil, acceptsWorkspaceColor: true),
+            ActiveWorkspaceTitleFacts(name: "Y", color: .teal, acceptsWorkspaceColor: true)
         ], "the active workspace's own change emits exactly once")
+        coloredY.isSystemWorkspace = true
+        workspaces.send([coloredX, coloredY])
+        XCTAssertEqual(emitted.count, 3)
+        XCTAssertEqual(emitted.last.flatMap(\.self)?.acceptsWorkspaceColor, false)
     }
 }
 

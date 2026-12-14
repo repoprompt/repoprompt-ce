@@ -86,6 +86,33 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         }
     }
 
+    func testVoiceAndSessionOverridesDisableModelSelectedSubagents() throws {
+        let host = CodexAppServerAppLaunchHost(
+            computerUseRuntimeUnavailableMessage: { _ in nil },
+            processEnvironmentBuilder: { _ in fatalError("Unexpected environment lookup") },
+            runtimeStatePreparer: { _ in XCTFail("Unexpected state preparation") },
+            launchSnapshot: .init(selection: .bundled),
+            workspaceVoiceOnly: true
+        )
+        let runtime = CodexRuntimeAuthority.Runtime(
+            executableURL: temporaryDirectory.appendingPathComponent("codex"),
+            version: CodexRuntimeAuthority.bundledVersion,
+            source: .bundled(target: "aarch64-apple-darwin"),
+            statePaths: .init(codexHome: temporaryDirectory, sqliteHome: temporaryDirectory)
+        )
+        let voice = try host.baseProcessArguments(
+            runtime: runtime, provisionsRepoPromptMCP: false, featurePolicy: .defaultDisabled, reasoningSummary: nil
+        )
+        let policy = CodexOverrides.ToolPolicy(toolOutputTokenLimit: 1000, multiAgentEnabled: false)
+        let session = CodexOverrides.appServerConfigMap(toolPolicy: policy)
+        for key in ["agents.enabled", "features.multi_agent_v2"] {
+            XCTAssertTrue(voice.contains("\(key)=false"))
+            XCTAssertEqual(session[key] as? Bool, false)
+        }
+        XCTAssertTrue(voice.contains("features.shell_tool=false"))
+        XCTAssertTrue(voice.contains("realtime.type=\"conversational\""))
+    }
+
     func testPersistedCommandRecoveryReadsCompressedRolloutUsingEitherPath() throws {
         let plain = temporaryDirectory.appendingPathComponent("rollout-fixture.jsonl")
         let compressed = plain.appendingPathExtension("zst")

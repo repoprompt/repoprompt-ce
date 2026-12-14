@@ -101,7 +101,7 @@ struct DomainDeletionTombstone: Codable {
     }
 }
 
-struct DomainFileMetadata: Equatable {
+struct DomainFileMetadata: Codable, Equatable, Sendable {
     let exists: Bool
     let byteCount: UInt64
     let modificationNanoseconds: Int64
@@ -154,6 +154,13 @@ struct DomainPersistenceBootstrap {
     let unavailableWorkspaces: [UnavailableWorkspace]
     let deletedOperations: [DomainRecordedOperation]
     let deletedWorkspaceIDs: Set<UUID>
+    let health: DomainAuthorityHealth
+    let catalogRevision: UInt64
+}
+
+struct DomainPersistenceFastCatalogSummary: Sendable {
+    let entries: [DomainWorkspaceCatalogEntry]
+    let unavailableWorkspaceIDs: Set<UUID>
     let health: DomainAuthorityHealth
     let catalogRevision: UInt64
 }
@@ -268,6 +275,56 @@ package struct DomainPersistenceCoordinator {
             self.deletions = deletions
             self.updatedAt = updatedAt
         }
+    }
+
+    private struct RuntimeWorkspaceCatalogCache: Codable {
+        static let schemaVersion = 1
+
+        struct Entry: Codable, Equatable {
+            let workspaceID: UUID
+            let fileURL: URL
+            let fileMetadata: DomainFileMetadata
+            let journalMetadata: DomainFileMetadata
+            let name: String
+            let repoPaths: [String]
+            let color: String?
+            let dateModified: Date
+            let lastUsed: Date
+            let customStoragePath: URL?
+            let isSystemWorkspace: Bool
+            let isHiddenInMenus: Bool
+            let consolidatedIntoWorkspaceID: UUID?
+            let isEphemeral: Bool
+            let isSavedWorkspace: Bool?
+            let activeContextID: UUID?
+            let revisions: DomainRevisionState
+
+            func catalogEntry() -> DomainWorkspaceCatalogEntry {
+                DomainWorkspaceCatalogEntry(
+                    workspaceID: workspaceID,
+                    name: name,
+                    repoPaths: repoPaths,
+                    color: color,
+                    dateModified: dateModified,
+                    lastUsed: lastUsed,
+                    customStoragePath: customStoragePath,
+                    fileURL: fileURL,
+                    isSystemWorkspace: isSystemWorkspace,
+                    isHiddenInMenus: isHiddenInMenus,
+                    consolidatedIntoWorkspaceID: consolidatedIntoWorkspaceID,
+                    isEphemeral: isEphemeral,
+                    isSavedWorkspace: isSavedWorkspace,
+                    activeContextID: activeContextID,
+                    revisions: revisions,
+                    health: .writable
+                )
+            }
+        }
+
+        let version: Int
+        let catalogRevision: UInt64
+        let entries: [Entry]
+        let updatedAt: Date
     }
 
     private struct LegacyWorkspaceIndexEntry: Codable {
@@ -482,6 +539,7 @@ package struct DomainPersistenceCoordinator {
     }
 
     private var catalogURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog.json") }
+    private var catalogCacheURL: URL { runtimeRoot.appendingPathComponent("workspace-catalog-cache.json") }
     private var indexURL: URL { workspaceRoot.appendingPathComponent("workspacesIndex.json") }
 
     private func journalURL(_ workspaceID: UUID) -> URL {
@@ -513,6 +571,25 @@ package struct DomainPersistenceCoordinator {
                 deletedOperations: [],
                 deletedWorkspaceIDs: [],
                 health: .degradedReadOnly(reason: "bootstrap_cancelled"),
+                catalogRevision: 0
+            )
+        }
+    }
+
+    /// Loads lightweight workspace catalog entries using `workspace-catalog-cache.json` validated
+    /// by `stat()` fingerprints on each workspace file and working journal, falling back to full
+    /// workspace decode only for missing/stale entries and self-healing the sidecar cache.
+    func loadFastCatalogSummary() async -> DomainPersistenceFastCatalogSummary {
+        do {
+            return try await DomainBlockingIO.run { cancellation in
+                try cancellation.check()
+                return blockingWorker(cancellation).loadFastCatalogSummaryBlocking()
+            }
+        } catch {
+            return DomainPersistenceFastCatalogSummary(
+                entries: [],
+                unavailableWorkspaceIDs: [],
+                health: .degradedReadOnly(reason: "fast_catalog_summary_cancelled"),
                 catalogRevision: 0
             )
         }
@@ -786,6 +863,7 @@ package struct DomainPersistenceCoordinator {
     func persistSaved(
         document: DomainWorkspaceDocument,
         expectedWorkingRevision: UInt64,
+        metadataBaseDigest: String? = nil,
         operationID: UUID,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
@@ -796,6 +874,7 @@ package struct DomainPersistenceCoordinator {
             try blockingWorker(cancellation).persistSavedBlocking(
                 document: document,
                 expectedWorkingRevision: expectedWorkingRevision,
+                metadataBaseDigest: metadataBaseDigest,
                 operationID: operationID,
                 contextRevisions: contextRevisions,
                 contextTombstones: contextTombstones,
@@ -1115,6 +1194,14 @@ package struct DomainPersistenceCoordinator {
             loadedIDs.insert(workspaceID)
         }
 
+        if catalog != nil {
+            writeCatalogCacheBestEffort(
+                entries: loaded.compactMap(makeCatalogCacheEntry(from:)),
+                catalogRevision: catalog?.revision ?? 0,
+                now: Date()
+            )
+        }
+
         return DomainPersistenceBootstrap(
             workspaces: loaded,
             unavailableWorkspaces: unavailable,
@@ -1122,6 +1209,270 @@ package struct DomainPersistenceCoordinator {
             deletedWorkspaceIDs: deletedIDs,
             health: globalHealth,
             catalogRevision: catalog?.revision ?? 0
+        )
+    }
+
+    private func loadFastCatalogSummaryBlocking() -> DomainPersistenceFastCatalogSummary {
+        var globalHealth: DomainAuthorityHealth = .writable
+        let catalog: RuntimeWorkspaceCatalog?
+        if let data = try? Data(contentsOf: catalogURL) {
+            do {
+                let decoded = try decoder.decode(RuntimeWorkspaceCatalog.self, from: data)
+                if decoded.version <= RuntimeWorkspaceCatalog.schemaVersion {
+                    catalog = decoded
+                } else {
+                    catalog = nil
+                    globalHealth = .degradedReadOnly(reason: "future_workspace_catalog")
+                }
+            } catch {
+                catalog = nil
+                globalHealth = .degradedReadOnly(reason: "workspace_catalog_decode_failed")
+            }
+        } else {
+            catalog = nil
+        }
+
+        let deletionURLs = (try? fileManager.contentsOfDirectory(
+            at: deletionDirectory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        let sidecarTombstones = deletionURLs.compactMap { url -> DomainDeletionTombstone? in
+            guard url.pathExtension == "json",
+                  let data = try? Data(contentsOf: url),
+                  let tombstone = try? decoder.decode(DomainDeletionTombstone.self, from: data),
+                  tombstone.version <= DomainDeletionTombstone.schemaVersion
+            else { return nil }
+            return tombstone
+        }
+        let deletedIDs = Set(((catalog?.deletions ?? []) + sidecarTombstones).map(\.workspaceID))
+
+        let catalogEntries: [RuntimeWorkspaceCatalog.Entry]
+        if let catalog {
+            catalogEntries = catalog.entries.filter { !deletedIDs.contains($0.workspaceID) }
+        } else {
+            do {
+                catalogEntries = try legacyCatalogEntries().filter { !deletedIDs.contains($0.workspaceID) }
+            } catch {
+                return DomainPersistenceFastCatalogSummary(
+                    entries: [],
+                    unavailableWorkspaceIDs: [],
+                    health: .degradedReadOnly(reason: "workspace_index_decode_failed"),
+                    catalogRevision: 0
+                )
+            }
+        }
+
+        let cachedMap = loadCatalogCacheEntriesBestEffort()
+        let entriesByWorkspaceID = Dictionary(grouping: catalogEntries, by: \.workspaceID)
+        let duplicateWorkspaceIDs = Set(entriesByWorkspaceID.compactMap { workspaceID, matching in
+            matching.count > 1 ? workspaceID : nil
+        })
+        if !duplicateWorkspaceIDs.isEmpty {
+            globalHealth = .degradedReadOnly(reason: "duplicate_workspace_catalog_id")
+        }
+
+        var summaryEntries: [DomainWorkspaceCatalogEntry] = []
+        summaryEntries.reserveCapacity(catalogEntries.count)
+        var nextCacheEntries: [RuntimeWorkspaceCatalogCache.Entry] = []
+        nextCacheEntries.reserveCapacity(catalogEntries.count)
+        var unavailableIDs = Set<UUID>()
+        var seenIDs = Set<UUID>()
+        var cacheNeedsRewrite = cachedMap.count != catalogEntries.count
+
+        for entry in catalogEntries {
+            guard seenIDs.insert(entry.workspaceID).inserted else { continue }
+            if duplicateWorkspaceIDs.contains(entry.workspaceID) {
+                unavailableIDs.insert(entry.workspaceID)
+                cacheNeedsRewrite = true
+                continue
+            }
+            let observedFileMetadata = fileMetadata(at: entry.fileURL)
+            let observedJournalMetadata = fileMetadata(at: journalURL(entry.workspaceID))
+            if let cached = cachedMap[entry.workspaceID],
+               observedFileMetadata.exists,
+               cached.fileURL.standardizedFileURL == entry.fileURL.standardizedFileURL,
+               cached.fileMetadata == observedFileMetadata,
+               cached.journalMetadata == observedJournalMetadata
+            {
+                summaryEntries.append(cached.catalogEntry())
+                nextCacheEntries.append(cached)
+            } else {
+                cacheNeedsRewrite = true
+                if let loaded = loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
+                    summaryEntries.append(makeCatalogEntry(from: loaded.workspace))
+                    if let refreshedCacheEntry = makeCatalogCacheEntry(from: loaded.workspace) {
+                        nextCacheEntries.append(refreshedCacheEntry)
+                    }
+                } else {
+                    unavailableIDs.insert(entry.workspaceID)
+                }
+            }
+        }
+
+        let journalURLs = (try? fileManager.contentsOfDirectory(
+            at: journalDirectory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        for journalFileURL in journalURLs where journalFileURL.pathExtension == "json" {
+            guard let workspaceID = UUID(uuidString: journalFileURL.deletingPathExtension().lastPathComponent),
+                  !seenIDs.contains(workspaceID),
+                  !deletedIDs.contains(workspaceID),
+                  case let .success(journal?) = loadJournal(workspaceID: workspaceID),
+                  journal.version <= DomainWorkingJournal.schemaVersion,
+                  let loaded = loadWorkspace(workspaceID: workspaceID, fileURL: journal.fileURL)
+            else { continue }
+            seenIDs.insert(workspaceID)
+            summaryEntries.append(makeCatalogEntry(from: loaded.workspace))
+            if let refreshedCacheEntry = makeCatalogCacheEntry(from: loaded.workspace) {
+                nextCacheEntries.append(refreshedCacheEntry)
+            }
+            cacheNeedsRewrite = true
+        }
+
+        let catalogRevision = catalog?.revision ?? 0
+        if cacheNeedsRewrite {
+            writeCatalogCacheBestEffort(
+                entries: nextCacheEntries,
+                catalogRevision: catalogRevision,
+                now: Date()
+            )
+        }
+
+        summaryEntries.sort {
+            let lhs = $0.name.localizedCaseInsensitiveCompare($1.name)
+            if lhs != .orderedSame { return lhs == .orderedAscending }
+            return $0.workspaceID.uuidString < $1.workspaceID.uuidString
+        }
+        return DomainPersistenceFastCatalogSummary(
+            entries: summaryEntries,
+            unavailableWorkspaceIDs: unavailableIDs,
+            health: globalHealth,
+            catalogRevision: catalogRevision
+        )
+    }
+
+    private func makeCatalogEntry(
+        from workspace: DomainPersistenceBootstrap.Workspace
+    ) -> DomainWorkspaceCatalogEntry {
+        let metadata = workspace.document.metadata
+        return DomainWorkspaceCatalogEntry(
+            workspaceID: metadata.workspaceID,
+            name: metadata.name,
+            repoPaths: metadata.repoPaths,
+            color: metadata.color,
+            dateModified: metadata.dateModified,
+            lastUsed: metadata.lastUsed,
+            customStoragePath: metadata.customStoragePath,
+            fileURL: workspace.document.fileURL,
+            isSystemWorkspace: metadata.isSystemWorkspace,
+            isHiddenInMenus: metadata.isHiddenInMenus,
+            consolidatedIntoWorkspaceID: metadata.consolidatedIntoWorkspaceID,
+            isEphemeral: metadata.isEphemeral,
+            isSavedWorkspace: metadata.isSavedWorkspace,
+            activeContextID: metadata.activeContextID,
+            revisions: workspace.revisions,
+            health: workspace.health
+        )
+    }
+
+    private func makeCatalogCacheEntry(
+        from workspace: DomainPersistenceBootstrap.Workspace
+    ) -> RuntimeWorkspaceCatalogCache.Entry? {
+        guard workspace.health.acceptsMutations else { return nil }
+        let fileMeta = fileMetadata(at: workspace.document.fileURL)
+        guard fileMeta.exists else { return nil }
+        return makeCatalogCacheEntry(
+            document: workspace.document,
+            revisions: workspace.revisions,
+            fileMetadata: fileMeta,
+            journalMetadata: fileMetadata(at: journalURL(workspace.document.workspaceID))
+        )
+    }
+
+    private func makeCatalogCacheEntry(
+        document: DomainWorkspaceDocument,
+        revisions: DomainRevisionState,
+        fileMetadata: DomainFileMetadata,
+        journalMetadata: DomainFileMetadata
+    ) -> RuntimeWorkspaceCatalogCache.Entry {
+        let metadata = document.metadata
+        return RuntimeWorkspaceCatalogCache.Entry(
+            workspaceID: metadata.workspaceID,
+            fileURL: document.fileURL,
+            fileMetadata: fileMetadata,
+            journalMetadata: journalMetadata,
+            name: metadata.name,
+            repoPaths: metadata.repoPaths,
+            color: metadata.color,
+            dateModified: metadata.dateModified,
+            lastUsed: metadata.lastUsed,
+            customStoragePath: metadata.customStoragePath,
+            isSystemWorkspace: metadata.isSystemWorkspace,
+            isHiddenInMenus: metadata.isHiddenInMenus,
+            consolidatedIntoWorkspaceID: metadata.consolidatedIntoWorkspaceID,
+            isEphemeral: metadata.isEphemeral,
+            isSavedWorkspace: metadata.isSavedWorkspace,
+            activeContextID: metadata.activeContextID,
+            revisions: revisions
+        )
+    }
+
+    private func loadCatalogCacheEntriesBestEffort() -> [UUID: RuntimeWorkspaceCatalogCache.Entry] {
+        guard let data = try? Data(contentsOf: catalogCacheURL),
+              let cache = try? decoder.decode(RuntimeWorkspaceCatalogCache.self, from: data),
+              cache.version == RuntimeWorkspaceCatalogCache.schemaVersion
+        else { return [:] }
+        return Dictionary(cache.entries.map { ($0.workspaceID, $0) }, uniquingKeysWith: { _, latest in latest })
+    }
+
+    private func writeCatalogCacheBestEffort(
+        entries: [RuntimeWorkspaceCatalogCache.Entry],
+        catalogRevision: UInt64,
+        now: Date
+    ) {
+        let cache = RuntimeWorkspaceCatalogCache(
+            version: RuntimeWorkspaceCatalogCache.schemaVersion,
+            catalogRevision: catalogRevision,
+            entries: entries.sorted { $0.workspaceID.uuidString < $1.workspaceID.uuidString },
+            updatedAt: now
+        )
+        guard let data = try? encoder.encode(cache) else { return }
+        try? atomicWrite(data, to: catalogCacheURL)
+    }
+
+    private func upsertCatalogCacheEntryBestEffort(
+        document: DomainWorkspaceDocument,
+        revisions: DomainRevisionState,
+        catalogRevision: UInt64,
+        now: Date
+    ) {
+        let fileMeta = fileMetadata(at: document.fileURL)
+        guard fileMeta.exists else { return }
+        var entries = loadCatalogCacheEntriesBestEffort()
+        entries[document.workspaceID] = makeCatalogCacheEntry(
+            document: document,
+            revisions: revisions,
+            fileMetadata: fileMeta,
+            journalMetadata: fileMetadata(at: journalURL(document.workspaceID))
+        )
+        writeCatalogCacheBestEffort(
+            entries: Array(entries.values),
+            catalogRevision: catalogRevision,
+            now: now
+        )
+    }
+
+    private func removeCatalogCacheEntryBestEffort(
+        workspaceID: UUID,
+        catalogRevision: UInt64,
+        now: Date
+    ) {
+        var entries = loadCatalogCacheEntriesBestEffort()
+        guard entries.removeValue(forKey: workspaceID) != nil else { return }
+        writeCatalogCacheBestEffort(
+            entries: Array(entries.values),
+            catalogRevision: catalogRevision,
+            now: now
         )
     }
 
@@ -1408,6 +1759,12 @@ package struct DomainPersistenceCoordinator {
                 try? removeMetadata(at: document.fileURL)
                 throw error
             }
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: journal.revisions,
+                catalogRevision: nextCatalog.revision,
+                now: now
+            )
             return DomainPersistenceSavedCommit(
                 journal: journal,
                 catalogRevision: nextCatalog.revision
@@ -1444,6 +1801,12 @@ package struct DomainPersistenceCoordinator {
                 updatedAt: now
             )
             try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: journal.revisions,
+                catalogRevision: catalogRevision,
+                now: now
+            )
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1503,6 +1866,12 @@ package struct DomainPersistenceCoordinator {
                 updatedAt: now
             )
             try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: journal.revisions,
+                catalogRevision: catalogRevision,
+                now: now
+            )
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1540,6 +1909,7 @@ package struct DomainPersistenceCoordinator {
     private func persistSavedBlocking(
         document: DomainWorkspaceDocument,
         expectedWorkingRevision: UInt64,
+        metadataBaseDigest: String?,
         operationID: UUID,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
@@ -1570,10 +1940,29 @@ package struct DomainPersistenceCoordinator {
             } else {
                 diskBytes = try? Data(contentsOf: document.fileURL)
             }
-            if let diskBytes {
-                let diskDigest = DomainContentDigest.sha256(diskBytes)
-                guard diskDigest == durable.savedDigest || diskDigest == document.contentDigest else {
+            // Metadata edits advance the working revision and save in the same critical section.
+            // Check the exact base before writing even a pending journal. A rejected patch
+            // must never survive as a local edit or replace an existing dirty document.
+            let pendingRevisions: DomainRevisionState
+            if let metadataBaseDigest {
+                guard let diskBytes, DomainContentDigest.sha256(diskBytes) == metadataBaseDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
+                }
+                #if DEBUG
+                    // This transaction also replaces the working journal.
+                    try DomainPersistenceRecoveryFaultsForTesting.check(.working)
+                #endif
+                let next = expectedWorkingRevision &+ 1
+                pendingRevisions = DomainRevisionState(
+                    workingRevision: next, savedRevision: durable.revisions.savedRevision, dirtyRevision: next
+                )
+            } else {
+                pendingRevisions = durable.revisions
+                if let diskBytes {
+                    let diskDigest = DomainContentDigest.sha256(diskBytes)
+                    guard diskDigest == durable.savedDigest || diskDigest == document.contentDigest else {
+                        throw DomainPersistenceError.externalDocumentConflict
+                    }
                 }
             }
             // Both originals this save discards are protected independently: the working copy the
@@ -1594,14 +1983,14 @@ package struct DomainPersistenceCoordinator {
                 replacement: document.documentBytes
             )
             let cleanRevisions = DomainRevisionState(
-                workingRevision: durable.revisions.workingRevision,
-                savedRevision: durable.revisions.workingRevision,
+                workingRevision: pendingRevisions.workingRevision,
+                savedRevision: pendingRevisions.workingRevision,
                 dirtyRevision: nil
             )
             let pendingJournal = DomainWorkingJournal(
                 workspaceID: document.workspaceID,
                 fileURL: document.fileURL,
-                revisions: durable.revisions,
+                revisions: pendingRevisions,
                 savedDigest: durable.savedDigest,
                 workingDocument: document.documentBytes,
                 contextRevisions: contextRevisions,
@@ -1658,6 +2047,12 @@ package struct DomainPersistenceCoordinator {
                 // Leave the durable pending journal in place. resolvedPendingSave(_:) presents
                 // and persists the same clean revision on the next load/mutation.
             }
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: journal.revisions,
+                catalogRevision: catalogRevision,
+                now: now
+            )
             return DomainPersistenceSavedCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1729,6 +2124,12 @@ package struct DomainPersistenceCoordinator {
                 encoder.encode(revisionRecord),
                 to: revisionURL(document.workspaceID)
             )
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: journal.revisions,
+                catalogRevision: catalogRevision,
+                now: now
+            )
             return DomainPersistenceSavedCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1792,6 +2193,12 @@ package struct DomainPersistenceCoordinator {
                 updatedAt: now
             )
             try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
+            upsertCatalogCacheEntryBestEffort(
+                document: document,
+                revisions: journal.revisions,
+                catalogRevision: catalogRevision,
+                now: now
+            )
             return DomainPersistenceWorkingCommit(journal: journal, catalogRevision: catalogRevision)
         }
     }
@@ -1901,6 +2308,11 @@ package struct DomainPersistenceCoordinator {
                         )
                     }
                 }
+                removeCatalogCacheEntryBestEffort(
+                    workspaceID: document.workspaceID,
+                    catalogRevision: next.revision,
+                    now: now
+                )
                 return DomainPersistenceDeleteCommit(
                     catalogRevision: next.revision,
                     tombstone: recordedTombstone,
@@ -2024,19 +2436,18 @@ package struct DomainPersistenceCoordinator {
     }
 
     private func fileMetadata(at url: URL) -> DomainFileMetadata {
-        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path) else {
+        var st = Darwin.stat()
+        guard stat(url.path, &st) == 0 else {
             return .missing
         }
-        let modificationDate = attributes[.modificationDate] as? Date ?? .distantPast
-        let modificationNanoseconds = Int64(
-            (modificationDate.timeIntervalSince1970 * 1_000_000_000).rounded()
-        )
+        let modificationNanoseconds = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000
+            &+ Int64(st.st_mtimespec.tv_nsec)
         return DomainFileMetadata(
             exists: true,
-            byteCount: (attributes[.size] as? NSNumber)?.uint64Value ?? 0,
+            byteCount: UInt64(max(0, st.st_size)),
             modificationNanoseconds: modificationNanoseconds,
-            fileSystemNumber: (attributes[.systemNumber] as? NSNumber)?.uint64Value ?? 0,
-            fileNumber: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            fileSystemNumber: UInt64(bitPattern: Int64(st.st_dev)),
+            fileNumber: UInt64(st.st_ino)
         )
     }
 

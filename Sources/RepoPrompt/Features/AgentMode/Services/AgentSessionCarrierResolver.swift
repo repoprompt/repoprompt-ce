@@ -80,6 +80,27 @@ enum AgentSessionCarrierResolver {
         var bindingClaimDescriptions: [UUID: Set<String>] = [:]
         fileprivate var fences: [WindowFence] = []
 
+        /// Agreement across windows is useful evidence for reads. It never confers
+        /// write access. Only the current runtime binding can identify a presenter.
+        @MainActor
+        func agrees(sessionID: UUID, workspaceID: UUID) -> Bool {
+            !ambiguousSessionIDs.contains(sessionID) && runtimeWriterRejections[sessionID] == nil
+                && affectedWorkspaceIDs(for: sessionID).allSatisfy { $0 == workspaceID }
+                && isCurrent()
+        }
+
+        @MainActor
+        func presenter(sessionID: UUID, workspaceID: UUID, tabID: UUID? = nil) -> RuntimeOwner? {
+            guard agrees(sessionID: sessionID, workspaceID: workspaceID),
+                  let owner = uniqueRuntimeOwners[sessionID], owner.writer.isCurrent,
+                  owner.location.workspaceID == workspaceID,
+                  tabID == nil || owner.location.tab.id == tabID,
+                  !owner.location.window.isClosing,
+                  owner.location.window.workspaceManager.activeWorkspaceID == workspaceID
+            else { return nil }
+            return owner
+        }
+
         func bindingConflictDetail(for sessionID: UUID) -> String? {
             if runtimeWriterRejections[sessionID] == .conflicting {
                 return "More than one runtime claim or a mismatched workspace prevents selecting a writer."

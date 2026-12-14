@@ -25,7 +25,7 @@ extension WorkspaceFilesViewModel {
         guard !deltas.isEmpty else { return }
         if deferIfUnfocused {
             await syncDeferredReplayRoutingState()
-            let ingress = await workspaceFileContextStore.ingestDeferredReplayLiveDeltas(
+            let ingress = await deferredReplay.ingestLiveDeltas(
                 deltas,
                 forRootKey: rootKey
             )
@@ -158,13 +158,13 @@ extension WorkspaceFilesViewModel {
 
     @MainActor
     func syncDeferredReplayRoutingState() async {
-        await workspaceFileContextStore.updateDeferredReplayRoutingState(
+        await deferredReplay.updateRoutingState(
             isWindowFocused: isWindowFocused,
             isReplayActive: isReplayingDeltas,
             routingVersion: deferredReplayRoutingVersion
         )
         #if DEBUG
-            await workspaceFileContextStore.updateDeferredReplayImmediateChunkSizeOverride(deltaReplayChunkSizeOverride)
+            await deferredReplay.updateImmediateReplayChunkSizeOverride(deltaReplayChunkSizeOverride)
         #endif
     }
 
@@ -175,15 +175,15 @@ extension WorkspaceFilesViewModel {
         switch result {
         case let .preparedImmediate(immediate):
             guard currentRootReplayIngressGeneration(forRootKey: immediate.rootKey) == immediate.rootGeneration else {
-                await workspaceFileContextStore.finishDeferredReplayPreparedImmediateIngress(immediate)
+                await deferredReplay.finishPreparedImmediateIngress(immediate)
                 return
             }
             guard immediate.routingVersion == deferredReplayRoutingVersion,
                   isWindowFocused,
                   !isReplayingDeltas
             else {
-                await workspaceFileContextStore.finishDeferredReplayPreparedImmediateIngress(immediate)
-                switch await workspaceFileContextStore.enqueueDeferredReplayDeltas(
+                await deferredReplay.finishPreparedImmediateIngress(immediate)
+                switch await deferredReplay.enqueueDeferredDeltas(
                     immediate.sourceDeltas,
                     forRootKey: immediate.rootKey
                 ) {
@@ -209,14 +209,14 @@ extension WorkspaceFilesViewModel {
             isReplayingDeltas = false
             _ = advanceDeferredReplayRoutingVersion()
             await syncDeferredReplayRoutingState()
-            await workspaceFileContextStore.finishDeferredReplayPreparedImmediateIngress(immediate)
+            await deferredReplay.finishPreparedImmediateIngress(immediate)
             guard completed else {
                 handleDeferredReplayOverflow(forRootKey: immediate.rootKey)
                 return
             }
             if isWindowFocused,
                !isReplayingDeltas,
-               await workspaceFileContextStore.hasDeferredReplayPendingWork()
+               await deferredReplay.hasPendingWork()
             {
                 await flushPendingDeltas()
             }

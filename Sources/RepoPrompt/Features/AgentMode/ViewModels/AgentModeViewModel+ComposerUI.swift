@@ -137,7 +137,10 @@ extension AgentModeViewModel {
         } else {
             // Saved-session activation owns materialization. Repainting a composer during
             // recovery must not recreate a detached runtime from its still-visible carrier.
-            guard explicitActiveSessionID(for: tabID) == nil else { return nil }
+            // Refreshing a hidden, empty editor must not pin the workspace by
+            // allocating an unbound session after its adoption fence settles.
+            guard isAgentModeActive || canonicalWorkspaceHostPreparation == nil,
+                  explicitActiveSessionID(for: tabID) == nil else { return nil }
             resolvedSession = self.session(for: tabID)
         }
         guard resolvedSession.operationAdmissionFailureMessage == nil,

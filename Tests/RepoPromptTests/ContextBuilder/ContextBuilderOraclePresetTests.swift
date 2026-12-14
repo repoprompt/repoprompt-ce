@@ -125,7 +125,6 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
     func testNonfocusedActiveWorkspaceSinglePersistsCapturedAuthorityForContinuation() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9330,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()
@@ -266,7 +265,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
         let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json")))
         store.setMCPAutoStart(false, commit: false)
         let composition = WindowStateCompositionFactory.make(
-            windowID: -9331, deferredInitialAgentSystemWorkspaceRefresh: true,
+            windowID: -9331,
             sharedMCPService: MCPService(), settingsStore: store
         )
         await composition.workspaceManager.awaitInitialized()

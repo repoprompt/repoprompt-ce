@@ -681,6 +681,7 @@ extension AgentSessionLinkExecutionRuntime {
         providerMessage: String,
         workflow: AgentWorkflowDefinition?,
         attribution: AgentCrossSessionAttribution?,
+        externalInputMetadata: AgentExternalInputMetadata? = nil,
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
         attachments: [AgentFileAttachment] = [],
@@ -689,6 +690,8 @@ extension AgentSessionLinkExecutionRuntime {
         directStartOptions: AgentDirectRunStartOptions? = nil,
         audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
+        noteAppended: (@MainActor (UUID) -> Void)? = nil,
         startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
@@ -753,7 +756,7 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.providerHandoverNeedsReview)
         }
-        guard command.isCurrent else {
+        guard command.isCurrent, prePersistIsCurrent?() != false else {
             releaseComposerSubmitClaim(claim)
             return .blocked(.endpointPostSession)
         }
@@ -776,12 +779,14 @@ extension AgentSessionLinkExecutionRuntime {
             // new UI. It records what this turn ran under; it is not, and never becomes, the
             // target's composer selection.
             workflow: workflow,
-            crossSessionAttribution: attribution
+            crossSessionAttribution: attribution,
+            externalInputMetadata: externalInputMetadata
         )
         userItem.delegationDecisionBatch = delegationDecisionBatch
         let anchorRollback = owner.turnTiming.recordAgentTurnUserAnchor(for: liveSession, userItem: userItem)
         switchPreparation = switchPreparation?.accepting(userItem.id, session: liveSession)
         liveSession.appendItem(userItem)
+        noteAppended?(userItem.id)
         if let audit { liveSession.appendAutomationAudit(audit(userItem)) }
         updateBindingsFromSession(liveSession)
         requestUIRefresh(tabID: tabID, urgent: true)
@@ -818,6 +823,7 @@ extension AgentSessionLinkExecutionRuntime {
             attachments: attachments, providerSwitchPreparation: switchPreparation,
             managedStart: managedStart, directStartOptions: directStartOptions,
             revalidateBeforeDispatch: revalidateBeforeDispatch,
+            externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
             startupIsCurrent: startupIsCurrent, dispatchIsCurrent: dispatchIsCurrent
         )
     }
@@ -832,6 +838,7 @@ extension AgentSessionLinkExecutionRuntime {
         managedStart: LinkStartedAttempt? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
         startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
@@ -920,10 +927,13 @@ extension AgentSessionLinkExecutionRuntime {
             allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
             attemptStarted: { managedStart?.ownership = $0 }
         )
+        let dispatchObservation = externalInputFence.map { _ in AgentRunDispatchObservation() }
+        startRecorder.dispatchObservation = dispatchObservation
         var options = directStartOptions ?? AgentDirectRunStartOptions(ignoresPendingHandoff: true)
         options.stopFence = stopFence
+        if let externalInputFence { options.externalInputFence = externalInputFence }
         if directStartOptions != nil || !attachments.isEmpty { options.initialUserItemID = savedItemID }
-        _ = await startAgentRun(
+        let nativeOutcome = await startAgentRun(
             command: command,
             initialMessage: dispatchedProviderMessage,
             attachments: attachments,
@@ -942,12 +952,31 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         if managedStart?.isRevoked == true, managedStart?.ownership == nil { return .delivered(persistedOnly) }
+        let physicalDispatch: AgentRunDispatchObservation.Outcome?
+        if externalInputFence == nil {
+            physicalDispatch = nil
+        } else if let nativeOutcome {
+            switch nativeOutcome {
+            case .sent: physicalDispatch = .dispatched
+            case .queuedFallback: physicalDispatch = .queued
+            case .preDispatchRejected, .failed, .stale, .cancelled:
+                // Native preparation can fail before the physical input seam. Do not report
+                // uncertain acceptance merely because a provider pipeline was entered.
+                dispatchObservation?.finish()
+                physicalDispatch = await dispatchObservation?.outcome() ?? .unconfirmed
+            }
+        } else if startRecorder.outcome.didStart, let dispatchObservation {
+            physicalDispatch = await dispatchObservation.outcome()
+        } else {
+            physicalDispatch = .notAttempted
+        }
         let resultingRunState = sessions[tabID]?.runState ?? liveSession.runState
         return .delivered(AgentSessionLinkSendDelivery(
             targetItemID: savedItemID,
             acceptedAt: acceptedAt,
             deliveryState: startRecorder.outcome.didStart ? .runStarted : .runStartFailed,
-            resultingRunState: resultingRunState.rawValue
+            resultingRunState: resultingRunState.rawValue,
+            physicalDispatch: physicalDispatch
         ))
     }
 

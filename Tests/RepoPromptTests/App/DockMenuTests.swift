@@ -350,7 +350,7 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(opener.claimPendingIntent(for: liveValue), .empty)
     }
 
-    func testOutOfOrderScenesClaimOnlyTheirOwnAgentRefreshDeferral() async throws {
+    func testOutOfOrderScenesClaimOnlyTheirOwnOpenIntent() async throws {
         let opener = AppWindowOpener.shared
         var values: [UUID] = []
         opener.install { values.append($0) }
@@ -358,7 +358,7 @@ final class DockMenuTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("WindowRequestRouting-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let manager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: directory.appendingPathComponent("windowSessions.json"),
             startupRestorePolicy: .workspaceChooser,
@@ -367,14 +367,14 @@ final class DockMenuTests: XCTestCase {
         manager.loadWindowRestoreSessionIfNeeded()
 
         let first = Task { @MainActor in
-            try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+            try await manager.openNewMainWindow()
         }
         defer { first.cancel() }
         try await AsyncTestWait.waitUntil("first programmatic open") { values.count == 1 }
         opener.requestEmptyMainWindow()
 
         let second = Task { @MainActor in
-            try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+            try await manager.openNewMainWindow()
         }
         defer { second.cancel() }
         try await AsyncTestWait.waitUntil("both programmatic opens and the ordinary open") { values.count == 3 }
@@ -392,9 +392,7 @@ final class DockMenuTests: XCTestCase {
         let untagged = registerWindow(nil)
         let empty = registerWindow(values[1])
         XCTAssertNil(untagged.openIntent)
-        XCTAssertNil(untagged.claimedInitialRefreshDeferralID)
         XCTAssertEqual(empty.openIntent, .empty)
-        XCTAssertNil(empty.claimedInitialRefreshDeferralID)
 
         let secondWindow = registerWindow(values[2])
         let firstWindow = registerWindow(values[0])
@@ -402,9 +400,9 @@ final class DockMenuTests: XCTestCase {
         let resolvedSecond = try await second.value
         XCTAssertTrue(resolvedFirst === firstWindow)
         XCTAssertTrue(resolvedSecond === secondWindow)
-        let firstDeferral = try XCTUnwrap(firstWindow.claimedInitialRefreshDeferralID)
-        let secondDeferral = try XCTUnwrap(secondWindow.claimedInitialRefreshDeferralID)
-        XCTAssertNotEqual(firstDeferral, secondDeferral)
+        XCTAssertNotEqual(firstWindow.openIntent, secondWindow.openIntent)
+        if case .mcp = firstWindow.openIntent {} else { XCTFail("Expected .mcp intent for firstWindow") }
+        if case .mcp = secondWindow.openIntent {} else { XCTFail("Expected .mcp intent for secondWindow") }
     }
 
     func testThrowingOpenMainWindowStillReportsUnavailableOpener() {
@@ -1299,10 +1297,10 @@ final class CommandCenterLibraryAndFolderTests: XCTestCase {
         let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 9001)
         do {
             let file: (WorkspaceModel) -> URL = { root.appendingPathComponent("State/Workspaces/\($0.id)/workspace.json") }
-            let first = try await PersistentFolderWorkspaceResolver.resolve(folderURL: folder, client: client, fileURL: file)
+            let first = try await client.openMatchingOrCreateFolderWorkspace(folderURL: folder, fileURL: file)
             XCTAssertEqual(first.provenance, .created)
             XCTAssertEqual(first.workspace.isSavedWorkspace, true)
-            let second = try await PersistentFolderWorkspaceResolver.resolve(folderURL: folder, client: client, fileURL: file)
+            let second = try await client.openMatchingOrCreateFolderWorkspace(folderURL: folder, fileURL: file)
             XCTAssertEqual(second.provenance, .reused)
             XCTAssertEqual(first.workspace.id, second.workspace.id)
             XCTAssertEqual(first.workspace.lastUsed, second.workspace.lastUsed, "Resolve alone must not advance activation recency")
@@ -1423,8 +1421,8 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         try await runtime.start()
         addTeardownBlock { _ = await runtime.shutdown() }
         let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
-        let resolution = try await PersistentFolderWorkspaceResolver.resolve(
-            folderURL: folder, client: client,
+        let resolution = try await client.openMatchingOrCreateFolderWorkspace(
+            folderURL: folder,
             fileURL: { WorkspaceSessionSidecarMigration.workspaceDirectory(for: $0, root: workspaceRoot).appendingPathComponent("workspace.json") }
         )
         let workspace = resolution.workspace

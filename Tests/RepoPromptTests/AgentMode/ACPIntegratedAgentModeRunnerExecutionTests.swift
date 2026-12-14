@@ -945,6 +945,17 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             let session = try harness.makeBoundSession(agent: .antigravity)
             let origin = try harness.startCommand(for: session)
             let scope = origin.writer.scope
+            // A save requested before bootstrap can fire while this test replaces the
+            // writer. Hold only that timer. New save requests still advance the generation.
+            let autosave = TestReleaseFence(name: "ordinary save during ACP bootstrap")
+            scope.persistence.debounce = {
+                await autosave.enterAndWait()
+                try Task.checkCancellation()
+            }
+            defer {
+                session.saveDebounceTask?.cancel()
+                autosave.release()
+            }
             harness.pendingHandoffSendOutcome = { session, sent in scope.handoff.recordSendOutcome(for: session, didSend: sent) }
             session.pendingHandoff.payload = "unsent handoff"
             session.pendingHandoff.isStagedForSend = true
@@ -1070,7 +1081,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
                     XCTAssertEqual(session.activeRunOwnership, owner)
                     XCTAssertEqual(session.providerSessionID, identity)
                     XCTAssertEqual(session.isDirty, dirty)
-                    XCTAssertEqual(session.saveRequestGeneration, saves)
+                    XCTAssertEqual(session.saveRequestGeneration, saves, "boundary=\(boundary), drift=\(drift)")
                     XCTAssertNil(session.lastTerminalCommitRevision)
                     XCTAssertEqual(session.acpController === controller, drift != .detached)
                     XCTAssertEqual(counters.cleared, 0)
@@ -1094,7 +1105,6 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             }
             if let lease { await lease.cancelAndCleanup() }
             await controller.shutdown()
-            session.saveDebounceTask?.cancel()
         }
     }
 

@@ -92,19 +92,17 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - Route Management
 
-    /// Whether the active workspace is the system fallback (i.e. no real workspace selected).
+    /// Whether this window has no active workspace loaded (empty/chooser state).
     var isInSystemFallback: Bool {
-        capturedSelectionRouteState().isSystemFallback
+        capturedSelectionRouteState().isEmptyWindow
     }
 
     /// Reads the active ID exactly once and resolves that same ID, so one evaluation cannot
     /// mix two different selections.
-    private func capturedSelectionRouteState() -> (activeID: UUID?, isSystemFallback: Bool) {
+    private func capturedSelectionRouteState() -> (activeID: UUID?, isEmptyWindow: Bool) {
         let activeID = state.workspaceManager.activeWorkspaceID
-        guard let workspace = state.workspaceManager.workspace(withID: activeID) else {
-            return (activeID, true)
-        }
-        return (activeID, workspace.isSystemWorkspace)
+        let hasActiveWorkspace = state.workspaceManager.workspace(withID: activeID) != nil
+        return (activeID, !hasActiveWorkspace)
     }
 
     /// Called on first appear to determine initial route and optionally show onboarding.
@@ -137,7 +135,7 @@ class ContentViewModel: ObservableObject {
             rootRoute = .main
             return selection.activeID
         }
-        if selection.isSystemFallback {
+        if selection.isEmptyWindow {
             if rootRoute != .workspaceEntry {
                 rootRoute = .workspaceEntry
                 workspaceEntryTab = .workspaces

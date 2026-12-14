@@ -760,7 +760,7 @@ import RepoPromptSettingsCore
             window.workspaceManager.applyDomainWorkspaceProjection(
                 [fallback], fileURLsByWorkspaceID: [:], revisionsByWorkspaceID: [:],
                 digestsByWorkspaceID: [:], healthByWorkspaceID: [:], catalogRevision: 2,
-                preferredActiveWorkspaceID: nil, publicationSequence: UInt64.max
+                preferredActiveWorkspaceID: fallback.id, publicationSequence: UInt64.max
             )
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, fallback.id)
             XCTAssertFalse(window.workspaceManager.isSwitchingWorkspace)

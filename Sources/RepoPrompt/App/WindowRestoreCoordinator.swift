@@ -120,12 +120,13 @@ final class WindowRestoreCoordinator {
         var slotOpenTimeout: Duration = .seconds(15)
         /// How long to wait for the SwiftUI launch window before opening every slot ourselves.
         var launchWindowGrace: Duration = .seconds(5)
-        /// Hard cap for the whole restore; anything still pending is resolved at this point.
+        /// Maximum wait without an active restore attempt completing and freeing capacity.
         var settleDeadline: Duration = .seconds(90)
         /// Saved-entry workspace activations allowed in flight at once. A hard limit: a slot waits
         /// for capacity until the settle deadline and is preserved (not opened) if none frees up.
         var maxConcurrentApplies = 2
         var pollInterval: Duration = .milliseconds(25)
+        var sleepForDeadline: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     }
 
     /// Requests a main window tagged `.restore(slotID)`. Registration arrives separately.
@@ -154,6 +155,7 @@ final class WindowRestoreCoordinator {
     private var openingTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
     private var openingLoopFinished = false
+    private var isTerminating = false
     private var skippedEntryCount = 0
 
     init(configuration: Configuration = Configuration()) {
@@ -269,7 +271,7 @@ final class WindowRestoreCoordinator {
         entries loaded: [WindowSessionEntry],
         policy: WindowStartupRestorePolicy = .allSavedWindows
     ) {
-        guard phase == .loading else { return }
+        guard !isTerminating, phase == .loading else { return }
         guard policy.restoresSavedWindows else {
             persistenceGate.finishRestoreSessionLoad(pendingEntryCount: 0)
             pendingLaunchWindowID = nil
@@ -278,7 +280,9 @@ final class WindowRestoreCoordinator {
         }
         // Saved entries are never dropped automatically: an entry whose window failed to reopen
         // (on any number of launches) is retried and preserved until the user closes its window.
-        let eligible = loaded.filter { !$0.isEphemeral }
+        // Legacy system-workspace ("Default") entries from pre-refactor snapshots are skipped so
+        // empty chooser windows do not allocate restore slots.
+        let eligible = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
         guard let preferredIndex = Self.preferredEntryIndex(in: eligible) else {
             slots = []
             preferredSlotID = nil
@@ -313,18 +317,21 @@ final class WindowRestoreCoordinator {
         }
 
         transition(to: .opening)
+        guard !isTerminating else { return }
         if let launchWindowID = pendingLaunchWindowID {
             pendingLaunchWindowID = nil
             if let initialIndex = initialSlotIndexForLaunchWindow() {
                 assign(slotIndex: initialIndex, to: launchWindowID)
             }
         }
+        guard !isTerminating else { return }
         startOpeningLoop()
         startSettleDeadline()
     }
 
     /// Cancels background tasks during app shutdown without mutating preserved slots.
     func cancelForTermination() {
+        isTerminating = true
         openingTask?.cancel()
         openingTask = nil
         deadlineTask?.cancel()
@@ -341,6 +348,7 @@ final class WindowRestoreCoordinator {
         intent: MainWindowOpenIntent?,
         matchingRestoreWorkspaceID: UUID? = nil
     ) -> Bool {
+        guard !isTerminating else { return false }
         switch intent {
         case let .restore(slotID):
             guard phase == .opening,
@@ -385,31 +393,40 @@ final class WindowRestoreCoordinator {
     }
 
     func windowUnregistered(windowID: Int) {
+        guard !isTerminating else { return }
         if pendingLaunchWindowID == windowID {
             pendingLaunchWindowID = nil
             launchWindowClaimed = false
         }
-        persistenceGate.finishRestoringWindow(windowID)
+        var freedCapacity = false
         for index in slots.indices {
             if case .applying(windowID) = slots[index].state {
                 slots[index].state = .closedByUser
+                freedCapacity = true
             }
         }
-        onRestoreProgress?()
-        checkSettled()
+        finishAttempt(windowID: windowID, freedCapacity: freedCapacity)
     }
 
     /// Called by the window when its restore attempt finished (successfully or not).
     func entryApplied(windowID: Int) {
-        guard let index = slots.firstIndex(where: { $0.state == .applying(windowID: windowID) }) else {
-            persistenceGate.finishRestoringWindow(windowID)
-            onRestoreProgress?()
-            return
+        guard !isTerminating else { return }
+        let index = slots.firstIndex { $0.state == .applying(windowID: windowID) }
+        if let index {
+            slots[index].state = .applied(windowID: windowID)
         }
-        slots[index].state = .applied(windowID: windowID)
+        finishAttempt(windowID: windowID, freedCapacity: index != nil)
+    }
+
+    private func finishAttempt(windowID: Int, freedCapacity: Bool) {
         persistenceGate.finishRestoringWindow(windowID)
         onRestoreProgress?()
         checkSettled()
+        // Closing an applying window releases the same slot as completing it. A duplicate
+        // completion or an unrelated close must never extend a stalled restore.
+        if freedCapacity, phase == .opening, deadlineTask != nil {
+            startSettleDeadline()
+        }
     }
 
     // MARK: - Persistence
@@ -584,8 +601,9 @@ final class WindowRestoreCoordinator {
     private func startSettleDeadline() {
         deadlineTask?.cancel()
         let deadline = configuration.settleDeadline
+        let sleep = configuration.sleepForDeadline
         deadlineTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: deadline)
+            try? await sleep(deadline)
             guard !Task.isCancelled, let self, phase == .opening else { return }
             openingTask?.cancel()
             for index in slots.indices where !slots[index].state.isTerminal {
@@ -601,8 +619,9 @@ final class WindowRestoreCoordinator {
     }
 
     private func checkSettled() {
-        guard phase == .opening, openingLoopFinished, slots.allSatisfy(\.state.isTerminal) else { return }
+        guard !isTerminating, phase == .opening, openingLoopFinished, slots.allSatisfy(\.state.isTerminal) else { return }
         deadlineTask?.cancel()
+        deadlineTask = nil
         let failed = failedSlotCount
         if let preferredSlotID,
            let preferred = slots.first(where: { $0.id == preferredSlotID }),

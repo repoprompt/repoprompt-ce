@@ -49,7 +49,7 @@ package enum CodexDynamicModelMapper {
             // Extended effort parsing preserves exact model identities. Do not offer a
             // synthetic option that would resolve to another advertised model instead.
             let effortEntries = normalizedEfforts(for: record, fallbackDescription: baseDescription).filter { entry in
-                ![CodexReasoningEffort.max, .ultra].contains(entry.effort)
+                !entry.effort.requiresKnownFamilySupport
                     || !advertisedIDs.contains(CodexModelIdentity.key("\(baseID)-\(entry.effort.rawValue)"))
             }
 

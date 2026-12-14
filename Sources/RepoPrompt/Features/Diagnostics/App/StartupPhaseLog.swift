@@ -40,7 +40,6 @@ enum StartupPhaseLog {
         case initCallbackEnqueue
         case initCallbackStart
         case restoreDispatchEnqueue
-        case initialDefaultSwitch
         case rootReconciliationJoin
         case tokenSchedulerStop
         case switchRestoreState

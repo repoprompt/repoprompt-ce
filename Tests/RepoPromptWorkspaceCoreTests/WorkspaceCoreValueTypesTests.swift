@@ -115,4 +115,39 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
         XCTAssertEqual(decodedOverrides, overrides)
         XCTAssertEqual(decodedConfig, config)
     }
+
+    func testWorkspaceLifecycleKindCollapsesLegacyFlags() {
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(isEphemeral: false, isSavedWorkspace: true, repoPaths: ["/Users/dev/project"]),
+            .saved
+        )
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(isEphemeral: true, isSavedWorkspace: true, repoPaths: ["/Users/dev/project"]),
+            .scratch
+        )
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(isEphemeral: false, isSavedWorkspace: false, repoPaths: ["/Users/dev/project"]),
+            .scratch
+        )
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(isEphemeral: false, isSavedWorkspace: nil, repoPaths: ["/tmp/scratch-repo"]),
+            .scratch
+        )
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(
+                isEphemeral: false,
+                isSavedWorkspace: nil,
+                repoPaths: ["/Users/dev/.repoprompt-worktrees/repo/wt-1"]
+            ),
+            .scratch
+        )
+        XCTAssertEqual(
+            WorkspaceLifecycleKind.classify(
+                isEphemeral: false,
+                isSavedWorkspace: true,
+                repoPaths: ["/Users/dev/.repoprompt-worktrees/repo/wt-1"]
+            ),
+            .saved
+        )
+    }
 }

@@ -84,9 +84,20 @@ class WindowState: ObservableObject {
 
     // MARK: - Per-Window View Models
 
-    let workspaceResources: AgentHostWorkspaceResources
-    let workspaceFileContextStore: WorkspaceFileContextStore
-    let workspaceSearchService: WorkspaceSearchService
+    let chooserResources: AgentHostWorkspaceResources
+    let chooserSearchService: WorkspaceSearchService
+    var workspaceResources: AgentHostWorkspaceResources {
+        AgentHostWorkspaceResources(files: workspaceFileContextStore, contexts: chooserResources.contexts)
+    }
+
+    var workspaceFileContextStore: WorkspaceFileContextStore {
+        workspaceFilesViewModel.workspaceFileContextStore
+    }
+
+    var workspaceSearchService: WorkspaceSearchService {
+        workspaceManager.workspaceSearchService
+    }
+
     let selectionCoordinator: WorkspaceSelectionCoordinator
     let workspaceFilesViewModel: WorkspaceFilesViewModel
     let settingsManager: WindowSettingsManager
@@ -114,6 +125,12 @@ class WindowState: ObservableObject {
     // MARK: - Possibly shared references
 
     let workspaceManager: WorkspaceManagerViewModel
+    let workspaceCatalogStore: WorkspaceCatalogStore?
+    let workspaceRuntimeRegistry: WorkspaceRuntimeRegistry?
+    @Published private(set) var activeWorkspaceRuntime: WorkspaceRuntime?
+    var activeWorkspaceRuntimeLease: WorkspaceRuntimeLease?
+    var workspaceRuntimeSyncGeneration: UInt64 = 0
+    var workspaceRuntimeSyncTask: Task<Void, Never>?
     let domainWorkspacePresentationBridge: DomainWorkspacePresentationBridge?
     weak var windowStatesManager: WindowStatesManager?
 
@@ -132,9 +149,8 @@ class WindowState: ObservableObject {
     var isAgentSidebarCollapsed = false
     /// Narrow titlebar state observed only by the principal toolbar title cluster.
     let agentChatTitleCluster = AgentChatTitleClusterModel(title: WindowTitleFormatter.defaultTitle)
-    /// The workspace colour sticker and its picker, fed from the resolved title; observed only by
-    /// the sticker buttons in the sidebar's titlebar cluster and the leading titlebar accessory.
-    let workspaceSticker = WorkspaceStickerModel()
+    /// Isolate workspace colour changes from window-wide observation.
+    let workspaceAccent = WorkspaceAccentModel()
 
     /// The sticky instance number assigned for this window's workspace, qualified by that workspace.
     /// Installed only by `setWorkspaceInstanceAssignment(_:)`; never allocated here.
@@ -223,19 +239,15 @@ class WindowState: ObservableObject {
             return coherentTitlePresentation
         }
 
-        let label = if workspace.isSystemWorkspace {
-            WindowTitleFormatter.defaultTitle
-        } else if let number, number >= 2 {
+        let label = if let number, number >= 2 {
             "\(workspace.name) (\(number))"
         } else {
             workspace.name
         }
         let baseTitle = WindowTitleFormatter.compose(
             workspaceTitle: label,
-            agentSessionTitle: workspace.isSystemWorkspace
-                ? nil
-                : selectedTab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) },
-            duplicateWorkspaceTitle: workspace.isSystemWorkspace ? WindowTitleFormatter.defaultTitle : workspace.name
+            agentSessionTitle: selectedTab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) },
+            duplicateWorkspaceTitle: workspace.name
         )
         // Role facts count only from the runtime currently owning this workspace.
         let isOverseer = selectedTab.map { tab in
@@ -248,7 +260,7 @@ class WindowState: ObservableObject {
             tabID: selectedTab?.id,
             workspaceDisplayName: label,
             renderedTitle: WindowTitleFormatter.applyingOverseerPrefix(to: baseTitle, isOverseer: isOverseer),
-            workspaceColor: workspace.isSystemWorkspace ? nil : workspace.workspaceColor
+            workspaceColor: workspace.workspaceColor
         )
     }
 
@@ -423,6 +435,7 @@ class WindowState: ObservableObject {
 
     /// Accepted restore execution and the protection session capture relies on. See
     /// `WindowRestoreLifetime` for why the two lifetimes stay independent.
+    var unusedNavigationRequest: UUID?
     var restoreLifetime = WindowRestoreLifetime()
     var hasUnfinishedRestoreExecution: Bool {
         restoreLifetime.hasUnfinishedExecution
@@ -431,9 +444,6 @@ class WindowState: ObservableObject {
     var abandonedRestoreCount: Int {
         restoreLifetime.abandonedRestoreCount
     }
-
-    private(set) var claimedInitialRefreshDeferralID: UUID?
-    private(set) var claimedInitialRefreshDeferralWaiterID: UUID?
 
     // MARK: - Initialization
 
@@ -622,18 +632,12 @@ class WindowState: ObservableObject {
         let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)
         openIntent = intent
 
-        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow(intent: intent)
-        let deferredInitialAgentSystemWorkspaceRefresh = claimedInitialRefreshDeferral != nil
-        claimedInitialRefreshDeferralID = claimedInitialRefreshDeferral?.id
-        claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
-
         // ️⃣ Connect to the global WindowStatesManager singleton
         windowStatesManager = manager
 
         let compositionSpan = StartupPhaseLog.begin(.windowComposition, window: windowID)
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
-            deferredInitialAgentSystemWorkspaceRefresh: deferredInitialAgentSystemWorkspaceRefresh,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
@@ -650,9 +654,8 @@ class WindowState: ObservableObject {
         )
         compositionSpan.end()
 
-        workspaceResources = composition.workspaceResources
-        workspaceFileContextStore = composition.workspaceFileContextStore
-        workspaceSearchService = composition.workspaceSearchService
+        chooserResources = composition.workspaceResources
+        chooserSearchService = composition.workspaceSearchService
         selectionCoordinator = composition.selectionCoordinator
         workspaceFilesViewModel = composition.workspaceFilesViewModel
         settingsManager = composition.settingsManager
@@ -671,14 +674,10 @@ class WindowState: ObservableObject {
         aiQueriesService = composition.aiQueriesService
         chatDataService = composition.chatDataService
         workspaceManager = composition.workspaceManager
+        workspaceCatalogStore = composition.workspaceCatalogStore
+        workspaceRuntimeRegistry = composition.workspaceRuntimeRegistry
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
 
-        workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
-            self?.setTitleWorkspaceColor(color, expectedWorkspaceID: workspaceID)
-        }
-        workspaceManager.isUnusedAutomaticChat = { [weak oracleViewModel] id in
-            oracleViewModel?.isUnusedImplicitDefaultChat(id) == true
-        }
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,
                   WindowStatesManager.shared.allWindows.contains(where: { $0.windowID == self.windowID })
@@ -735,16 +734,30 @@ class WindowState: ObservableObject {
         workspaceManager.onceInitialized { [weak self] in
             guard let self else { return }
             StartupPhaseLog.mark(.initCallbackEnqueue, window: windowID)
+            guard !isClosing else { return }
+            StartupPhaseLog.mark(.initCallbackStart, window: windowID)
+            applyPendingRestoreEntryIfPossible()
+            guard !commandQueue.isEmpty else { return }
+            #if DEBUG
+                guard automaticallyProcessesEnqueuedCommands else { return }
+            #endif
             Task {
                 guard !self.isClosing else { return }
-                StartupPhaseLog.mark(.initCallbackStart, window: self.windowID)
-                self.applyPendingRestoreEntryIfPossible()
                 await self.processCommands()
             }
         }
 
         // Default activation can finish before the authority catalog is accepted. A later
         // accepted publication must release queued restores without polling the legacy index.
+        if workspaceRuntimeRegistry != nil, injectedWorkspaceFileContextStore == nil {
+            workspaceManager.awaitWorkspaceFileResources = { [weak self] workspaceID in
+                guard let self else { return false }
+                await workspaceRuntimeSyncTask?.value
+                guard !isClosing, let runtime = activeWorkspaceRuntime else { return false }
+                return runtime.workspaceID == workspaceID && workspaceFileContextStore === runtime.fileContextStore
+            }
+        }
+
         workspaceManager.$workspaceChooserPresentation
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -754,9 +767,9 @@ class WindowState: ObservableObject {
 
         // Once this window lands on any real workspace, a protected restore entry no longer
         // describes it. This covers a successful restore, a user switch, and a restore whose
-        // switch was refused after resolution succeeded -- and it lets a later deliberate switch
-        // back to Default persist normally. The witness is taken at publication, before the
-        // deferred hop, so a selection published before a newer acceptance cannot release it.
+        // switch was refused after resolution succeeded -- and it lets a later deliberate exit
+        // back to the empty chooser persist normally. The witness is taken at publication, before
+        // the deferred hop, so a selection published before a newer acceptance cannot release it.
         workspaceManager.$activeWorkspaceID
             .map { [weak self] newWorkspaceID in
                 (newWorkspaceID, self?.restoreLifetime.selectionWitness)
@@ -766,8 +779,7 @@ class WindowState: ObservableObject {
                 guard let self,
                       let newWorkspaceID,
                       let witness,
-                      let workspace = workspaceManager.workspaces.first(where: { $0.id == newWorkspaceID }),
-                      !workspace.isSystemWorkspace
+                      workspaceManager.workspaces.contains(where: { $0.id == newWorkspaceID })
                 else { return }
                 restoreLifetime.noteRealSelectionPublished(witness)
             }
@@ -780,6 +792,7 @@ class WindowState: ObservableObject {
             .sink { [weak self] workspaceID in
                 self?.noteActiveWorkspacePublishedForCapture(workspaceID)
                 self?.noteActiveWorkspacePublishedForTitle(workspaceID)
+                self?.syncWorkspaceRuntimeAttachment(workspaceID: workspaceID)
             }
             .store(in: &cancellables)
         workspaceManager.$activeWorkspaceSwitch
@@ -819,6 +832,19 @@ class WindowState: ObservableObject {
                       notifiedWindowID == windowID
                 else { return }
                 requestWindowTitleUpdate(reason: .activeComposeTabChanged)
+                syncWorkspaceRuntimeContext(tabID: promptManager.activeComposeTabID)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .workspaceRepoPathsDidChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                guard let self,
+                      let changedWorkspaceID = notification.userInfo?["workspaceID"] as? UUID,
+                      changedWorkspaceID == workspaceManager.activeWorkspaceID,
+                      let workspace = workspaceManager.workspace(withID: changedWorkspaceID)
+                else { return }
+                syncWorkspaceRuntimeRoots(workspaceID: changedWorkspaceID, rootPaths: workspace.repoPaths)
             }
             .store(in: &cancellables)
 
@@ -912,6 +938,10 @@ class WindowState: ObservableObject {
         displayedWindowTitle = title
     }
 
+    func setActiveWorkspaceRuntime(_ runtime: WorkspaceRuntime?) {
+        activeWorkspaceRuntime = runtime
+    }
+
     // MARK: - Window ID Management
 
     /// Returns the ID of the most recently created window
@@ -931,8 +961,6 @@ class WindowState: ObservableObject {
         {
             await agentModeViewModel.joinOracleBackgroundWindowDrain()
         }
-        // Join cancelled startup before saves/root drains so it cannot publish or hydrate late.
-        await workspaceManager.awaitInitialWorkspaceActivationCompletion()
         await workspaceManager.awaitPostSwitchGitDataLoadShutdown()
         await promptManager.awaitInitialModelRefreshCompletion()
         // Finish this window's own saves (including the final `onDisappear` capture) before any
@@ -957,6 +985,7 @@ class WindowState: ObservableObject {
         // a long-lived subscription, so explicit cancellation is required to bound closed-window
         // memory and prevent stale windows from multiplying catalog snapshot work.
         domainWorkspacePresentationBridge?.stop()
+        await detachWorkspaceRuntimeForWindowClose()
         // A shared route belongs to the lease owner, not this teardown. In particular a
         // timed-out retirement waiter must not revoke routing needed by the retained host.
         let mayDisposePresentationRoute = !mcpServer.routeResources.isLeaseManaged
@@ -1035,17 +1064,13 @@ class WindowState: ObservableObject {
         pendingWindowTitleUpdateTask?.cancel()
         pendingFocusUpdateTask?.cancel()
         pendingFocusSideEffectsTask?.cancel()
+        workspaceRuntimeSyncTask?.cancel()
         // Do not call unregisterWindowState here; deinit is nonisolated and
         // you can't hop to @MainActor. Unregistration happens in ContentView onDisappear.
     }
 }
 
 extension WindowState: WorkspaceWindowHost {
-    func hasActiveWorkPreventingDuplicateCleanup() -> Bool {
-        let impact = makeCloseImpactSnapshot()
-        return impact.activeItems.contains { $0.count > 0 } || impact.mcp.activeExecutionCount > 0
-    }
-
     func drainTrackedAutosaves(for workspaceID: UUID) async {
         await oracleViewModel.drainTrackedAutosaves(for: workspaceID)
     }

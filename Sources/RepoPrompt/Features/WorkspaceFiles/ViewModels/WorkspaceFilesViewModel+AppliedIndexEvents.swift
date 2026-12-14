@@ -27,7 +27,7 @@ extension WorkspaceFilesViewModel {
         workspaceStoreDeltaBridgeTask = Task { [weak self, store] in
             let stream = await store.appliedIndexEvents()
             for await event in stream {
-                guard let self else { return }
+                guard let self, !Task.isCancelled, workspaceFileContextStore === store else { return }
                 await handleWorkspaceAppliedIndexEvent(event)
             }
         }
@@ -38,7 +38,7 @@ extension WorkspaceFilesViewModel {
         codemapMarkerReadinessTask = Task { [weak self, store] in
             let stream = await store.codemapMarkerReadinessUpdates()
             for await event in stream {
-                guard let self else { return }
+                guard let self, !Task.isCancelled, workspaceFileContextStore === store else { return }
                 handleCodemapMarkerReadiness(event)
             }
         }
@@ -49,7 +49,7 @@ extension WorkspaceFilesViewModel {
         codemapRootStatusTask = Task { [weak self, store] in
             let stream = await store.codemapRootStatusUpdates()
             for await update in stream {
-                guard let self else { return }
+                guard let self, !Task.isCancelled, workspaceFileContextStore === store else { return }
                 handleCodemapRootStatus(update)
             }
         }

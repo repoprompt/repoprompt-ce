@@ -24,9 +24,6 @@ struct ManageWorkspacesView: View {
 
     @State private var libraryScope: LibraryScope = .saved
     @State private var searchText: String = ""
-    @State private var showDuplicateCleanupConfirmation = false
-    @State private var duplicateCleanupResultMessage: String?
-    @State private var isRunningDuplicateCleanup = false
     @State private var managementSelection = WorkspaceManagementSelectionState()
     @State private var leakCleanupPreview = WorkspaceLeakCleanupPreview.empty
     @State private var showBulkDeleteConfirmation = false
@@ -51,15 +48,10 @@ struct ManageWorkspacesView: View {
         return lastComponents.joined(separator: ", ")
     }
 
-    private var duplicateGroups: [WorkspaceDuplicateGroupSummary] {
-        workspaceManager.duplicateWorkspaceGroups(windowStates: windowRegistry.registry)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             headerSection
             autoRestoreToggle
-            duplicateCleanupCallout
 
             // Collapsible Global Storage Management Section
             DisclosureGroup(
@@ -131,31 +123,11 @@ struct ManageWorkspacesView: View {
         .sheet(item: $workspaceBeingRenamed) { ws in
             renameSheet(workspace: ws)
         }
-        .sheet(isPresented: $showDuplicateCleanupConfirmation) {
-            duplicateCleanupConfirmationSheet(groups: duplicateGroups)
-        }
         .sheet(isPresented: $showBulkDeleteConfirmation) {
             bulkDeleteConfirmationSheet
         }
         .task {
             await refreshLeakCleanupPreview()
-        }
-        .alert(
-            "Workspace Cleanup",
-            isPresented: Binding(
-                get: { duplicateCleanupResultMessage != nil },
-                set: { isPresented in
-                    if !isPresented {
-                        duplicateCleanupResultMessage = nil
-                    }
-                }
-            )
-        ) {
-            Button("OK") {
-                duplicateCleanupResultMessage = nil
-            }
-        } message: {
-            Text(duplicateCleanupResultMessage ?? "")
         }
         .alert(
             "Bulk Delete Workspaces",
@@ -219,240 +191,12 @@ struct ManageWorkspacesView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
-    private var duplicateCleanupCallout: some View {
-        let groups = duplicateGroups
-        if !groups.isEmpty {
-            let dupCount = duplicateRecordCount(in: groups)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundColor(.orange)
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 20))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Duplicate Workspaces Detected")
-                            .font(fontPreset.headlineFont)
-                        Text("Multiple workspace records share the same folders, which can cause MCP tools to open extra windows or route to the wrong workspace.")
-                            .font(fontPreset.subheadlineFont)
-                            .foregroundColor(.secondary)
-                        Text("\(groups.count) \(groups.count == 1 ? "group" : "groups") with duplicates — \(dupCount) extra \(dupCount == 1 ? "record" : "records")")
-                            .font(fontPreset.captionFont)
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button {
-                        showDuplicateCleanupConfirmation = true
-                    } label: {
-                        Text("Consolidate Duplicates…")
-                    }
-                    .buttonStyle(CustomButtonStyle(verticalPadding: 6, horizontalPadding: 12, height: fontPreset.scaledMetric(32)))
-                    .disabled(isRunningDuplicateCleanup)
-                }
-            }
-            .padding(12)
-            .background(Color.orange.opacity(0.12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.orange.opacity(0.35), lineWidth: 1)
-            )
-            .cornerRadius(8)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-    }
-
-    private func duplicateCleanupConfirmationSheet(groups: [WorkspaceDuplicateGroupSummary]) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Consolidate Duplicate Workspaces")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 22, weight: .semibold))
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("What happens:")
-                    .font(fontPreset.subheadlineFont)
-                    .fontWeight(.medium)
-                VStack(alignment: .leading, spacing: 4) {
-                    cleanupBullet("A backup of all affected workspace records is created first")
-                    cleanupBullet("Each group of duplicates is merged into a single record")
-                    cleanupBullet("Windows with active chat, agent, or MCP sessions are left untouched")
-                    cleanupBullet("Duplicate records still in active use are preserved")
-                    cleanupBullet("No windows are closed automatically")
-                }
-            }
-            .foregroundColor(.secondary)
-
-            Text("The following \(groups.count == 1 ? "group" : "\(groups.count) groups") will be consolidated:")
-                .font(fontPreset.subheadlineFont)
-                .foregroundColor(.secondary)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(groups) { group in
-                        duplicateGroupConfirmationRow(group)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(maxHeight: fontPreset.scaledClamped(320, max: 440))
-
-            HStack {
-                Spacer()
-                Button("Cancel") {
-                    showDuplicateCleanupConfirmation = false
-                }
-                .keyboardShortcut(.cancelAction)
-                .disabled(isRunningDuplicateCleanup)
-
-                Button {
-                    runDuplicateCleanup()
-                } label: {
-                    if isRunningDuplicateCleanup {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Consolidating…")
-                        }
-                    } else {
-                        Text("Consolidate")
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(isRunningDuplicateCleanup || groups.isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: fontPreset.scaledClamped(620, max: 760))
-        .interactiveDismissDisabled(isRunningDuplicateCleanup)
-    }
-
-    private func duplicateGroupConfirmationRow(_ group: WorkspaceDuplicateGroupSummary) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Keep (canonical)
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundColor(.green)
-                    .font(fontPreset.captionFont)
-                Text("Keep:")
-                    .font(fontPreset.subheadlineFont)
-                    .fontWeight(.medium)
-                Text(group.canonicalWorkspaceName)
-                    .font(fontPreset.subheadlineFont)
-            }
-            Text("— \(windowStatusText(for: group.windowIDsByWorkspaceID[group.canonicalWorkspaceID] ?? []))")
-                .font(fontPreset.captionFont)
-                .foregroundColor(.secondary)
-                .padding(.leading, 22)
-
-            // Merge & remove (duplicates)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: "minus.circle.fill")
-                        .foregroundColor(.orange)
-                        .font(fontPreset.captionFont)
-                    Text("Merge & remove:")
-                        .font(fontPreset.subheadlineFont)
-                        .fontWeight(.medium)
-                }
-                ForEach(group.duplicateWorkspaceRows) { row in
-                    HStack(spacing: 0) {
-                        Text("  • \(row.name)")
-                            .font(fontPreset.captionFont)
-                        Text(" — \(windowStatusText(for: row.windowIDs))")
-                            .font(fontPreset.captionFont)
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-
-            // Shared folders
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder.fill")
-                        .foregroundColor(.secondary)
-                        .font(fontPreset.captionFont)
-                    Text("Shared folders:")
-                        .font(fontPreset.subheadlineFont)
-                        .fontWeight(.medium)
-                }
-                ForEach(group.normalizedRepoPaths, id: \.self) { path in
-                    Text("  • \(abbreviatedPath(path))")
-                        .font(fontPreset.captionFont)
-                        .foregroundColor(.secondary)
-                        .textSelection(.enabled)
-                        .hoverTooltip(path)
-                        .accessibilityLabel(path)
-                }
-            }
-        }
-        .padding(10)
-        .background(Color(NSColor.controlBackgroundColor))
-        .cornerRadius(8)
-    }
-
-    private func runDuplicateCleanup() {
-        guard !isRunningDuplicateCleanup else { return }
-        isRunningDuplicateCleanup = true
-
-        Task {
-            let result = await workspaceManager.consolidateDuplicateWorkspaces(windowStates: windowRegistry.registry)
-            isRunningDuplicateCleanup = false
-            showDuplicateCleanupConfirmation = false
-            duplicateCleanupResultMessage = makeDuplicateCleanupResultMessage(for: result)
-        }
-    }
-
-    private func makeDuplicateCleanupResultMessage(for result: WorkspaceDuplicateCleanupResult) -> String {
-        if result.groupsDetected == 0 {
-            return "No duplicate workspaces were found."
-        }
-
-        let backupNote = result.backupURL.map { "\n\nBackup saved at:\n\($0.path)" } ?? ""
-
-        if result.groupsConsolidated == result.groupsDetected, result.skipped.isEmpty {
-            return "Successfully consolidated \(result.groupsConsolidated) duplicate workspace \(result.groupsConsolidated == 1 ? "group" : "groups").\(backupNote)"
-        }
-
-        let skippedNote: String
-        if result.skipped.isEmpty {
-            skippedNote = ""
-        } else {
-            let itemDescription = result.skipped.count == 1 ? "item was" : "items were"
-            skippedNote = " \(result.skipped.count) \(itemDescription) not fully consolidated."
-                + " Some steps may have partially completed, but the original recovery copies were preserved."
-                + " Review the remaining entries and retry."
-        }
-
-        return "Consolidated \(result.groupsConsolidated) of \(result.groupsDetected) duplicate \(result.groupsDetected == 1 ? "group" : "groups").\(skippedNote)\(backupNote)"
-    }
-
-    private func duplicateRecordCount(in groups: [WorkspaceDuplicateGroupSummary]) -> Int {
-        groups.reduce(0) { $0 + $1.duplicateWorkspaceIDs.count }
-    }
-
-    private func windowStatusText(for windowIDs: [Int]) -> String {
-        if windowIDs.isEmpty {
-            "not currently open"
-        } else if windowIDs.count == 1 {
-            "open in window \(windowIDs[0])"
-        } else {
-            "open in windows \(windowIDs.map(String.init).joined(separator: ", "))"
-        }
-    }
-
     private func abbreviatedPath(_ path: String) -> String {
         let home = NSHomeDirectory()
         if path.hasPrefix(home) {
             return "~" + path.dropFirst(home.count)
         }
         return path
-    }
-
-    private func cleanupBullet(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text("\u{2022}")
-            Text(text)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(fontPreset.subheadlineFont)
     }
 
     // MARK: - Existing Workspaces

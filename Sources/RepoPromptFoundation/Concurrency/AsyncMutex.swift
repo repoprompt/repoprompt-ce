@@ -53,7 +53,8 @@ package actor AsyncMutex {
                 #endif
             }
         } onCancel: { [weak self] in
-            Task { await self?.removeCancelledWaiter(waiterID) }
+            guard let self else { return }
+            Task { await self.removeCancelledWaiter(waiterID) }
         }
     }
 

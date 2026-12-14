@@ -212,14 +212,30 @@ struct WorkspaceChooserResultsView: View {
         let presentation = query.applying(to: captured)
         switch presentation {
         case .loading:
-            let _ = report(kind: .loading, rows: [], source: nil, failure: nil)
-            HStack {
-                ProgressView().controlSize(.small)
-                Text("Loading workspaces…")
+            if case .loading = captured, let initial = workspaceManager.initialChooser,
+               !workspaceManager.isPreparingForWindowClose, !workspaceManager.requiresFullCatalogReconciliation
+            {
+                let rows = WorkspaceCatalogStore.chooserEntries(for: query, in: initial.entries)
+                let _ = report(kind: .ready, ids: rows.map(\.id), source: nil, failure: nil)
+                if rows.isEmpty {
+                    emptyResults(source: nil, hasFailure: false)
+                } else {
+                    workspaceRows(rows, open: { entry in
+                        Task { @MainActor in
+                            if let current = await initial.resolve(entry) { onOpenWorkspace(current) }
+                        }
+                    }, membership: nil)
+                }
+            } else {
+                let _ = report(kind: .loading, ids: [], source: nil, failure: nil)
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Loading workspaces…")
+                }
+                .foregroundStyle(.secondary)
             }
-            .foregroundStyle(.secondary)
         case let .failed(failure):
-            let _ = report(kind: .failed, rows: [], source: nil, failure: failure)
+            let _ = report(kind: .failed, ids: [], source: nil, failure: failure)
             VStack(spacing: 8) {
                 Text("Unable to load workspaces.")
                 Text("Try again, or open a folder.").foregroundStyle(.secondary)
@@ -227,7 +243,7 @@ struct WorkspaceChooserResultsView: View {
             }
         case let .ready(catalog, refresh):
             let failure = presentation.failure
-            let _ = report(kind: .ready, rows: catalog.workspaces, source: catalog.source, failure: failure)
+            let _ = report(kind: .ready, ids: catalog.workspaces.map(\.id), source: catalog.source, failure: failure)
             VStack(alignment: .leading, spacing: 8) {
                 if case let .failed(failure) = refresh {
                     HStack {
@@ -238,33 +254,43 @@ struct WorkspaceChooserResultsView: View {
                 if catalog.workspaces.isEmpty {
                     emptyResults(source: catalog.source, hasFailure: failure != nil)
                 } else {
-                    switch query {
-                    case .compact:
-                        Text("Recent workspaces")
-                            .font(fontScale.preset.subheadlineFont)
-                            .foregroundStyle(.secondary)
-                        ForEach(catalog.workspaces) { workspace in
-                            Button(action: { onOpenWorkspace(workspace) }) {
-                                Text(workspace.name).font(fontScale.preset.font)
+                    workspaceRows(catalog.workspaces, open: onOpenWorkspace) { workspace in
+                        guard !workspace.isEphemeral else { return nil }
+                        return {
+                            Task {
+                                await workspaceManager.setWorkspaceLibraryMembership(workspace, saved: workspace.isTemporaryWorkspace)
                             }
-                            .buttonStyle(LinkButtonStyle())
                         }
-                    case .expanded:
-                        LazyVStack(spacing: 6) {
-                            ForEach(catalog.workspaces) { workspace in
-                                WorkspaceCardButton(ws: workspace, abbreviatePath: abbreviatePath) {
-                                    onOpenWorkspace(workspace)
-                                }
-                                .contextMenu {
-                                    if !workspace.isEphemeral {
-                                        Button(workspace.isTemporaryWorkspace ? "Keep in Saved Workspaces" : "Move to Temporary Workspaces") {
-                                            Task {
-                                                await workspaceManager.setWorkspaceLibraryMembership(workspace, saved: workspace.isTemporaryWorkspace)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceRows<Item: WorkspaceMenuItem>(
+        _ rows: [Item], open: @escaping (Item) -> Void, membership: ((Item) -> (() -> Void)?)?
+    ) -> some View {
+        switch query {
+        case .compact:
+            Text("Recent workspaces")
+                .font(fontScale.preset.subheadlineFont)
+                .foregroundStyle(.secondary)
+            ForEach(rows, id: \.id) { row in
+                Button(action: { open(row) }) {
+                    Text(row.name).font(fontScale.preset.font)
+                }
+                .buttonStyle(LinkButtonStyle())
+            }
+        case .expanded:
+            LazyVStack(spacing: 6) {
+                ForEach(rows, id: \.id) { row in
+                    WorkspaceCardButton(name: row.name, path: row.repoPaths.first, abbreviatePath: abbreviatePath) {
+                        open(row)
+                    }
+                    .contextMenu {
+                        if let changeMembership = membership?(row) {
+                            Button(row.isTemporaryWorkspace ? "Keep in Saved Workspaces" : "Move to Temporary Workspaces", action: changeMembership)
                         }
                     }
                 }
@@ -290,7 +316,7 @@ struct WorkspaceChooserResultsView: View {
     }
 
     @ViewBuilder
-    private func emptyResults(source: WorkspaceChooserCatalog.Source, hasFailure: Bool) -> some View {
+    private func emptyResults(source: WorkspaceChooserCatalog.Source?, hasFailure: Bool) -> some View {
         switch query {
         case .compact:
             let unavailableText = if case let .authority(stamp) = source, !stamp.isComplete {
@@ -326,7 +352,7 @@ struct WorkspaceChooserResultsView: View {
     private enum BranchKind { case loading, failed, ready }
 
     private func report(
-        kind: BranchKind, rows: [WorkspaceModel], source: WorkspaceChooserCatalog.Source?, failure: WorkspaceChooserFailure?
+        kind: BranchKind, ids: [UUID], source: WorkspaceChooserCatalog.Source?, failure: WorkspaceChooserFailure?
     ) {
         #if DEBUG
             let observedKind: WorkspaceChooserConsumption.Kind = switch kind {
@@ -335,7 +361,7 @@ struct WorkspaceChooserResultsView: View {
             case .ready: .ready
             }
             workspaceManager.didConsumeWorkspaceChooserForTesting(.init(
-                kind: observedKind, orderedIDs: rows.map(\.id), query: query, source: source, failure: failure
+                kind: observedKind, orderedIDs: ids, query: query, source: source, failure: failure
             ))
         #endif
     }
@@ -385,7 +411,8 @@ private struct ManageButton: View {
 }
 
 private struct WorkspaceCardButton: View {
-    let ws: WorkspaceModel
+    let name: String
+    let path: String?
     let abbreviatePath: (String) -> String
     let action: () -> Void
     @State private var isHovering = false
@@ -398,12 +425,12 @@ private struct WorkspaceCardButton: View {
                     .foregroundColor(.accentColor.opacity(0.8))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ws.name)
+                    Text(name)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.primary)
                         .lineLimit(1)
 
-                    if let path = ws.repoPaths.first {
+                    if let path {
                         Text(abbreviatePath(path))
                             .font(.system(size: 11))
                             .foregroundColor(.secondary.opacity(0.6))

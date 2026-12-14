@@ -38,9 +38,7 @@ enum AgentMCPCanonicalSessionResolver {
     }
 
     static func isDetachedCanonicalHost(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
-        guard let host = writer.scope.executableHost,
-              isCurrentCanonicalHost(writer, host: host) else { return false }
-        return !writer.scope.sessions.values.contains { writer.scope.presentation.hasPresenter(for: $0) }
+        writer.hasDetachedCanonicalHost
     }
 
     /// Presentation determines initial physical-window routing. Once admitted, a command
@@ -48,12 +46,7 @@ enum AgentMCPCanonicalSessionResolver {
     static func isCurrentCanonicalHost(
         _ writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost
     ) -> Bool {
-        guard writer.isCurrent, !writer.scope.isRetiring,
-              writer.scope.executableHost === host,
-              host.route.identity.kind == .independent, !host.route.isClosing,
-              let activation = host.workspaceActivation, activation.isCurrent
-        else { return false }
-        return activation.owns(scope: writer.scope, route: host.route)
+        writer.currentCanonicalHost === host
     }
 
     static func detachedCanonicalWriter(

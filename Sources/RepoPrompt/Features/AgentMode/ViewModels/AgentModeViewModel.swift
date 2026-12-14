@@ -1145,8 +1145,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
     let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()
-    var initialSystemWorkspaceSessionListRefreshDeferralReason: String?
-    var initialSystemWorkspaceSessionListRefreshDeferralFallbackTask: Task<Void, Never>?
     /// Last-published sidebar content fingerprint. Used by
     /// `syncSidebarUIState(refresh:reason:)` to skip duplicate forced refresh
     /// revisions when sidebar-visible content has not changed. Nil before the
@@ -1417,7 +1415,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         observeCodexComputerUseSetting()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
-            return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+            return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
         }
         mcpServer.registerAgentWorktreeBindingsResolver { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
@@ -1638,7 +1636,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             testMCPServer?.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
                 guard let self else { return .unavailable }
-                return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+                return mcpWorktreeBindingState(sessionID: sessionID, tabID: tabID)
             }
             testMCPServer?.registerAgentWorktreeBindingsResolver { [weak self] sessionID, tabID in
                 guard let self else { return .unavailable }
@@ -1677,7 +1675,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         cursorModelsSubscriptionTask?.cancel()
         skillCatalogDeltaObservationTask?.cancel()
         skillCatalogRefreshDebounceTask?.cancel()
-        initialSystemWorkspaceSessionListRefreshDeferralFallbackTask?.cancel()
         sessionListCacheTask?.cancel()
         sessionListCacheGeneration &+= 1
     }

@@ -626,9 +626,7 @@ extension MCPServerViewModel {
     ) -> MCPTabContextSnapshot {
         let resolvedWorkspaceID: UUID? = {
             if let requestedWorkspaceID { return requestedWorkspaceID }
-            return workspaceManager?.workspaces.first(where: { workspace in
-                workspace.composeTabs.contains(where: { $0.id == composeSnapshot.id })
-            })?.id ?? workspaceManager?.activeWorkspace?.id
+            return workspaceManager?.storedBindingCandidate(forContextID: composeSnapshot.id)?.workspaceID
         }()
 
         if captureActiveUIState,
