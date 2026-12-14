@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Flat, bounded lane receipts. Failed durable admission never starts a provider.
@@ -181,7 +182,12 @@ enum AgentSessionLaneMCPToolService {
         if receipt.firstTask == .failed, let reason = receipt.firstTaskReason {
             fields["first_task_subreason"] = .string(reason)
         }
-        if let sessionID = receipt.sessionID { fields["session_id"] = .string(sessionID.uuidString) }
+        if let sessionID = receipt.sessionID {
+            fields["session_id"] = .string(sessionID.uuidString)
+            if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: receipt.targetWorkspaceID, sessionID: sessionID) {
+                fields["deep_link"] = .string(url.absoluteString)
+            }
+        }
         if let sessionName = receipt.sessionName { fields["session_name"] = .string(sessionName) }
         if let workspaceName = receipt.workspaceName { fields["workspace"] = .string(workspaceName) }
         if !receipt.linked, let reason = receipt.reason {

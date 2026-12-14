@@ -1139,6 +1139,24 @@ import XCTest
             }
         }
 
+        func testTablessLinkPrefersCurrentWriterOverAnAgreeingReplicaWindowHint() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let shared = try await presentSharedAgentTab(in: fixture)
+            fixture.window.promptManager.loadComposeTabsFromWorkspace(shared.workspace, syncPromptText: true)
+            let original = try XCTUnwrap(shared.writer.agentModeViewModel.sessions[shared.tab])
+            let foreground = try XCTUnwrap(shared.workspace.composeTabs.first { $0.id != shared.tab })
+            await shared.writer.promptManager.switchComposeTab(foreground.id)
+            XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, foreground.id)
+            let registry = WindowStatesManager.shared
+            let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: fixture.runtime.workspaceStore)
+            let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(fixture.workspaceID)&session_id=\(shared.session)&window_id=\(fixture.window.windowID)"))
+            await router.route(url: url)
+            XCTAssertEqual(shared.writer.promptManager.activeComposeTabID, shared.tab)
+            XCTAssertNil(fixture.window.agentModeViewModel.sessions[shared.tab])
+            XCTAssertTrue(shared.writer.agentModeViewModel.sessions[shared.tab] === original)
+        }
+
         func testCommandCenterReadsUniqueWriterWithAgreeingWorkspaceReplicas() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup { await fixture.cleanup() }

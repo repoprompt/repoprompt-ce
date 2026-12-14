@@ -5,6 +5,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import XCTest
@@ -345,6 +346,22 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         )
     }
 
+    func testCanonicalSessionLookupURLRoundTripsAndOmitsMissingWorkspace() throws {
+        let workspaceID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
+        let sessionID = try XCTUnwrap(UUID(uuidString: "33333333-3333-3333-3333-333333333333"))
+        XCTAssertNil(AgentSessionDeepLink.canonicalSessionURL(workspaceID: nil, sessionID: sessionID))
+        let url = try XCTUnwrap(AgentSessionDeepLink.canonicalSessionURL(workspaceID: workspaceID, sessionID: sessionID))
+        XCTAssertEqual(url.absoluteString, "repoprompt-ce://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)")
+        guard case let .route(.sessionLookup(route)) = AppDeepLinkRoute.parse(url: url) else {
+            return XCTFail("Expected session lookup route")
+        }
+        XCTAssertEqual(route.workspaceID, workspaceID)
+        XCTAssertEqual(route.sessionID, sessionID)
+        XCTAssertFalse(route.opensWorkspace)
+        XCTAssertNil(route.windowID)
+        XCTAssertNil(route.interactionID)
+    }
+
     func testAgentSessionDeepLinkURLRoundTripsAndRejectsInvalidScopedRoutes() throws {
         let route = try AgentSessionDeepLinkRoute(
             windowID: 7,
@@ -384,7 +401,7 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
             XCTAssertEqual(route.tabID, expectedTab)
             XCTAssertEqual(route.sessionID, expectedSession)
         }
-        for suffix in ["&workspace_id=\(workspace)", "&tab_id", "&tab_id=bad", "&session_id=\(session)"] {
+        for suffix in ["&workspace_id=\(workspace)", "&tab_id", "&tab_id=bad", "&session_id=bad&tab_id=\(tab)"] {
             let url = try XCTUnwrap(URL(string: base + suffix))
             XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .invalidWorkspaceRoute)
             await router.route(url: url)
@@ -393,6 +410,42 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: base))
         await router.route(url: url)
         XCTAssertEqual(manager.pendingURLs, [url])
+    }
+
+    @MainActor
+    func testTablessSessionURLsValidateAndQueueForMainScene() async throws {
+        let workspace = UUID()
+        let session = UUID()
+        let interaction = UUID()
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let router = AppDeepLinkRouter(windowStatesManager: manager)
+        for scheme in ["repoprompt-ce", "repoprompt"] {
+            for endpoint in ["workspace/open", "agent/session"] {
+                let base = "\(scheme)://\(endpoint)?workspace_id=\(workspace)&session_id=\(session)&window_id=23"
+                let url = try XCTUnwrap(URL(string: base + "&interaction_id=\(interaction)"))
+                guard case let .route(.sessionLookup(route)) = AppDeepLinkRoute.parse(url: url) else {
+                    return XCTFail("Expected a session lookup route")
+                }
+                XCTAssertEqual(route.workspaceID, workspace)
+                XCTAssertEqual(route.sessionID, session)
+                XCTAssertEqual(route.windowID, 23)
+                XCTAssertEqual(route.interactionID, endpoint == "agent/session" ? interaction : nil)
+                await router.route(url: url)
+                XCTAssertEqual(manager.pendingURLs.last, url)
+                for suffix in ["&session_id=\(session)", "&workspace_id=bad", "&window_id=bad"] {
+                    let invalid = try XCTUnwrap(URL(string: base + suffix))
+                    XCTAssertEqual(AppDeepLinkRoute.parse(url: invalid), .invalidSessionLookupRoute)
+                    await router.route(url: invalid)
+                    XCTAssertEqual(manager.pendingURLs.last, url)
+                }
+            }
+        }
+        XCTAssertEqual(manager.pendingURLs.count, 4)
+        let missing = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace)"))
+        XCTAssertEqual(AppDeepLinkRoute.parse(url: missing), .invalidScopedRoute)
+        var notification = AgentSessionDeepLinkRoute(workspaceID: workspace, tabID: UUID(), sessionID: session).notificationUserInfo
+        notification.removeValue(forKey: AppDeepLinkRouteUserInfoKey.tabID)
+        XCTAssertNil(AppDeepLinkRoute.parse(notificationUserInfo: notification))
     }
 
     @MainActor

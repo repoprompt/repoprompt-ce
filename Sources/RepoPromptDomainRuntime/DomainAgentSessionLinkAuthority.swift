@@ -838,7 +838,8 @@ package actor DomainAgentSessionLinkAuthority {
             displayName: outbound ? targets[record.grant.target.sessionID]?.snapshot.displayName : nil,
             capabilities: record.grant.capabilities,
             createdAt: record.grant.createdAt,
-            sourceScopeID: record.grant.sourceScopeID
+            sourceScopeID: record.grant.sourceScopeID,
+            targetWorkspaceID: record.grant.target.workspaceID
         )
     }
 
@@ -1359,7 +1360,8 @@ package actor DomainAgentSessionLinkAuthority {
             linkGeneration: record.grant.generation,
             snapshot: target.snapshot,
             changeSequence: target.changeSequence,
-            waitCursor: handle
+            waitCursor: handle,
+            targetWorkspaceID: record.grant.target.workspaceID
         )
     }
 
