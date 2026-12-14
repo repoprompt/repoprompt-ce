@@ -1123,8 +1123,9 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
     func testInventoryDeepLinksRespectWorkspacePresenceAndBudget() throws {
         let workspaceID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
         let items = try (0 ..< 30).map { index in
-            AgentSessionLinkPromptInventoryItem(
-                targetSessionID: try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index))),
+            let targetSessionID = try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index)))
+            return AgentSessionLinkPromptInventoryItem(
+                targetSessionID: targetSessionID,
                 displayName: "Lane \(index) & \"review\"",
                 capabilityNames: ["poll", "read", "wait"],
                 targetWorkspaceID: index == 0 ? nil : workspaceID
