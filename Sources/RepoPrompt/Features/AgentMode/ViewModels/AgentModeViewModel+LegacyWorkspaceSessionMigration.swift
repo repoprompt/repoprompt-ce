@@ -20,12 +20,51 @@ extension AgentModeViewModel {
         if !imported.isEmpty { await refreshImportedSessions(owner) }
     }
 
+    private nonisolated func importMergedWorkspaces(
+        _ workspace: WorkspaceModel, owner: SessionIndexOwner, directory: URL, absent: [UUID: UUID]
+    ) async -> Set<UUID> {
+        let root = AgentSessionDataService.defaultWorkspaceRootURL()
+        guard workspace.customStoragePath == nil || directory.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path, !workspace.isSystemWorkspace, !workspace.repoPaths.isEmpty,
+              let authority = await workspaceManager?.domainWorkspaceAuthorityClient?.store,
+              let folders = try? LegacyWorkspaceSessionMigration.folders(for: workspace.id, in: root), !folders.isEmpty else { return [] }
+        let eligible = await authority.legacyWorkspaceCandidates(Set(folders.keys))
+        let sources = LegacyWorkspaceSessionMigration.sources(
+            folders: folders, eligible: eligible, target: workspace, missing: Set(absent.values)
+        )
+        let service = AgentSessionDataService.shared
+        var restored = Set<UUID>()
+        for source in sources {
+            guard !Task.isCancelled else { break }
+            do {
+                let id = source.workspace.id
+                guard let batch = try await service.prepareWorkspaceSessionRehome(from: source.workspace, to: workspace),
+                      try LegacyWorkspaceSessionMigration.validate(batch, source: source, absent: absent),
+                      await authority.legacyWorkspaceCandidates([id]).contains(id),
+                      await permitsImport(
+                          owner: owner,
+                          directory: directory,
+                          restoring: Set(absent.keys),
+                          source: source
+                      )
+                else { continue }
+                try Task.checkCancellation()
+                try await service.commitWorkspaceSessionRehome(batch)
+                for (tab, session) in source.bindings where absent[tab] == session {
+                    restored.insert(tab)
+                    await reloadMigratedConversation(tabID: tab, id: session, owner: owner)
+                }
+            } catch is CancellationError { break }
+            catch { print("[AgentMode] Could not import legacy workspace \(source.workspace.id): \(error)") }
+        }
+        return restored
+    }
+
     private func refreshImportedSessions(_ owner: SessionIndexOwner) {
         guard sessionIndexStore.isOwnerCurrent(owner), let current = workspaceManager?.activeWorkspace, current.id == owner.workspaceID else { return }
         refreshSessionListCache(for: current)
     }
 
-    func permitsImport(
+    private func permitsImport(
         owner: SessionIndexOwner, directory: URL, restoring: Set<UUID>, source: LegacyWorkspaceSessionMigration.Source
     ) async -> Bool {
         guard let manager = workspaceManager, let workspaceID = owner.workspaceID,
@@ -54,7 +93,7 @@ extension AgentModeViewModel {
         return true
     }
 
-    func reloadMigratedConversation(tabID: UUID, id: UUID, owner: SessionIndexOwner) async {
+    private func reloadMigratedConversation(tabID: UUID, id: UUID, owner: SessionIndexOwner) async {
         guard sessionIndexStore.isOwnerCurrent(owner), let session = sessions[tabID], session.activeAgentSessionID == id else { return }
         // An earlier read can observe ENOENT and still be returning to the main actor.
         let binding = session.currentRestorationBindingToken
