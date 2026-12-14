@@ -1474,7 +1474,7 @@ extension AgentModeViewModel {
         session.waitingPrompt = nil
         session.pendingAskUser = nil
         session.pendingUserInputRequest = nil
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         if session.hasActiveCodexHookGateOperation {
             session.resetCodexHookGateBinding()
         }

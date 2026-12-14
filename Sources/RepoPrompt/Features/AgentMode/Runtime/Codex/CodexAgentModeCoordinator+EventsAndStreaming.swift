@@ -1199,7 +1199,7 @@ extension CodexAgentModeCoordinator {
             )
             clearCodexPendingAuthRetryTurn(session)
             sealAssistantBoundary(session)
-            session.pendingApproval = request
+            session.enqueuePendingApproval(request)
             AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
             presentationRuntime.requestUIRefresh(for: session, urgent: true)
             mcpRuntime?.handleObservedMCPStateChange(for: session)
