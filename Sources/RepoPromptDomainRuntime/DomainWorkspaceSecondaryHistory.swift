@@ -23,11 +23,18 @@ package extension DomainWorkspaceStoragePath {
         fileprivate init(id: UUID, name: String, registered: URL, correctingName: Bool) {
             self.registered = registered
             let sanitized = DomainWorkspaceStoragePath.directoryName(name: name, id: id)
-            let raw = DomainWorkspaceStoragePath.rawDirectoryName(name: name, id: id)
-            // An existing dot-navigation name can only be corrected. Never follow that raw
-            // spelling, but still check the sanitized directory before allowing recovery.
-            let skipRaw = sanitized.utf8.elementsEqual(raw.utf8) || (correctingName && Self.components(raw).contains { $0 == "." || $0 == ".." })
-            let names = skipRaw ? [sanitized] : [sanitized, raw]
+            var raw = DomainWorkspaceStoragePath.rawDirectoryName(name: name, id: id)
+            if correctingName, !sanitized.utf8.elementsEqual(raw.utf8) {
+                // A legacy writer treated "." as the current directory. Probe that location
+                // only to veto a correction. Never resolve ".." against the storage root.
+                let parts = Self.components(raw)
+                if parts.contains("..") {
+                    raw = sanitized
+                } else if parts.contains(".") {
+                    raw = parts.filter { $0 != "." }.joined(separator: "/")
+                }
+            }
+            let names = sanitized.utf8.elementsEqual(raw.utf8) ? [sanitized] : [sanitized, raw]
             candidates = names.filter { !$0.utf8.elementsEqual(registered.lastPathComponent.utf8) }
         }
 

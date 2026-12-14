@@ -120,6 +120,39 @@ final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
         }
     }
 
+    func testCorrectingLegacyDotComponentChecksNestedHistoryBeforeRename() async throws {
+        let fixture = try CatalogFixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let original = try fixture.document(name: "B/./C")
+        let id = original.workspaceID
+        let created = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(original)))
+        XCTAssertEqual(created.disposition, .applied)
+        let patch = DomainWorkspaceMetadataPatch(name: .set("Fixed"))
+        let update = DomainWorkspaceCommand.updateWorkspaceMetadata(workspaceID: id, patch: patch)
+        let replacement = try original.patchingMetadata(patch)
+        let historical = fixture.workspacesRoot.appendingPathComponent("Workspace-B/C-\(id)")
+        for (folder, prefix) in [("AgentSessions", "AgentSession"), ("Chats", "ChatSession")] {
+            let directory = historical.appendingPathComponent(folder)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let file = directory.appendingPathComponent("\(prefix)-\(UUID()).json")
+            let bytes = Data("{}".utf8)
+            try bytes.write(to: file)
+            for command in [update, .replaceWorkingDocument(replacement)] {
+                let result = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: command))
+                XCTAssertEqual(result.disposition, .conflict)
+                XCTAssertEqual(result.diagnostic, "unresolved_session_history")
+                XCTAssertEqual(result.after, created.after)
+                XCTAssertEqual(result.workspace?.document.metadata.name, "B/./C")
+                XCTAssertEqual(try Data(contentsOf: file), bytes)
+            }
+            try FileManager.default.removeItem(at: file)
+        }
+        let corrected = await authority.execute(.init(operationID: UUID(), origin: .standalone, command: update))
+        XCTAssertEqual(corrected.disposition, .applied)
+        XCTAssertEqual(corrected.workspace?.document.metadata.name, "Fixed")
+    }
+
     func testUnsafeIncomingNameIsRefusedButExistingNameCanBeCorrected() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }
