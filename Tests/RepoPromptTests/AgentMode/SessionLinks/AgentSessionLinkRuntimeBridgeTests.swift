@@ -9260,11 +9260,15 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         let listing = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { true }, devinRuntimeInstalledProvider: { false }
+            antigravityRuntimeInstalledProvider: { true },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
         let destination = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { true }, devinRuntimeInstalledProvider: { false }
+            antigravityRuntimeInstalledProvider: { true },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
         fixture.host.modelAvailabilityByWindow[fixture.observer.windowID] = .some(.none)
         fixture.host.modelAvailabilityByWindow[lane.windowID] = destination.agentAvailability

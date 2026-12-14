@@ -962,14 +962,18 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             window.apiSettingsViewModel.isClaudeCodeConnected = true
             await fulfillment(of: [available], timeout: 2)
             subscription.cancel()
-            let raw = "routing-test-model:high"
-            AgentModelCatalogRuntime.shared.record([
-                AgentModelOption(rawValue: raw, displayName: "Routing test", description: nil, isPlaceholderDefault: false, isProviderDefault: false)
-            ], for: .claudeCode, generation: AgentModelCatalogRuntime.shared.productionGeneration(for: .claudeCode))
             defer {
                 target.saveDebounceTask?.cancel()
                 AgentModelCatalogRuntime.shared.invalidate(.claudeCode)
             }
+            // Window refreshes can republish the catalogue during either authority hop.
+            // Use an actual advertised option so that publication keeps the request valid.
+            let offered = AgentModelCatalog.options(
+                for: .claudeCode, availability: host.agentSessionLinkModelAvailability(windowID: window.windowID)
+            )
+            let raw = try XCTUnwrap(offered.first {
+                !$0.isPlaceholderDefault && !$0.isProviderDefault && $0.rawValue != target.selectedModelRaw
+            }?.rawValue)
             let service = AgentSessionLinkMCPToolService(
                 toolName: MCPWindowToolName.agentSessionLink,
                 captureRequestMetadata: { .init(connectionID: fixture.connectionID, clientName: self.clientName, windowID: window.windowID, runPurpose: .agentModeRun) },

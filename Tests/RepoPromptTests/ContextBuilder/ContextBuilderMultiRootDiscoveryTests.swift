@@ -863,7 +863,9 @@ import XCTest
                     ))
                     let gate = driver.fixture.makeGate()
                     let entered = XCTestExpectation(description: "post-authority manager response held")
-                    var enteredAt: ContinuousClock.Instant?
+                    let registered = XCTestExpectation(description: "post-authority validation waiter registered")
+                    var registeredAt: ContinuousClock.Instant?
+                    var returnedAt: ContinuousClock.Instant?
                     var ticket: WorkspaceRootReconciliationTicket?
                     var probes = 0
                     driver.providerValidationBody = {
@@ -871,17 +873,25 @@ import XCTest
                         driver.manager.rootReconciliationGateForTesting = { event in
                             guard event.phase == phase, armed else { return }
                             armed = false
-                            enteredAt = .now
                             entered.fulfill()
                             await gate.wait()
                         }
                         probes = driver.manager.rootReconciliationStateForTesting.probeBatches
                         ticket = driver.manager.requestRootReconciliation(workspaceID: driver.fixture.workspace.id)
+                        // Registration marks validation joining the operation. The
+                        // observation or probe can take time before its response is held.
+                        driver.manager.rootReconciliationWaiterCountDidChangeForTesting = { count in
+                            guard count == 1, registeredAt == nil else { return }
+                            registeredAt = .now
+                            registered.fulfill()
+                        }
                     }
+                    defer { driver.manager.rootReconciliationWaiterCountDidChangeForTesting = nil }
                     let terminal = XCTestExpectation(description: "actual caller startup validation deadline")
                     driver.fixture.startOwnedTask {
                         do {
                             let reply = try await driver.invoke(using: parent)
+                            returnedAt = .now
                             let text = ContextBuilderMultiRootDiscoveryDriver.text(reply)
                             XCTAssertEqual(reply.isError, true)
                             XCTAssertTrue(text.contains("[-32602] Invalid params: context_builder_roots_changing; retryable=true."), text)
@@ -891,7 +901,15 @@ import XCTest
                         terminal.fulfill()
                     }
                     try await driver.fixture.awaitGateEvent(entered)
+                    try await driver.fixture.awaitGateEvent(registered)
                     let operationTicket = try XCTUnwrap(ticket)
+                    let survivorJoined = XCTestExpectation(description: "survivor joined the shared operation")
+                    var waitingForSurvivor = true
+                    driver.manager.rootReconciliationWaiterCountDidChangeForTesting = { count in
+                        guard waitingForSurvivor, count > 0 else { return }
+                        waitingForSurvivor = false
+                        survivorJoined.fulfill()
+                    }
                     let survivorDone = XCTestExpectation(description: "post-authority shared operation completes after caller expiry")
                     var survived = false
                     driver.fixture.startOwnedTask {
@@ -902,8 +920,9 @@ import XCTest
                         survived = true
                         survivorDone.fulfill()
                     }
+                    try await driver.fixture.awaitGateEvent(survivorJoined)
                     try await driver.fixture.awaitGateEvent(terminal)
-                    let elapsed = try XCTUnwrap(enteredAt).duration(to: .now)
+                    let elapsed = try XCTUnwrap(registeredAt).duration(to: XCTUnwrap(returnedAt))
                     XCTAssertGreaterThanOrEqual(elapsed, .seconds(1.8))
                     XCTAssertLessThan(elapsed, .seconds(4))
                     XCTAssertFalse(survived)

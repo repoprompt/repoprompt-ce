@@ -921,8 +921,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
     }
 
     func testHostedBottomRevealAndDetachedUpdatesAtBothSizes() async throws {
-        for count in [1200, 3000] {
-            try await checkHostedReveal(initialCount: count)
+        do {
+            for count in [1200, 3000] {
+                try await checkHostedReveal(initialCount: count)
+            }
+        } catch let timeout as HostedLayoutTimeout {
+            XCTFail(timeout.description)
         }
     }
 
@@ -1144,7 +1148,8 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 \(initialCount) initial rows, \(phase). Count \(feed.count), revision \(feed.revision), \
                 admitted \(String(describing: feed.admittedBottomCommandID)), pending \(String(describing: feed.requestID)), \
                 completed \(feed.completed), settled \(feed.settled), in flight \(feed.gate.isInFlight), \
-                current visible frames \(feed.visibleFrameCount), top gap \(String(describing: position?.topGap)), \
+                visible rows \(feed.frames.filter { $0.value.intersects(viewport) }.keys.sorted()), \
+                top gap \(String(describing: position?.topGap)), \
                 bottom gap \(String(describing: position?.bottomGap)), visible rect \(String(describing: position?.visible)).
                 """
             }, until: ready)
@@ -1178,31 +1183,40 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertFalse(pane.window.isVisible)
         guard checkDetached else { return }
         let bottom = try XCTUnwrap(pane.scrollPosition)
+        let framesAtBottom = feed.frames
         let clip = bottom.scroll.contentView
         let direction: CGFloat = clip.isFlipped ? -1 : 1
         clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + 700 * direction))
         bottom.scroll.reflectScrolledClipView(clip)
-        var lastVisibleRect: CGRect?
+        // The native clip can move before SwiftUI publishes new row frames. The
+        // row count and revision alone do not distinguish the old viewport.
+        var lastAnchor: (key: Int, frame: CGRect, clipY: CGFloat)?
         var stablePasses = 0
         try await waitForPhase("settle a native scroll away from bottom") {
+            let frames = feed.frames
             guard let position = pane.scrollPosition, position.bottomGap > 32,
-                  abs(position.visible.minY - bottom.visible.minY) > 32, feed.visibleFrameCount > 0
+                  abs(position.visible.minY - bottom.visible.minY) > 32,
+                  let row = frames.filter({ $0.value.intersects(viewport) }).min(by: { $0.value.minY < $1.value.minY }),
+                  framesAtBottom[row.key] != row.value
             else {
-                lastVisibleRect = nil
+                lastAnchor = nil
                 stablePasses = 0
                 return false
             }
-            stablePasses = lastVisibleRect.map { abs($0.minY - position.visible.minY) < 1 } == true ? stablePasses + 1 : 0
-            lastVisibleRect = position.visible
+            let stable = lastAnchor.map {
+                $0.key == row.key && abs($0.frame.minY - row.value.minY) < 0.5 && abs($0.clipY - position.visible.minY) < 1
+            } ?? false
+            stablePasses = stable ? stablePasses + 1 : 0
+            lastAnchor = (row.key, row.value, position.visible.minY)
             return stablePasses == 3
         }
-        let anchor = try XCTUnwrap(feed.frames.filter { $0.value.intersects(viewport) }.min { $0.value.minY < $1.value.minY })
+        let anchor = try XCTUnwrap(lastAnchor)
         for i in 0 ..< 8 {
             feed.revision += 1
             if i.isMultiple(of: 2) { feed.count += 1 }
             var previousAnchor: (row: CGFloat, clip: CGFloat, bottomGap: CGFloat)?
             var stableAnchorPasses = 0
-            try await waitForPhase("settle detached anchor after update \(i)") {
+            try await waitForPhase("settle detached row \(anchor.key) after update \(i)") {
                 guard let frame = feed.frames[anchor.key], let position = pane.scrollPosition else {
                     previousAnchor = nil
                     stableAnchorPasses = 0
@@ -1218,7 +1232,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 return stableAnchorPasses == 3
             }
             let current = try XCTUnwrap(feed.frames[anchor.key])
-            XCTAssertEqual(current.minY, anchor.value.minY, accuracy: 1)
+            XCTAssertEqual(current.minY, anchor.frame.minY, accuracy: 1)
             XCTAssertGreaterThan(try XCTUnwrap(pane.scrollPosition).bottomGap, 32)
         }
         XCTAssertEqual(feed.completed, 3)
