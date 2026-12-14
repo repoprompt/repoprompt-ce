@@ -1133,16 +1133,17 @@ extension PromptViewModel {
     }
 
     @MainActor
-    func renameComposeTab(_ id: UUID, to newName: String) {
+    @discardableResult
+    func renameComposeTab(_ id: UUID, to newName: String) -> Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let manager = workspaceManager,
-              let workspace = manager.activeWorkspace else { return }
+              let workspace = manager.activeWorkspace else { return false }
         let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [id]) { _, tab in
             tab.name = trimmed
             tab.lastModified = Date()
         }
-        guard changed.contains(id) else { return }
+        guard changed.contains(id) else { return false }
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
@@ -1151,6 +1152,7 @@ extension PromptViewModel {
             object: nil,
             userInfo: ["tabID": id, "windowID": windowID, "name": trimmed]
         )
+        return true
     }
 
     @MainActor

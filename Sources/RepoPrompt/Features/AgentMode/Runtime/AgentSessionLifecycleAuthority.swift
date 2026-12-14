@@ -139,6 +139,14 @@ final class AgentSessionLifecycleAuthority {
     struct MutationTarget: Equatable {
         let tabID: UUID
         let identity: Identity?
+        let workspaceID: UUID?
+
+        /// An unbound tab has no lifecycle identity yet. Retain the workspace that resolved it.
+        init(tabID: UUID, identity: Identity?, unboundWorkspaceID: UUID? = nil) {
+            self.tabID = tabID
+            self.identity = identity
+            workspaceID = identity?.workspaceID ?? unboundWorkspaceID
+        }
     }
 
     enum CallerCategory: String {

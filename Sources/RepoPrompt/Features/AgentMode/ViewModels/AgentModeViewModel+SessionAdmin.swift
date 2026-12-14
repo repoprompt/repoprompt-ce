@@ -100,27 +100,21 @@ extension AgentModeViewModel {
         if session?.subscriptionAccountBinding.blocksProviderOperations == true {
             throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
         }
-        if onlyIfDefaultName {
-            let currentTabName = workspaceManager?.composeTab(with: target.tabID)?.name
-                ?? promptManager?.currentComposeTabs.first(where: { $0.id == target.tabID })?.name
-            if let currentTabName {
-                guard ComposeTabState.isDefaultName(currentTabName), currentTabName != validatedName else { return false }
-            } else if let identitySessionID = target.identity?.sessionID,
-                      let entry = ownerValidatedSessionIndex[identitySessionID],
-                      !ComposeTabState.isDefaultName(entry.name) || entry.name == validatedName
-            {
-                return false
-            }
-        }
-        guard let identitySessionID = target.identity?.sessionID else {
-            promptManager?.renameComposeTab(target.tabID, to: validatedName)
-            return true
-        }
-        guard let session, session.activeAgentSessionID == identitySessionID else {
-            throw MCPError.invalidParams(
-                "The Agent session identity changed before its title could be persisted."
-            )
-        }
+        // The presenter writes to the active workspace. Validate the same record here, including
+        // a nil binding, instead of looking up the first matching UUID across workspaces.
+        guard let workspaceManager, let promptManager, promptManager.workspaceManager === workspaceManager,
+              let workspace = workspaceManager.activeWorkspace, workspace.id == target.workspaceID,
+              !workspaceManager.isPreparingForWindowClose, workspace.consolidatedIntoWorkspaceID == nil,
+              !workspace.composeTabsDecodeWasLossy
+        else { return false }
+        let matches = workspace.composeTabs.filter { $0.id == target.tabID }
+        guard matches.count == 1, let tab = matches.first,
+              tab.activeAgentSessionID == target.identity?.sessionID,
+              session?.activeAgentSessionID == target.identity?.sessionID,
+              !onlyIfDefaultName || (tab.hasDefaultName && tab.name != validatedName),
+              promptManager.renameComposeTab(target.tabID, to: validatedName)
+        else { return false }
+        guard let identitySessionID = target.identity?.sessionID, let session else { return true }
         if var entry = ownerValidatedSessionIndex[identitySessionID] {
             entry.name = validatedName
             applyLocalSessionIndexUpsert(entry)
@@ -134,7 +128,6 @@ extension AgentModeViewModel {
             explicitThreadID: session.codexConversationID,
             source: "renameSession.lifecycleAuthority"
         )
-        promptManager?.renameComposeTab(target.tabID, to: validatedName)
         return true
     }
 

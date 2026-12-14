@@ -344,11 +344,9 @@ import XCTest
 
             let vm = window.agentModeViewModel
             let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
-            defer {
-                Task { @MainActor in
-                    await vm.test_retireAndCancelFixture()
-                    await window.tearDown()
-                }
+            addTeardownBlock { @MainActor in
+                await vm.test_retireAndCancelFixture()
+                await window.tearDown()
             }
 
             let activeSessionID = try XCTUnwrap(session.activeAgentSessionID)
@@ -371,6 +369,73 @@ import XCTest
             let appliedAfterManual = try vm.renameSession(target: target, to: "Another transient update", onlyIfDefaultName: true)
             XCTAssertFalse(appliedAfterManual)
             XCTAssertEqual(window.workspaceManager.composeTab(with: tab.id)?.name, "User Manual Override")
+        }
+
+        func testPhysicalStatusCannotFollowAnUnboundTabAcrossWorkspacesOrBindings() async throws {
+            let window = WindowState(automaticProviderModelDiscoveryEnabled: false)
+            let manager = window.workspaceManager
+            await manager.awaitInitialized()
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                await window.tearDown()
+                WindowStatesManager.shared.unregisterWindowState(window)
+            }
+
+            let tab = ComposeTabState(id: UUID(), name: "T1")
+            var source = WorkspaceModel(name: "Original", repoPaths: [])
+            source.isEphemeral = true
+            source.composeTabs = [tab]
+            source.activeComposeTabID = tab.id
+            var other = WorkspaceModel(name: "Different workspace", repoPaths: [])
+            other.isEphemeral = true
+            other.composeTabs = [ComposeTabState(id: tab.id, name: "Custom name")]
+            other.activeComposeTabID = tab.id
+            manager.workspaces.append(contentsOf: [source, other])
+            manager.activeWorkspace = source
+            let vm = window.agentModeViewModel
+            let server = window.mcpServer
+            let connectionID = UUID()
+            let bindings = server.routeResources.runRouteBindings
+            defer { bindings.tabContextByConnectionID.removeValue(forKey: connectionID) }
+
+            @MainActor
+            func resolve(_ workspaceID: UUID?) async throws -> AgentSessionLifecycleAuthority.MutationTarget {
+                bindings.tabContextByConnectionID[connectionID] = MCPTabContextSnapshot(
+                    tabID: tab.id, windowID: window.windowID, workspaceID: workspaceID,
+                    promptText: "", selection: .init(), selectedMetaPromptIDs: [],
+                    tabName: tab.name, runID: nil, explicitlyBound: true
+                )
+                return try await server.resolveAgentSessionLifecycleMutationTarget(
+                    route: server.routeResources, args: [:], connectionID: connectionID, intent: .setStatus
+                )
+            }
+
+            let original = try await resolve(source.id)
+            XCTAssertNil(original.identity)
+            XCTAssertEqual(original.workspaceID, source.id)
+            for invalidWorkspaceID in [nil, other.id] {
+                do {
+                    _ = try await resolve(invalidWorkspaceID)
+                    XCTFail("Accepted a missing or stale bound workspace")
+                } catch MCPError.invalidParams {}
+            }
+
+            manager.activeWorkspace = other
+            let current = try vm.resolveAgentSessionLifecycleMutationTarget(tabID: tab.id, expectedSessionID: nil, intent: .setStatus)
+            XCTAssertFalse(try vm.renameSession(target: current, to: "Transient", onlyIfDefaultName: true))
+            XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "Custom name")
+
+            let otherIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == other.id })
+            manager.workspaces[otherIndex].composeTabs[0].name = "T2"
+            XCTAssertFalse(try vm.renameSession(target: original, to: "Wrong workspace", onlyIfDefaultName: true))
+            XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "T2")
+            manager.workspaces[otherIndex].composeTabs[0].activeAgentSessionID = UUID()
+            XCTAssertFalse(try vm.renameSession(target: current, to: "Wrong session", onlyIfDefaultName: true))
+            XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "T2")
+
+            manager.activeWorkspace = source
+            XCTAssertTrue(try vm.renameSession(target: original, to: "First title", onlyIfDefaultName: true))
+            XCTAssertEqual(manager.activeWorkspace?.composeTabs.first?.name, "First title")
         }
 
         func testEmptyTabReuseAppliesSessionNameOnlyToDefaultNamedTabsAndRestoresOnDiscard() async throws {
