@@ -986,6 +986,7 @@ extension ServerNetworkManager {
         expectedAgentPIDsByClient.removeAll()
         expectedAgentPIDsByRunID.removeAll()
         runPolicyStateByRunID.removeAll()
+        deferredTransports.removeAll()
         admittedPolicyRunIDs.removeAll()
         presentationWindowByRun.removeAll()
         pendingPolicyApplicationIDByConnectionID.removeAll()

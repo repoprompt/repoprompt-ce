@@ -423,11 +423,15 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             eventDirectory: directory.appendingPathComponent("events"),
             temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
         ))
-        try await runtime.start()
-        addTeardownBlock {
+        var hosts: [ObjectIdentifier: AgentSessionRuntimeHost] = [:]
+        addTeardownBlock { @MainActor in
             _ = await runtime.shutdown()
-            try? FileManager.default.removeItem(at: directory)
+            guard hosts.values.allSatisfy(\.scope.hasReleasedWriterClaims) else {
+                return XCTFail("Writer claims still active. Preserving \(directory.path)")
+            }
+            try FileManager.default.removeItem(at: directory)
         }
+        try await runtime.start()
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
@@ -436,6 +440,11 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             controllerStartOperation: {}, controllerFullShutdownOperation: {}
         )
         addTeardownBlock { await transport.fullShutdown() }
+        addTeardownBlock { @MainActor in
+            let drains = hosts.values.filter { !$0.scope.hasReleasedWriterClaims }.map { $0.beginFinalShutdown() }
+            let outcomes = await AgentSessionHostDrainRuntime.shutdown(drains)
+            XCTAssertEqual(outcomes, Array(repeating: .released, count: drains.count))
+        }
 
         let sessionID = UUID()
         var tab = ComposeTabState()
@@ -459,35 +468,39 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             acp: { _, _ in nil },
             controller: { _, _ in preconditionFailure("unused") }
         )
-        let window = WindowState(
-            domainRuntime: runtime,
-            visibleAgentProviderResources: providerResources,
-            mcpTransport: transport
-        )
-        let backingWindow = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
-        window.nsWindow = backingWindow
-        WindowStatesManager.shared.registerWindowState(window)
-        addTeardownBlock { @MainActor in
-            let host = window.agentModeViewModel.runtimeHost
-            window.nsWindow = nil
-            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
-                WindowStatesManager.shared.unregisterWindowState(window)
-                await window.tearDown()
+        func presentWorkspace() async throws -> WindowState {
+            let window = WindowState(
+                domainRuntime: runtime,
+                visibleAgentProviderResources: providerResources,
+                mcpTransport: transport
+            )
+            let backingWindow = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+            window.nsWindow = backingWindow
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                let host = window.agentModeViewModel.runtimeHost
+                hosts[ObjectIdentifier(host)] = host
+                withExtendedLifetime(backingWindow) { window.nsWindow = nil }
+                if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    await window.tearDown()
+                }
             }
-            if host.workspaceActivation != nil, !host.scope.hasReleasedWriterClaims {
-                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
-            }
+            window.mcpServer.updateWindowToolsEnabled(true)
+            let manager = window.workspaceManager
+            try await AsyncTestWait.waitUntil("project the canonical workspace") { manager.workspace(withID: workspace.id) != nil }
+            let switchResult = await manager.requestWorkspaceSwitch(to: workspace, reason: "agents-map-canonical-route-test", silent: true)
+            XCTAssertTrue(switchResult.didSwitch, "Production workspace switch did not complete: \(switchResult)")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
+            return window
         }
-        window.mcpServer.updateWindowToolsEnabled(true)
-        let manager = window.workspaceManager
-        try await AsyncTestWait.waitUntil("project the canonical workspace") { manager.workspace(withID: workspace.id) != nil }
-        let switchResult = await manager.requestWorkspaceSwitch(to: workspace, reason: "agents-map-canonical-route-test", silent: true)
-        XCTAssertTrue(switchResult.didSwitch, "Production workspace switch did not complete: \(switchResult)")
-        let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
-        XCTAssertTrue(adopted)
 
+        let window = try await presentWorkspace()
+        let manager = window.workspaceManager
         let model = window.agentModeViewModel
         let host = model.runtimeHost
+        hosts[ObjectIdentifier(host)] = host
         let session = host.scope.makeSession(tabID: tab.id)
         session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
@@ -517,13 +530,17 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             ])
         )
 
-        // 1. Agents Map channel: resolve -> submit
-        let firstResumed = Task { @MainActor in
-            try await withCheckedThrowingContinuation {
-                installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
-                session.runState = .waitingForUser
+        func waitForInstruction() -> Task<UserInstructionResponse, Error> {
+            Task { @MainActor in
+                try await withCheckedThrowingContinuation {
+                    installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
+                    session.runState = .waitingForUser
+                }
             }
         }
+
+        // 1. Agents Map channel: resolve -> submit
+        let firstResumed = waitForInstruction()
         defer {
             if let continuation = session.instructionContinuation {
                 session.instructionWait = nil
@@ -588,12 +605,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
 
         // 2. External Client channel: resolve -> submit
-        let secondResumed = Task { @MainActor in
-            try await withCheckedThrowingContinuation {
-                installInstructionWaitForTest(session: session, runtime: model.linkExecutionRuntime, continuation: $0)
-                session.runState = .waitingForUser
-            }
-        }
+        let secondResumed = waitForInstruction()
         try await AsyncTestWait.waitUntil("second instruction continuation") { session.instructionContinuation != nil }
 
         let externalResolved = await service.handleExternalClient(.resolve(lookup))
@@ -620,6 +632,57 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(secondRow.text, "hello from launcher")
         XCTAssertEqual(secondRow.externalInputMetadata, .init(origin: .externalClient, clientLabel: "Launcher", context: "ref note"))
         XCTAssertEqual(model.draftRuntime.text(for: session.tabID), "local draft")
+
+        // 3. Reopening the workspace in a fresh window retains the writer and expires the old target.
+        let handoffResumed = waitForInstruction()
+        try await AsyncTestWait.waitUntil("instruction before handoff") { session.instructionContinuation != nil }
+        let waitID = try XCTUnwrap(session.instructionWaitID)
+        guard case let .resolve(.ready, oldTarget?, nil) = await service.handle(.resolve(lookup)) else {
+            return XCTFail("Expected a resident target before handoff")
+        }
+        XCTAssertEqual(oldTarget.windowID, window.windowID)
+        await window.tearDown()
+        WindowStatesManager.shared.unregisterWindowState(window)
+        let successor = try await presentWorkspace()
+        let owner = successor.agentModeViewModel
+        guard owner.runtimeHost === host, owner.sessions[tab.id] === session else {
+            return XCTFail("The new window did not adopt the original writer")
+        }
+        XCTAssertNotEqual(successor.windowID, oldTarget.windowID)
+
+        let priorIDs = session.items.map(\.id)
+        let staleID = UUID()
+        let stale = await service.handle(.submit(id: staleID, target: oldTarget, text: "from closed window"))
+        guard case let .receipt(rejectedID, .closedOrMissing, false, false, false, nil, nil, _) = stale else {
+            return XCTFail("Expected refusal of the former window's target, got \(stale)")
+        }
+        XCTAssertEqual(rejectedID, staleID)
+        XCTAssertEqual(session.items.map(\.id), priorIDs)
+        XCTAssertEqual(session.instructionWaitID, waitID)
+        XCTAssertNotNil(session.instructionContinuation)
+        XCTAssertEqual(owner.draftRuntime.text(for: tab.id), "local draft")
+
+        guard case let .resolve(.ready, current?, nil) = await service.handle(.resolve(lookup)) else {
+            return XCTFail("Expected the same writer in the new window")
+        }
+        XCTAssertEqual(current.windowID, successor.windowID)
+        XCTAssertEqual(current.persistentBindingGeneration, oldTarget.persistentBindingGeneration)
+        let requestID = UUID()
+        let reply = await service.handle(.submit(id: requestID, target: current, text: "after handoff"))
+        guard case let .receipt(sentID, .sent, true, false, true, rowID?, sentTarget, nil) = reply else {
+            return XCTFail("Expected delivery through the new window, got \(reply)")
+        }
+        XCTAssertEqual(sentID, requestID)
+        XCTAssertEqual(sentTarget, current)
+        try await AsyncTestWait.waitUntil("new owner consumed the instruction") { session.instructionContinuation == nil }
+        let instruction = try await handoffResumed.value
+        XCTAssertTrue(instruction.text?.contains("after handoff") == true)
+        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+        XCTAssertEqual(session.items.map(\.id), priorIDs + [row.id])
+        XCTAssertEqual(rowID, row.id.uuidString)
+        XCTAssertEqual(row.text, "after handoff")
+        XCTAssertEqual(row.externalInputMetadata, .init(origin: .agentsMap, clientLabel: "Agents Map"))
+        XCTAssertEqual(owner.draftRuntime.text(for: tab.id), "local draft")
     }
 
     func testPendingWorkspaceAdoptionRefusesSteerWithoutEffectsAndRetrySucceeds() async throws {

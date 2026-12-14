@@ -340,14 +340,20 @@ final class RecommendationWizardViewModel: ObservableObject {
         // Inheritance changes replace the target synchronously; profile-only writes
         // invalidate actions until the debounced recomputation installs fresh state.
         NotificationCenter.default.publisher(for: .agentModelsSettingsDidChange)
-            .sink { [weak self] notification in
+            .filter { [weak self] notification in
+                // Match the source even when it currently inherits global settings. Other
+                // workspaces must neither trigger a refresh nor restart this window's debounce.
+                let scope = notification.userInfo?[AgentModelsSettingsNotification.scopeKey] as? String
+                guard scope == AgentModelsSettingsNotification.Scope.workspace.rawValue,
+                      let workspaceID = notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey] as? UUID
+                else { return true }
+                return self?.workspaceManager?.activeWorkspaceID == workspaceID
+            }
+            .handleEvents(receiveOutput: { [weak self] notification in
                 guard let self else { return }
                 invalidateActionsIfRelevant(notification)
                 handlePotentialTargetChange()
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: .agentModelsSettingsDidChange)
+            })
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 self?.refresh(navigation: .preserveCurrentStep)

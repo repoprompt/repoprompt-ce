@@ -931,8 +931,22 @@ extension ServerNetworkManager {
     /// Consumes the originating registration's cleanup authority, not fresh command admission.
     /// A replacement policy may reuse both run and connection IDs; only UUID-tagged entries owned
     /// by this receipt are removed. The route owner is retained, never looked up after an await.
-    func cleanupRunRoutingState(ownedBy receipt: MCPRunRoutingCleanupReceipt) async {
+    func cleanupRunRoutingState(ownedBy receipt: MCPRunRoutingCleanupReceipt, completedDeferredTurn: Bool = false) async {
         guard receipt.managerIdentity == ObjectIdentifier(self), let routeOwner = receipt.routeOwner else { return }
+        if !completedDeferredTurn { discardDeferredTransport(receipt) }
+        if deferredCleanupWaiters[receipt.policyID] != nil {
+            await joinDeferredCleanup(receipt)
+            return
+        }
+        if completedDeferredTurn { deferredCleanupWaiters[receipt.policyID] = [] }
+        defer {
+            for waiter in deferredCleanupWaiters.removeValue(forKey: receipt.policyID) ?? [] {
+                waiter.resume()
+            }
+        }
+        if completedDeferredTurn, let transport = await captureDeferredTransport(receipt) {
+            deferredTransports[receipt.runID] = transport
+        }
         receipt.markConsumed()
         let runID = receipt.runID
         for key in Array(pendingPoliciesByClient.keys) {
@@ -981,6 +995,9 @@ extension ServerNetworkManager {
         let originalRegistration = runPolicyStateByRunID[runID]?.cleanupReceipt
         let originalAuthorityGeneration = runRoutingAuthorityGenerationByRunID[runID]
         guard originalRegistration?.routeOwner == nil else { return }
+        if windowID == nil || deferredTransports[runID]?.route.observerEndpoint.windowID == windowID {
+            deferredTransports.removeValue(forKey: runID)
+        }
         let observerCleanup = includingObserversAndWaiter ? prepareToolObserverUnregistration(for: runID) : nil
         func stillOwnsOriginalRegistration() -> Bool {
             runPolicyStateByRunID[runID]?.cleanupReceipt == originalRegistration
@@ -1063,10 +1080,20 @@ extension ServerNetworkManager {
     /// Explicitly clears cached run routing/policy state for any runs associated with a closed tab.
     /// Preserves window affinity while dropping tab-scoped run state.
     func cleanupRunRoutingState(forTabID tabID: UUID, windowID: Int? = nil) async {
+        // Completed turns no longer have a live run policy to enumerate.
+        deferredTransports = deferredTransports.filter { _, transport in
+            let endpoint = transport.route.observerEndpoint
+            return endpoint.tabID != tabID || (windowID != nil && endpoint.windowID != windowID)
+        }
         let targetRunIDs = runPolicyStateByRunID.compactMap { runID, state -> UUID? in
             guard state.tabID == tabID else { return nil }
             if let windowID, state.windowID != windowID {
                 return nil
+            }
+            // Fence capture before the first suspension. The originating cleanup still
+            // owns route teardown and will revalidate this receipt before publishing.
+            if let receipt = state.cleanupReceipt, deferredCleanupWaiters[receipt.policyID] != nil {
+                discardDeferredTransport(receipt)
             }
             return runID
         }

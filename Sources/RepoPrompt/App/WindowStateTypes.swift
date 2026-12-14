@@ -88,7 +88,7 @@ struct CoherentWindowTitlePresentation: Equatable {
     let workspaceDisplayName: String
     let renderedTitle: String
     /// Colour of the workspace this title shows; nil for None, System, or no workspace. Resolved
-    /// with the title so the sticker never describes a different workspace than the text.
+    /// with the title so the accent line never describes a different workspace than the text.
     var workspaceColor: WorkspaceColor?
 
     static let appDefault = CoherentWindowTitlePresentation(
@@ -105,6 +105,7 @@ struct CoherentWindowTitlePresentation: Equatable {
 struct ActiveWorkspaceTitleFacts: Equatable {
     let name: String
     let color: WorkspaceColor?
+    let acceptsWorkspaceColor: Bool
 
     static func publisher(
         workspaces: some Publisher<[WorkspaceModel], Never>,
@@ -115,7 +116,7 @@ struct ActiveWorkspaceTitleFacts: Equatable {
             .map { workspaces, activeWorkspaceID in
                 activeWorkspaceID
                     .flatMap { id in workspaces.first { $0.id == id } }
-                    .map { ActiveWorkspaceTitleFacts(name: $0.name, color: $0.workspaceColor) }
+                    .map { ActiveWorkspaceTitleFacts(name: $0.name, color: $0.workspaceColor, acceptsWorkspaceColor: $0.acceptsWorkspaceColor) }
             }
             .removeDuplicates()
             .eraseToAnyPublisher()

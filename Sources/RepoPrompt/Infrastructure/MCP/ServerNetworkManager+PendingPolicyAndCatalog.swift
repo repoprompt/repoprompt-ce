@@ -470,16 +470,36 @@ extension ServerNetworkManager {
         bootstrapClientName: String? = nil,
         pidGateTimeout: TimeInterval = 2.0,
         requireRunRouting: Bool = true,
-        expectedLifecycleGeneration: UInt64? = nil
+        expectedLifecycleGeneration: UInt64? = nil,
+        deferredPolicyID: UUID? = nil,
+        onDeferredReservation: (@Sendable () async -> Void)? = nil
     ) async -> PendingPolicyApplicationOutcome {
-        let connectionRunBindingTicket = bootstrapRunBindingTicketByConnectionID[connectionID]
+        // Only an internal re-arm can retain an already verified socket. The old
+        // bootstrap ticket belongs to the completed turn, never to its successor.
+        let connectionRunBindingTicket = deferredPolicyID == nil ? bootstrapRunBindingTicketByConnectionID[connectionID] : nil
         let initialSessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
         let initialRunID = runIDByConnectionID[connectionID]
             ?? preferredLiveRunAffinity(for: clientName, sessionKey: initialSessionKey)?.runID
         let matchedQueueEntry: (key: String, index: Int, policy: ClientConnectionPolicy)?
         var reconnectPolicy: ClientConnectionPolicy?
         let liveAffinity: LiveRunAffinity?
-        if let connectionRunBindingTicket {
+        if let deferredPolicyID {
+            let boundRunID = await runIDForConnection(connectionID)
+            let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]
+            liveAffinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
+            guard boundRunID == nil, runIDByConnectionID[connectionID] == nil,
+                  let entry = oldestPendingPolicyEntry(for: clientName, where: { $0.id == deferredPolicyID }),
+                  entry.policy.reservationConnectionID == nil,
+                  let transport = entry.policy.deferredTransport, transport.socket.connectionID == connectionID,
+                  entry.policy.runID == transport.route.runID,
+                  liveAffinity == nil || liveAffinity?.runID == transport.route.runID,
+                  deferredRegistrationIsCurrent(entry.policy, client: clientName),
+                  canConsumePendingPolicy(entry.policy, clientName: clientName, clientPid: clientPid),
+                  pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+                  !admittedPolicyRunIDs.contains(transport.route.runID), pendingPolicyApplicationIDByRunID[transport.route.runID] == nil
+            else { return .rejected(runID: nil, reason: "stale_connection") }
+            matchedQueueEntry = entry
+        } else if let connectionRunBindingTicket {
             // Deterministic v3 ticket binding: match the exact one-time policy ticket without
             // PID-table polling, and fail closed if the ticket is unknown, reserved, or stale.
             let boundRunID = await runIDForConnection(connectionID)
@@ -495,7 +515,7 @@ extension ServerNetworkManager {
             guard let selected = matchedQueueEntry?.policy ?? reconnectPolicy else {
                 return .rejected(runID: nil, reason: "invalid_run_binding_ticket")
             }
-            guard selected.reservationConnectionID == nil else {
+            guard selected.reservationConnectionID == nil, selected.deferredTransport == nil else {
                 return .rejected(runID: selected.runID, reason: "policy_reserved")
             }
             if let exactRunID = boundRunID ?? liveAffinity?.runID, selected.runID != exactRunID {
@@ -694,6 +714,9 @@ extension ServerNetworkManager {
                 await applyRoutingFallback(clientName: clientName, connectionID: connectionID, clientPid: clientPid)
                 return .fallback
             }
+            guard resolvedEntry.policy.deferredTransport == nil else {
+                return .rejected(runID: nil, reason: "policy_reserved")
+            }
             matchedQueueEntry = resolvedEntry
         }
         let matchedKey = matchedQueueEntry?.key ?? Self.clientStorageKey(clientName)
@@ -802,7 +825,9 @@ extension ServerNetworkManager {
             nil
         }
 
-        guard isPendingPolicyApplicationOwner(
+        // Both the socket and run are exclusively reserved before releasing the global gate.
+        if deferredPolicyID != nil { await onDeferredReservation?() }
+        guard deferredRegistrationIsCurrent(policy, client: clientName), isPendingPolicyApplicationOwner(
             pendingPolicyApplicationID,
             connectionID: connectionID,
             runID: policy.runID,
@@ -930,7 +955,8 @@ extension ServerNetworkManager {
             let routed: Bool
             if let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
                 let installation = await routeOwner.installPendingPolicy(
-                    receipt, connectionID: connectionID, clientName: clientName, tabID: policy.tabID
+                    receipt, connectionID: connectionID, clientName: clientName, tabID: policy.tabID,
+                    deferredBinding: policy.deferredTransport?.binding
                 )
                 pendingPolicyRunIDMappingToken = installation?.token
                 routed = installation != nil && ownsRunRegistration(receipt)
@@ -1003,7 +1029,7 @@ extension ServerNetworkManager {
 
             let routeMappingToken = pendingPolicyRunIDMappingToken
             let routeMappingIsCurrent: Bool = if let token = routeMappingToken, let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner {
-                await routeOwner.canCommitPendingPolicy(receipt, token: token)
+                await routeOwner.canCommitPendingPolicy(receipt, token: token, deferredTransport: policy.deferredTransport)
             } else {
                 await MainActor.run {
                     routeMappingToken.map { token in
@@ -1015,6 +1041,7 @@ extension ServerNetworkManager {
                 }
             }
             guard routeMappingIsCurrent,
+                  deferredRegistrationIsCurrent(policy, client: clientName),
                   (policy.cleanupReceipt.map { $0.routeOwner == nil || ownsRunRegistration($0) } ?? true),
                   isPendingPolicyApplicationOwner(
                       pendingPolicyApplicationID,
@@ -1077,24 +1104,25 @@ extension ServerNetworkManager {
 
         // Catalog publication crosses actors after one-shot consumption. Revocation or a
         // successor install during that await must also fence this completion tail.
-        let finalRouteIsCurrent: Bool = if let token = pendingPolicyRunIDMappingToken, token.validateProviderCarrier != nil,
+        let finalRouteIsCurrent: Bool = if let token = pendingPolicyRunIDMappingToken, token.validateProviderCarrier != nil || policy.deferredTransport != nil,
                                            let receipt = policy.cleanupReceipt, let routeOwner = receipt.routeOwner
         {
-            await routeOwner.canCommitPendingPolicy(receipt, token: token)
+            await routeOwner.canCommitPendingPolicy(receipt, token: token, deferredTransport: policy.deferredTransport)
         } else {
             true
         }
-        guard finalRouteIsCurrent, isPendingPolicyApplicationOwner(
-            pendingPolicyApplicationID,
-            connectionID: connectionID,
-            runID: policy.runID,
-            routingAuthorityGeneration: routingAuthorityGeneration
-        ),
-            isPendingPolicyApplicationCurrent(
-                connectionID: connectionID,
-                clientName: clientName,
-                expectedLifecycleGeneration: expectedLifecycleGeneration
-            )
+        guard finalRouteIsCurrent, deferredRegistrationIsCurrent(policy, client: clientName),
+              isPendingPolicyApplicationOwner(
+                  pendingPolicyApplicationID,
+                  connectionID: connectionID,
+                  runID: policy.runID,
+                  routingAuthorityGeneration: routingAuthorityGeneration
+              ),
+              isPendingPolicyApplicationCurrent(
+                  connectionID: connectionID,
+                  clientName: clientName,
+                  expectedLifecycleGeneration: expectedLifecycleGeneration
+              )
         else {
             await rollbackPendingPolicyApplication(
                 policy,

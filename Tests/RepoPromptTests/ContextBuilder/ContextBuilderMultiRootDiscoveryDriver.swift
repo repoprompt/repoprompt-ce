@@ -721,6 +721,8 @@ import XCTest
                 return try XCTUnwrap(activation.executionTab(in: XCTUnwrap(snapshot), command: command))
             }
             let initialCarrier = try await carrier()
+            let initialTitle = activation.savedTitle
+            XCTAssertEqual(initialCarrier.name, "Saved target")
             let savedDiscoveryInstructions = initialCarrier.contextBuilder.instructions
             XCTAssertTrue(savedDiscoveryInstructions.contains("code review"))
             let explicitDiscoveryInstructions = "Inspect Witness.swift"
@@ -1008,7 +1010,8 @@ import XCTest
                 XCTAssertEqual(fields["prompt"], .string(promptOverride))
                 let committedTab = try await carrier()
                 XCTAssertEqual(committedTab.promptText, prompt)
-                XCTAssertEqual(committedTab.name, "Saved discovery")
+                XCTAssertEqual(committedTab.name, "Saved target")
+                XCTAssertEqual(activation.savedTitle, initialTitle, "A prompt cannot rename a custom historical session")
                 XCTAssertTrue(committedTab.contextOverrides.useOverridePrompt)
                 XCTAssertEqual(committedTab.contextBuilder.instructions, savedDiscoveryInstructions)
                 XCTAssertEqual(fields["total_tokens"]?.intValue, stagedFileTokens)
