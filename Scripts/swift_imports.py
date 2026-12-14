@@ -27,10 +27,11 @@ class SwiftImportScanError(ValueError):
     """A lexical construct could not be safely classified."""
 
 
-def mask_non_code(source: str) -> str:
+def mask_non_code(source: str, *, preserve_interpolations: bool = False) -> str:
     """Replace Swift comments, strings, and raw regex literals with whitespace.
 
     Preserve newlines and all code offsets so import locations remain accurate.
+    Optionally retain executable expressions inside string interpolations.
     Unterminated constructs fail closed instead of returning a partial scan.
     """
     masked = list(source)
@@ -44,16 +45,22 @@ def mask_non_code(source: str) -> str:
     def quoted_end(start: int, quote_at: int, hashes: int, opener: str) -> int:
         terminator = opener + '#' * hashes
         escape = '\\' + '#' * hashes
+        segment = start
         position = quote_at + len(opener)
         while position < length:
             if source.startswith(escape, position):
                 position += len(escape)
                 if opener != '/' and source.startswith('(', position):
+                    if preserve_interpolations:
+                        blank(segment, position)
                     position = interpolation_end(position)
+                    if preserve_interpolations:
+                        segment = position
                 elif position < length:
                     position += 1
                 continue
             if source.startswith(terminator, position):
+                blank(segment, position + len(terminator))
                 return position + len(terminator)
             position += 1
         raise SwiftImportScanError(f'unterminated string or raw regex at offset {start}')
@@ -79,7 +86,10 @@ def mask_non_code(source: str) -> str:
     def non_code_end(start: int) -> int | None:
         if source.startswith('//', start):
             end = source.find('\n', start)
-            return length if end < 0 else end
+            if end < 0:
+                end = length
+            blank(start, end)
+            return end
         if source.startswith('/*', start):
             depth = 1
             position = start + 2
@@ -94,6 +104,7 @@ def mask_non_code(source: str) -> str:
                     position += 1
             if depth:
                 raise SwiftImportScanError(f'unterminated block comment at offset {start}')
+            blank(start, position)
             return position
         hashes = 0
         while start + hashes < length and source[start + hashes] == '#':
@@ -113,7 +124,6 @@ def mask_non_code(source: str) -> str:
         if end is None:
             position = start + 1
         else:
-            blank(start, end)
             position = end
     return ''.join(masked)
 

@@ -7,8 +7,8 @@ package struct AgentSessionLinkRetainedLocalInputIndex {
     package static let capacity = 16
     package static let maximumCharacters = 600
 
-    private static func isEligibleUserInput(origin: AgentUserInputOrigin?, attribution: AgentCrossSessionAttribution?) -> Bool {
-        origin == .localComposer && attribution == nil
+    private static func isEligibleUserInput(origin: AgentUserInputOrigin?, hasNonLocalProvenance: Bool) -> Bool {
+        origin == .localComposer && !hasNonLocalProvenance
     }
 
     package struct Content: Hashable {
@@ -24,7 +24,7 @@ package struct AgentSessionLinkRetainedLocalInputIndex {
 
         package static func project(_ item: AgentChatItem) -> Content? {
             guard item.kind == .user,
-                  isEligibleUserInput(origin: item.userInputOrigin, attribution: item.crossSessionAttribution) else { return nil }
+                  isEligibleUserInput(origin: item.userInputOrigin, hasNonLocalProvenance: item.hasNonLocalProvenance) else { return nil }
             return projectEligibleText(item.text)
         }
 
@@ -187,7 +187,7 @@ package struct AgentSessionLinkRetainedLocalInputIndex {
         }
 
         package mutating func append(_ request: AgentTranscriptRequestAnchor) {
-            guard isEligibleUserInput(origin: request.userInputOrigin, attribution: request.crossSessionAttribution) else { return }
+            guard isEligibleUserInput(origin: request.userInputOrigin, hasNonLocalProvenance: request.hasNonLocalProvenance) else { return }
             totalCount += 1
             let candidate = Candidate(itemID: request.id, timestamp: request.timestamp, text: request.text, ordinal: totalCount)
             if trackedIDs.contains(request.id) {

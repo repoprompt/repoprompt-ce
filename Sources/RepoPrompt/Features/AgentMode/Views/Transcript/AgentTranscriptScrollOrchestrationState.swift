@@ -67,6 +67,7 @@ final class AgentTranscriptScrollEngine: ObservableObject {
     var pinnedMaintenance = PinnedMaintenanceState()
     var smoothSend = SmoothSendEnvelopeState()
     var rehydrate = RehydrateRestoreState()
+    var restoreLayout = AgentModeChatDetailView.BottomReveal.RestoreLayout()
     var detachedRebase = DetachedRebaseCaptureState()
     var userScroll = UserScrollInteractionState()
     var bottomScrollOutcome = BottomScrollOutcomeState()

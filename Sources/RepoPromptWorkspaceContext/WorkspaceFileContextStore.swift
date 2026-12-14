@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -694,7 +693,7 @@ package actor WorkspaceFileContextStore {
             flight.task.cancel()
         }
         for attachment in watcherPublisherAttachmentsByKey.values {
-            attachment.cancellable.cancel()
+            attachment.cancel()
         }
         for flight in watcherInfrastructureFlightsByKey.values {
             flight.task.cancel()

@@ -236,6 +236,14 @@ package actor AgentSessionDataService {
         try readSavedConversation(id: id, workspaceID: workspace.id, directory: resolvedWorkspaceFolderURL(for: workspace))
     }
 
+    /// Export the same cold transcript as hydration, without running any repair or metadata writes.
+    package func readSavedConversationProjection(id: UUID, for workspace: some AgentSessionWorkspaceTarget) throws -> AgentSession? {
+        guard let record = try savedConversationRecord(
+            id: id, workspaceID: workspace.id, directory: resolvedWorkspaceFolderURL(for: workspace)
+        ) else { return nil }
+        return normalizedRuntimeSession(record.session, fileURL: record.fileURL)
+    }
+
     /// Recheck the bound file in an already-qualified workspace directory. Existing entries
     /// and other lookup errors cannot establish absence.
     package nonisolated func confirmsMissingSavedConversation(id: UUID, directory: URL) -> Bool {
@@ -256,6 +264,10 @@ package actor AgentSessionDataService {
     /// Read-only history presentation. Unlike runtime restoration this must not repair the
     /// payload/index, reconcile worktrees, allocate a writer, or create missing storage.
     package func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {
+        try savedConversationRecord(id: id, workspaceID: workspaceID, directory: directory)?.session
+    }
+
+    private func savedConversationRecord(id: UUID, workspaceID: UUID, directory: URL) throws -> (session: AgentSession, fileURL: URL)? {
         try Task.checkCancellation()
         let folder = directory.appendingPathComponent("AgentSessions")
         let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id)).standardizedFileURL
@@ -270,7 +282,7 @@ package actor AgentSessionDataService {
             throw AgentSessionDataError.invalidFilename(fileURL.lastPathComponent)
         }
         try Task.checkCancellation()
-        return session
+        return (session, fileURL)
     }
 
     /// Load an AgentSession from disk.
@@ -521,20 +533,8 @@ package actor AgentSessionDataService {
         reference: String,
         for workspace: some AgentSessionWorkspaceTarget
     ) async throws -> UUID? {
-        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        guard let uuid = UUID(uuidString: trimmed) else { return nil }
-        return try await loadAgentSession(id: uuid, for: workspace) != nil ? uuid : nil
-    }
-
-    package func loadAgentSession(
-        reference: String,
-        for workspace: some AgentSessionWorkspaceTarget
-    ) async throws -> AgentSession? {
-        guard let sessionID = try await resolveAgentSessionID(reference: reference, for: workspace) else {
-            return nil
-        }
-        return try await loadAgentSession(id: sessionID, for: workspace)
+        guard let id = UUID(uuidString: reference.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return try readSavedConversation(id: id, for: workspace)?.id
     }
 
     /// Load an agent session by ID without scanning the session directory.

@@ -1,7 +1,6 @@
 import CryptoKit
 import Darwin
 import Foundation
-import Security
 
 package enum DurableArtifactCrashPoint: CaseIterable {
     case beforeObjectInstall
@@ -97,14 +96,15 @@ package struct DurableArtifactStoreHooks: @unchecked Sendable {
     package static let live = DurableArtifactStoreHooks(
         now: { UInt64(max(0, Date().timeIntervalSince1970)) },
         randomBytes: { count in
-            var bytes = Data(count: count)
-            let status = bytes.withUnsafeMutableBytes { buffer in
-                SecRandomCopyBytes(kSecRandomDefault, count, buffer.baseAddress!)
+            guard count >= 0 else {
+                throw DurableArtifactStoreError.ioFailure(operation: "secure-random", code: EINVAL)
             }
-            guard status == errSecSuccess else {
-                throw DurableArtifactStoreError.ioFailure(operation: "secure-random", code: Int32(status))
+            var generator = SystemRandomNumberGenerator()
+            var bytes = [UInt8](repeating: 0, count: count)
+            for index in bytes.indices {
+                bytes[index] = UInt8.random(in: UInt8.min ... UInt8.max, using: &generator)
             }
-            return bytes
+            return Data(bytes)
         },
         token: { UUID().uuidString.lowercased() },
         crash: { _ in },
