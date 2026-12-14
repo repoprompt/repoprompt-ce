@@ -251,7 +251,11 @@ extension ServerNetworkManager {
         let listSocketIncarnation = runCatalogSocketIncarnation(for: connectionID)
         await server.withMethodHandler(ListTools.self) { [weak self] _ in
             guard let self, let listSocketIncarnation else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-            return try await listTools(incarnation: listSocketIncarnation)
+            do {
+                return try await listTools(incarnation: listSocketIncarnation)
+            } catch is CatalogSampleRejected {
+                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            }
         }
 
         // ------------------------------------------------------------------
@@ -281,7 +285,10 @@ extension ServerNetworkManager {
 
     private static let runCatalogNotReadyDetail = "Tool catalog not ready. Please retry."
 
-    private func catalogSampleRejected(_ stage: String, incarnation: RunCatalogSocketIncarnation, runID: UUID?) -> MCPError {
+    private struct CatalogSampleRejected: Error {}
+    private static let listReadinessTimeout: TimeInterval = 2
+
+    private func catalogSampleRejected(_ stage: String, incarnation: RunCatalogSocketIncarnation, runID: UUID?) -> CatalogSampleRejected {
         #if DEBUG
             if let runID {
                 let connectionID = incarnation.connectionID
@@ -295,7 +302,7 @@ extension ServerNetworkManager {
                 )
             }
         #endif
-        return .internalError(Self.runCatalogNotReadyDetail)
+        return CatalogSampleRejected()
     }
 
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
@@ -323,30 +330,59 @@ extension ServerNetworkManager {
         // Approval and link activation can invalidate consecutive first-list samples. Give this
         // exact admission a short window to settle, with a fresh, fully qualified list each time.
         let clock = ContinuousClock()
-        let retryDeadline = clock.now.advanced(by: .milliseconds(400))
+        let start = clock.now
+        let retryDeadline = start.advanced(by: .milliseconds(400))
+        let readinessDeadline = start.advanced(by: .seconds(Self.listReadinessTimeout))
+        var firstAttempt = true
         var retryDelays: ArraySlice<Duration> = [.zero, .milliseconds(25), .milliseconds(75), .milliseconds(150)]
         while true {
             do {
-                return try await listToolsOnce(incarnation: incarnation)
-            } catch let MCPError.internalError(detail) where detail == Self.runCatalogNotReadyDetail {
+                if firstAttempt {
+                    return try await listToolsOnce(incarnation: incarnation)
+                }
+                // Even an immediate retry may suspend past the original wait or
+                // outlive the admission that qualified this first list.
+                return try await listToolsOnce(
+                    incarnation: incarnation, readinessDeadline: readinessDeadline, admissionIsCurrent: canResample
+                )
+            } catch {
+                let invalidated = error is CatalogSampleRejected
+                if !invalidated {
+                    guard case let MCPError.internalError(detail) = error, detail == Self.runCatalogNotReadyDetail else { throw error }
+                }
                 try Task.checkCancellation()
-                guard let delay = retryDelays.popFirst(), canResample() else { throw MCPError.internalError(detail) }
-                let wakeAt = clock.now.advanced(by: delay)
-                guard wakeAt < retryDeadline else { throw MCPError.internalError(detail) }
+                guard canResample() else { throw error }
+                // A slow first sample can consume the entire settling window. Only a rejected
+                // sample gets one fresh attempt, using what remains of the original readiness wait.
+                let now = clock.now
+                if firstAttempt, invalidated, now >= retryDeadline, now < readinessDeadline {
+                    return try await listToolsOnce(incarnation: incarnation, readinessDeadline: readinessDeadline, admissionIsCurrent: canResample)
+                }
+                firstAttempt = false
+                guard let delay = retryDelays.popFirst() else { throw error }
+                let wakeAt = now.advanced(by: delay)
+                guard wakeAt < retryDeadline else { throw error }
                 if delay > .zero {
                     try await clock.sleep(until: wakeAt)
-                    guard clock.now < retryDeadline, canResample() else { throw MCPError.internalError(detail) }
+                    guard clock.now < retryDeadline, canResample() else { throw error }
                 }
             }
         }
     }
 
-    private func listToolsOnce(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
+    private func listToolsOnce(
+        incarnation: RunCatalogSocketIncarnation,
+        readinessDeadline: ContinuousClock.Instant? = nil,
+        admissionIsCurrent: () -> Bool = { true }
+    ) async throws -> ListTools.Result {
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let completed = try await listToolsWithinScope(incarnation: incarnation)
+        let completed = try await listToolsWithinScope(incarnation: incarnation, readinessDeadline: readinessDeadline)
         try Task.checkCancellation()
+        func resampleIsCurrent() -> Bool {
+            (readinessDeadline.map { ContinuousClock.now < $0 } ?? true) && admissionIsCurrent()
+        }
         func responseIsCurrent() -> Bool {
-            runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
+            resampleIsCurrent() && runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
                 && Self.catalogAdvertisementRevision == completed.advertisementRevision
                 && (completed.offerExpiresAt.map { Date() < $0 } ?? true)
                 && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
@@ -367,6 +403,7 @@ extension ServerNetworkManager {
                 await finishCatalogList(incarnation: incarnation, runID: runID, needsRelist: needsRelist)
             }
         } else {
+            guard resampleIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
             await finishCatalogList(
                 incarnation: incarnation,
                 runID: completed.runID,
@@ -410,7 +447,7 @@ extension ServerNetworkManager {
         }
     }
 
-    private func listToolsWithinScope(incarnation: RunCatalogSocketIncarnation) async throws -> CompletedCatalogList {
+    private func listToolsWithinScope(incarnation: RunCatalogSocketIncarnation, readinessDeadline: ContinuousClock.Instant?) async throws -> CompletedCatalogList {
         let connectionID = incarnation.connectionID
         let initialRunID = runIDByConnectionID[connectionID]
         connectionLog("Handling ListTools request for \(connectionID)")
@@ -422,12 +459,12 @@ extension ServerNetworkManager {
         // preventing failures for clients that call tools/list before explicit window selection.
         let windowID = await ensureWindowBindingIfUnambiguous(connectionID: connectionID, reason: "tools/list")
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let isReady = await MCPToolCatalogReadiness.shared.awaitReady(
-            windowID: windowID,
-            timeout: 2.0 // Shorter timeout here since handshake should have waited
-        )
+        let timeout = readinessDeadline.map { ContinuousClock.now.duration(to: $0) / Duration.seconds(1) } ?? Self.listReadinessTimeout
+        guard timeout > 0 else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
+        let isReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: windowID, timeout: timeout)
+        if readinessDeadline != nil { try Task.checkCancellation() }
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        guard isReady else {
+        guard isReady, readinessDeadline.map({ ContinuousClock.now < $0 }) ?? true else {
             connectionLog(
                 "Tool catalog not ready for tools/list - failing closed for connection \(connectionID) "
                     + "window=\(windowID.map(String.init) ?? "ambiguous")"
