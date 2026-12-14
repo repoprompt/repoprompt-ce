@@ -2582,6 +2582,41 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
+    func testRetirementUsesDiskLineageDespiteIncompatibleRestoreMetadata() async throws {
+        try await withFixture { fixture in
+            let linked = try await makeLinkedOverseer(fixture: fixture)
+            defer {
+                linked.bridge.freezeForTermination()
+                AgentSessionLinkRuntimeBridge.shared.attach(host: WindowStatesManager.shared)
+            }
+            let lane = try await createLinkedLane(
+                fixture: fixture, overseer: linked, name: "Disk lineage", idempotencyKey: "disk-lineage"
+            )
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let folder = await AgentSessionDataService.shared.resolvedWorkspaceFolderURL(for: workspace)
+                .appendingPathComponent("AgentSessions")
+            let id = UUID()
+            let file = folder.appendingPathComponent("AgentSession-\(id.uuidString).json")
+            defer { try? FileManager.default.removeItem(at: file) }
+            /// Bypass the sidebar index. Only the parent changes between retirement attempts.
+            func writeRunningSession(parent: String) throws {
+                let payload: [String: Any] = [
+                    "id": id.uuidString, "parentSessionID": parent, "lastRunState": AgentSessionRunState.running.rawValue,
+                    "name": "Disk only", "savedAt": 0, "autoEditEnabled": true, "worktreeBindings": "incompatible"
+                ]
+                try JSONSerialization.data(withJSONObject: payload).write(to: file, options: .atomic)
+            }
+            for parent in ["invalid", lane.sessionID.uuidString] {
+                try writeRunningSession(parent: parent)
+                let blocked = await linked.bridge.retireLane(observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID)
+                XCTAssertEqual(blocked, .notRetired(sessionID: lane.sessionID, reason: .laneInUseDiskChild))
+            }
+            try writeRunningSession(parent: UUID().uuidString)
+            let retired = await linked.bridge.retireLane(observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID)
+            XCTAssertEqual(retired, .retired(sessionID: lane.sessionID))
+        }
+    }
+
     func testPersistedActiveChildAbsentFromLiveSessionsAndSidebarIndexStillBlocksRetirement() async throws {
         try await withFixture { fixture in
             let dataService = AgentSessionDataService.shared
