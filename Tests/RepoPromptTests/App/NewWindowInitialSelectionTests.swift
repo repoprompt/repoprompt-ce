@@ -68,6 +68,30 @@ import XCTest
             }
         }
 
+        func testAgentOpenRejectsAChangedNameOrRootListAtPublication() async throws {
+            var current = Fixture.model(id: Fixture.requestedID, name: "Current")
+            current.repoPaths = ["/Users"]
+            current.isEphemeral = false
+            current.isSavedWorkspace = true
+            try await Fixture.run(seeds: [Fixture.standardSeeds[0], current]) { f in
+                let manager = f.makeManager()
+                var renamed = current
+                renamed.name = "Shown for approval"
+                var relocated = current
+                relocated.repoPaths = ["/Library"]
+                for displayed in [renamed, relocated] {
+                    XCTAssertNotEqual(displayed.agentOpenDestination, current.agentOpenDestination)
+                    let accepted = await manager.agentOpenDestinationIsEligible(displayed) {
+                        XCTFail("A different saved destination reached publication")
+                        return true
+                    }
+                    XCTAssertFalse(accepted)
+                }
+                let accepted = await manager.agentOpenDestinationIsEligible(current)
+                XCTAssertTrue(accepted)
+            }
+        }
+
         func testAgentOpenRejectsTemporaryAndExcludedDestinations() {
             let exclusions: [(String, (inout WorkspaceModel) -> Void)] = [
                 ("ephemeral", { $0.isEphemeral = true }),

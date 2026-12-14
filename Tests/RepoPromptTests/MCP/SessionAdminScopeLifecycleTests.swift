@@ -2059,6 +2059,18 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         }
     }
 
+    func testIndependentScopeStatusDoesNotOfferAWindowOperation() async throws {
+        let fixture = Fixture()
+        let endpoint = fixture.makeEndpoint(session: UUID())
+        var service = fixture.service
+        service.resolveCanonicalObserverEndpoint = { _ in endpoint }
+        let value = try await service.execute(args: ["op": .string("scope_status")])
+        let operations = try XCTUnwrap(value.objectValue?["operation_catalog"]?.arrayValue)
+            .compactMap { $0.objectValue?["op"]?.stringValue }
+        XCTAssertTrue(operations.contains("link"))
+        XCTAssertFalse(operations.contains("open_workspace"))
+    }
+
     func testOpenWorkspaceUsesExactUUIDAndRejectsSiblingOperationArguments() async throws {
         let fixture = Fixture()
         let endpoint = fixture.makeEndpoint(session: UUID())
@@ -2086,7 +2098,8 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         XCTAssertTrue(opened.isEmpty)
         _ = try await service.execute(args: ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString.lowercased())])
         XCTAssertEqual(opened, [workspace])
-        let status = try await fixture.call(["op": .string("scope_status")])
+        let statusValue = try await service.execute(args: ["op": .string("scope_status")])
+        let status = try XCTUnwrap(statusValue.objectValue)
         let row = status["operation_catalog"]?.arrayValue?.compactMap(\.objectValue).first { $0["op"] == .string("open_workspace") }
         XCTAssertEqual(row?["authority"], .string("full_access_or_one_time_workspace_approval"))
         XCTAssertNil(row?["scope_capabilities"])

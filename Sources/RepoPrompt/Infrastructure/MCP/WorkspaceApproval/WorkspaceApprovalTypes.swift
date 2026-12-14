@@ -110,6 +110,7 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     public let workspaceName: String?
     public let workspaceID: UUID?
     public let folderPath: String?
+    public let workspaceRoots: [String]
     public let windowID: Int?
 
     /// The target window ID for the operation.
@@ -124,6 +125,7 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
         workspaceName: String? = nil,
         workspaceID: UUID? = nil,
         folderPath: String? = nil,
+        workspaceRoots: [String] = [],
         windowID: Int? = nil
     ) {
         self.id = id
@@ -133,6 +135,7 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
         self.workspaceName = workspaceName
         self.workspaceID = workspaceID
         self.folderPath = folderPath
+        self.workspaceRoots = workspaceRoots
         self.windowID = windowID
     }
 

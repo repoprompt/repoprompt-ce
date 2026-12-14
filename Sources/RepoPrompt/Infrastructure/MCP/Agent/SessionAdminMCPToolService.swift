@@ -33,9 +33,7 @@ struct SessionAdminMCPToolService {
     let resolveObserverEndpoint: ObserverEndpointResolver
     let scopes: () -> DelegationScopeRuntime
     let administration: () -> any AgentSessionAdministrationService
-    var openWorkspace: (UUID, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value = { _, _, _, _ in
-        throw Self.unavailableError
-    }
+    var openWorkspace: ((UUID, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value)?
 
     var resolveCanonicalObserverEndpoint: ((MCPRequestMetadata) async -> Endpoint?)?
     var now: () -> Date = Date.init
@@ -78,6 +76,7 @@ struct SessionAdminMCPToolService {
         }
 
         if op == "open_workspace" {
+            guard let openWorkspace else { throw Self.unavailableError }
             let metadata = await captureRequestMetadata()
             let window = try requireTargetWindow()
             let endpoint = try await resolveCaller(metadata: metadata, window: window)
@@ -282,7 +281,7 @@ struct SessionAdminMCPToolService {
             "result": .string("ok"),
             "has_live_scope": .bool(runtime.hasLiveScope(grantedTo: callerSessionID)),
             "scopes": .array(scopes.map { Self.scopeValue($0, now: now(), ending: runtime.ending(for: $0.id)) }),
-            "operation_catalog": Self.operationCatalog(),
+            "operation_catalog": Self.operationCatalog(canOpenWorkspace: openWorkspace != nil),
             "guidance": .string("Capabilities describe authority, not tool discovery. For a one-target task, become_overseer with session_id and optional message requests exactly the needed capabilities and continues automatically after approval, without waiting for catalog refresh. Other catalog changes may arrive next turn. A new link authorizes operations immediately on a current route. Use agent_session_link list for exact live link capabilities. Scope membership and guardrails are checked on every call.")
         ], runtime: runtime)
     }
@@ -572,8 +571,11 @@ struct SessionAdminMCPToolService {
 
     /// Discovery is derived from the same operation identities used by authorization. It grants
     /// nothing; scope_status returns the caller's own grants beside this target-independent catalog.
-    static func operationCatalog() -> Value {
-        var rows: [Value] = MCPDomainSessionAdminToolDefinition.advertisedOperations.map { op in
+    static func operationCatalog(canOpenWorkspace: Bool = true) -> Value {
+        let operations = MCPDomainSessionAdminToolDefinition.advertisedOperations.filter {
+            canOpenWorkspace || $0 != "open_workspace"
+        }
+        var rows: [Value] = operations.map { op in
             let operation = DomainAgentSessionTargetOperation(rawValue: "session_admin.\(op)")
             var required = operation?.requiredScopeCapabilities(for: .idle) ?? []
             if op == "link" { required.formUnion([.observe, .control]) }

@@ -46,6 +46,7 @@ extension WorkspaceManagerViewModel {
     ) async -> Bool {
         let id = workspace.id
         let paths = workspace.repoPaths
+        let requestedName = workspace.name
         guard !Task.isCancelled, Self.qualifiesAsAgentOpenDestination(workspace) else {
             return false
         }
@@ -56,7 +57,7 @@ extension WorkspaceManagerViewModel {
             // The bounded, off-main probe starts only after the catalog gate is held.
             let published = await client.withCanonicalWorkspacePublication(id, validate: { await Self.agentOpenRootsExist(paths) }) { snapshot in
                 guard let metadata = snapshot?.document.metadata,
-                      metadata.workspaceID == id, metadata.repoPaths == paths,
+                      metadata.workspaceID == id, metadata.name == requestedName, metadata.repoPaths == paths,
                       !self.pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
                       !metadata.isTemporaryWorkspace, !metadata.isSystemWorkspace,
                       !metadata.isHiddenInMenus, metadata.consolidatedIntoWorkspaceID == nil else { return false }
@@ -70,7 +71,7 @@ extension WorkspaceManagerViewModel {
         let current = try? await Self.loadWorkspaceFromFileAsync(
             at: workspaceFileURL(for: workspace), scheduleNormalizationWriteback: false
         )
-        guard let current, current.id == id, current.repoPaths == paths,
+        guard let current, current.agentOpenDestination == workspace.agentOpenDestination,
               !pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
               Self.qualifiesAsAgentOpenDestination(current), await Self.agentOpenRootsExist(paths), !Task.isCancelled else { return false }
         return publish()
@@ -82,7 +83,7 @@ extension WorkspaceManagerViewModel {
         operationID: UUID,
         publish: @MainActor @Sendable () -> Void
     ) async -> WorkspaceSwitchResult? {
-        let accepted = workspace.id == requested.id && workspace.repoPaths == requested.repoPaths
+        let accepted = workspace.agentOpenDestination == requested.agentOpenDestination
         if accepted, await agentOpenDestinationIsEligible(workspace, publish: {
             guard self.cancellationResult(
                 operationID: operationID, targetWorkspace: requested, boundary: "publishing active workspace"

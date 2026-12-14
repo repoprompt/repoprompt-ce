@@ -243,6 +243,23 @@ struct WorkspaceApprovalOverlayView: View {
                 .padding(.top, 4)
             }
 
+            if request.operation == .openWorkspace, let id = request.workspaceID {
+                Text(verbatim: id.uuidString)
+                    .font(.caption.monospaced())
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+                if !request.workspaceRoots.isEmpty {
+                    ScrollView {
+                        Text(verbatim: request.workspaceRoots.joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 84)
+                }
+            }
+
             // Show folder path if applicable
             if let folderPath = request.folderPath {
                 HStack(spacing: 8) {

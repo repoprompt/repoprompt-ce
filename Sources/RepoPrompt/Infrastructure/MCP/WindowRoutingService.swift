@@ -95,6 +95,12 @@ final class WindowRoutingService: Service {
 
     @MainActor
     private final class AgentWorkspaceOpen {
+        let destination: WorkspaceModel.AgentOpenDestination
+
+        init(destination: WorkspaceModel.AgentOpenDestination) {
+            self.destination = destination
+        }
+
         let requestID = UUID()
         let confirmationDeadline = ContinuousClock.now + .seconds(15)
         var windowID: Int?
@@ -1165,11 +1171,10 @@ final class WindowRoutingService: Service {
         agentOpen: AgentWorkspaceOpen? = nil,
         admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
     ) async throws -> WindowState {
-        let newWindow: WindowState
-        if let agentOpen {
-            newWindow = try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
+        let newWindow = if let agentOpen {
+            try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
         } else {
-            newWindow = try await openRoutingWindow()
+            try await openRoutingWindow()
         }
         agentOpen?.windowID = newWindow.windowID
         agentOpen?.window = newWindow
@@ -1237,10 +1242,11 @@ final class WindowRoutingService: Service {
         let pending: AgentWorkspaceOpen
         let joins: Bool
         if let existing = agentWorkspaceOpens[workspace.id] {
+            guard existing.destination == workspace.agentOpenDestination else { return .failed }
             pending = existing
             joins = true
         } else {
-            pending = AgentWorkspaceOpen()
+            pending = AgentWorkspaceOpen(destination: workspace.agentOpenDestination)
             joins = false
             agentWorkspaceOpens[workspace.id] = pending
             // The SwiftUI open request cannot be retracted; keep tracking it even if all callers leave.
@@ -1297,6 +1303,9 @@ final class WindowRoutingService: Service {
         } onCancel: {
             if !joins { cancelledBeforeDispatch.withLock { $0 = true } }
         }
+        // Sharing an in-flight request does not share the first caller’s authority.
+        try Task.checkCancellation()
+        guard canDispatch() else { return .ineligible }
         if joins {
             if case let .opened(id) = result { return .alreadyOpen(id) }
             if case .ineligible = result, canDispatch() {

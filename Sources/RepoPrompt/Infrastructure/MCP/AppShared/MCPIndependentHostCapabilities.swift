@@ -31,6 +31,9 @@ enum MCPIndependentHostCapabilities {
         supportedToolNames: hostTools.union(fileTools).union([MCPWindowToolName.history]),
         projections: [
             HostTool.fileActions.rawValue: .init(operations: ["create", "move", "delete"]),
+            HostTool.sessionAdmin.rawValue: .init(
+                operations: MCPDomainSessionAdminToolDefinition.independentOperations
+            ),
             HostTool.agentManage.rawValue: .init(operations: Set(HostAgentManageOperation.allCases.map(\.rawValue)), allowedParameters: ["op", "roles_only"])
         ],
         contextBuilderCapabilities: .init(responseTypes: [.clarify, .plan, .question, .review], supportsExport: true)

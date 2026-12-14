@@ -62,7 +62,7 @@ extension MCPServerViewModel {
         if !fullAccess {
             let request = WorkspaceApprovalRequest(
                 clientID: "Agent \(endpoint.sessionID.uuidString)", operation: .openWorkspace,
-                workspaceName: workspace.name, workspaceID: id, windowID: window.windowID
+                workspaceName: workspace.name, workspaceID: id, workspaceRoots: workspace.repoPaths, windowID: window.windowID
             )
             let result = await awaitWorkspaceOpenApproval(request, eligible: eligible)
             try Task.checkCancellation()
@@ -78,7 +78,8 @@ extension MCPServerViewModel {
         _ = await WindowStatesManager.shared.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
         try Task.checkCancellation()
         guard eligible() else { return ineligible }
-        guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: window) else { return unavailable }
+        guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: window),
+              current.agentOpenDestination == workspace.agentOpenDestination else { return unavailable }
         let rootsExist = await WorkspaceManagerViewModel.agentOpenRootsExist(current.repoPaths)
         guard await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
             runID: run, windowID: window.windowID, tabID: endpoint.tabID
@@ -94,7 +95,7 @@ extension MCPServerViewModel {
         ) { claim in
             ServerNetworkManager.shared.claimWorkspaceOpenDispatch(token: token, claim: claim)
         }
-        guard eligible() else { return ineligible }
+        guard canDispatch() else { return ineligible }
         let status: String
         let windowID: Int
         switch result {

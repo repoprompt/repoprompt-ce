@@ -43,6 +43,32 @@ package enum MCPDomainSessionAdminToolDefinition {
     /// Shared static playbook; runtime receipts additionally identify the current setting.
     package static let overseerPlaybook = "Overseer full access ON: just call the operation; no request_scope or cards. OFF: use a covering grant, or request_scope with needed capabilities. Existing standing consent may avoid a card; otherwise one card appears and RepoPrompt notifies you of the decision. scope_status lists operations, capabilities and grants."
 
+    private static let openWorkspaceGuide = "- `open_workspace`: open a saved workspace in a new window, or reuse one already showing it. Pass its UUID as `workspace`. With Overseer Full Access off, opening requires one-time approval. Does not change your window or grant session access. No `idempotency_key`."
+    private static let openWorkspaceParameter = " [open_workspace] Exact saved workspace UUID."
+
+    /// Session Admin uses grouped descriptions such as [bulk ops]. Those
+    /// headings are prose, so the generic per-operation tag filter is lossy.
+    package static let independentOperations = implementedOperations.subtracting(["open_workspace"])
+
+    package static func withoutWorkspaceOpen(_ source: MCPDomainToolDefinition) -> MCPDomainToolDefinition {
+        guard case var .object(schema) = source.inputSchema,
+              case var .object(properties)? = schema["properties"],
+              case var .object(op)? = properties["op"],
+              let operations = op["enum"]?.arrayValue else { return source }
+        op["enum"] = .array(operations.filter { $0 != .string("open_workspace") })
+        properties["op"] = .object(op)
+        if case var .object(workspace)? = properties["workspace"], let text = workspace["description"]?.stringValue {
+            workspace["description"] = .string(text.replacingOccurrences(of: openWorkspaceParameter, with: ""))
+            properties["workspace"] = .object(workspace)
+        }
+        schema["properties"] = .object(properties)
+        return .init(
+            name: source.name,
+            description: source.description.replacingOccurrences(of: openWorkspaceGuide + "\n\n", with: ""),
+            inputSchema: .object(schema), annotations: source.annotations, isEnabledByDefault: source.isEnabledByDefault
+        )
+    }
+
     package static let definition = MCPDomainToolDefinition(
         name: MCPWindowToolName.sessionAdmin,
         description: """
@@ -60,7 +86,7 @@ package enum MCPDomainSessionAdminToolDefinition {
         - `release_scope`: give up one of your scopes with `scope_id` (revokes its nested scopes too), or cancel your own pending request with `request_id`. Selectors are exclusive. A granted request requires releasing its actual scope; canceling a request grants no authority.
         - `confirmation_status`: read one of your batch cards by `confirmation_id`.
 
-        - `open_workspace`: open a saved workspace in a new window, or reuse one already showing it. Pass its UUID as `workspace`. With Overseer Full Access off, opening requires one-time approval. Does not change your window or grant session access. No `idempotency_key`.
+        \(openWorkspaceGuide)
 
         **Inventory** (observe; scope members only): `inventory` (filter, limit; history-backed and may be incomplete), `get` (session_id), `tree` (session_id? root), `links` (session_id?). `total_complete` describes the selected records/filter; `history_complete` describes the selected history coverage. Global endpoint/link/orphan coverage is separate. An incomplete zero never proves an empty workspace. Organization fields are omitted when `organization_complete` is false and unknown fields never match pin/group/archive filters.
         **Organize** (organize): `rename` (name), `set_pin` (pinned), `reorder_pins` (order + expected_order CAS), `set_group` (group; empty string ungroups), `reorder_groups` (workspace, order + expected_order CAS), `archive`, `unarchive`. Reversible calls return an `undo_token` for `undo`. Only sessions in a workspace an open window shows can be changed; others report `workspace_not_loaded`.
@@ -93,7 +119,7 @@ package enum MCPDomainSessionAdminToolDefinition {
                 ]),
                 "workspace": .object([
                     "type": .string("string"),
-                    "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID. [open_workspace] Exact saved workspace UUID.")
+                    "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID.\(openWorkspaceParameter)")
                 ]),
                 "capabilities": .object([
                     "type": .string("array"),
