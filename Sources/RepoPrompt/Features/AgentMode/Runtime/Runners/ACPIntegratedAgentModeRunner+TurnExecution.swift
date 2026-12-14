@@ -178,20 +178,24 @@ extension ACPIntegratedAgentModeRunner {
         }
         log("controller.prompt begin", runID: runID)
         let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
-        guard released?.mustAbortDispatch != true else { return .cancelled }
+        guard released?.mustAbortDispatch != true else {
+            recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
+            return .cancelled
+        }
         // The stream buffers bootstrap/preparation events. Start its consumer only after every
         // pre-dispatch refusal, so an unsent turn cannot leave a task awaiting a terminal event.
         #if DEBUG
             testPromptConsumerCreated?()
         #endif
         let consumeTask = makeEventConsumer(events, session: session, runID: runID, runAttemptID: runAttemptID)
+        let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
+            && session.pendingHandoff.isStagedForSend
         do {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
-            let carriesSwitchHandover = session.pendingHandoff.providerSwitchDelivery == .sending
-                && session.pendingHandoff.isStagedForSend
-            let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
+            let maximumTextBytes = runRequest.agentKind == .antigravity
+                && (carriesSwitchHandover || released?.claim?.overseerMessage != nil)
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
             let dispatchObservation = providerLaunchInput?.dispatchObservation
@@ -239,15 +243,18 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.persistence.scheduleSave(session)
                 hooks.bindingObservation.updateBindings(session)
             }
-            hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
-            let recover = startOutcome?.recoverUnwrittenProviderSwitch
-            startOutcome?.recoverUnwrittenProviderSwitch = nil
-            if let recover {
-                await recover(oversightDispatch)
-            } else {
-                await hooks.providerInput.recoverUnwrittenProviderSwitch(session, oversightDispatch)
+            recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
+            if carriesSwitchHandover {
+                let recover = startOutcome?.recoverUnwrittenProviderSwitch
+                startOutcome?.recoverUnwrittenProviderSwitch = nil
+                if let recover {
+                    await recover(oversightDispatch)
+                } else {
+                    await hooks.providerInput.recoverUnwrittenProviderSwitch(session, oversightDispatch)
+                }
+                return .unwrittenProviderSwitch(errorText: AgentProviderHandover.antigravityBudgetRefusalMessage)
             }
-            return .unwrittenProviderSwitch(errorText: AgentProviderHandover.antigravityBudgetRefusalMessage)
+            return .failed(errorText: "Prompt is too long for Antigravity's \(AgentProviderHandover.antigravityMaximumPromptBytes)-byte limit.")
         } catch {
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalizedError = await controller.normalizeError(error)
@@ -679,6 +686,24 @@ extension ACPIntegratedAgentModeRunner {
         let placement = context
         return { [hooks] in
             hooks.providerInput.acceptAgentSessionLinkPrompt(session, placement, claim)
+        }
+    }
+
+    /// Only the sender that acquired the note marker can release it after a proven prewrite veto.
+    func recordUnwrittenPrompt(
+        session: AgentTabSession,
+        carry: AgentSelfCompactParkedPrefix.Carry,
+        oversightDispatch: AgentSessionLinkPromptDispatchID
+    ) {
+        if let dispatchID = carry.dispatchID {
+            var state = session.selfCompactState
+            if state.active?.noteDispatchStarted == true, state.noteDefinitivelyNotAttempted(dispatchID) {
+                session.selfCompactState = state
+                hooks.persistence.scheduleSave(session)
+            }
+        }
+        if !carry.exactNote {
+            hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
         }
     }
 

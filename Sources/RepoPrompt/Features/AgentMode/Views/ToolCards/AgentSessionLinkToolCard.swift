@@ -90,7 +90,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
         var firstID: UUID?
         var count = 0
         var laneName: String?
-        if operation == "request_attention" {
+        if operation == "request_attention" || operation == "message_overseer" {
             firstID = uuid(args["observer_session_id"])
             count = firstID == nil ? 0 : 1
         } else if isCreate {

@@ -539,13 +539,22 @@ extension AgentModeViewModel {
             refreshProviderSwitchPreviewAfterDrift(preview)
             return
         }
+        let pendingMessageBytes = linkExecutionRuntime.pendingOverseerMessageRenderedBytes(for: session)
         let budget = AgentProviderHandover.Budget(
             catalogWindow: linkExecutionRuntime.providerSwitchCatalogWindow(agent: preview.destination, model: preview.model),
             instructions: preview.instructions, composedInput: "\n\n" + composed, isPreview: true,
             codexCarrierScalars: preview.destination == .codexExec
-                ? AgentProviderHandover.codexCarrierAllowance(composedInput: composed, parkedNote: session.selfCompactState.parkedNote?.frame) : nil,
+                ? AgentProviderHandover.codexCarrierAllowance(
+                    composedInput: composed,
+                    parkedNote: session.selfCompactState.parkedNote?.frame,
+                    pendingOverseerMessageScalars: pendingMessageBytes
+                ) : nil,
             antigravityCarrierBytes: preview.destination == .antigravity
-                ? AgentProviderHandover.antigravityCarrierAllowance(composedInput: composed, instructions: preview.instructions) : nil
+                ? AgentProviderHandover.antigravityCarrierAllowance(
+                    composedInput: composed,
+                    instructions: preview.instructions,
+                    pendingOverseerMessageBytes: pendingMessageBytes
+                ) : nil
         )
         let server = preview.destination == .grokBuild ? RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName : MCPIntegrationHelper.repoPromptMCPServerName
         let reference = try? session.activeAgentSessionID.flatMap {

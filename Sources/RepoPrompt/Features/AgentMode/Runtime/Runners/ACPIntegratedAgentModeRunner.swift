@@ -648,7 +648,8 @@ final class ACPIntegratedAgentModeRunner {
         targetController: ACPAgentSessionController,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil
+        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        onBudgetRefusal: @MainActor () -> Void = {}
     ) async -> Bool {
         let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
             guard validateCurrentInput() else { return false }
@@ -761,7 +762,11 @@ final class ACPIntegratedAgentModeRunner {
                 controller: controller, dispatch: oversightDispatch
             ) else { return false }
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
-            guard inputResourcesAreCurrent(), retainPhysicalDispatchAfterProof(
+            guard inputResourcesAreCurrent() else {
+                hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                return false
+            }
+            guard retainPhysicalDispatchAfterProof(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, dispatch: oversightDispatch
             ) else {
@@ -792,21 +797,32 @@ final class ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
+        func abandonBeforeWrite() {
+            recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
+        }
         do {
-            guard inputResourcesAreCurrent() else { return false }
+            guard inputResourcesAreCurrent() else {
+                abandonBeforeWrite()
+                return false
+            }
             if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
                 session.quietLedger.noteOccurrence(owner: owner)
             }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
-            guard released?.mustAbortDispatch != true else { return false }
+            guard released?.mustAbortDispatch != true else {
+                abandonBeforeWrite()
+                return false
+            }
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
+            let maximumTextBytes = runRequest.agentKind == .antigravity && released?.claim?.overseerMessage != nil
+                ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             try await controller.prompt(
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
-                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel,
+                writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
                 acknowledgeBeforeTerminal: acknowledge
             )
             session.oracleBackgroundAwareness.accept(oracle)
@@ -819,6 +835,11 @@ final class ACPIntegratedAgentModeRunner {
             // the terminal and finalized the run, so do not require the original
             // activeRunAttemptID to still be present here.
             return true
+        } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
+            // The budget is checked on the serialized blocks, before the transport write.
+            abandonBeforeWrite()
+            onBudgetRefusal()
+            return false
         } catch {
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalized = await controller.normalizeError(error)

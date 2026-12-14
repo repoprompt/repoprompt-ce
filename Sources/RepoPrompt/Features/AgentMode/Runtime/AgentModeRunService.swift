@@ -516,7 +516,8 @@ final class AgentModeRunService {
         targetController: ACPAgentSessionController,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
-        validateInputResources: (@MainActor () async -> Bool)? = nil
+        validateInputResources: (@MainActor () async -> Bool)? = nil,
+        onBudgetRefusal: @MainActor () -> Void = {}
     ) async -> Bool {
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
@@ -560,7 +561,8 @@ final class AgentModeRunService {
             targetRunAttemptID: targetRunAttemptID,
             targetController: targetController,
             writeReceipt: writeReceipt,
-            inputResourcesAreCurrent: inputResourcesAreCurrent, validateInputResources: validateInputResources
+            inputResourcesAreCurrent: inputResourcesAreCurrent, validateInputResources: validateInputResources,
+            onBudgetRefusal: onBudgetRefusal
         )
         steeringDebugLog("[AgentRunSteeringWake] ACP active submit runner returned sent=\(sent) agent=\(selectedAgent.rawValue) model=\(runRequest.modelString ?? "default") runID=\(String(describing: targetRunID)) attempt=\(String(describing: targetRunAttemptID))")
         return sent
@@ -786,6 +788,7 @@ final class AgentModeRunService {
                         }
                     }
                 }
+                var exceededBudget = false
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText.text,
@@ -797,7 +800,8 @@ final class AgentModeRunService {
                     inputResourcesAreCurrent: {
                         augmentedSteeringText.dispatchIsCurrent()
                             && steeringBatch.allSatisfy { $0.runtimeInputAdmission?.isCurrent() != false }
-                    }, validateInputResources: augmentedSteeringText.validateResources
+                    }, validateInputResources: augmentedSteeringText.validateResources,
+                    onBudgetRefusal: { exceededBudget = true }
                 )
                 if !Task.isCancelled, session.acpSteeringFlushID == flushID,
                    session.acpController === controller,
@@ -830,7 +834,9 @@ final class AgentModeRunService {
                 }
                 if !sent {
                     releaseSupersedingProtectionIfUnused()
-                    guard !Task.isCancelled, session.acpSteeringFlushID == flushID,
+                    // Requeuing this same over-budget prompt would fail again. Let the
+                    // user shorten the draft and keep the passive notice for another send.
+                    guard !exceededBudget, !Task.isCancelled, session.acpSteeringFlushID == flushID,
                           session.acpController === controller,
                           flushStopFence.permitsStart(of: session),
                           hooks.queuedWorkRecovery.isCurrentSessionBinding(session, flushStopFence)

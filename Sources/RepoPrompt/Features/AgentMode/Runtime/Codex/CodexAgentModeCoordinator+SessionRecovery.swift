@@ -1729,7 +1729,7 @@ extension CodexAgentModeCoordinator {
                 ?? AgentSessionLinkDispatchContext(session: session, dispatchID: replayDispatchID)
             let replayClaim = acceptedReplayClaim
             let replayProof: AgentSessionLinkProviderInputRelease.Proof?
-            if let replayClaim, !replayClaim.managedMetadataRequirements.isEmpty {
+            if let replayClaim, replayClaim.requiresProviderInputProof {
                 guard let linkExecutionRuntime else { return false }
                 replayProof = await linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: replayClaim)
                 guard ownsReplayInput(), session.activeRunAttemptID == computerUseRecoveryAttemptID else { return false }
@@ -1768,12 +1768,14 @@ extension CodexAgentModeCoordinator {
                       computerUseActivationID == nil || session.activeRunAttemptID == computerUseRecoveryAttemptID
                 else { throw CancellationError() }
                 var finalReplayText = replayText
+                var releasedReplayClaim: AgentSessionLinkOutboundPromptClaim?
+                let requiresLaneBatch = replayTurn.monitoringDispatchContext?.isPeriodic != true
+                    && originalMonitoringDispatchID?.isAutoWakeFamily == true
                 if let replayClaim {
-                    let requiresLaneBatch = replayTurn.monitoringDispatchContext?.isPeriodic != true
-                        && originalMonitoringDispatchID?.isAutoWakeFamily == true
                     guard let released = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
                         for: session, claim: replayClaim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
                     ), !released.mustAbortDispatch else { throw CancellationError() }
+                    releasedReplayClaim = released.claim
                     finalReplayText = released.text(replayTurn.text)
                 }
                 let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
@@ -1785,7 +1787,16 @@ extension CodexAgentModeCoordinator {
                     model: replayTurn.model,
                     reasoningEffort: replayTurn.reasoningEffort,
                     serviceTier: replayTurn.serviceTier
-                )
+                ) {
+                    guard let claim = releasedReplayClaim, claim.requiresProviderInputProof else { return nil }
+                    guard ownsReplayInput(), replayTurn.externalInputFence?.isCurrent() != false,
+                          session.activeRunAttemptID == computerUseRecoveryAttemptID,
+                          let retry = linkExecutionRuntime?.agentSessionLinkHandoffAcceptedReplay(
+                              for: session, claim: claim, proof: replayProof, requiresLaneBatch: requiresLaneBatch
+                          ), !retry.mustAbortDispatch else { throw CancellationError() }
+                    let baseline = retry.text(replayTurn.text)
+                    return oracle?.decorating(baseline) ?? baseline
+                }
                 session.oracleBackgroundAwareness.accept(oracle)
                 if let auditTurnID = replayTurn.auditTurnID {
                     session.updateAutomationAudit(turnID: auditTurnID) {

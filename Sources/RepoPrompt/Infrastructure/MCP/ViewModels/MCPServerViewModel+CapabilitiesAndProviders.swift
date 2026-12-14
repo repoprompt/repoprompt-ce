@@ -685,6 +685,14 @@ extension MCPServerViewModel {
                     metadata: metadata,
                     modelRouteToken: invocationContext.dispatchAuthorization?.windowIdentity?.modelRouteToken
                 )
+            },
+            captureMessageOrigin: { [self] in
+                guard let invocation = try? service.captureInvocationContext(
+                    toolName: MCPWindowToolName.agentSessionLink, expectedWindowID: windowID
+                ) else { return nil }
+                return routeResources.captureOverseerMessageOrigin(
+                    invocation, windowRuntime: try? requireTargetWindow().agentModeViewModel.linkExecutionRuntime
+                )
             }
         )
     }
