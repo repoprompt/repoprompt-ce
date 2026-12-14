@@ -200,9 +200,54 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package private(set) var remoteTranscriptMutationRevision: UInt64 = 0
     /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state.
     package var uiState = AgentTabSessionUIState()
+    private var draftIntake: (binding: AgentPersistentSessionBindingIdentity?, generation: UInt64, count: Int)?
+
+    private var hasDraftIntake: Bool {
+        guard let draftIntake else { return false }
+        return draftIntake.binding == persistentSessionBindingIdentity && draftIntake.generation == bindingTransitionGeneration
+    }
+
+    /// A drop can be abandoned without invoking its completion. The captured
+    /// lifetime also covers the gap between paste and publication of the imported file.
+    package func beginDraftAttachmentIntake() -> AnyCancellable {
+        let binding = persistentSessionBindingIdentity
+        let generation = bindingTransitionGeneration
+        let wasOccupied = hasLinkedWakeDraft
+        let pending = hasDraftIntake ? draftIntake?.count ?? 0 : 0
+        draftIntake = (binding, generation, pending + 1)
+        if !wasOccupied { noteDraftOccupancyChanged() }
+        return AnyCancellable { [weak self] in
+            Task { @MainActor in
+                guard let self, let intake = self.draftIntake, intake.binding == binding, intake.generation == generation,
+                      self.hasDraftIntake else { return }
+                self.draftIntake = intake.count > 1 ? (binding, generation, intake.count - 1) : nil
+                if !self.hasLinkedWakeDraft { self.noteDraftOccupancyChanged() }
+            }
+        }
+    }
+
+    package var hasLinkedWakeDraft: Bool {
+        composerState.hasDraft || hasDraftIntake
+    }
+
+    private func noteDraftOccupancyChanged() {
+        if oversight.pendingAutoWake != nil || oversight.autoWakeReevaluationOwed {
+            onLinkedWakeComposerChange?(self)
+        }
+    }
+
+    package var onLinkedWakeComposerChange: ((AgentTabSession) -> Void)?
+
     /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
     /// never emit `objectWillChange`; attachment setters publish explicitly).
-    package var composerState = AgentTabSessionComposerState()
+    package var composerState = AgentTabSessionComposerState() {
+        didSet {
+            if oldValue.hasDraft != composerState.hasDraft, !hasDraftIntake {
+                noteDraftOccupancyChanged()
+            }
+        }
+    }
+
     /// Owned ephemeral raw tool-result payloads and per-item render revisions.
     package var ephemeralToolResultPayloads = AgentEphemeralToolResultPayloadStore()
     /// Owned context-window capacity and live usage vouching state machine.
@@ -416,12 +461,20 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Exact pending-start capability; runtime-only and never persisted.
-    package var composerStartCancellation: AgentComposerStartCancellation?
+    package var composerStartCancellation: AgentComposerStartCancellation? {
+        didSet {
+            if activeComposerSubmitAttempt == nil, oldValue != nil, composerStartCancellation == nil {
+                noteDraftOccupancyChanged()
+            }
+        }
+    }
+
     package var activeComposerSubmitAttempt: AgentComposerSubmitAttempt? {
         didSet {
             // Only the in-flight transition matters to an observer; attempt-internal churn does
             // not change what an overseeing caller can see.
             if (oldValue == nil) != (activeComposerSubmitAttempt == nil) {
+                if activeComposerSubmitAttempt != nil || composerStartCancellation == nil { noteDraftOccupancyChanged() }
                 noteMonitorObservationInputsChanged()
             }
         }

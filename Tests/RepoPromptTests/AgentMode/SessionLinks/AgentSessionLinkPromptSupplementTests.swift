@@ -1334,7 +1334,7 @@ final class AgentOrchestrationGuidanceTests: XCTestCase {
     }
 
     func testChangedOperationalGuidanceIsReOwedWithoutMembershipChange() {
-        XCTAssertEqual(AgentSessionLinkPrompts.currentInventoryGuidanceRevision, 11)
+        XCTAssertEqual(AgentSessionLinkPrompts.currentInventoryGuidanceRevision, 13)
         XCTAssertEqual(AgentSessionLinkPromptSupplementDecision.decide(
             currentRevision: 7, hasLinks: true, isEligibilitySuppressed: false,
             lastAcceptedRevision: 7, lastAcceptedHadLinks: true,

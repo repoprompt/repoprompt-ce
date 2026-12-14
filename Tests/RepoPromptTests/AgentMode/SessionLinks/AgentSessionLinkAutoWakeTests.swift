@@ -5105,6 +5105,263 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(f.runtime.agentSessionLinkCanReuseAcceptedPromptClaim(claim, for: f.session, dispatchID: dispatch))
     }
 
+    private func linkedWakeDraftFixture() throws -> Fixture {
+        let f = try fixture()
+        f.runtime.agentSessionLinkPublishPromptInventory(
+            AgentSessionLinkAutoWakeTests.inventory(observerSessionID: f.endpoint.sessionID, revision: 1, targetCount: 1), to: f.endpoint
+        )
+        f.session.oversight.autoWakeOnUpdates = true
+        addTeardownBlock { @MainActor in
+            let task = f.session.oversight.pendingAutoWake?.task
+            task?.cancel()
+            await task?.value
+            f.runtime.test_beforeRoutineIdleFollowUpStart = nil
+        }
+        return f
+    }
+
+    func testLinkedWakeDraftParksUntilClearUnlessNoticeWithdrawn() async throws {
+        enum Scenario: CaseIterable { case empty, text, photo, withdrawn }
+        for scenario in Scenario.allCases {
+            let f = try linkedWakeDraftFixture()
+            let tabID = f.session.tabID
+            var starts = [UUID]()
+            f.runtime.test_beforeRoutineIdleFollowUpStart = { _, wakeID in
+                starts.append(wakeID)
+                return false
+            }
+            switch scenario {
+            case .empty: break
+            case .text: f.scope.drafts.store(tabID: tabID, text: "Unsent")
+            case .photo, .withdrawn: f.session.pendingFileAttachments = [.init(source: .localFile(path: "draft.png"))]
+            }
+            let snapshot = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint)
+            f.runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: f.endpoint)
+            if scenario != .empty {
+                let premature = f.session.oversight.pendingAutoWake?.task
+                if let premature {
+                    addTeardownBlock {
+                        premature.cancel()
+                        await premature.value
+                    }
+                }
+                try await AsyncTestWait.waitUntil("attempted or deferred: \(scenario)") {
+                    !starts.isEmpty || f.session.oversight.autoWakeReevaluationOwed
+                }
+                XCTAssertTrue(starts.isEmpty, "Wake started over \(scenario) draft")
+                XCTAssertTrue(f.session.oversight.autoWakeReevaluationOwed, "\(scenario)")
+                XCTAssertNil(f.session.oversight.pendingAutoWake, "A draft must not occupy the wake slot")
+                XCTAssertEqual(f.runtime.agentSessionLinkPassiveNoticesBySessionID[f.endpoint.sessionID], snapshot)
+                guard starts.isEmpty else { continue }
+                if scenario == .withdrawn {
+                    f.runtime.agentSessionLinkPublishPassiveStatusNotices(
+                        AgentSessionLinkAutoWakeTests.laneSnapshot(
+                            observerEndpoint: f.endpoint, queueRevision: 2, targetIndices: [], laneIndices: [0]
+                        ), to: f.endpoint
+                    )
+                }
+                if scenario == .text { f.scope.drafts.store(tabID: tabID, text: "") }
+                else { f.session.pendingFileAttachments.removeAll() }
+            }
+            if scenario == .withdrawn {
+                XCTAssertTrue(starts.isEmpty)
+                XCTAssertFalse(f.session.oversight.autoWakeReevaluationOwed)
+            } else {
+                let attempt = try XCTUnwrap(f.session.oversight.pendingAutoWake, "No admission: \(scenario)")
+                let task = try XCTUnwrap(attempt.task)
+                addTeardownBlock {
+                    task.cancel()
+                    await task.value
+                }
+                try await AsyncTestWait.waitUntil("start without another publication: \(scenario)") { !starts.isEmpty }
+                await task.value
+                XCTAssertEqual(starts, [attempt.wakeID], "\(scenario)")
+            }
+            XCTAssertNil(f.session.oversight.pendingAutoWake)
+            XCTAssertTrue(f.session.items.isEmpty)
+        }
+    }
+
+    func testLinkedWakeDraftPollCoverageUsesLivePolicyAndExactBaseline() throws {
+        let f = try linkedWakeDraftFixture()
+        f.session.runState = .running
+        let snapshot = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint, targetIndices: [], laneIndices: [0])
+        let lane = try XCTUnwrap(snapshot.autoWakeLanes.first)
+        f.runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: f.endpoint)
+        func covered() -> Bool {
+            f.runtime.statusWakeLanes(for: f.endpoint, queueEpoch: snapshot.queueEpoch, queueRevision: snapshot.queueRevision)[lane.reference] == lane.targetEndpoint
+        }
+        XCTAssertTrue(covered(), "The poll's own run is not a blocker and a pending edge is not required")
+        XCTAssertTrue(f.runtime.statusWakeLanes(for: f.endpoint, queueEpoch: UUID(), queueRevision: snapshot.queueRevision).isEmpty)
+        f.session.oversight.autoWakeOnUpdates = false
+        XCTAssertFalse(covered())
+        f.session.oversight.autoWakeOnUpdates = true
+        let key = AgentSessionLinkAutoWakeSnoozeKey(observerEndpoint: f.endpoint, reference: lane.reference)
+        f.session.oversight.autoWakeSnoozes[key] = .init(key: key, deadline: .now.advanced(by: .seconds(60)), origin: .user)
+        XCTAssertFalse(covered())
+        XCTAssertNotNil(f.session.oversight.autoWakeSnoozes.removeValue(forKey: key))
+        f.session.draftText = "unsent"
+        XCTAssertFalse(covered())
+        f.session.draftText = ""
+        XCTAssertTrue(covered())
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+        XCTAssertFalse(f.session.oversight.autoWakeReevaluationOwed)
+        f.session.installPersistentSessionBinding(.init(tabID: f.session.tabID, sessionID: f.endpoint.sessionID, workspaceID: f.endpoint.workspaceID))
+        XCTAssertFalse(covered())
+    }
+
+    func testLinkedWakeDraftIntakeRetainsExactPurposefulOccurrences() async throws {
+        let f = try linkedWakeDraftFixture()
+        let lane = try XCTUnwrap(AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint).autoWakeLanes.first)
+        var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: f.endpoint)
+        notices.enable(samples: [.init(
+            reference: lane.reference, targetEndpoint: lane.targetEndpoint, targetSessionID: lane.targetSessionID,
+            displayName: nil, status: .running
+        )], linkSetRevision: 1)
+        notices.setAutoWakeLanes([lane])
+        XCTAssertTrue(notices.hasRunningBaseline(lane.reference, target: lane.targetEndpoint))
+        XCTAssertFalse(notices.hasRunningBaseline(lane.reference, target: f.endpoint))
+        XCTAssertEqual(notices.requestAttention(
+            reference: lane.reference, targetEndpoint: lane.targetEndpoint, targetSessionID: lane.targetSessionID, linkSetRevision: 1
+        ), .accepted)
+        // Keep the producer parked after the final intake releases so its exact admission is observable.
+        f.session.runState = .running
+        f.runtime.test_beforeRoutineIdleFollowUpStart = { _, _ in
+            XCTFail("Active observer started a second run")
+            return false
+        }
+        let first = f.session.beginDraftAttachmentIntake()
+        let second = f.session.beginDraftAttachmentIntake()
+        let snapshot = notices.snapshot
+        f.runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: f.endpoint)
+        XCTAssertTrue(f.session.oversight.autoWakeReevaluationOwed)
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+        first.cancel()
+        f.session.pendingFileAttachments = [.init(source: .localFile(path: "draft.png"))]
+        second.cancel()
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+        XCTAssertEqual(f.runtime.agentSessionLinkPassiveNoticesBySessionID[f.endpoint.sessionID], snapshot)
+        f.session.pendingFileAttachments.removeAll()
+        try await AsyncTestWait.waitUntil("both intakes released") { !f.session.hasLinkedWakeDraft }
+        let attempt = try XCTUnwrap(f.session.oversight.pendingAutoWake)
+        attempt.task?.cancel()
+        await attempt.task?.value
+        XCTAssertEqual(attempt.requiredAttentionOccurrence, snapshot.attentionRequests.first?.occurrence)
+        XCTAssertEqual(f.runtime.agentSessionLinkPassiveNoticesBySessionID[f.endpoint.sessionID], snapshot)
+    }
+
+    func testLinkedWakeDraftStopSuppressesOnlyDeferredUpdate() async throws {
+        let f = try linkedWakeDraftFixture()
+        var starts = [UUID]()
+        f.runtime.test_beforeRoutineIdleFollowUpStart = { _, id in
+            starts.append(id)
+            return false
+        }
+        let first = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint)
+        f.session.draftText = "unsent"
+        f.runtime.agentSessionLinkPublishPassiveStatusNotices(first, to: f.endpoint)
+        f.runtime.agentSessionLinkRetractAutoWakeForUserStop(f.session)
+        f.session.draftText = ""
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+        XCTAssertEqual(f.session.oversight.suppressedWakeFingerprint, first.wakeEligibilityFingerprint)
+        f.runtime.agentSessionLinkPublishPassiveStatusNotices(
+            AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint, queueRevision: 2, edgeSequenceOffset: 1), to: f.endpoint
+        )
+        let fresh = try XCTUnwrap(f.session.oversight.pendingAutoWake)
+        try await AsyncTestWait.waitUntil("new edge after Stop") { !starts.isEmpty }
+        await fresh.task?.value
+        XCTAssertEqual(starts, [fresh.wakeID])
+    }
+
+    func testLinkedWakeDraftRejectedSendRetainsUpdateUntilRestoredDraftClears() async throws {
+        let f = try linkedWakeDraftFixture()
+        var starts = [UUID]()
+        f.runtime.test_beforeRoutineIdleFollowUpStart = { _, id in
+            starts.append(id)
+            return false
+        }
+        let snapshot = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint)
+        f.runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: f.endpoint)
+        let scheduled = try XCTUnwrap(f.session.oversight.pendingAutoWake?.task)
+        f.scope.drafts.store(tabID: f.session.tabID, text: "unsent")
+        XCTAssertTrue(scheduled.isCancelled)
+        await scheduled.value
+        guard case let .unique(writer) = f.scope.resolveWriter(sessionID: f.endpoint.sessionID),
+              case let .success(command) = writer.admitCommand(),
+              let target = f.scope.submissions.programmaticTarget(command) else { return XCTFail("Expected exact writer") }
+        let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "unsent")
+        guard case let .claimed(claim) = f.scope.submissions.claim(attempt, command: command) else { return XCTFail("Expected claim") }
+        XCTAssertTrue(f.scope.submissions.clearSubmittedDraft(claim))
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+        f.scope.drafts.restore(tabID: f.session.tabID, text: "unsent", message: "Rejected", strategy: .replaceAlways)
+        XCTAssertTrue(f.scope.submissions.release(claim))
+        XCTAssertNil(f.session.oversight.pendingAutoWake)
+        XCTAssertEqual(f.session.draftText, "unsent")
+        XCTAssertTrue(starts.isEmpty)
+        f.scope.drafts.store(tabID: f.session.tabID, text: "")
+        let retry = try XCTUnwrap(f.session.oversight.pendingAutoWake)
+        try await AsyncTestWait.waitUntil("clear after rejection") { !starts.isEmpty }
+        await retry.task?.value
+        XCTAssertEqual(starts, [retry.wakeID])
+    }
+
+    func testLinkedWakeDraftPasteAtStartYieldsAndManualWakeRemainsAvailable() async throws {
+        let f = try linkedWakeDraftFixture()
+        let photo = AgentFileAttachment(source: .localFile(path: "draft.png"))
+        var starts = [UUID]()
+        f.runtime.test_beforeRoutineIdleFollowUpStart = { session, id in
+            starts.append(id)
+            if session.oversight.pendingAutoWake?.isManual == true { return false }
+            session.pendingFileAttachments = [photo]
+            return true // The production recheck, not the test hook, must refuse this start.
+        }
+        let snapshot = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint)
+        f.runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: f.endpoint)
+        let initial = try XCTUnwrap(f.session.oversight.pendingAutoWake)
+        try await AsyncTestWait.waitUntil("definitive no-call after paste") {
+            !starts.isEmpty && f.session.oversight.pendingAutoWake == nil
+        }
+        await initial.task?.value
+        XCTAssertTrue(f.session.oversight.autoWakeReevaluationOwed)
+        XCTAssertEqual(f.session.pendingFileAttachments, [photo])
+        guard case .scheduled = f.runtime.agentSessionLinkRequestManualWakeNow(for: f.endpoint) else { return XCTFail("Manual wake blocked by draft") }
+        let manual = try XCTUnwrap(f.session.oversight.pendingAutoWake)
+        try await AsyncTestWait.waitUntil("explicit wake reaches start") { starts.count == 2 }
+        await manual.task?.value
+        XCTAssertEqual(starts, [initial.wakeID, manual.wakeID])
+        XCTAssertEqual(f.session.pendingFileAttachments, [photo])
+        XCTAssertEqual(f.runtime.agentSessionLinkPassiveNoticesBySessionID[f.endpoint.sessionID], snapshot)
+    }
+
+    func testLinkedWakeDraftPhotoAfterPreparationFencesFirstPhysicalDispatch() async throws {
+        for paste in [false, true] {
+            let f = try linkedWakeDraftFixture()
+            let snapshot = AgentSessionLinkAutoWakeTests.laneSnapshot(observerEndpoint: f.endpoint)
+            f.runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: f.endpoint)
+            let attempt = try XCTUnwrap(f.session.oversight.pendingAutoWake)
+            // Take over the scheduled producer before it can run; drive the real claim and transport gate synchronously.
+            attempt.task?.cancel()
+            await attempt.task?.value
+            let dispatch = AgentSessionLinkPromptDispatchID.autoWake(wakeID: attempt.wakeID)
+            let claim = try XCTUnwrap(f.runtime.agentSessionLinkPromptClaim(for: f.session, dispatchID: dispatch))
+            XCTAssertNotNil(claim.passive)
+            _ = try XCTUnwrap(f.runtime.agentSessionLinkPrepareAutoWakeDispatch(wakeID: attempt.wakeID, endpoint: f.endpoint))
+            let photo = AgentFileAttachment(source: .localFile(path: "draft.png"))
+            if paste { f.session.pendingFileAttachments = [photo] }
+            let acquired = f.runtime.agentSessionLinkAcquirePhysicalDispatch(for: f.session, dispatchID: dispatch)
+            XCTAssertEqual(acquired, !paste, "Late photo: \(paste)")
+            if paste {
+                XCTAssertEqual(f.session.pendingFileAttachments, [photo])
+                XCTAssertNil(f.session.oversight.lastOversightWakeDispatch)
+                XCTAssertNil(f.session.oversight.suppressedWakeFingerprint)
+                XCTAssertEqual(f.runtime.agentSessionLinkPassiveNoticesBySessionID[f.endpoint.sessionID], snapshot)
+                XCTAssertTrue(f.session.items.isEmpty)
+            }
+            f.runtime.abandonAgentSessionLinkPromptClaim(claim)
+            f.session.oversight.pendingAutoWake = nil
+        }
+    }
+
     func testWindowFreeRepeatedStopTombstoneFencesPhysicalDispatchAndKeepsUnpaidBatch() throws {
         let f = try fixture()
         f.runtime.agentSessionLinkPublishPromptInventory(
@@ -6401,7 +6658,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(reOwed.laneGuidanceMode, .full)
-        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 15 supersedes"))
+        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 17 supersedes"))
         XCTAssertEqual(reOwed.inventoryGuidanceRevision, AgentSessionLinkPrompts.currentInventoryGuidanceRevision)
         XCTAssertTrue(reOwed.fragment.contains("`compact`"))
         XCTAssertTrue(reOwed.fragment.contains("`stop`"))

@@ -481,6 +481,29 @@ extension AgentSessionLinkExecutionRuntime {
         return snapshot
     }
 
+    /// Prospective admission, not a delivery promise. The poll itself normally owns the active
+    /// turn. Reuse live policy once per batch, without requiring an already pending status edge.
+    func statusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        guard let session = agentSessionLinkAutoWakeSession(for: endpoint),
+              !session.hasLinkedWakeDraft, session.oversight.suppressedWakeFingerprint == nil,
+              !session.oversight.pendingAutoWakeOwnsTransportBoundary,
+              let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsSupplement,
+              let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint), snapshot.isEnabled, snapshot.isDeliverable,
+              snapshot.queueEpoch == queueEpoch, snapshot.queueRevision == queueRevision,
+              context.inventory.linkSetRevision == snapshot.linkSetRevision else { return [:] }
+        if let refusal = agentSessionLinkAutoWakeRouteRefusal(session), refusal != .runStateIsActive { return [:] }
+        let lanes = agentSessionLinkAutoWakeAdmission(snapshot, session: session, endpoint: endpoint).routineAdmittingLanes
+        var result: [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] = [:]
+        for item in context.inventory.items {
+            guard let reference = item.reference, let lane = lanes[reference],
+                  lane.targetEndpoint.sessionID == item.targetSessionID else { continue }
+            result[reference] = lane.targetEndpoint
+        }
+        return result
+    }
+
     // MARK: Gates
 
     func agentSessionLinkAutoWakeSession(

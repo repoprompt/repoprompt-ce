@@ -750,6 +750,11 @@ package struct AgentSessionLinkPassiveStatusNotices {
         pendingAttentionByReference.count
     }
 
+    package func hasRunningBaseline(_ reference: DomainAgentSessionLinkReference, target: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard let sample = lastObservedStatus[reference]?.sample else { return false }
+        return isEnabled && isDeliverable && sample.targetEndpoint == target && sample.status == .running && !sample.needsUser
+    }
+
     package var snapshot: Snapshot {
         // Reuse the existing <=16 sorted entry buffer. Projection does not mutate the queue or own
         // payment state; admission must see payment even when status cleanup intentionally retained

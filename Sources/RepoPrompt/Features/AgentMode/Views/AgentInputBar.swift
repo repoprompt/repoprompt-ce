@@ -39,6 +39,7 @@ struct AgentComposerActions {
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     let cancelRouting: (_ tabID: UUID) async -> Void
+    var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
     let attachFiles: (_ tabID: UUID, _ urls: [URL]) async -> Void
     let reportAttachmentFailures: (_ tabID: UUID, _ failures: [AgentAttachmentFailure]) -> Void
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void

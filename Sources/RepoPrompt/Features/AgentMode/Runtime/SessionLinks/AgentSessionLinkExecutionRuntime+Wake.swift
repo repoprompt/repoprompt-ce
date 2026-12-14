@@ -178,12 +178,46 @@ extension AgentSessionLinkExecutionRuntime {
             admittedBasis = basis
         }
 
+        // Wait outside the reservation slot: a draft may outlive this turn indefinitely.
+        // Clear rechecks the current queue, never a batch captured before the edit.
+        session.onLinkedWakeComposerChange = { [weak self] session in
+            self?.linkedWakeComposerChanged(session, endpoint: endpoint)
+        }
+        if session.hasLinkedWakeDraft || session.isComposerSubmissionInFlight {
+            session.oversight.autoWakeReevaluationOwed = true
+            return
+        }
         agentSessionLinkReserveAutoWakeAttempt(
             basis: admittedBasis,
             snapshot: snapshot,
             endpoint: endpoint,
             session: session
         )
+    }
+
+    private func linkedWakeComposerChanged(_ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        guard sessions[endpoint.tabID] === session else { return }
+        if let attempt = session.oversight.pendingAutoWake {
+            guard attempt.observerEndpoint == endpoint, !attempt.isManual, !attempt.isPeriodic,
+                  attempt.phase != .dispatching, attempt.phase != .cancelledBeforeDispatch,
+                  session.hasLinkedWakeDraft || session.isComposerSubmissionInFlight else { return }
+            session.oversight.autoWakeReevaluationOwed = true
+            // Preparation still owns its dispatch identity and its no-call finalizer.
+            if agentSessionLinkAutoWakeAttemptCanScheduleReevaluation(attempt) {
+                cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+            }
+        } else if !session.hasLinkedWakeDraft, !session.isComposerSubmissionInFlight,
+                  session.oversight.autoWakeReevaluationOwed, agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+        {
+            agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
+        }
+    }
+
+    /// Called only by the exact preparing producer. Never turn an acquired write into a no-call.
+    func linkedWakeStartIsCurrent(_ session: TabSession, wakeID: UUID) -> Bool {
+        guard let attempt = session.oversight.pendingAutoWake, attempt.wakeID == wakeID,
+              !attempt.isPeriodic, attempt.phase == .preparingDispatch else { return false }
+        return attempt.isManual || (!session.hasLinkedWakeDraft && !session.isComposerSubmissionInFlight)
     }
 
     /// Reserves this incarnation's one attempt and schedules its first evaluation.
@@ -267,10 +301,20 @@ extension AgentSessionLinkExecutionRuntime {
         // A late Stop still retires its original object's periodic span, but must not resolve
         // a replacement's endpoint and cancel namespace-addressed wake work on that object.
         guard sessions[session.tabID] === session,
-              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              let attempt = session.oversight.pendingAutoWake,
-              attempt.observerEndpoint == endpoint
-        else { return }
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID) else { return }
+        guard let attempt = session.oversight.pendingAutoWake else {
+            // A draft-deferred update has no producer ID. Suppress only a currently admissible
+            // shape, with a fresh identity that a late acceptance cannot clear.
+            guard session.oversight.autoWakeReevaluationOwed, session.hasLinkedWakeDraft || session.isComposerSubmissionInFlight,
+                  let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint), snapshot.isDeliverable, snapshot.hasDeliverableContent,
+                  case .admit = agentSessionLinkWakeAdmissionDecision(
+                      agentSessionLinkAutoWakeAdmission(snapshot, session: session, endpoint: endpoint),
+                      fingerprint: snapshot.wakeEligibilityFingerprint, session: session
+                  ) else { return }
+            session.oversight.suppressWake(snapshot.wakeEligibilityFingerprint, producerWakeID: UUID())
+            return
+        }
+        guard attempt.observerEndpoint == endpoint else { return }
         if let fingerprint = attempt.wakeFingerprint {
             session.oversight.suppressWake(fingerprint, producerWakeID: attempt.wakeID)
         }
@@ -389,6 +433,7 @@ extension AgentSessionLinkExecutionRuntime {
                     return
                 }
             }
+            guard session.oversight.pendingAutoWake?.wakeID == wakeID else { return }
             // Reserve the exact rendered lane batch before provider preparation. Budget omission,
             // receipt competition, revocation, and membership drift therefore remain definite
             // no-call outcomes.
@@ -432,23 +477,28 @@ extension AgentSessionLinkExecutionRuntime {
                     session: session, input: "", skipsAugmentation: true,
                     supplementalInput: reservedClaim.fragment, autoWakeID: wakeID,
                     isCurrent: { command.isCurrent && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
-                        && session.oversight.pendingAutoWake?.wakeID == wakeID
+                        && self.linkedWakeStartIsCurrent(session, wakeID: wakeID)
                         && self.agentSessionLinkAutoWakeRoute(session) == .idleFollowUp
                     }
                 ) {
                 case let .success(preparation): switchPreparation = preparation
                 case .failure:
                     abandonAgentSessionLinkPromptClaim(reservedClaim)
-                    cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+                    agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
                     return
                 }
                 #if DEBUG
                     if test_beforeRoutineIdleFollowUpStart?(session, wakeID) == false {
+                        abandonAgentSessionLinkPromptClaim(reservedClaim)
                         agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
-                        cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
                         return
                     }
                 #endif
+                guard linkedWakeStartIsCurrent(session, wakeID: wakeID) else {
+                    abandonAgentSessionLinkPromptClaim(reservedClaim)
+                    agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
+                    return
+                }
                 let startOutcome = await startAgentRun(
                     command: command,
                     initialMessage: "",
@@ -670,7 +720,7 @@ extension AgentSessionLinkExecutionRuntime {
         if attempt.phase != .dispatching {
             // Keep the producer's identity fenced until its no-call finalizer runs. Automatic
             // queue content remains owed; a manual Wake now is a one-shot and is not requeued.
-            if agentSelfCompactHoldsWakeAcquisition(session) {
+            if !linkedWakeStartIsCurrent(session, wakeID: wakeID) || agentSelfCompactHoldsWakeAcquisition(session) {
                 if let claim = agentSessionLinkPromptClaimStore.pendingClaim(
                     dispatchID: effectiveID,
                     observerSessionID: attempt.observerEndpoint.sessionID
@@ -1202,6 +1252,11 @@ extension AgentSessionLinkExecutionRuntime {
             return
         }
         let proof = await agentSessionLinkProveProviderInput(for: session, claim: claim)
+        guard linkedWakeStartIsCurrent(session, wakeID: wakeID) else {
+            abandonAgentSessionLinkPromptClaim(claim)
+            agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
+            return
+        }
         guard ownsInstructionWait(command: command, waitID: waitID),
               agentSessionLinkAutoWakeSession(for: endpoint) === session,
               session.oversight.pendingAutoWake?.wakeID == wakeID,
@@ -1224,12 +1279,12 @@ extension AgentSessionLinkExecutionRuntime {
             inputAlreadyIncludesSupplement: true,
             isCurrent: { self.ownsInstructionWait(command: command, waitID: waitID)
                 && self.agentSessionLinkAutoWakeSession(for: endpoint) === session
-                && session.oversight.pendingAutoWake?.wakeID == wakeID
+                && self.linkedWakeStartIsCurrent(session, wakeID: wakeID)
                 && self.agentSessionLinkAutoWakeRoute(session) == .waitingContinuation
             }
         ) {
             abandonAgentSessionLinkPromptClaim(claim)
-            cancelOriginalWake(ownsInstructionWait(command: command, waitID: waitID) ? .requiredClaimUnavailable : .eligibilityLost)
+            agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: claim.dispatchID)
             return
         }
         guard ownsInstructionWait(command: command, waitID: waitID),

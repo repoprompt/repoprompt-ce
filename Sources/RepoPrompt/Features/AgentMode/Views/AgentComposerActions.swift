@@ -96,6 +96,10 @@ extension AgentComposerActions {
                     attachmentAdmission(tabID) && agentModeVM.imageAttachmentBlockReason(tabID: tabID) == nil
                 }).value
             },
+            beginAttachmentPaste: { tabID in
+                guard agentModeVM.sessions[tabID] === exactSession, attachmentAdmission(tabID) else { return nil }
+                return exactSession?.beginDraftAttachmentIntake()
+            },
             reportAttachmentFailures: { tabID, failures in
                 guard attachmentAdmission(tabID) else { return }
                 agentModeVM.reportAttachmentFailures(tabID: tabID, failures)

@@ -201,7 +201,9 @@ extension AgentModeViewModel {
         let session = session(for: tabID)
         let binding = session.persistentSessionBindingIdentity
         let bindingGeneration = session.bindingTransitionGeneration
+        let hold = session.beginDraftAttachmentIntake()
         let intake = Task { @MainActor [weak self, weak session] in
+            defer { hold.cancel() }
             var succeeded = false
             defer { completion?(succeeded) }
             await previousIntake?.value
