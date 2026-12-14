@@ -33,6 +33,121 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         )
     }
 
+    func testWorkspaceFallbackRefreshesOnlyMatchingWizardAmong51() async throws {
+        // Release the engine's weakly held API before subscribing to isolate the settings debounce.
+        let (store, engine) = try autoreleasepool {
+            let fixture = try makeFixture()
+            return (fixture.store, fixture.engine)
+        }
+        XCTAssertNil(engine.apiSettingsViewModel)
+        let workspaces = (0 ..< 51).map { WorkspaceModel(name: "Project \($0)", repoPaths: []) }
+        let source = workspaces[0]
+        store.setWorkspaceAgentModelsProfile(workspaceID: source.id, profile: AgentModelsSettingsProfile())
+        let api = makeOfflineAPISettings()
+        let managers = workspaces.map { makeWorkspaceManager(workspaces: [$0], store: store, api: api) }
+        // Drain the prompt's initial provider availability replay before installing observers.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let wizards = managers.enumerated().map { index, manager in
+            RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: index)
+        }
+        var observations = Set<AnyCancellable>()
+        defer { withExtendedLifetime((managers, wizards, observations)) {} }
+
+        let matching = expectation(description: "Workspace fallback refreshed its wizard")
+        let unexpected = expectation(description: "No duplicate or unrelated refresh")
+        unexpected.isInverted = true
+        var refreshed: [Int] = []
+        for (index, wizard) in wizards.enumerated() {
+            wizard.$recommendations.dropFirst().sink { _ in
+                refreshed.append(index)
+                if index == 0 { matching.fulfill() }
+                if refreshed.count == 2 { unexpected.fulfill() }
+            }.store(in: &observations)
+        }
+
+        let prompt = managers[0].promptViewModel
+        prompt.fileManager.setCurrentWorkspaceID(source.id)
+        prompt.setAvailableModels([.claude4Sonnet])
+        prompt.pickDiffCapableFallback()
+        XCTAssertEqual(store.workspaceAgentModelsProfile(for: source.id)?.preferredComposeModelRaw, AIModel.claude4Sonnet.rawValue)
+        await fulfillment(of: [matching], timeout: 3)
+        // Observe the rest of the 100 ms debounce wave even if the matching wizard fired first.
+        await fulfillment(of: [unexpected], timeout: 0.2)
+        XCTAssertEqual(refreshed, [0])
+        observations.removeAll()
+
+        let global = expectation(description: "Global changes reach both inherited and overridden workspaces")
+        global.expectedFulfillmentCount = wizards.count
+        var globalRecipients = Set<Int>()
+        for (index, wizard) in wizards.enumerated() {
+            wizard.$recommendations.dropFirst().sink { _ in
+                if globalRecipients.insert(index).inserted { global.fulfill() }
+            }.store(in: &observations)
+        }
+        store.setGlobalAgentModelsProfile(
+            AgentModelsSettingsProfile(planningModelRaw: AIModel.claude4Sonnet.rawValue),
+            contextBuilderWriteIntent: .preserveExistingOwnership
+        )
+        await fulfillment(of: [global], timeout: 3)
+        XCTAssertEqual(globalRecipients, Set(wizards.indices))
+    }
+
+    func testCompanionEventsRespectWorkspaceAndGlobalDestinations() async throws {
+        let (store, engine) = try autoreleasepool {
+            let fixture = try makeFixture()
+            return (fixture.store, fixture.engine)
+        }
+        XCTAssertNil(engine.apiSettingsViewModel)
+        let source = WorkspaceModel(name: "Source", repoPaths: [])
+        let other = WorkspaceModel(name: "Other", repoPaths: [])
+        let api = makeOfflineAPISettings()
+        let managers = [source, other].map { makeWorkspaceManager(workspaces: [$0], store: store, api: api) }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let wizards = managers.enumerated().map { index, manager in
+            RecommendationWizardViewModel(engine: engine, settingsStore: store, workspaceManager: manager, windowID: index)
+        }
+        defer { withExtendedLifetime((managers, wizards)) {} }
+
+        func check(_ name: Notification.Name, info: [String: Any], recipients: Set<Int>) async {
+            let matching = expectation(description: "Expected recipients for \(name.rawValue)")
+            matching.expectedFulfillmentCount = recipients.count
+            let unexpected = recipients.count < wizards.count
+                ? expectation(description: "No unrelated wizard refresh")
+                : nil
+            unexpected?.isInverted = true
+            var observed = Set<Int>()
+            let subscriptions = wizards.enumerated().map { index, wizard in
+                wizard.$recommendations.dropFirst().sink { _ in
+                    guard observed.insert(index).inserted else { return }
+                    if recipients.contains(index) {
+                        matching.fulfill()
+                    } else {
+                        unexpected?.fulfill()
+                    }
+                }
+            }
+            defer { withExtendedLifetime(subscriptions) {} }
+            NotificationCenter.default.post(name: name, object: nil, userInfo: info)
+            await fulfillment(of: [matching], timeout: 3)
+            if let unexpected {
+                await fulfillment(of: [unexpected], timeout: 0.2)
+            }
+            XCTAssertEqual(observed, recipients)
+        }
+
+        let local = AgentModelsSettingsNotification.userInfo(scope: .workspace(source.id))
+        let global = AgentModelsSettingsNotification.userInfo(scope: .global, sourceWorkspaceID: source.id)
+        await check(.recommendationsShouldRefresh, info: local, recipients: [0])
+        await check(.recommendationsDidApply, info: local, recipients: [0])
+        await check(.recommendationsShouldRefresh, info: [AgentModelsSettingsNotification.workspaceIDKey: other.id], recipients: [1])
+        await check(.recommendationsDidApply, info: global, recipients: [0, 1])
+        await check(.recommendationsShouldRefresh, info: [:], recipients: [0, 1])
+    }
+
     func testQuickApplyGlobalTargetPreservesWorkspaceProfileAndUsesWorkspaceBookkeeping() throws {
         let fixture = try makeFixture()
         let workspace = WorkspaceModel(name: "Global Project", repoPaths: [])
@@ -89,6 +204,29 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         )
         XCTAssertEqual(notification.userInfo?[AgentModelsSettingsNotification.sourceWorkspaceIDKey] as? UUID, workspace.id)
         XCTAssertNil(notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey])
+    }
+
+    func testWorkspaceProfileWriteRejectsQuickApplyBeforeDebounce() throws {
+        let fixture = try makeFixture()
+        let workspace = WorkspaceModel(name: "Scoped Project", repoPaths: [])
+        fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspace.id, mode: .useWorkspaceOverrides)
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: fixture.store)
+        let wizard = RecommendationWizardViewModel(engine: fixture.engine, settingsStore: fixture.store, workspaceManager: manager)
+        let external = AIModel.claude4Sonnet.rawValue
+        fixture.store.setWorkspaceAgentModelsProfile(
+            workspaceID: workspace.id,
+            profile: AgentModelsSettingsProfile(planningModelRaw: external)
+        )
+
+        wizard.applyAllRecommendations()
+        XCTAssertEqual(fixture.store.workspaceAgentModelsProfile(for: workspace.id)?.planningModelRaw, external)
+        XCTAssertFalse(fixture.engine.hasCompletedRecently(workspaceID: workspace.id))
+
+        // The rejected action refreshed the wizard. A different workspace cannot stale it again.
+        fixture.store.setWorkspaceAgentModelsProfile(workspaceID: UUID(), profile: AgentModelsSettingsProfile())
+        wizard.applyAllRecommendations()
+        let recommended = try recommendedOpenAIModelRaw(from: fixture.engine)
+        XCTAssertEqual(fixture.store.workspaceAgentModelsProfile(for: workspace.id)?.planningModelRaw, recommended)
     }
 
     func testInheritanceChangeRecomputesWorkspaceTargetBeforeQuickApply() throws {
@@ -163,6 +301,43 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
                 workspace.id
             )
         }
+    }
+
+    func testSettingsBulkApplySeparatesWorkspaceEditsFromGlobalPresetExposure() throws {
+        let fixture = try makeFixture()
+        let workspaceID = UUID()
+        fixture.store.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: AgentModelsSettingsProfile())
+        fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useWorkspaceOverrides)
+        fixture.store.setMCPShowModelPresets(true)
+        fixture.store.setMCPTemporarilyDisablePresets(false)
+        let center = NotificationCenter()
+        let settings = AgentModelsSettingsViewModel(
+            apiSettingsVM: fixture.apiSettings,
+            workspaceID: workspaceID,
+            settingsManager: fixture.store,
+            settingsStore: fixture.store,
+            notificationCenter: center
+        )
+        XCTAssertNotNil(settings.recommendations.chatModel)
+        XCTAssertEqual(settings.recommendations.mcpPresetExposure?.shouldTemporarilyDisablePresets, true)
+        // Another window turned off the entire feature after the cached recommendation.
+        fixture.store.setMCPShowModelPresets(false)
+        var events: [Notification] = []
+        let subscription = center.publisher(for: .recommendationsDidApply).sink { events.append($0) }
+        defer { subscription.cancel() }
+
+        settings.applyAllRecommendations(includePresetExposure: true)
+
+        XCTAssertTrue(fixture.store.mcpShowModelPresets())
+        XCTAssertTrue(fixture.store.mcpTemporarilyDisablePresets())
+        XCTAssertEqual(events.count, 2)
+        let first = try XCTUnwrap(events.first?.userInfo)
+        let last = try XCTUnwrap(events.last?.userInfo)
+        XCTAssertEqual(first[AgentModelsSettingsNotification.workspaceIDKey] as? UUID, workspaceID)
+        XCTAssertEqual(last[AgentModelsSettingsNotification.scopeKey] as? String, AgentModelsSettingsNotification.Scope.global.rawValue)
+        XCTAssertNil(last[AgentModelsSettingsNotification.workspaceIDKey])
+        XCTAssertEqual(last[AgentModelsSettingsNotification.sourceWorkspaceIDKey] as? UUID, workspaceID)
+        XCTAssertEqual(last["reason"] as? String, "agent_models.apply_all_recommendations")
     }
 
     func testPresetOnlyWorkspaceTargetNotifiesGlobalScope() throws {
@@ -306,14 +481,7 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         )
         store.installApplicationEventBridge()
         store.setGlobalRecommendationProviderFilter([.openAI])
-        let keyManager = KeyManager(
-            secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
-        )
-        let apiSettings = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keyManager),
-            keyManager: keyManager,
-            loadStoredDataOnInit: false
-        )
+        let apiSettings = makeOfflineAPISettings()
         apiSettings.openAIApiKey = "test-key"
         apiSettings.isOpenAIKeyValid = true
         let engine = AutoRecommendationEngine(
@@ -324,21 +492,33 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         return (store, engine, apiSettings)
     }
 
-    private func makeWorkspaceManager(workspaces: [WorkspaceModel]) -> WorkspaceManagerViewModel {
-        let fileManager = WorkspaceFilesViewModel()
+    private func makeOfflineAPISettings() -> APISettingsViewModel {
         let keyManager = KeyManager(
             secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
         )
-        let apiSettings = APISettingsViewModel(
+        return APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keyManager),
             keyManager: keyManager,
-            loadStoredDataOnInit: false
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
+    }
+
+    private func makeWorkspaceManager(
+        workspaces: [WorkspaceModel],
+        store: GlobalSettingsStore? = nil,
+        api: APISettingsViewModel? = nil
+    ) -> WorkspaceManagerViewModel {
+        let fileManager = WorkspaceFilesViewModel()
+        let apiSettings = api ?? makeOfflineAPISettings()
         let prompt = PromptViewModel(
             fileManager: fileManager,
             apiSettingsViewModel: apiSettings,
             windowID: -1,
-            settingsManager: WindowSettingsManager(windowID: -1)
+            settingsManager: WindowSettingsManager(windowID: -1, store: store),
+            refreshAvailableModelsOnInit: false
         )
         let manager = WorkspaceManagerViewModel(
             fileManager: fileManager,

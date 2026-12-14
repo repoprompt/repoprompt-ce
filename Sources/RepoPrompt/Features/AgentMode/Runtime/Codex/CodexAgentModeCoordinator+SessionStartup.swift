@@ -80,7 +80,7 @@ extension CodexAgentModeCoordinator {
         }
         // A companion approval must not survive into an ordinary replacement controller.
         if session.codexControllerFeatureState?.computerUseEnabled == true {
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()

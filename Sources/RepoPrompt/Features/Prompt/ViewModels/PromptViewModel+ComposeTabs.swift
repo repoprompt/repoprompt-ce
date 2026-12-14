@@ -553,19 +553,17 @@ extension PromptViewModel {
     /// Create a fork-duplicate tab in the background (without switching to it).
     /// Copies all compose tab state (selection, prompt, expansions, overrides, etc.)
     /// but replaces agent and chat bindings so the forked tab gets fresh sessions.
-    /// A creation owner may provide its allocated Agent identity before the tab is published.
+    /// The fork stays unbound until its transcript writer acknowledges the first save.
     /// - Parameter sourceTabID: The specific tab to duplicate. Avoids racing with active-tab changes.
     @MainActor
     func createBackgroundForkComposeTab(
         sourceTabID: UUID, named name: String? = nil,
-        freshAgentSessionID: UUID? = nil,
         schedulesWorkspaceSave: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ComposeTabState? {
         await createBackgroundComposeTab(
             strategy: .forkDuplicate(sourceTabID: sourceTabID), name: name,
-            freshAgentSessionID: freshAgentSessionID,
             schedulesWorkspaceSave: schedulesWorkspaceSave,
             isMutationContextCurrent: isMutationContextCurrent,
             onCreated: onCreated
@@ -1133,23 +1131,30 @@ extension PromptViewModel {
     }
 
     @MainActor
-    func renameComposeTab(_ id: UUID, to newName: String) {
+    @discardableResult
+    func renameComposeTab(_ id: UUID, to newName: String) -> Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let manager = workspaceManager,
-              let workspace = manager.activeWorkspace else { return }
+              let workspace = manager.activeWorkspace else { return false }
         let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [id]) { _, tab in
             tab.name = trimmed
             tab.lastModified = Date()
         }
-        guard changed.contains(id) else { return }
+        guard changed.contains(id) else { return false }
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
+        notifyComposeTabRenamed(id, to: trimmed)
+        return true
+    }
+
+    @MainActor
+    func notifyComposeTabRenamed(_ id: UUID, to name: String) {
         NotificationCenter.default.post(
             name: .composeTabNameChanged,
             object: nil,
-            userInfo: ["tabID": id, "windowID": windowID, "name": trimmed]
+            userInfo: ["tabID": id, "windowID": windowID, "name": name]
         )
     }
 

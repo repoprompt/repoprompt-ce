@@ -112,10 +112,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             })
             XCTAssertNotEqual(destination.tabID, fixture.sourceTabID)
             XCTAssertEqual(failedSaveSessionIDs.filter { $0 == failure.sessionID }, [failure.sessionID])
-            XCTAssertEqual(
-                fixture.window.workspaceManager.activeAgentSessionID(forTabID: destination.tabID),
-                failure.sessionID
-            )
+            let manager = fixture.window.workspaceManager
+            let unbound = try XCTUnwrap(manager.uniqueSessionCarrier(tabID: destination.tabID))
+            XCTAssertNil(unbound.tab.activeAgentSessionID, "The failed transcript must not publish its UUID to the workspace.")
+            XCTAssertEqual(destination.activeAgentSessionID, failure.sessionID, "The same live writer must own the retry.")
             XCTAssertFalse(inheritanceWasCalled)
             XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
             XCTAssertTrue(destination.qualifiedRestorationReadiness.isCreating)
@@ -148,6 +148,9 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: retryFile))
             XCTAssertEqual(saved.id, failure.sessionID)
             XCTAssertEqual(saved.composeTabID, destination.tabID)
+            let published = try XCTUnwrap(manager.uniqueSessionCarrier(tabID: destination.tabID))
+            XCTAssertEqual(published.workspaceID, unbound.workspaceID)
+            XCTAssertEqual(published.tab.activeAgentSessionID, saved.id)
             XCTAssertEqual(saved.toLiveItems().map(\.text), destination.items.map(\.text))
             XCTAssertEqual(destination.qualifiedRestorationReadiness, .authoritative(retry.bindingToken, .freshBindingDurablyCreated))
             XCTAssertNil(fixture.viewModel.captureSessionCreationRetry(for: destination))
@@ -3938,11 +3941,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.installRunID(UUID())
                 session.beginRunAttempt(source: "test.forceSwitchInteraction")
                 session.waitingPrompt = "answer?"
-                session.pendingApproval = AgentApprovalRequest(
+                session.enqueuePendingApproval(AgentApprovalRequest(
                     requestID: .codex(.fixture(.int(1))),
                     method: "item/commandExecution/requestApproval",
                     kind: .commandExecution, threadID: "t", turnID: "t", itemID: "i"
-                )
+                ))
                 AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
                 var saves = 0
                 vm.test_setAgentSessionSaver { _, _, _ in
@@ -4264,11 +4267,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let provider = session.selectedAgent
                     session.pendingHandoff = .init(payload: "foreign-slot", createdAt: Date())
                     if awaitingApproval {
-                        session.pendingApproval = AgentApprovalRequest(
+                        session.enqueuePendingApproval(AgentApprovalRequest(
                             requestID: .codex(.fixture(.int(1))),
                             method: "item/commandExecution/requestApproval",
                             kind: .commandExecution, threadID: "t", turnID: "t", itemID: "i"
-                        )
+                        ))
                     } else {
                         session.mcpFollowUpRunPending = true
                     }

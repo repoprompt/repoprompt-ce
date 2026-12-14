@@ -541,12 +541,14 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             nil
         }
 
-        func startManagedChatgptLogin(openURL _: @MainActor @escaping @Sendable (URL) -> Void) async -> CodexManagedChatgptLoginResult {
+        func startManagedChatgptLogin(
+            openURL _: @escaping @Sendable (URL) async -> Void
+        ) async -> CodexManagedChatgptLoginResult {
             .failed(message: "unused")
         }
 
         func startManagedChatgptDeviceCodeLogin(
-            presentDeviceCode _: @MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void
+            presentDeviceCode _: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
         ) async -> CodexManagedChatgptLoginResult {
             .failed(message: "unused")
         }

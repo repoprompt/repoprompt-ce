@@ -653,35 +653,32 @@ extension OracleViewModel {
 
     // MARK: - Clone Sessions for Agent Fork
 
-    /// Clones all tab-scoped chat sessions (Oracle) from one compose tab to another.
-    /// Creates deep copies with new IDs, sets `composeTabID` to the destination, persists them,
-    /// and optionally sets the destination tab's active chat session to the clone of the source's active session.
-    ///
-    /// - Parameters:
-    ///   - sourceTabID: The compose tab to copy sessions from.
-    ///   - destTabID: The compose tab to copy sessions into.
-    ///   - setActiveSessionToClonedSourceActive: When true (default), sets the destination tab's
-    ///     `activeChatSessionID` to the clone of the source tab's active chat session.
-    /// - Returns: A mapping of source session ID → cloned session ID.
+    /// Clone the captured history only while both handoff endpoints and selections still match.
+    /// Read stubs without hydrating the live Oracle model across a workspace change.
     @MainActor
-    @discardableResult
     func cloneChatSessions(
-        fromTabID sourceTabID: UUID,
-        toTabID destTabID: UUID,
-        setActiveSessionToClonedSourceActive: Bool = true
-    ) async throws -> [UUID: UUID] {
-        let sourceSessions = sessions(forTabID: sourceTabID)
-        guard !sourceSessions.isEmpty else { return [:] }
-
-        let sourceActiveID = workspaceManager.activeChatSessionID(forTabID: sourceTabID)
-        var idMapping: [UUID: UUID] = [:]
-
+        _ sourceSessions: [ChatSession], activeID: UUID?, toTabID destTabID: UUID, isCurrent: @MainActor () -> Bool
+    ) async -> UUID? {
+        var firstClone: UUID?
+        var activeClone: UUID?
         for sourceSession in sourceSessions {
-            // Force-load the full session to avoid copying empty stubs
-            guard let fullSession = await ensureSessionLoadedForBackground(sourceSession) else {
-                print("[OracleVM] Warning: skipping session \(sourceSession.id) (\(sourceSession.name)) during fork clone — could not load")
-                continue
+            guard isCurrent() else { return nil }
+            func matchesSource(_ chat: ChatSession) -> Bool {
+                chat.id == sourceSession.id && chat.workspaceID == sourceSession.workspaceID
+                    && chat.composeTabID == sourceSession.composeTabID && chat.agentModeSessionID == sourceSession.agentModeSessionID
             }
+            let fullSession: ChatSession
+            if sourceSession.isListStub {
+                guard let fileURL = sourceSession.fileURL, let loaded = try? await chatData.loadChatSession(from: fileURL),
+                      matchesSource(loaded) else { continue }
+                fullSession = loaded
+            } else {
+                fullSession = sourceSession
+            }
+            guard isCurrent() else { return nil }
+            // Disk saves apply their own timestamp, so compare the list revision to the
+            // captured list entry and the disk identity to its requested owner.
+            guard sessions.contains(where: { matchesSource($0) && $0.savedAt == sourceSession.savedAt }) else { continue }
 
             let clonedID = UUID()
 
@@ -716,26 +713,16 @@ extension OracleViewModel {
                 continue
             }
 
-            // Register as a list stub in memory (lazy-loaded when activated)
+            guard isCurrent() else { return nil }
             sessions.append(cloned.listStub())
-            idMapping[fullSession.id] = clonedID
+            if firstClone == nil { firstClone = clonedID }
+            if fullSession.id == activeID { activeClone = clonedID }
         }
 
-        // Set destination tab's active chat session to the clone of the source active.
-        // If the source active wasn't cloned (or was nil), fall back to the first clone
-        // to prevent ensureActiveSessionForCurrentTab from creating a blank "New Chat".
-        if setActiveSessionToClonedSourceActive, !idMapping.isEmpty {
-            let clonedActive: UUID = if let srcActive = sourceActiveID, let mapped = idMapping[srcActive] {
-                mapped
-            } else {
-                // Deterministic fallback: use the clone of the first source session
-                idMapping[sourceSessions.first!.id] ?? idMapping.values.first!
-            }
-            workspaceManager.setActiveChatSessionID(clonedActive, forTabID: destTabID)
-        }
-
+        guard let selected = activeClone ?? firstClone, isCurrent() else { return nil }
+        workspaceManager.setActiveChatSessionID(selected, forTabID: destTabID)
         refreshSessionLists()
-        return idMapping
+        return selected
     }
 
     /// Forks the current chat session from the specified message ID.

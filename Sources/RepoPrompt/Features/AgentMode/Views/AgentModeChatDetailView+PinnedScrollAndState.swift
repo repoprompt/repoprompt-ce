@@ -6,6 +6,25 @@ import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
+extension AgentTranscriptRenderBlock {
+    var supportsActivityExpansion: Bool {
+        switch kind {
+        case .activityCluster:
+            !rows.isEmpty
+        case .groupedHistory:
+            !(groupedHistory?.sections.isEmpty ?? true)
+        case .request, .collapsedHistoryRange, .standaloneAssistant, .standaloneTool, .standaloneNote, .middleSummary, .conclusion:
+            false
+        }
+    }
+
+    /// A deliberate collapse still owns its children. Only an inert header needs
+    /// a separate message surface, outside the disclosure button's hit target.
+    func showsInlineAssistantRows(locked: Bool) -> Bool {
+        kind == .groupedHistory && !rows.isEmpty && (locked || !supportsActivityExpansion)
+    }
+}
+
 extension AgentModeChatDetailView {
     var isHigherPriorityScrollMaintenanceActive: Bool {
         smoothPinnedSendState != nil
@@ -939,19 +958,8 @@ extension AgentModeChatDetailView {
         transcriptPresentation.visibleBlocks
     }
 
-    func transcriptBlockSupportsExpansion(_ block: AgentTranscriptRenderBlock) -> Bool {
-        switch block.kind {
-        case .activityCluster:
-            !block.rows.isEmpty
-        case .groupedHistory:
-            !(block.groupedHistory?.sections.isEmpty ?? true)
-        case .request, .collapsedHistoryRange, .standaloneAssistant, .standaloneTool, .standaloneNote, .middleSummary, .conclusion:
-            false
-        }
-    }
-
     func persistedTranscriptBlockExpansion(for block: AgentTranscriptRenderBlock) -> Bool {
-        guard transcriptBlockSupportsExpansion(block) else { return false }
+        guard block.supportsActivityExpansion else { return false }
         return transcriptBlockExpansion[block.id] ?? (block.defaultPresentation == .expanded)
     }
 
@@ -973,7 +981,7 @@ extension AgentModeChatDetailView {
         {
             return false
         }
-        guard transcriptBlockSupportsExpansion(block) else { return false }
+        guard block.supportsActivityExpansion else { return false }
         return persistedTranscriptBlockExpansion(for: block)
     }
 
@@ -991,6 +999,7 @@ extension AgentModeChatDetailView {
         case .activityCluster:
             return isTranscriptBlockExpanded(block) ? block.rows : []
         case .groupedHistory:
+            if block.showsInlineAssistantRows(locked: isDynamicSummaryLockTarget(block)) { return block.rows }
             guard isTranscriptBlockExpanded(block), let groupedHistory = block.groupedHistory else { return [] }
             return groupedHistory.sections.flatMap { section in
                 section.childBlocks.flatMap { renderedRows(for: $0) }

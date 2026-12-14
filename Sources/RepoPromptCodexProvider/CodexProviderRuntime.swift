@@ -1,6 +1,11 @@
 import Foundation
 
 package enum CodexProviderRuntime {
+    package static func isCodexExecutableUnavailableMessage(_ message: String) -> Bool {
+        message.trimmingCharacters(in: .whitespacesAndNewlines)
+            .hasPrefix("RepoPrompt could not start Codex:")
+    }
+
     package enum Source: Equatable {
         case bundled(target: String)
         case externalOverride

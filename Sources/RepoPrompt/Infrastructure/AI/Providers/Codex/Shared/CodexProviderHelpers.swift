@@ -205,8 +205,7 @@ enum CodexProviderHelpers {
     }
 
     static func isCodexExecutableUnavailableMessage(_ message: String) -> Bool {
-        message.trimmingCharacters(in: .whitespacesAndNewlines)
-            .hasPrefix("RepoPrompt could not start Codex:")
+        CodexProviderRuntime.isCodexExecutableUnavailableMessage(message)
     }
 
     /// Extracts the name of a broken MCP server from Codex CLI stderr output.

@@ -274,19 +274,19 @@ final class AgentPendingInteractionDescriptorTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID())
         let approvalID = UUID()
         session.pendingAskUser = makeAskUser()
-        session.pendingApproval = makeApproval(id: approvalID)
+        session.enqueuePendingApproval(makeApproval(id: approvalID))
 
         let descriptor = AgentPendingInteractionDescriptor.make(from: session)
         XCTAssertEqual(descriptor?.kind, .approval, "An approval card outranks an ask_user card")
         XCTAssertEqual(descriptor?.id, approvalID)
 
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         XCTAssertEqual(AgentPendingInteractionDescriptor.make(from: session)?.kind, .askUser)
     }
 
     func testApprovalCarriesExactCommand() throws {
         let session = AgentTabSession(tabID: UUID())
-        session.pendingApproval = makeApproval(command: "swift test ")
+        session.enqueuePendingApproval(makeApproval(command: "swift test "))
         let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: session))
         XCTAssertEqual(descriptor.command, "swift test ", "Commands are never trimmed or rewritten")
         XCTAssertEqual(descriptor.approvalKind, .commandExecution)

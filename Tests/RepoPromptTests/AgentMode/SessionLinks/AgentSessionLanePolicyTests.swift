@@ -506,12 +506,12 @@ final class AgentSessionLanePolicyTests: XCTestCase {
             XCTAssertEqual(source.createdByOverseerSessionID, sourceCreatorID)
             XCTAssertEqual(source.items.count, 2)
             viewModel.setAgentModeActive(true)
-            var savedCreator: UUID?
-            var saveWasCalled = false
+            // The source may autosave during activation. Check all writes for the child,
+            // regardless of which tab saves last.
+            var saves: [AgentSession] = []
             viewModel.test_setAgentSessionSaver { session, _, _ in
-                savedCreator = session.createdByOverseerSessionID
-                saveWasCalled = true
-                return root.appendingPathComponent("handoff-session.json")
+                saves.append(session)
+                return root.appendingPathComponent("\(session.id).json")
             }
             let cutoff = try XCTUnwrap(source.items.last?.id)
             let destinationTabID = try await viewModel.prepareHandoffToNewTab(
@@ -520,9 +520,17 @@ final class AgentSessionLanePolicyTests: XCTestCase {
                 destinationModelRaw: source.selectedModelRaw,
                 destinationReasoningEffortRaw: source.selectedReasoningEffortRaw
             )
-            XCTAssertTrue(saveWasCalled)
-            XCTAssertNil(savedCreator)
-            XCTAssertNil(viewModel.sessions[destinationTabID]?.createdByOverseerSessionID)
+            let child = try XCTUnwrap(viewModel.sessions[destinationTabID])
+            let childID = try XCTUnwrap(child.activeAgentSessionID)
+            XCTAssertNotEqual(childID, sourceSessionID)
+            let childSaves = saves.filter { $0.composeTabID == destinationTabID || $0.id == childID }
+            XCTAssertFalse(childSaves.isEmpty)
+            for save in childSaves {
+                XCTAssertEqual(save.id, childID)
+                XCTAssertEqual(save.composeTabID, destinationTabID)
+                XCTAssertNil(save.createdByOverseerSessionID)
+            }
+            XCTAssertNil(child.createdByOverseerSessionID)
             XCTAssertEqual(source.createdByOverseerSessionID, sourceCreatorID)
         } catch {
             await cleanup()
