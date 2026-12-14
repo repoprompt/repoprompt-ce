@@ -155,6 +155,7 @@ final class WindowRestoreCoordinator {
     private var openingTask: Task<Void, Never>?
     private var deadlineTask: Task<Void, Never>?
     private var openingLoopFinished = false
+    private var isTerminating = false
     private var skippedEntryCount = 0
 
     init(configuration: Configuration = Configuration()) {
@@ -270,7 +271,7 @@ final class WindowRestoreCoordinator {
         entries loaded: [WindowSessionEntry],
         policy: WindowStartupRestorePolicy = .allSavedWindows
     ) {
-        guard phase == .loading else { return }
+        guard !isTerminating, phase == .loading else { return }
         guard policy.restoresSavedWindows else {
             persistenceGate.finishRestoreSessionLoad(pendingEntryCount: 0)
             pendingLaunchWindowID = nil
@@ -316,18 +317,21 @@ final class WindowRestoreCoordinator {
         }
 
         transition(to: .opening)
+        guard !isTerminating else { return }
         if let launchWindowID = pendingLaunchWindowID {
             pendingLaunchWindowID = nil
             if let initialIndex = initialSlotIndexForLaunchWindow() {
                 assign(slotIndex: initialIndex, to: launchWindowID)
             }
         }
+        guard !isTerminating else { return }
         startOpeningLoop()
         startSettleDeadline()
     }
 
     /// Cancels background tasks during app shutdown without mutating preserved slots.
     func cancelForTermination() {
+        isTerminating = true
         openingTask?.cancel()
         openingTask = nil
         deadlineTask?.cancel()
@@ -344,6 +348,7 @@ final class WindowRestoreCoordinator {
         intent: MainWindowOpenIntent?,
         matchingRestoreWorkspaceID: UUID? = nil
     ) -> Bool {
+        guard !isTerminating else { return false }
         switch intent {
         case let .restore(slotID):
             guard phase == .opening,
@@ -388,33 +393,38 @@ final class WindowRestoreCoordinator {
     }
 
     func windowUnregistered(windowID: Int) {
+        guard !isTerminating else { return }
         if pendingLaunchWindowID == windowID {
             pendingLaunchWindowID = nil
             launchWindowClaimed = false
         }
-        persistenceGate.finishRestoringWindow(windowID)
+        var freedCapacity = false
         for index in slots.indices {
             if case .applying(windowID) = slots[index].state {
                 slots[index].state = .closedByUser
+                freedCapacity = true
             }
         }
-        onRestoreProgress?()
-        checkSettled()
+        finishAttempt(windowID: windowID, freedCapacity: freedCapacity)
     }
 
     /// Called by the window when its restore attempt finished (successfully or not).
     func entryApplied(windowID: Int) {
-        guard let index = slots.firstIndex(where: { $0.state == .applying(windowID: windowID) }) else {
-            persistenceGate.finishRestoringWindow(windowID)
-            onRestoreProgress?()
-            return
+        guard !isTerminating else { return }
+        let index = slots.firstIndex { $0.state == .applying(windowID: windowID) }
+        if let index {
+            slots[index].state = .applied(windowID: windowID)
         }
-        slots[index].state = .applied(windowID: windowID)
+        finishAttempt(windowID: windowID, freedCapacity: index != nil)
+    }
+
+    private func finishAttempt(windowID: Int, freedCapacity: Bool) {
         persistenceGate.finishRestoringWindow(windowID)
         onRestoreProgress?()
         checkSettled()
-        // Only a matched completion frees capacity. Shutdown clears the timer while still opening.
-        if phase == .opening, deadlineTask != nil {
+        // Closing an applying window releases the same slot as completing it. A duplicate
+        // completion or an unrelated close must never extend a stalled restore.
+        if freedCapacity, phase == .opening, deadlineTask != nil {
             startSettleDeadline()
         }
     }
@@ -609,7 +619,7 @@ final class WindowRestoreCoordinator {
     }
 
     private func checkSettled() {
-        guard phase == .opening, openingLoopFinished, slots.allSatisfy(\.state.isTerminal) else { return }
+        guard !isTerminating, phase == .opening, openingLoopFinished, slots.allSatisfy(\.state.isTerminal) else { return }
         deadlineTask?.cancel()
         deadlineTask = nil
         let failed = failedSlotCount
