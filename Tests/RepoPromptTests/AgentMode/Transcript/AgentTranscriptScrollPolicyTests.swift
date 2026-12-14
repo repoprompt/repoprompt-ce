@@ -971,6 +971,41 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(late.resolve(.finish, for: row, revision: 4), .finish)
     }
 
+    func testRestoreKeepsOnePlacementUntilDeadlineAndCorrectsOnlyMissingOrDisplacedBottom() {
+        let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
+        let id = request.witnessID
+        var layout = Reveal.RestoreLayout()
+        let deadline = Reveal.Event.deadline(request.id)
+        var neverMounted = layout
+        XCTAssertEqual(neverMounted.landing(for: deadline, witnessID: id, measuredAtBottom: true), .finish)
+        let frame = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: .zero)
+        XCTAssertEqual(layout.landing(for: .reveal(id), witnessID: id, measuredAtBottom: true), .place)
+        XCTAssertEqual(layout.landing(for: .tail(frame), witnessID: id, measuredAtBottom: false), .wait)
+        XCTAssertEqual(request.action(for: deadline, scope: 1, entryID: 10, revision: 4, canScroll: false), .cancel)
+        XCTAssertEqual(request.action(for: deadline, scope: 2, entryID: 10, revision: 4, canScroll: true), .cancel)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: true), .finishInPlace)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: false), .finish)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: UUID(), measuredAtBottom: true), .finish)
+    }
+
+    func testUserScrollAfterFirstRestorePlacementCancelsDeadlineCorrection() {
+        let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
+        let id = request.witnessID
+        let tail = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: .zero)
+        var layout = Reveal.RestoreLayout()
+        func resolve(_ event: Reveal.Event, userScrolling: Bool) -> Reveal.Action {
+            let action = request.action(
+                for: event, scope: 1, entryID: 10, revision: 4, canScroll: !userScrolling
+            )
+            return layout.resolve(action, for: event, revision: 4)
+        }
+        XCTAssertEqual(resolve(.reveal(id), userScrolling: false), .reveal)
+        XCTAssertEqual(resolve(.tail(tail), userScrolling: false), .finish)
+        XCTAssertEqual(layout.landing(for: .tail(tail), witnessID: id, measuredAtBottom: false), .place)
+        // A fresh geometry change after this point belongs to the user.
+        XCTAssertEqual(resolve(.deadline(request.id), userScrolling: true), .cancel)
+    }
+
     func testRevealPolicyRejectsStaleScopeAndRetargetsWithoutRestartingDeadline() {
         var reveal = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
         let oldWitness = reveal.witnessID

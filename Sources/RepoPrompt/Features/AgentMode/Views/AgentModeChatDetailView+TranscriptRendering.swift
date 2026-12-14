@@ -505,7 +505,8 @@ extension AgentModeChatDetailView {
 
         let restoreToken: UInt64?
         let move: (AnyHashable) -> Void
-        let complete: () -> Void
+        let place: () -> Void
+        let finish: () -> Void
     }
 
     var bottomRevealScope: BottomRevealScope {
@@ -553,8 +554,27 @@ extension AgentModeChatDetailView {
         case .reveal:
             if let entry { reveal.move(bottomRevealScrollID(for: entry)) }
         case .finish:
-            pendingBottomReveal = nil
-            reveal.complete()
+            let landing: BottomReveal.RestoreLayout.Landing
+            if reveal.restoreToken != nil {
+                let measuredAtBottom = isNearBottom && currentRehydrateLayoutSampleKey != nil
+                    && currentRehydrateLayoutSampleKey == currentRehydrateLayoutKey()
+                landing = scrollEngine.restoreLayout.landing(
+                    for: event, witnessID: reveal.witnessID, measuredAtBottom: measuredAtBottom
+                )
+            } else {
+                landing = .finish
+            }
+            switch landing {
+            case .wait: break
+            case .place:
+                // Only a sample taken after this move can confirm it at the deadline.
+                currentRehydrateLayoutSampleKey = nil
+                reveal.place()
+            case .finish, .finishInPlace:
+                pendingBottomReveal = nil
+                if landing == .finish { reveal.place() }
+                reveal.finish()
+            }
         }
     }
 

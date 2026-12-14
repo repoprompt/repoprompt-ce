@@ -75,6 +75,24 @@ struct TranscriptBottomReveal<Scope: Equatable, EntryID: Equatable> {
         private var readyID: UUID?
         private var earlyRow: TranscriptBottomRevealFrame?
         private var earlyTail: TranscriptBottomRevealFrame?
+        private var placedWitnessID: UUID?
+
+        enum Landing: Equatable {
+            case place, wait, finish, finishInPlace
+        }
+
+        /// A visible row is an invitation to scroll, not evidence that the
+        /// bottom stayed put. Keep the original deadline (and cancellation)
+        /// through lazy height corrections. Place at most once per witness
+        /// before that deadline. Ordinary scrolling never enters this path.
+        mutating func landing(for event: Event, witnessID: UUID, measuredAtBottom: Bool) -> Landing {
+            if case .deadline = event {
+                return placedWitnessID == witnessID && measuredAtBottom ? .finishInPlace : .finish
+            }
+            guard placedWitnessID != witnessID else { return .wait }
+            placedWitnessID = witnessID
+            return .place
+        }
 
         mutating func resolve(_ action: Action, for event: Event, revision: Int) -> Action {
             switch (action, event) {
