@@ -291,6 +291,7 @@ enum RecommendationApplyNotification {
         sourceWorkspaceID: UUID,
         agentModelsScope: AgentModelsEditingScope?,
         includesPresetExposure: Bool,
+        reason: String? = nil,
         object: Any? = nil,
         notificationCenter: NotificationCenter = .default
     ) {
@@ -303,14 +304,9 @@ enum RecommendationApplyNotification {
         }
 
         for scope in affectedScopes {
-            notificationCenter.post(
-                name: .recommendationsDidApply,
-                object: object,
-                userInfo: AgentModelsSettingsNotification.userInfo(
-                    scope: scope,
-                    sourceWorkspaceID: sourceWorkspaceID
-                )
-            )
+            var info = AgentModelsSettingsNotification.userInfo(scope: scope, sourceWorkspaceID: sourceWorkspaceID)
+            if let reason { info["reason"] = reason }
+            notificationCenter.post(name: .recommendationsDidApply, object: object, userInfo: info)
         }
     }
 }

@@ -2,8 +2,8 @@ import CryptoKit
 import Darwin
 import Foundation
 
-enum CodexGlobalInstructionsProjection {
-    enum Failure: Error, LocalizedError {
+package enum CodexGlobalInstructionsProjection {
+    package enum Failure: Error, LocalizedError {
         case sourceUnreadable(URL, String)
         case manifestInvalid(URL, String)
         case unownedDestination(URL)
@@ -13,7 +13,7 @@ enum CodexGlobalInstructionsProjection {
         case destinationMutationFailed(URL, String)
         case manifestMutationFailed(URL, String)
 
-        var errorDescription: String? {
+        package var errorDescription: String? {
             switch self {
             case let .sourceUnreadable(url, detail):
                 "RepoPrompt could not read the global Codex instruction file at `\(url.path)` (\(detail)). Neither managed instruction file was changed."
@@ -76,7 +76,7 @@ enum CodexGlobalInstructionsProjection {
     private static let manifestName = ".repoprompt-agents-projection.json"
     private static let lock = NSLock()
 
-    static func prepare(
+    package static func prepare(
         ordinaryCodexHome: URL,
         managedCodexHome: URL,
         fileManager: FileManager = .default

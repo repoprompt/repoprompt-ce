@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptCodexProvider
 
 @MainActor
 protocol CodexManagedSessionShutdownParticipant: AnyObject {

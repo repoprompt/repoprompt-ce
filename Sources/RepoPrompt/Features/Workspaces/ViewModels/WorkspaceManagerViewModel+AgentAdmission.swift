@@ -169,7 +169,7 @@ extension WorkspaceManagerViewModel {
         await recoverProvisionalAgentAdmission(identity, mutation: .clearBinding)
     }
 
-    private func recoverProvisionalAgentAdmission(
+    func recoverProvisionalAgentAdmission(
         _ identity: AgentProvisionalAdmissionIdentity,
         mutation: AgentAdmissionRecoveryMutation
     ) async -> AgentAdmissionRecoveryOutcome {
@@ -251,7 +251,7 @@ extension WorkspaceManagerViewModel {
                 guard let prepared = promptViewModel.prepareProvisionalAgentAdmissionProjectionRemoval(identity)
                 else { return nil }
                 promptMutation = .remove(prepared)
-            case .clearBinding:
+            case .clearBinding, .clearBindingRestoringName:
                 var live = workspaces[index]
                 live.composeTabs = promptViewModel.currentComposeTabs
                 live.stashedTabs = promptViewModel.currentStashedTabs
