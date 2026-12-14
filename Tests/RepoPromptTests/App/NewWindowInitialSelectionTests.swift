@@ -39,6 +39,71 @@ import XCTest
             } catch is CancellationError {}
         }
 
+        func testAgentFolderCreatesOneSavedWorkspaceAndReusesItThroughSymlink() async throws {
+            try await Fixture.run { f in
+                let root = f.base.appendingPathComponent("project", isDirectory: true)
+                let alias = f.base.appendingPathComponent("alias")
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let path = try XCTUnwrap(DomainWorkspaceAuthorityClient.canonicalAgentFolder(alias.path))
+                XCTAssertEqual(path, DomainWorkspaceAuthorityClient.canonicalAgentFolder(root.path))
+                let denied = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { false })
+                XCTAssertEqual(denied, .ineligible)
+                let before = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(before.entries.count, Fixture.standardSeeds.count)
+                let first = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                guard case let .resolved(id) = first else { return XCTFail("Expected a new saved workspace") }
+                let record = await client.canonicalWorkspaceSnapshot(id)
+                XCTAssertEqual(record?.document.metadata.isSavedWorkspace, true)
+                XCTAssertEqual(record?.document.metadata.repoPaths, [path])
+                let manager = f.makeManager()
+                let destination = await manager.savedAgentOpenDestination(id: id, client: client)
+                XCTAssertEqual(destination?.id, id)
+                XCTAssertNotEqual(manager.activeWorkspaceID, id)
+                let second = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                XCTAssertEqual(second, .resolved(id))
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, before.entries.count + 1)
+            }
+        }
+
+        func testAgentFolderMatchesAnyExactRootAndRefusesTies() async throws {
+            for ambiguous in [false, true] {
+                var seeds = Fixture.standardSeeds
+                seeds[1].repoPaths = ["/Users", "/Applications"]
+                seeds[2].repoPaths = ["/Users"]
+                seeds[2].isSavedWorkspace = ambiguous
+                try await Fixture.run(seeds: seeds) { f in
+                    let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                    let result = try await client.resolveAgentFolder("/Users", fileURL: f.workspaceURL(for:), canDispatch: { true })
+                    if ambiguous {
+                        guard case let .ambiguous(candidates) = result else { return XCTFail("Expected a choice of workspaces") }
+                        XCTAssertEqual(Set(candidates.map(\.workspaceID)), Set(seeds.dropFirst().map(\.id)))
+                        XCTAssertEqual(Set(candidates.map(\.name)), Set(seeds.dropFirst().map(\.name)))
+                    } else {
+                        XCTAssertEqual(result, .resolved(seeds[1].id))
+                    }
+                    let after = await client.store.catalogSummarySnapshot()
+                    XCTAssertEqual(after.entries.count, seeds.count)
+                }
+            }
+        }
+
+        func testAgentFolderRejectsMissingPathsAndFilesWithoutCreating() async throws {
+            try await Fixture.run { f in
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let file = f.base.appendingPathComponent("regular-file")
+                try Data().write(to: file)
+                for path in [file.path, f.base.appendingPathComponent("missing").path] {
+                    let result = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                    XCTAssertEqual(result, .unavailable)
+                }
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count)
+            }
+        }
+
         func testAgentOpenAcceptsLegacySavedWorkspaceAtLookupAndPublication() async throws {
             var destination = Fixture.model(id: Fixture.requestedID, name: "Legacy saved project")
             // Use an existing macOS directory outside the test runner's temporary tree.

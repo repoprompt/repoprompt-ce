@@ -2039,6 +2039,15 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         }
     }
 
+    func testOpenWorkspaceApprovalsAreOneTimeAndIdentifyTheFolder() {
+        let folder = WorkspaceApprovalRequest(clientID: "test", operation: .openWorkspace, folderPath: "/Users/test/project")
+        let saved = WorkspaceApprovalRequest(clientID: "test", operation: .openWorkspace, workspaceID: UUID())
+        XCTAssertFalse(folder.operation.allowsStandingApproval)
+        XCTAssertFalse(saved.operation.allowsStandingApproval)
+        XCTAssertTrue(folder.summary.contains("/Users/test/project"))
+        XCTAssertTrue(folder.detailedDescription.contains("create"))
+    }
+
     func testOneTimeWorkspaceApprovalRejectsInjectedStandingDecision() async {
         for allowsStanding in [false, true] {
             let broker = DomainMutationApprovalBroker()
@@ -2059,13 +2068,13 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         }
     }
 
-    func testOpenWorkspaceUsesExactUUIDAndRejectsSiblingOperationArguments() async throws {
+    func testOpenWorkspaceRequiresExactlyOneSelectorAndRejectsSiblingOperationArguments() async throws {
         let fixture = Fixture()
         let endpoint = fixture.makeEndpoint(session: UUID())
         fixture.endpoint = endpoint
         var service = fixture.service
         let workspace = UUID()
-        var opened: [UUID] = []
+        var opened: [SessionAdminMCPToolService.WorkspaceSelector] = []
         service.openWorkspace = { id, caller, window, _ in
             XCTAssertEqual(caller, endpoint)
             XCTAssertTrue(window === fixture.window)
@@ -2073,6 +2082,12 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             return .object(["status": .string("opened")])
         }
         for args: [String: Value] in [
+            ["op": .string("open_workspace")],
+            ["op": .string("open_workspace"), "workspace_id": .string(workspace.uuidString), "folder_path": .string("/Users")],
+            ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString), "workspace_id": .string(workspace.uuidString)],
+            ["op": .string("open_workspace"), "workspace_id": .string("invalid")],
+            ["op": .string("open_workspace"), "folder_path": .string("relative")],
+            ["op": .string("open_workspace"), "folder_path": .string("")],
             ["op": .string("open_workspace"), "workspace": .string("/tmp/some-folder")],
             ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString), "scope_id": .string(UUID().uuidString)]
         ] {
@@ -2080,12 +2095,14 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
                 _ = try await service.execute(args: args)
                 XCTFail("Expected exact argument refusal")
             } catch {
-                XCTAssertTrue(String(describing: error).contains("Use an exact saved workspace UUID"), "\(error)")
+                XCTAssertTrue(String(describing: error).contains("folder_path"), "\(error)")
             }
         }
         XCTAssertTrue(opened.isEmpty)
         _ = try await service.execute(args: ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString.lowercased())])
-        XCTAssertEqual(opened, [workspace])
+        _ = try await service.execute(args: ["op": .string("open_workspace"), "workspace_id": .string(workspace.uuidString)])
+        _ = try await service.execute(args: ["op": .string("open_workspace"), "folder_path": .string("~/Projects")])
+        XCTAssertEqual(opened, [.id(workspace), .id(workspace), .folder("~/Projects")])
         let status = try await fixture.call(["op": .string("scope_status")])
         let row = status["operation_catalog"]?.arrayValue?.compactMap(\.objectValue).first { $0["op"] == .string("open_workspace") }
         XCTAssertEqual(row?["authority"], .string("full_access_or_one_time_workspace_approval"))
@@ -12348,6 +12365,7 @@ final class OverseerAuthorizationEngineTests: XCTestCase {
             // The engine holds its runtime weakly; keep the runtime alive for the assertions.
             let scopes = runtime(fullAccess: fullAccess)
             let engine = scopes.authorization
+            XCTAssertEqual(engine.mayOpenWorkspaceWithoutApproval, fullAccess)
             for gate in OverseerAuthorizationGate.allCases {
                 XCTAssertEqual(
                     engine.waives(gate), fullAccess && gate.classification == .permission,

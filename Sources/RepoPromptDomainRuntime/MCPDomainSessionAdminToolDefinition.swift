@@ -60,7 +60,7 @@ package enum MCPDomainSessionAdminToolDefinition {
         - `release_scope`: give up one of your scopes with `scope_id` (revokes its nested scopes too), or cancel your own pending request with `request_id`. Selectors are exclusive. A granted request requires releasing its actual scope; canceling a request grants no authority.
         - `confirmation_status`: read one of your batch cards by `confirmation_id`.
 
-        - `open_workspace`: open a saved workspace in a new window, or reuse one already showing it. Pass its UUID as `workspace`. With Overseer Full Access off, opening requires one-time approval. Does not change your window or grant session access. No `idempotency_key`.
+        - `open_workspace`: pass either `workspace_id` or `folder_path`. Reuses a window or opens a new one without switching yours. Creates a saved workspace for an unmatched folder. For multiple matches, retry with a candidate UUID. Requires one-time approval unless Overseer Full Access is on.
 
         **Inventory** (observe; scope members only): `inventory` (filter, limit; history-backed and may be incomplete), `get` (session_id), `tree` (session_id? root), `links` (session_id?). `total_complete` describes the selected records/filter; `history_complete` describes the selected history coverage. Global endpoint/link/orphan coverage is separate. An incomplete zero never proves an empty workspace. Organization fields are omitted when `organization_complete` is false and unknown fields never match pin/group/archive filters.
         **Organize** (organize): `rename` (name), `set_pin` (pinned), `reorder_pins` (order + expected_order CAS), `set_group` (group; empty string ungroups), `reorder_groups` (workspace, order + expected_order CAS), `archive`, `unarchive`. Reversible calls return an `undo_token` for `undo`. Only sessions in a workspace an open window shows can be changed; others report `workspace_not_loaded`.
@@ -93,7 +93,15 @@ package enum MCPDomainSessionAdminToolDefinition {
                 ]),
                 "workspace": .object([
                     "type": .string("string"),
-                    "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID. [open_workspace] Exact saved workspace UUID.")
+                    "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID. [open_workspace] Alias for workspace_id.")
+                ]),
+                "workspace_id": .object([
+                    "type": .string("string"),
+                    "description": .string("[open_workspace] Saved workspace UUID. Omit folder_path.")
+                ]),
+                "folder_path": .object([
+                    "type": .string("string"),
+                    "description": .string("[open_workspace] Absolute folder path or ~/path. Matches an exact workspace root.")
                 ]),
                 "capabilities": .object([
                     "type": .string("array"),

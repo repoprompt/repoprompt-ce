@@ -334,6 +334,71 @@ struct DomainWorkspaceAuthorityClient {
         return resolution
     }
 
+    enum AgentFolderResolution: Equatable {
+        case resolved(UUID)
+        case ambiguous([DomainWorkspaceCatalogEntry])
+        case unavailable
+        case ineligible
+    }
+
+    nonisolated static func canonicalAgentFolder(_ path: String) -> String? {
+        guard let root = StandardizedPath.canonicalWorkspaceRootPath(path) else { return nil }
+        let resolved = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        return StandardizedPath.canonicalWorkspaceRootPath(resolved.path)
+    }
+
+    nonisolated static func matchesAgentFolder(_ path: String, roots: [String]) -> Bool {
+        guard let root = WorkspaceExactRootPath(path) else { return false }
+        return roots.contains {
+            guard let canonical = canonicalAgentFolder($0) else { return false }
+            return WorkspaceExactRootPath(canonical)?.comparisonPath == root.comparisonPath
+        }
+    }
+
+    /// Unlike the interactive folder picker, an automated open must never break ties by recency.
+    @MainActor
+    func resolveAgentFolder(
+        _ path: String,
+        fileURL: (WorkspaceModel) -> URL,
+        canDispatch: @MainActor () -> Bool
+    ) async throws -> AgentFolderResolution {
+        // A competing creator can win between lookup and create. Read its result once.
+        for attempt in 0 ... 1 {
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            let summary = await store.catalogSummarySnapshot()
+            guard summary.isBootstrapped else { return .unavailable }
+            let matches = await Task.detached(priority: .userInitiated) { () -> [DomainWorkspaceCatalogEntry]? in
+                // A folder shown on the approval card may have become a symlink while the card was open.
+                guard Self.canonicalAgentFolder(path) == path else { return nil }
+                return summary.entries.filter {
+                    WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination($0)
+                        && Self.matchesAgentFolder(path, roots: $0.repoPaths)
+                }
+            }.value
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            guard let matches else { return .unavailable }
+            if matches.count > 1 { return .ambiguous(matches) }
+            if let existing = matches.first { return .resolved(existing.workspaceID) }
+            guard attempt == 0, summary.health.acceptsMutations, summary.unavailableWorkspaceIDs.isEmpty,
+                  await WorkspaceManagerViewModel.agentOpenRootsExist([path]) else { return .unavailable }
+            let name = Self.uniqueFolderWorkspaceName(
+                baseName: URL(fileURLWithPath: path, isDirectory: true).lastPathComponent,
+                existingNames: summary.entries.map(\.name)
+            )
+            let workspace = WorkspaceModel(name: name, repoPaths: [path], isSavedWorkspace: true)
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            let outcome = try await create(workspace, fileURL: fileURL(workspace), expectedCatalogRevision: summary.catalogRevision)
+            if outcome.disposition == .conflict { continue }
+            guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else { return .unavailable }
+            NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])
+            return .resolved(workspace.id)
+        }
+        return .unavailable
+    }
+
     private static func uniqueFolderWorkspaceName(baseName: String, existingNames: [String]) -> String {
         let existing = Set(existingNames)
         if !existing.contains(baseName) { return baseName }

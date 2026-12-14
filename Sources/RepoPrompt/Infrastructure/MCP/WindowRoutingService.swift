@@ -1165,11 +1165,10 @@ final class WindowRoutingService: Service {
         agentOpen: AgentWorkspaceOpen? = nil,
         admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
     ) async throws -> WindowState {
-        let newWindow: WindowState
-        if let agentOpen {
-            newWindow = try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
+        let newWindow: WindowState = if let agentOpen {
+            try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
         } else {
-            newWindow = try await openRoutingWindow()
+            try await openRoutingWindow()
         }
         agentOpen?.windowID = newWindow.windowID
         agentOpen?.window = newWindow
@@ -1208,6 +1207,9 @@ final class WindowRoutingService: Service {
     }
 
     func savedWorkspaceForAgentOpen(id: UUID, source: WindowState) async -> WorkspaceModel? {
+        if let client = source.workspaceManager.domainWorkspaceAuthorityClient {
+            return await source.workspaceManager.savedAgentOpenDestination(id: id, client: client)
+        }
         let matches = await loadWorkspaceInventorySnapshot(from: source.workspaceManager, includeHidden: true)
             .filter { $0.id == id }
         guard let workspace = matches.only,

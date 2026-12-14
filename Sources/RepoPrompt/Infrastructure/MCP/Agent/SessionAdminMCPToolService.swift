@@ -33,7 +33,31 @@ struct SessionAdminMCPToolService {
     let resolveObserverEndpoint: ObserverEndpointResolver
     let scopes: () -> DelegationScopeRuntime
     let administration: () -> any AgentSessionAdministrationService
-    var openWorkspace: (UUID, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value = { _, _, _, _ in
+    enum WorkspaceSelector: Equatable {
+        case id(UUID)
+        case folder(String)
+
+        init(args: [String: Value]) throws {
+            // Keep the original workspace spelling for existing clients.
+            let selectors = Set(args.keys).subtracting(["op"])
+            if selectors == ["folder_path"], let path = args["folder_path"]?.stringValue {
+                let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.contains("\0"), (trimmed as NSString).expandingTildeInPath.hasPrefix("/") else {
+                    throw MCPError.invalidParams("folder_path must be an absolute directory path or start with ~.")
+                }
+                self = .folder(trimmed)
+            } else if selectors == ["workspace_id"] || selectors == ["workspace"],
+                      let raw = (args["workspace_id"] ?? args["workspace"])?.stringValue,
+                      let id = UUID(uuidString: raw)
+            {
+                self = .id(id)
+            } else {
+                throw MCPError.invalidParams("open_workspace requires exactly one of workspace_id (saved workspace UUID) or folder_path, with no other arguments.")
+            }
+        }
+    }
+
+    var openWorkspace: (WorkspaceSelector, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value = { _, _, _, _ in
         throw Self.unavailableError
     }
 
@@ -81,13 +105,7 @@ struct SessionAdminMCPToolService {
             let metadata = await captureRequestMetadata()
             let window = try requireTargetWindow()
             let endpoint = try await resolveCaller(metadata: metadata, window: window)
-            guard Set(args.keys) == ["op", "workspace"],
-                  let selector = args["workspace"]?.stringValue,
-                  let id = UUID(uuidString: selector)
-            else {
-                throw MCPError.invalidParams("Use an exact saved workspace UUID in workspace; no other arguments are accepted.")
-            }
-            return try await openWorkspace(id, endpoint, window, metadata)
+            return try await openWorkspace(WorkspaceSelector(args: args), endpoint, window, metadata)
         }
         let endpoint = try await resolveCaller()
         let caller = DomainAgentSessionCallerIdentity.agentSession(endpoint.sessionID)

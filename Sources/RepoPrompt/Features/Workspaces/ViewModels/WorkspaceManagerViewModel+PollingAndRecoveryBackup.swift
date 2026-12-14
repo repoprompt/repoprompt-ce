@@ -1099,6 +1099,19 @@ extension WorkspaceManagerViewModel {
         }
     }
 
+    /// Read a single destination without replacing the presenting window's catalog or restore classification.
+    func savedAgentOpenDestination(id: UUID, client: DomainWorkspaceAuthorityClient) async -> WorkspaceModel? {
+        guard let record = await client.canonicalWorkspaceSnapshot(id),
+              let model = try? decodeDomainWorkspaceCatalogRecord(record),
+              Self.qualifiesAsAgentOpenDestination(model) else { return nil }
+        if record.revisions.dirtyRevision != nil {
+            let candidate = AuthorityIncompleteRestoreCandidate(workspaceID: id, savedFileURL: record.document.fileURL)
+            guard await Self.authorityIncompleteRestoreIDs(from: [candidate]).isEmpty,
+                  await client.canonicalWorkspaceSnapshot(id) == record else { return nil }
+        }
+        return pendingConsolidatedRestoreIDs.contains(id) ? nil : model
+    }
+
     private nonisolated static func authorityIncompleteRestoreIDs(
         from candidates: [AuthorityIncompleteRestoreCandidate]
     ) async -> Set<UUID> {

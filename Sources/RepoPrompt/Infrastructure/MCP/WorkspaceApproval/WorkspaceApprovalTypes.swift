@@ -140,6 +140,7 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     public var summary: String {
         switch operation {
         case .openWorkspace:
+            if let folderPath { return "Open or create a saved workspace for \(folderPath)" }
             return "Open workspace \"\(workspaceName ?? "unknown")\" (\(workspaceID?.uuidString ?? "unknown"))"
         case .createWorkspace:
             let name = workspaceName ?? "unnamed"
@@ -162,7 +163,11 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     public var detailedDescription: String {
         switch operation {
         case .openWorkspace:
-            "Open or reuse this saved workspace window. This does not grant session access."
+            if folderPath != nil {
+                "Open the saved workspace matching this folder or create one if none matches. This does not grant session access."
+            } else {
+                "Open or reuse this saved workspace window. This does not grant session access."
+            }
         case .createWorkspace:
             "A new workspace named \"\(workspaceName ?? "unnamed")\" will be created."
         case .deleteWorkspace:

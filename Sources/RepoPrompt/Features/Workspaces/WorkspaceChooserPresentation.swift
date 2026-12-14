@@ -12,6 +12,7 @@ protocol WorkspaceMenuItem {
     var isSystemWorkspace: Bool { get }
     var isHiddenInMenus: Bool { get }
     var isTemporaryWorkspace: Bool { get }
+    var consolidatedIntoWorkspaceID: UUID? { get }
 }
 
 extension WorkspaceModel: WorkspaceMenuItem {}

@@ -252,7 +252,7 @@ struct WorkspaceApprovalOverlayView: View {
                     Text(folderPath)
                         .font(.caption.monospaced())
                         .foregroundColor(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(request.operation == .openWorkspace ? nil : 2)
                         .truncationMode(.middle)
                 }
                 .padding(.top, 2)

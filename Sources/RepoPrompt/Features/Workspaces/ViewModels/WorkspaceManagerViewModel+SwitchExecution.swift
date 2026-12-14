@@ -14,7 +14,7 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceManagerViewModel {
-    static func qualifiesAsAgentOpenDestination(_ workspace: WorkspaceModel) -> Bool {
+    nonisolated static func qualifiesAsAgentOpenDestination(_ workspace: some WorkspaceMenuItem) -> Bool {
         !workspace.isTemporaryWorkspace && !workspace.isSystemWorkspace
             && !workspace.isHiddenInMenus && workspace.consolidatedIntoWorkspaceID == nil
     }
@@ -58,8 +58,7 @@ extension WorkspaceManagerViewModel {
                 guard let metadata = snapshot?.document.metadata,
                       metadata.workspaceID == id, metadata.repoPaths == paths,
                       !self.pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
-                      !metadata.isTemporaryWorkspace, !metadata.isSystemWorkspace,
-                      !metadata.isHiddenInMenus, metadata.consolidatedIntoWorkspaceID == nil else { return false }
+                      Self.qualifiesAsAgentOpenDestination(metadata) else { return false }
                 return publish()
             }
             #if DEBUG
