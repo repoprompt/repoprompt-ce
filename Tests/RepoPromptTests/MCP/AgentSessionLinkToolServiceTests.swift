@@ -2369,6 +2369,35 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
     }
 
+    func testMessageOverseerAmbiguityAndExplicitObserverSelection() async throws {
+        let fixture = try await makeReadReleaseFixture()
+        defer { fixture.tearDown() }
+        let second = makeCandidate(windowID: 3, displayName: "Review")
+        fixture.host.candidates.append(second)
+        guard case .added = await fixture.bridge.addMonitorLink(
+            observerSessionID: second.sessionID, rawTargetSessionID: fixture.target.sessionID.uuidString
+        ) else { return XCTFail("Expected two inbound grants") }
+        let service = fixture.routedService(from: fixture.target.domainEndpoint)
+        var args: [String: Value] = ["op": .string("message_overseer"), "message": .string("Review update")]
+        let ambiguous = try await service.execute(args: args)
+        let observers = [fixture.observer, second].sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
+        XCTAssertEqual(ambiguous.objectValue?["result"], .string("ambiguous_observer"))
+        XCTAssertEqual(ambiguous.objectValue?["candidate_observer_session_ids"]?.arrayValue, observers.map { .string($0.sessionID.uuidString) })
+        XCTAssertEqual(ambiguous.objectValue?["omitted_candidate_count"], .int(0))
+        for observer in observers {
+            XCTAssertTrue(fixture.host.publishedPassiveNotices[observer.domainEndpoint]?.overseerMessages.isEmpty == true)
+        }
+
+        args["observer_session_id"] = .string(second.sessionID.uuidString)
+        let selected = try await service.execute(args: args)
+        XCTAssertEqual(selected.objectValue?["result"], .string("accepted"))
+        let messages = try XCTUnwrap(fixture.host.publishedPassiveNotices[second.domainEndpoint]?.overseerMessages)
+        XCTAssertEqual(messages.map(\.body), ["Review update"])
+        XCTAssertEqual(messages.first?.sourceEndpoint, fixture.target.domainEndpoint)
+        XCTAssertEqual(messages.first?.observerEndpoint, second.domainEndpoint)
+        XCTAssertTrue(fixture.host.publishedPassiveNotices[fixture.observer.domainEndpoint]?.overseerMessages.isEmpty == true)
+    }
+
     func testRequestAttentionReturnsExactCapacityRefusalWithoutStoringAnOccurrence() async throws {
         let fixture = try await makeReadReleaseFixture()
         defer { fixture.tearDown() }
