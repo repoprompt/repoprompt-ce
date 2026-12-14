@@ -548,6 +548,7 @@ extension CodexAgentModeCoordinator {
         var oracleAwareness: OracleBackgroundAwareness.Reservation?
         defer { session.oracleBackgroundAwareness.release(oracleAwareness) }
         var acquiredAgentSessionLinkPhysicalDispatch = false
+        var failedStartOwner: UUID?
         let prepareAgentSessionLinkPhysicalDispatch: () async -> NativeSendOutcome? = {
             if isSelfNote {
                 guard let active = session.selfCompactState.active,
@@ -703,6 +704,9 @@ extension CodexAgentModeCoordinator {
                 do {
                     defer {
                         if let hookGateDispatchOwnerToken {
+                            if !dispatched, attemptedPhysicalSend, session.codexHookGateDispatchOwnerToken == hookGateDispatchOwnerToken {
+                                failedStartOwner = hookGateDispatchOwnerToken
+                            }
                             session.finishCodexHookGateOwnerDispatch(
                                 token: hookGateDispatchOwnerToken,
                                 succeeded: dispatched
@@ -1112,6 +1116,18 @@ extension CodexAgentModeCoordinator {
                     for: session,
                     dispatchID: promptDispatchID
                 )
+            }
+            if let failedStartOwner, let completion = earlyCompletionsByDispatchOwner[failedStartOwner],
+               !(error is CancellationError), !Task.isCancelled, effectiveStopFence.permitsStart(of: session),
+               writerReceipt.disposition(for: session) == .current, session.activeRunOwnership == ownership,
+               session.codexAuthoritativeActiveTurn == nil, session.codexAnonymousActiveTurn == nil,
+               authoritativeCodexTurnIsCurrent(completion.turn, session: session),
+               session.codexFallbackQueue.first == completion.head
+            {
+                // Keep the receipt ambiguous. Let the correlated event publish before the
+                // runner can release this attempt, without retrying the original write.
+                await withCheckedContinuation { completion.sender = $0 }
+                return .failed(message: "Codex native send failed: \(error.localizedDescription)")
             }
             if error is CancellationError {
                 guard Self.capturedSendIsCurrent(
