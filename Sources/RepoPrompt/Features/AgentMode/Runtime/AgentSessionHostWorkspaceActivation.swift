@@ -43,7 +43,7 @@ final class AgentSessionHostWorkspaceActivation {
         _ = await files.releaseSessionWorktreeOwnership(ifOwnedBy: token)
     }
 
-    private var savedTitle: String?
+    private(set) var savedTitle: String?
     private var savedPrompt: (text: String, clearsOverride: Bool)?
     private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
@@ -181,8 +181,12 @@ final class AgentSessionHostWorkspaceActivation {
                   !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
                   let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
                   var tab = savedTarget.carrier(in: workspace) else { return nil }
+            // A different session may be displayed on this carrier. Its title cannot
+            // grant or veto automatic naming for the historical session.
+            if tab.activeAgentSessionID != sessionID || tab.hasDefaultName {
+                tab.name = savedTitle ?? savedTarget.entry.name
+            }
             tab.activeAgentSessionID = sessionID
-            if tab.hasDefaultName, let savedTitle { tab.name = savedTitle }
             if let savedSelection { tab.selection = savedSelection }
             if let savedPrompt { tab.promptText = savedPrompt.text
                 if savedPrompt.clearsOverride { tab.contextOverrides.useOverridePrompt = false
@@ -367,6 +371,7 @@ final class AgentSessionHostWorkspaceActivation {
         let tabID = command.writer.session.tabID
         guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
               var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+              !workspace.composeTabsDecodeWasLossy,
               let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
         if let title { workspace.composeTabs[index].name = title }
@@ -387,6 +392,78 @@ final class AgentSessionHostWorkspaceActivation {
         guard outcome.errorCode == nil, let after = outcome.workspace,
               after.document.contentDigest == document.contentDigest else { throw AgentHostWorkspaceResources.Failure.contextChanged }
         return after
+    }
+
+    enum HostTabNameCommitResult: Equatable {
+        case unchanged
+        case applied(snapshot: DomainWorkspaceSnapshot?, name: String)
+    }
+
+    /// Automatic session naming via `set_status` applies only while the target tab still carries
+    /// a default placeholder title, never overwriting manual or already-assigned names.
+    func commitHostTabNameIfDefault(
+        _ name: String,
+        command: AgentSessionRuntimeStore.Command,
+        connectionID: UUID,
+        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+    ) async throws -> HostTabNameCommitResult {
+        for _ in 0 ..< 4 {
+            guard let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
+                  await validatesOrigin()
+            else {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
+            try command.requireCurrent()
+            guard !Task.isCancelled, isCurrent, hostBinding?.scope === command.writer.scope,
+                  snapshot.health != .removed,
+                  let original = executionTab(in: snapshot, command: command)
+            else {
+                throw AgentHostWorkspaceResources.Failure.contextChanged
+            }
+            guard original.hasDefaultName, original.name != name else {
+                return .unchanged
+            }
+            if savedTarget != nil {
+                savedTitle = name
+                return .applied(snapshot: nil, name: name)
+            }
+            let tabID = command.writer.session.tabID
+            guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
+                  var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  !workspace.composeTabsDecodeWasLossy,
+                  workspace.composeTabs.count(where: { $0.id == tabID }) == 1,
+                  !workspace.stashedTabs.contains(where: { $0.tab.id == tabID }),
+                  let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
+            else {
+                throw AgentHostWorkspaceResources.Failure.contextChanged
+            }
+            guard workspace.composeTabs[index].hasDefaultName, workspace.composeTabs[index].name != name else {
+                return .unchanged
+            }
+            workspace.composeTabs[index].name = name
+            workspace.composeTabs[index].lastModified = Date()
+            let document = try DomainWorkspaceDocument.decode(
+                documentBytes: JSONEncoder().encode(workspace),
+                fileURL: snapshot.document.fileURL
+            )
+            let outcome = await authority.store.replaceWorkingContext(
+                document: document,
+                workspaceRevision: snapshot.revisions.workingRevision,
+                contextRevision: context.revisions.workingRevision,
+                connectionID: connectionID,
+                validatesOrigin: validatesOrigin
+            )
+            if outcome.errorCode == nil, let after = outcome.workspace,
+               after.document.contentDigest == document.contentDigest
+            {
+                return .applied(snapshot: after, name: name)
+            }
+            if outcome.errorCode == .stateConflict {
+                continue
+            }
+            throw AgentHostWorkspaceResources.Failure.contextChanged
+        }
+        throw AgentHostWorkspaceResources.Failure.contextChanged
     }
 
     var modelAvailability: AgentModelCatalog.AvailabilityContext? {

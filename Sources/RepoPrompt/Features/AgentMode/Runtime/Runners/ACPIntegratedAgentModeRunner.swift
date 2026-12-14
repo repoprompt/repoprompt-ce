@@ -355,7 +355,7 @@ final class ACPIntegratedAgentModeRunner {
                                             await lease.cancelAndCleanup()
                                         case .completed:
                                             if !requiresPrePromptMCPRouting {
-                                                await lease.cleanupDeferredRouting()
+                                                await lease.cleanupDeferredRouting(completedTurn: true)
                                             }
                                         default:
                                             break
@@ -468,13 +468,13 @@ final class ACPIntegratedAgentModeRunner {
                 await trackerTeardown?()
                 switch terminalState {
                 case .failed where leaseDisposition?.controllerRetained == true:
-                    await deferredLease?.cleanupDeferredRouting()
+                    await deferredLease?.cleanupDeferredRouting(completedTurn: false)
                 case .failed:
                     await deferredLease?.failAndCleanup()
                 case .cancelled:
                     await deferredLease?.cancelAndCleanup()
                 case .completed:
-                    await deferredLease?.cleanupDeferredRouting()
+                    await deferredLease?.cleanupDeferredRouting(completedTurn: true)
                 default:
                     break
                 }

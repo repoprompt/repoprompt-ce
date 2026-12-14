@@ -323,6 +323,19 @@ final class AgentModeRunService {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             }
         }
+        // A queued turn can arrive before terminal teardown has even called the lease.
+        // Join only this controller's published attempt, then repeat normal admission below.
+        if session.selectedAgent == .antigravity, let controller = session.acpController,
+           let previous = session.lastTerminalCommitRevision
+        {
+            await terminalCommitBarrier.awaitTerminalTeardown(for: previous.ownership, lifecycle: session.runLifecycle)
+            guard !Task.isCancelled, session.selectedAgent == .antigravity, session.acpController === controller,
+                  session.lastTerminalCommitRevision?.ownership == previous.ownership
+            else {
+                startOutcome?.recordStartFailure(message: nil)
+                return .completed(nil)
+            }
+        }
         guard case .restored = origin.requirement, origin.writer.session === session, origin.isCurrent,
               startOutcome?.allowsStartup() != false, providerLaunchInput?.isCurrent(for: session) != false
         else {
@@ -438,7 +451,7 @@ final class AgentModeRunService {
                 originatingContextSource: originatingContextSource,
                 processRegistrationProvider: {
                     if selectedAgent.usesClaudeNativeRuntime { return await claudeProcess?.routingProcessRegistration() }
-                    if selectedAgent.acpProviderID != nil { return await acpProcess?.routingProcessRegistration() }
+                    if selectedAgent.acpProviderID != nil { return await acpProcess?.routingProcessRegistration(includeCompletedTurn: selectedAgent == .antigravity) }
                     return nil
                 }
             )

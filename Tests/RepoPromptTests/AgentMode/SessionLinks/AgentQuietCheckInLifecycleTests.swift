@@ -292,7 +292,8 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             let hostID = f.context.invocationID
             let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
             let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
-            let markerKey = f.session.reserveHostMarkerSequence()
+            let placement = f.session.reserveHostMarkerPlacement()
+            let markerKey = placement.sequenceIndex
             let input = ["toolSummary": "Close routine wake"]
             let start: [String: Any] = [
                 "sessionUpdate": "tool_call", "toolCallId": "call_7", "name": "mcp_RepoPromptCE_self_noop",
@@ -335,7 +336,7 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
                 stream.enqueueAssistantDelta("No action needed.", session: f.session)
                 XCTAssertTrue(f.session.appendAcceptedHostMarker(
                     .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: markerKey),
-                    fillsReservedSequence: true
+                    placement: placement
                 ))
                 stream.flushPendingAssistantDelta(f.session)
                 stream.endActiveAssistantSegment(f.session)
@@ -478,11 +479,11 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             XCTAssertEqual(baseline.sourceRevision, revision)
             XCTAssertEqual(baseline.local.completedAt, initialCompletedAt)
             f.session.quietLedger.recordPhysicalDispatch(owner: owner, wakeID: f.wakeID, routineQuietCheckIn: true, alreadyAcquired: false, sourceRevision: revision)
-            let marker = f.session.reserveHostMarkerSequence()
+            let placement = f.session.reserveHostMarkerPlacement()
             let events = await controller.currentEventsStream()
             try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "[lane-update]"), acknowledgeBeforeTerminal: {
                 XCTAssertTrue(f.session.appendAcceptedHostMarker(
-                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: marker), fillsReservedSequence: true
+                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: placement.sequenceIndex), placement: placement
                 ))
             })
             var streamed: [NormalizedAgentRuntimeEvent] = []
