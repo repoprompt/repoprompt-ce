@@ -22,6 +22,7 @@ Updated: 2026-08-08
 | `RepoPromptCodeMapCore` / owner tests | extraction `22bfff1c5904d5f02c0a881055142c94f4783a84`; Item 6 this change | Swift 6 | Production and owner-test targets compile with `-swift-version 6`; 16 owner tests, mixed-mode app tests, and both Swift 5 product builds pass. |
 | `RepoPromptDomainRuntime` / owner tests (M1 foundation + M2 workspace/context authority) | Swift 5 foundation `76f3dcae131b2880a37a4c0ef6d1e80b2e784129`; Swift 6 promotion `5ccbc063`; M2 this branch | Swift 6 | Production and owner-test targets compile with target-local Swift 6 language mode and complete strict-concurrency checking; M2 adds actor-owned persistence, snapshots, routing, and launch-token values without isolation escape hatches. |
 | `RepoPromptShared` | this PR; initial baseline `cc9ff8f5901c2d511eef2e52d45cb21df780bace`, refreshed task base `c42e153b4f5c6d469c59d694ceb22a069800914e` | Swift 6 | The shared app/MCP protocol target passed Swift 5 complete checking before target-local Swift 6 promotion. Both mixed-mode products and the implicated CodeMap/lifecycle tests pass under Swift 6; final phase validation is recorded below. |
+| Wave 2 (`RepoPromptSecureStorage`, `RepoPromptProcess`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput` + owner tests) | this PR (`refactor/swift6-mcp-server-and-process-wave2`) | Swift 6 | All 4 targets and 4 owner-test suites compile with target-local `.swiftLanguageMode(.v6)` (185/185 tests passed, zero new unsafe escape hatches); mixed-mode `RepoPrompt` and `repoprompt-mcp` builds and generated-Xcode validation pass. |
 
 ## Item 3 ownership record
 
@@ -46,7 +47,7 @@ Test ownership:
 
 ## Strict-concurrency diagnostics and escape-hatch inventory
 
-- `RepoPromptRegexCore`, `RepoPromptCodeMapCore`, `RepoPromptDomainRuntime`, their owner-test targets, and `RepoPromptShared` now use target-local Swift 6 language mode. `RepoPromptApp`, `RepoPromptTests`, `RepoPromptMCP`, and the package default remain Swift 5 consumers. No invocation adds default MainActor, `NonisolatedNonsendingByDefault`, `InferIsolatedConformances`, or another execution/isolation feature.
+- `RepoPromptRegexCore`, `RepoPromptCodeMapCore`, `RepoPromptDomainRuntime`, `RepoPromptSecureStorage`, `RepoPromptProcess`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput`, their owner-test targets, and `RepoPromptShared` now use target-local Swift 6 language mode. `RepoPromptApp`, `RepoPromptTests`, `RepoPromptMCP`, and the package default remain Swift 5 consumers. No invocation adds default MainActor, `NonisolatedNonsendingByDefault`, `InferIsolatedConformances`, or another execution/isolation feature.
 - Parser and cursor objects remain invocation-local and never cross a Sendable boundary. Public cross-target graphs remain package-visible immutable Sendable values.
 
 | Escape hatch | Scope | Preserved invariant | Audit / removal condition |
@@ -152,3 +153,13 @@ Validation: all 26 focused generator contracts passed. A clean `make xcode-clean
 - The app-owned highlighting registry has one query for every `LanguageType` case, and `SyntaxHighlightingQueryTests` compiles all 14 queries against the corresponding grammar descriptor. This catches stale node names and anonymous-token patterns outside CodeMap-only query ownership.
 - The invalid Dart `dynamic` token and unsupported C++ module tokens/nodes were removed after direct compilation against the pinned grammars. The pinned Swift grammar accepts the existing `"nil"` token query, so no speculative Swift query change was made.
 - The C# fixture/golden completes the 14-language CodeMapCore output matrix. All 13 pre-existing fixture and golden files are byte-identical to `49f8aff3`; CodeMap query bytes, grammar revisions, artifact identity, synchronous invocation-local parser/query execution, and target-local Swift 6 settings are unchanged.
+
+## Wave 2 Swift 6 language-mode evidence
+
+- Target-local `.swiftLanguageMode(.v6)` enabled on `RepoPromptSecureStorage`, `RepoPromptProcess`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput`, and their four owner test targets (`RepoPromptSecureStorageTests`, `RepoPromptProcessTests`, `RepoPromptMCPServerTests`, `RepoPromptMCPToolOutputTests`). Redundant `.enableUpcomingFeature("BareSlashRegexLiterals")` was removed from `RepoPromptMCPToolOutput` (built into Swift 6).
+- Concurrency fixes landed without adding `@unchecked Sendable` or `nonisolated(unsafe)` escape hatches:
+  - `RepoPromptSecureStorage`: marked `SecureKeysService` compiler-verified `Sendable`.
+  - `RepoPromptProcess`: made `CLIProcessLogCollector` and `CLIProcessRunner` compiler-verified `Sendable` via `OSAllocatedUnfairLock`; replaced mutable non-Sendable formatter/flag globals in `CLIProcessLogCollector`, `CLIProcessRunner`, `CommandPathResolver`, and `ProcessTermination`; switched `CLIProcessRunnerCancellationTests` async cleanup locking to `lock.withLock`.
+  - `RepoPromptMCPServer` + `RepoPromptApp`: switched read-only debug-logging globals (`MCPTransportLogging`, `BootstrapSocketServer`, `UnixSocketMCPTransport`) to `let`; switched `MCPPromptExportExecution` async sleep locking to `lock.withLock`; fixed `@Sendable` handshake hook capture in `BootstrapSocketServer`; marked `MCPServerConnection.start(approvalHandler:)` `@Sendable` and extracted `ServerNetworkManager.handleBootstrapHandshakeApproval` so `ServerNetworkManager` no longer mutates actor-isolated state from an off-actor closure.
+- Owner test suites passed under Swift 6: `RepoPromptSecureStorageTests` 87/87 (`85a9abfe-3a64-44ce-9e74-8a0567f56420`), `RepoPromptProcessTests` 46/46 (`8037622b-3b8f-4e63-9473-3ff9b40c9dda`), `RepoPromptMCPServerTests` 35/35 (`f972438b-d0d1-4eec-9435-c03ef2ce1b71`), `RepoPromptMCPToolOutputTests` 17/17 (`49438b94-905a-469b-af49-ce04670fbaf6`).
+- Mixed-mode Swift 5 consumer builds (`RepoPrompt` + `repoprompt-mcp`) passed in `8a895e05-c8bb-42ed-b4d7-e7e8b01fd05a`, and `make xcode-validate` passed. The package default remains Swift 5.

@@ -990,14 +990,12 @@ private final class OwnedFixtureCleanup: @unchecked Sendable {
     }
 
     func cleanup() async {
-        lock.lock()
-        guard !cleanupStarted else {
-            lock.unlock()
-            return
+        let needsReap: Bool? = lock.withLock {
+            guard !cleanupStarted else { return nil }
+            cleanupStarted = true
+            return !settled
         }
-        cleanupStarted = true
-        let needsReap = !settled
-        lock.unlock()
+        guard let needsReap else { return }
 
         if needsReap {
             _ = await ProcessTermination.terminateAndReap(

@@ -8,26 +8,26 @@ package protocol SecurePlainStringStoring {
     func deletePlainValue(for account: SecureStorageAccount, accessMode: KeychainAccessMode) throws
 }
 
-extension SecurePlainStringStoring {
-    package var persistsValuesAcrossLaunches: Bool {
+package extension SecurePlainStringStoring {
+    var persistsValuesAcrossLaunches: Bool {
         true
     }
 
-    package func getPlainValue(for account: SecureStorageAccount) throws -> String? {
+    func getPlainValue(for account: SecureStorageAccount) throws -> String? {
         try getPlainValue(for: account, accessMode: .interactive)
     }
 
-    package func savePlainValue(_ value: String, for account: SecureStorageAccount) throws {
+    func savePlainValue(_ value: String, for account: SecureStorageAccount) throws {
         try savePlainValue(value, for: account, accessMode: .interactive)
     }
 
-    package func deletePlainValue(for account: SecureStorageAccount) throws {
+    func deletePlainValue(for account: SecureStorageAccount) throws {
         try deletePlainValue(for: account, accessMode: .interactive)
     }
 }
 
 /// Secure key storage service backed by canonical Keychain/plain UTF-8 values.
-package final class SecureKeysService {
+package final class SecureKeysService: Sendable {
     private let secureStorage: SecureKeyValueStorageBackend
 
     package init(

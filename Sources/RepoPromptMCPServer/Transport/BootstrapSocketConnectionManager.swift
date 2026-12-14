@@ -117,7 +117,7 @@ package actor BootstrapSocketConnectionManager: MCPServerConnection {
         )
     }
 
-    package func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws {
+    package func start(approvalHandler: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws {
         startupFailureTransportSnapshot = nil
 
         // Start close-watch task to clean up when socket closes
