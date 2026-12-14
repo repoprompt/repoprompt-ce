@@ -13,6 +13,11 @@ struct OptimizedWorkspaceRow: View {
     /// and offers no menu.
     let onSetColor: ((WorkspaceColor?) -> Void)?
 
+    var onRelocate: (@MainActor (String, URL) async throws -> Void)?
+
+    @State private var missingPaths: [String] = []
+    @State private var relocationFailure: String?
+    @State private var isRelocating = false
     @State private var showingDeleteConfirmation = false
     @State private var showingColorPicker = false
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -90,6 +95,42 @@ struct OptimizedWorkspaceRow: View {
                 }
             }
 
+            if let onRelocate {
+                ForEach(missingPaths, id: \.self) { path in
+                    HStack {
+                        Label("Missing folder: \(path)", systemImage: "folder.badge.questionmark")
+                            .font(fontPreset.captionFont)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .hoverTooltip(path)
+                        Spacer()
+                        Button("Relocate Folder…") {
+                            let panel = NSOpenPanel()
+                            panel.message = "Choose the new location of “\(path)”. Saved file selections and presets keep their previous paths."
+                            panel.canChooseDirectories = true
+                            panel.canChooseFiles = false
+                            panel.allowsMultipleSelection = false
+                            guard panel.runModal() == .OK, let url = panel.url else { return }
+                            isRelocating = true
+                            Task {
+                                defer { isRelocating = false }
+                                do { try await onRelocate(path, url) }
+                                catch {
+                                    relocationFailure = error.localizedDescription
+                                    let stillMissing = await Task.detached(priority: .utility) {
+                                        WorkspaceOpeningAvailability.isMissingFolder(path)
+                                    }.value
+                                    if !stillMissing {
+                                        missingPaths.removeAll { $0 == path }
+                                    }
+                                }
+                            }
+                        }
+                        .disabled(isRelocating)
+                    }
+                }
+            }
+
             // Show folder paths in smaller text
             if !workspace.repoPaths.isEmpty {
                 Text("Folders: \(workspace.repoPaths.joined(separator: ", "))")
@@ -110,6 +151,30 @@ struct OptimizedWorkspaceRow: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .workspaceColorContextMenu(selection: workspace.workspaceColor, onSelect: onSetColor)
+        .task(id: onRelocate == nil ? nil : workspace.repoPaths) {
+            guard onRelocate != nil else {
+                missingPaths = []
+                return
+            }
+            let paths = workspace.repoPaths
+            let missing = await Task.detached(priority: .utility) {
+                paths.filter(WorkspaceOpeningAvailability.isMissingFolder)
+            }.value
+            guard !Task.isCancelled else { return }
+            missingPaths = missing
+        }
+        .alert("Couldn’t relocate folder", isPresented: Binding(
+            get: { relocationFailure != nil },
+            set: { presented in
+                if !presented {
+                    relocationFailure = nil
+                }
+            }
+        )) {
+            Button("OK") { relocationFailure = nil }
+        } message: {
+            Text(relocationFailure ?? "")
+        }
     }
 
     /// The workspace sticker at row size; a click opens the swatch picker.

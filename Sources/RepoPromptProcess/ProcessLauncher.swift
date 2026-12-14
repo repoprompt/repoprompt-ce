@@ -20,13 +20,33 @@ package struct SpawnedProcess: @unchecked Sendable {
     package let stderr: FileHandle
 }
 
-package enum ProcessLauncherError: Error {
+package enum ProcessLauncherError: LocalizedError {
     case pipeCreationFailed(label: String, errno: Int32)
     case descriptorConfigurationFailed(label: String, fd: Int32, underlying: POSIXDescriptorConfigurationError)
     case spawnFileActionsFailed(operation: String, errno: Int32)
     case changeDirectoryFailed(path: String, errno: Int32)
     case spawnAttributesFailed(operation: String, errno: Int32)
     case spawnFailed(errno: Int32)
+
+    package var errorDescription: String? {
+        let reason = String(cString: strerror(Int32(processLaunchFailure.code)))
+        switch self {
+        case .changeDirectoryFailed(let path, ENOENT):
+            return "Can’t find the folder “\(path)”. It may have been moved or deleted."
+        case .changeDirectoryFailed(let path, ENOTDIR):
+            return "“\(path)” is no longer a folder. The original folder may have been moved or deleted."
+        case let .changeDirectoryFailed(path, _):
+            return "Can’t open the folder “\(path)”. \(reason)"
+        case let .pipeCreationFailed(label, _):
+            return "Can’t create the \(label) pipe. \(reason)"
+        case let .descriptorConfigurationFailed(label, _, _):
+            return "Can’t configure the \(label) pipe. \(reason)"
+        case .spawnFileActionsFailed, .spawnAttributesFailed:
+            return "Can’t prepare the process for launch. \(reason)"
+        case .spawnFailed:
+            return "Can’t start the process. \(reason)"
+        }
+    }
 
     package var processLaunchFailure: (domain: String, code: Int) {
         let errnoValue: Int32 = switch self {
@@ -358,6 +378,17 @@ package enum ProcessLauncher {
             closePipe(&stdinPipe)
             closePipe(&stdoutPipe)
             closePipe(&stderrPipe)
+            // The chdir action runs at spawn time. Distinguish a missing directory from a missing executable.
+            if let workingDirectory, spawnResult == ENOENT || spawnResult == ENOTDIR {
+                var info = stat()
+                if stat(workingDirectory, &info) == 0 {
+                    if info.st_mode & S_IFMT != S_IFDIR {
+                        throw ProcessLauncherError.changeDirectoryFailed(path: workingDirectory, errno: ENOTDIR)
+                    }
+                } else if errno == ENOENT || errno == ENOTDIR {
+                    throw ProcessLauncherError.changeDirectoryFailed(path: workingDirectory, errno: errno)
+                }
+            }
             throw ProcessLauncherError.spawnFailed(errno: spawnResult)
         }
 
