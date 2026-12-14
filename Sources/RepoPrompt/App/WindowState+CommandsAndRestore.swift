@@ -538,6 +538,11 @@ extension WindowState {
                   current.composeTabs.contains(where: { $0.id == tabID }) == tabIsActive,
                   current.stashedTabs.first(where: { $0.tab.id == tabID })?.id == activeWorkspace.stashedTabs.first(where: { $0.tab.id == tabID })?.id
             else { return .sessionUnavailable }
+            // Restoring by tab ID ultimately looks up the stash by its wrapper ID.
+            if tabIsStashed {
+                guard let stash = current.stashedTabs.first(where: { $0.tab.id == tabID }),
+                      current.stashedTabs.count(where: { $0.id == stash.id }) == 1 else { return .sessionUnavailable }
+            }
         }
         if tabIsStashed {
             guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
