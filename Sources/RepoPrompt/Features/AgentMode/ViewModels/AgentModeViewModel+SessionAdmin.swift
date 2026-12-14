@@ -808,6 +808,12 @@ extension AgentModeViewModel {
         return await commitConfiguredSessionCreation(handle: handle)
     }
 
+    /// Whether `tabID` is currently an unsent foreground draft opened by New Session
+    /// and not yet bound to a canonical Agent session.
+    func isUnsentForegroundDraft(tabID: UUID) -> Bool {
+        sessions[tabID]?.localConversationOrigin == .foregroundDraft
+    }
+
     /// Opening a composer is a presentation request. The first message owns the new
     /// Agent writer and its configured save.
     func openNewAgentComposer() async {

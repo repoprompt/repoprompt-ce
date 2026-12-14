@@ -557,9 +557,12 @@ extension WindowState {
               let tabID = promptManager.activeComposeTabID,
               agentModeViewModel.currentTabID == tabID,
               let tab = workspace.composeTabs.first(where: { $0.id == tabID }),
-              let agentSessionID = agentModeViewModel.explicitActiveSessionID(for: tabID),
               titlePresentationAdmits(workspaceID: workspace.id, tabID: tabID)
         else {
+            return nil
+        }
+        let agentSessionID = agentModeViewModel.explicitActiveSessionID(for: tabID)
+        guard agentSessionID != nil || agentModeViewModel.isUnsentForegroundDraft(tabID: tabID) else {
             return nil
         }
         return AgentChatOptionsMenuTarget(
@@ -575,17 +578,19 @@ extension WindowState {
         guard target.windowID == windowID,
               let workspace = workspaceManager.activeWorkspace,
               workspace.id == target.workspaceID,
-              workspace.composeTabs.contains(where: { $0.id == target.tabID }),
-              titlePresentationAdmits(workspaceID: target.workspaceID, tabID: target.tabID)
-        else {
-            return false
-        }
-        guard let tab = workspace.composeTabs.first(where: { $0.id == target.tabID }),
+              let tab = workspace.composeTabs.first(where: { $0.id == target.tabID }),
+              titlePresentationAdmits(workspaceID: target.workspaceID, tabID: target.tabID),
               tab.name == target.tabName
         else {
             return false
         }
-        return agentModeViewModel.explicitActiveSessionID(for: target.tabID) == target.agentSessionID
+        guard agentModeViewModel.explicitActiveSessionID(for: target.tabID) == target.agentSessionID else {
+            return false
+        }
+        if target.agentSessionID == nil {
+            return agentModeViewModel.isUnsentForegroundDraft(tabID: target.tabID)
+        }
+        return true
     }
 
     func agentChatTitleClusterMenuSnapshot() -> AgentChatOptionsMenuSnapshot? {
@@ -596,14 +601,17 @@ extension WindowState {
             refreshAgentChatTitleCluster()
             return nil
         }
+        let copySessionIDTarget = target.agentSessionID.flatMap { sessionID in
+            agentModeViewModel.agentSessionCopyIDTarget(
+                tabID: target.tabID,
+                sessionID: sessionID,
+                tabName: tab.name
+            )
+        }
         return AgentChatOptionsMenuSnapshot(
             target: target,
             isPinned: tab.isPinned,
-            copySessionIDTarget: agentModeViewModel.agentSessionCopyIDTarget(
-                tabID: target.tabID,
-                sessionID: target.agentSessionID,
-                tabName: tab.name
-            )
+            copySessionIDTarget: copySessionIDTarget
         )
     }
 
@@ -750,7 +758,10 @@ extension WindowState {
         instructions: String,
         copyToClipboard: (String) -> Void
     ) -> AgentChatHandoffCopyOutcome {
-        guard !isClosing, agentChatTitleClusterMenuTargetIsValid(target) else {
+        guard !isClosing,
+              let agentSessionID = target.agentSessionID,
+              agentChatTitleClusterMenuTargetIsValid(target)
+        else {
             return .staleTarget
         }
         switch AgentSessionHandoffInstructionsPolicy.validation(of: instructions) {
@@ -762,6 +773,7 @@ extension WindowState {
 
         let prompt = AgentSessionHandoffPrompt.render(
             target: target,
+            agentSessionID: agentSessionID,
             cliCommandName: MCPFilesystemConstants.identity.pathCLICommandName,
             instructions: instructions
         )
@@ -780,7 +792,7 @@ extension WindowState {
     }
 
     func stashAgentChatFromTitlebar(target: AgentChatOptionsMenuTarget) {
-        guard agentChatTitleClusterMenuTargetIsValid(target) else { return }
+        guard target.agentSessionID != nil, agentChatTitleClusterMenuTargetIsValid(target) else { return }
         Task { @MainActor [weak self] in
             guard let self, agentChatTitleClusterMenuTargetIsValid(target) else { return }
             await promptManager.stashTab(

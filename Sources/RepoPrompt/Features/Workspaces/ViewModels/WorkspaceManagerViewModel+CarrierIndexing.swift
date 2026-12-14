@@ -200,6 +200,7 @@ extension WorkspaceManagerViewModel {
         else {
             rebuildSessionCarrierIndexes()
             pruneUnpublishedComposeTabEdits()
+            pruneLocalUnpublishedComposeTabs()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
@@ -215,6 +216,7 @@ extension WorkspaceManagerViewModel {
         case .carriers:
             replaceSessionCarrierIndexes(publication)
             pruneUnpublishedComposeTabEdits()
+            pruneLocalUnpublishedComposeTabs()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()

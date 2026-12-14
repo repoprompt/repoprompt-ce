@@ -235,6 +235,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         /// An unpublished explicit proposal is not an ancestor of unrelated local edits.
         let requiredLocalProposal: WorkspaceModel?
         let acknowledgedComposeTabEdits: [UUID: ComposeTabState]
+        let acknowledgedLocalUnpublishedComposeTabIDs: Set<UUID>
     }
 
     struct PendingMetadataPatchWrite {
@@ -250,6 +251,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// them without racing CAS baselines, while window close never cancels in-flight metadata patches.
     var inFlightMetadataPatchTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
     var unpublishedComposeTabEdits: [WorkspaceSelectionIdentity: ComposeTabState] = [:]
+    /// Unbound compose tabs created locally in this window that have not yet been acknowledged in
+    /// canonical storage, keyed by workspace ID.
+    var localUnpublishedComposeTabIDs: [UUID: Set<UUID>] = [:]
     var workspaceRenameIntentByID: [UUID: UUID] = [:]
     var workspaceHiddenIntentByID: [UUID: UUID] = [:]
     /// For each field with a pending choice in this window: the values observed before each of
@@ -582,6 +586,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ currentWorkspaces: [WorkspaceModel],
         _ repairBaselines: [UUID: AgentSessionLifecycleAuthority.ProjectionRepairBaseline]
     ) -> AgentSessionLifecycleAuthority.ProjectionOutcome)?
+    /// Returns true when an unbound compose tab in the active workspace is an active unsent
+    /// Agent foreground composer owned by this window and must survive canonical projections.
+    var isLocalForegroundDraftComposeTab: ((_ workspaceID: UUID, _ tabID: UUID) -> Bool)?
     var lastDomainProjectionSequence: UInt64 = 0
     lazy var checkoutRefreshService = WorkspaceCheckoutRefreshService(
         store: fileManager.workspaceFileContextStore,
@@ -601,6 +608,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         ) -> AgentSessionLifecycleAuthority.ProjectionOutcome
     ) {
         agentSessionProjectionReconciler = reconciler
+    }
+
+    func setLocalForegroundDraftComposeTabPredicate(
+        _ predicate: @escaping (_ workspaceID: UUID, _ tabID: UUID) -> Bool
+    ) {
+        isLocalForegroundDraftComposeTab = predicate
     }
 
     var liveUISelectionRevision: UInt64 {

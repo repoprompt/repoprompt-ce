@@ -502,6 +502,9 @@ extension PromptViewModel {
 
         guard onCreated?(newTab) ?? true else { return .failed }
         manager.workspaces[index].composeTabs.append(newTab)
+        if newTab.activeAgentSessionID == nil {
+            manager.recordLocalUnpublishedComposeTab(newTab.id, workspaceID: workspace.id)
+        }
         await withComposeTabActivationSnapshotSuspended(targetTabID: newTab.id, manager: manager) {
             manager.workspaces[index].activeComposeTabID = newTab.id
             setActiveComposeTabID(newTab.id)
@@ -638,6 +641,9 @@ extension PromptViewModel {
         // Append but do NOT change activeComposeTabID
         guard onCreated?(newTab) ?? true else { return nil }
         manager.workspaces[index].composeTabs.append(newTab)
+        if newTab.activeAgentSessionID == nil {
+            manager.recordLocalUnpublishedComposeTab(newTab.id, workspaceID: workspace.id)
+        }
         // Keep existing active tab; just sync lists
         refreshComposeTabsFromWorkspace(manager.workspaces[index])
 

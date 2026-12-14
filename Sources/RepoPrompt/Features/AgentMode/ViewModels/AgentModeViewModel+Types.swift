@@ -138,6 +138,7 @@ extension AgentModeViewModel {
         let rowContentRevision: Int
         let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
         let restorePresentation: SidebarRestorePresentationKey
+        var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
     struct SidebarListProjectionCacheKey: Equatable {
@@ -154,6 +155,8 @@ extension AgentModeViewModel {
         var liveOverseerRelations: Set<AgentSidebarOverseerRelation> = []
         /// Live running/waiting tabs; non-empty only while the Active tab is selected.
         var liveActiveTabIDs: Set<UUID> = []
+        /// Live unsent foreground draft tabs (opened via New Session before first send).
+        var unsentForegroundDraftTabIDs: Set<UUID> = []
     }
 
     struct SidebarListProjection {
@@ -261,6 +264,7 @@ extension AgentModeViewModel {
         /// live change must refresh rows even when no index entry exists to carry it.
         var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = []
         var worktreeMergeAttention: AgentWorktreeMergeAttention?
+        var isUnsentForegroundDraft: Bool = false
     }
 
     /// Fingerprint of every VM-level input that affects the rendered session sidebar.

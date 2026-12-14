@@ -627,6 +627,22 @@ extension AgentModeViewModel {
                 repairBaselines: repairBaselines
             )
         }
+        workspaceManager?.setLocalForegroundDraftComposeTabPredicate { [weak self] workspaceID, tabID in
+            guard let self,
+                  workspaceManager?.activeWorkspaceID == workspaceID,
+                  !isAwaitingWorkspaceAdoption,
+                  let session = sessions[tabID],
+                  session.isUnsentForegroundComposer
+            else { return false }
+            return tabID == currentTabID
+                || workspaceManager?.composeTab(with: tabID)?.isPinned == true
+                || !draftRuntime.text(for: tabID).isEmpty
+                || !session.pendingFileAttachments.isEmpty
+                || !session.pendingTaggedFileAttachments.isEmpty
+                || session.isComposerSubmissionInFlight
+                || session.isComposerStartPending
+                || session.qualifiedRestorationReadiness.isCreating
+        }
     }
 
     private func agentSessionLifecycleProtectionClaims(
@@ -642,6 +658,16 @@ extension AgentModeViewModel {
                 if let sessionID, workspaceManager?.hasActiveProvisionalAgentSession(workspaceID: workspace.id, sessionID: sessionID) == true {
                     // A projection observed during first-save cannot repair an unpublished row
                     // after the initiating admission rolls it back.
+                    return nil
+                }
+                if sessionID == nil,
+                   workspace.id == ownedWorkspaceID,
+                   sessions[tab.id]?.isUnsentForegroundComposer == true
+                {
+                    // Unsent foreground drafts (including pinned drafts and drafts entering
+                    // first-send `.creating`) are preserved by unpublished-tab reconciliation
+                    // when absent from canonical, without emitting a nil-sessionID claim that
+                    // could overwrite a newly bound canonical `activeAgentSessionID`.
                     return nil
                 }
                 let liveSession: AgentTabSession?
@@ -941,6 +967,9 @@ extension AgentModeViewModel {
 
     func isComposeTabProtectedFromSidebarArchiveSuggestion(_ tabID: UUID) -> Bool {
         guard let session = sessions[tabID] else { return true }
+        if session.localConversationOrigin == .foregroundDraft {
+            return true
+        }
         if session.runState.isActive {
             return true
         }
