@@ -761,6 +761,66 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.shouldPersistNow(reason: "after"))
     }
 
+    func testClosingAnApplyingWindowGivesItsReplacementAFreshDeadline() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        var finishes: [@MainActor () -> Void] = []
+        coordinator.openWindow = { [weak coordinator] slot in
+            coordinator?.windowRegistered(windowID: finishes.count + 1, intent: .restore(slotID: slot))
+        }
+        coordinator.applyEntry = { _, _, _, finish in finishes.append(finish) }
+        let entries = (1 ... 4).map { makeEntry(name: "Window \($0)") }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: entries)
+        try await waitUntil("first pair") { finishes.count == 2 && deadlines.pending.count == 1 }
+        coordinator.windowUnregistered(windowID: 1)
+        try await waitUntil("replacement timer") { finishes.count == 3 && deadlines.pending.count == 2 }
+        guard deadlines.pending.count == 2 else { return }
+        deadlines.pending.removeFirst().resume()
+        try await waitUntil("cancelled timer") { deadlines.delivered == 1 }
+        XCTAssertEqual(coordinator.phase, .opening)
+        try XCTUnwrap(finishes.first)()
+        coordinator.windowUnregistered(windowID: 1)
+        deadlines.drain()
+        try await waitUntil("replacement timer") { deadlines.delivered == 2 }
+        XCTAssertEqual(coordinator.phase, .settled(.incomplete(unopened: 1)))
+        XCTAssertEqual(coordinator.unclaimedEntries.map(\.workspaceID), [entries[3].workspaceID])
+    }
+
+    func testTerminationFencesProgressAndFocusOfLastWindow() async throws {
+        let deadlines = Deadlines()
+        let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
+        defer {
+            coordinator.cancelForTermination()
+            deadlines.drain()
+        }
+        var finish: (@MainActor () -> Void)?
+        var focused: [Int] = []
+        var updates = 0
+        coordinator.focusWindow = { focused.append($0) }
+        coordinator.onRestoreProgress = { updates += 1 }
+        coordinator.applyEntry = { _, _, _, completion in finish = completion }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [makeEntry(name: "A")])
+        try await waitUntil("sole window deadline") { deadlines.pending.count == 1 }
+        coordinator.cancelForTermination()
+        let before = updates
+        try XCTUnwrap(finish)()
+        coordinator.windowUnregistered(windowID: 1)
+        deadlines.drain()
+        try await waitUntil("cancelled timer") { deadlines.delivered == 1 }
+        XCTAssertEqual(updates, before)
+        XCTAssertTrue(focused.isEmpty)
+        XCTAssertEqual(coordinator.phase, .opening)
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 2, intent: nil))
+    }
+
     func testTerminationKeepsDeadlineCancelledAfterLateCompletion() async throws {
         let deadlines = Deadlines()
         let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))

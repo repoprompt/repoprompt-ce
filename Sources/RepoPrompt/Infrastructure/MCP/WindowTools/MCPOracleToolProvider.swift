@@ -12,9 +12,9 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
     static var oracleAttachmentsSchema: JSONSchema {
         let schema = OracleAttachmentContract.schemaProperty()
         do {
-            return try JSONDecoder().decode(JSONSchema.self, from: JSONEncoder().encode(schema))
+            return try MCPCanonicalToolSchemaCache.schema(from: schema)
         } catch {
-            preconditionFailure("OracleAttachmentContract schema must decode as JSONSchema: \(error)")
+            preconditionFailure("OracleAttachmentContract schema must convert to JSONSchema: \(error)")
         }
     }
 
