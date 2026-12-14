@@ -236,7 +236,7 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
                 if error is CancellationError {
                     await consumerOutcome.recordCancelled()
                 } else {
-                    var failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
+                    let failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
                         .cliProcessRunner(runnerError)
                     } else {
                         .unexpected(String(describing: error))
@@ -315,7 +315,7 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
                 if error is CancellationError {
                     await secondOutcome.recordCancelled()
                 } else {
-                    var failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
+                    let failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
                         .cliProcessRunner(runnerError)
                     } else {
                         .unexpected(String(describing: error))
@@ -539,7 +539,7 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
                 if error is CancellationError {
                     await consumerOutcome.recordCancelled()
                 } else {
-                    var failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
+                    let failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
                         .cliProcessRunner(runnerError)
                     } else {
                         .unexpected(String(describing: error))
@@ -626,7 +626,7 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
                 if error is CancellationError {
                     await secondOutcome.recordCancelled()
                 } else {
-                    var failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
+                    let failure: ConsumerOutcomeProbe.Failure = if let runnerError = error as? CLIProcessRunnerError {
                         .cliProcessRunner(runnerError)
                     } else {
                         .unexpected(String(describing: error))
