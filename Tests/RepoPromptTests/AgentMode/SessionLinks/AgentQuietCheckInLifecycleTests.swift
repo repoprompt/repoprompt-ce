@@ -292,7 +292,7 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             let hostID = f.context.invocationID
             let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
             let controller = try ACPAgentSessionController(provider: antigravityReplayProvider(), runRequest: request)
-            let markerKey = f.session.reserveHostMarkerSequence()
+            let placement = f.session.reserveHostMarkerPlacement()
             let input = ["toolSummary": "Close routine wake"]
             let start: [String: Any] = [
                 "sessionUpdate": "tool_call", "toolCallId": "call_7", "name": "mcp_RepoPromptCE_self_noop",
@@ -334,8 +334,8 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
                 let stream = f.window.agentModeViewModel.runtimeSessionStore.stream
                 stream.enqueueAssistantDelta("No action needed.", session: f.session)
                 XCTAssertTrue(f.session.appendAcceptedHostMarker(
-                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: markerKey),
-                    fillsReservedSequence: true
+                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: placement.sequenceIndex),
+                    placement: placement
                 ))
                 stream.flushPendingAssistantDelta(f.session)
                 stream.endActiveAssistantSegment(f.session)
@@ -348,10 +348,12 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             let declarations = f.session.items.filter { $0.toolName == "self_noop" }
             XCTAssertEqual(declarations.count, 1, variant)
             XCTAssertNil(declarations.first?.quietCheckInWakeID, variant)
-            let wakeRows = f.session.items.filter { $0.sequenceIndex >= markerKey }
-            XCTAssertEqual(Array(wakeRows.prefix(3)).map(\.id), try [f.wakeID, XCTUnwrap(declarations.first).id, XCTUnwrap(wakeRows.first { $0.text == "No action needed." }).id])
+            let wakeRows = f.session.items.filter { $0.sequenceIndex >= placement.sequenceIndex }
+            let declaration = try XCTUnwrap(declarations.first)
+            let reply = try XCTUnwrap(wakeRows.first { $0.text == "No action needed." })
+            XCTAssertEqual(wakeRows.prefix(3).map(\.id), [f.wakeID, declaration.id, reply.id], variant)
             XCTAssertNil(wakeRows.first?.quietCheckInWakeID, variant)
-            XCTAssertNil(wakeRows.first { $0.text == "No action needed." }?.quietCheckInWakeID, variant)
+            XCTAssertNil(reply.quietCheckInWakeID, variant)
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: f.session, publishActivePresentation: false)
             let local = AgentTranscriptProjectionBuilder.build(from: f.session.transcript, excludingQuiet: true)
             XCTAssertTrue(local.workingRows.contains { $0.id == f.wakeID }, variant)
@@ -478,11 +480,12 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             XCTAssertEqual(baseline.sourceRevision, revision)
             XCTAssertEqual(baseline.local.completedAt, initialCompletedAt)
             f.session.quietLedger.recordPhysicalDispatch(owner: owner, wakeID: f.wakeID, routineQuietCheckIn: true, alreadyAcquired: false, sourceRevision: revision)
-            let marker = f.session.reserveHostMarkerSequence()
+            let placement = f.session.reserveHostMarkerPlacement()
             let events = await controller.currentEventsStream()
             try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "[lane-update]"), acknowledgeBeforeTerminal: {
                 XCTAssertTrue(f.session.appendAcceptedHostMarker(
-                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: marker), fillsReservedSequence: true
+                    .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: placement.sequenceIndex),
+                    placement: placement
                 ))
             })
             var streamed: [NormalizedAgentRuntimeEvent] = []
