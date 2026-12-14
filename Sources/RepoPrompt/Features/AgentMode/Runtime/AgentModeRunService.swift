@@ -92,6 +92,10 @@ final class AgentModeRunService {
 
     #if DEBUG
         var testBeforeCancellationCommit: (@MainActor (AgentTabSession) async -> Void)?
+        var testACPRunner: ACPIntegratedAgentModeRunner {
+            acpRunner
+        }
+
         var testAfterACPExistingControllerProbe: ((ACPIntegratedAgentModeRunner.ExistingControllerProbe) -> Void)? {
             get { acpRunner.testAfterExistingControllerProbe }
             set { acpRunner.testAfterExistingControllerProbe = newValue }
@@ -143,6 +147,7 @@ final class AgentModeRunService {
         dependencies: Dependencies,
         hooks: Hooks,
         toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
         self.dependencies = dependencies
@@ -172,6 +177,7 @@ final class AgentModeRunService {
             hooks: hooks,
             terminalCommitBarrier: terminalCommitBarrier,
             toolTrackingHooks: toolTrackingHooks,
+            antigravityHostIsDrained: antigravityHostIsDrained,
             antigravityPermission: { profile in
                 dependencies.providerRuntimePermissionResolver(.antigravity, profile)
             }

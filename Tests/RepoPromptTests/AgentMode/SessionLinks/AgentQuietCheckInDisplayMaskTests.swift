@@ -2,6 +2,7 @@ import Combine
 import CryptoKit
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -379,6 +380,65 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertTrue(f.session.endRunAttempt(ifCurrent: f.owner, source: "W4.display-cache"))
         f.window.agentModeViewModel.refreshDerivedTranscriptState(for: f.session, publishActivePresentation: false)
         return f
+    }
+
+    func testOrdinaryTerminalPhaseStillPublishesFinalTranscriptWithoutQuietHistory() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity, routine: false)
+        let vm = f.window.agentModeViewModel, session = f.session
+        XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
+        XCTAssertNil(session.quietLedger.routineWakeID(owner: f.owner))
+        _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+        vm.syncTranscriptUIState()
+        XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+        session.appendItem(.assistant("Final ordinary terminal output", sequenceIndex: session.nextSequenceIndex))
+        XCTAssertEqual(f.seal()?.ordinaryThrough, 1)
+        session.runState = .completed
+        vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+        XCTAssertTrue(vm.prepareQuietTranscriptDisplay(), "An ordinary publication must not defer just because the terminal barrier owns the phase")
+        vm.syncTranscriptUIState()
+        XCTAssertTrue(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "Final ordinary terminal output" })
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "ordinary.terminal.display"))
+        session.runLifecycle.completeTerminalCommit()
+        XCTAssertTrue(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "Final ordinary terminal output" })
+        await vm.test_retireAndCancelFixture()
+    }
+
+    func testMarkerlessQuietTerminalDeferralRetriesAfterOwnerAndMarkerRetire() async throws {
+        let f = try await AgentSelfNoopTests.Fixture.assembled(agent: .antigravity)
+        let vm = f.window.agentModeViewModel, session = f.session
+        session.quietLedger.retireUnmaterializedWake(f.wakeID)
+        session.appendItem(.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex))
+        var stop = AIStreamResult(type: "message_stop", text: nil)
+        stop.antigravityQuietEvidence = .idleStartEndTurn
+        session.noteAcceptedStream(stop, owner: f.owner)
+        XCTAssertNil(session.quietDisplayCandidate)
+        XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
+        XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
+        XCTAssertFalse(vm.prepareQuietTranscriptDisplay())
+        XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
+        session.runState = .completed
+        XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "quiet.markerless.terminal.display"))
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertTrue(session.quietLedger.hiddenSourceIDs.isEmpty)
+        vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+        _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
+        XCTAssertFalse(vm.prepareQuietTranscriptDisplay(), "An actual deferral survives retirement until phase end")
+        let original = session.onQuietDisplayMaskChanged
+        var phaseEndRefreshes = 0
+        session.onQuietDisplayMaskChanged = { current in
+            XCTAssertFalse(current.terminalCommitInProgress)
+            phaseEndRefreshes += 1
+            original?(current)
+            vm.syncTranscriptUIState()
+        }
+        session.runLifecycle.completeTerminalCommit()
+        XCTAssertEqual(phaseEndRefreshes, 1)
+        XCTAssertNotNil(session.quietTranscriptDisplayCache)
+        XCTAssertFalse(vm.ui.transcript.snapshot.presentation.visibleRows.contains { $0.text == "[rp:noop]" })
+        XCTAssertTrue(session.items.contains { $0.text == "[rp:noop]" && $0.quietCheckInWakeID == f.wakeID })
+        session.onQuietDisplayMaskChanged = original
+        await vm.test_retireAndCancelFixture()
     }
 
     func testW4InactiveActivationAndSourceRevocationInvalidateExactDisplayCache() async throws {
@@ -1028,6 +1088,12 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 : ordinaryRows(base: 0, toolCount: tools)
             let f = try AgentSelfNoopTests.Fixture(ordinaryRows: source)
             let session = f.session
+            // The source fixture has separate call and result rows. An ACP autosave
+            // repairs pending calls and would change that input during the hydration awaits.
+            // Only the fresh windows below persist and restore the retained transcripts.
+            let sourceVM = f.window.agentModeViewModel
+            sourceVM.test_setSuppressesAgentSessionPersistence(true)
+            defer { sourceVM.test_setSuppressesAgentSessionPersistence(nil) }
             // Capture the same origin's ordinary formatter inputs before Q exists, not a
             // second imported/recompacted history or the candidate's local output.
             let ordinaryOrigin = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed, compact: false).turns.first)
@@ -1036,13 +1102,42 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             f.appendDeclaration()
             session.noteAcceptedStream(.init(type: "content", text: "Allowed non-keyword closing output"), owner: f.owner)
             session.appendItem(.assistant("Allowed non-keyword closing output", sequenceIndex: session.nextSequenceIndex))
-            let members = Set(session.items.dropFirst(memberStart).map(\.id))
+            var members = Set(session.items.dropFirst(memberStart).map(\.id))
+            // Flush the declaration's tool result while its own attempt is active.
+            // A later wake cannot certify a range rewritten by deferred compaction.
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            let legacyWakeID = f.wakeID
             XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
             session.runState = .completed
             XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "W4.fixed-retention"))
+
+            // Provider selection is part of the sync state captured at attempt entry.
+            session.selectedAgent = .antigravity
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            let preparedRevision = session.sourceItemsRevision
+            try f.beginNextAttempt()
+            XCTAssertEqual(session.sourceItemsRevision, preparedRevision, "A prior result must not be compacted during the token wake")
+            XCTAssertNotNil(session.quietLedger.baseline(owner: f.owner))
+            session.quietLedger.recordPhysicalDispatch(
+                owner: f.owner, wakeID: f.wakeID, routineQuietMode: .exactZeroToolToken,
+                alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+            )
+            XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: f.owner))
+            let token = AgentChatItem.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex)
+            session.noteAcceptedStream(.init(type: "content", text: token.text), owner: f.owner)
+            session.appendItem(token)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            session.noteAcceptedStream(stop, owner: f.owner)
+            XCTAssertNil(session.quietDisplayCandidate)
+            XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
+            members.insert(token.id)
+            session.runState = .completed
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "token.fixed-retention"))
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             let canonical = session.transcript
-            XCTAssertEqual(Set(canonical.allActivities.filter { $0.quietCheckInWakeID == f.wakeID }.map(\.id)), members)
+            let wakeIDs = Set([legacyWakeID, f.wakeID])
+            XCTAssertEqual(Set(canonical.allActivities.filter { $0.quietCheckInWakeID.map(wakeIDs.contains) == true }.map(\.id)), members)
             XCTAssertEqual(canonical.turns[0].allActivities.filter { !members.contains($0.id) }, ordinaryOrigin.allActivities)
             let expectedFull = fixedRetentionReference(canonical, origin: ordinaryOrigin, members: members)
             assertFixedProjection(canonical, expected: expectedFull, members: members, label: "incremental tools=\(tools)")
@@ -1080,6 +1175,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 guard fresh.qualifiedRestorationReadiness.isAuthoritative else {
                     XCTFail("Expected authoritative hydration for tier \(tier), tools=\(tools): \(fresh.qualifiedRestorationReadiness)")
                     await vm.test_retireAndCancelFixture()
+                    await sourceVM.test_retireAndCancelFixture()
                     return
                 }
                 XCTAssertEqual(fresh.quietLedger.facts, .zero)
@@ -1089,6 +1185,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 await vm.test_retireAndCancelFixture()
             }
             XCTAssertEqual(session.transcript, canonical, "Local projection never rewrites canonical source")
+            await sourceVM.test_retireAndCancelFixture()
         }
     }
 
@@ -1266,6 +1363,16 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             XCTAssertNil(session.transcript.turns.last?.quietLocal)
         }
         XCTAssertFalse(session.stampQuietCheckInMembers(members, wakeID: id(900), turnID: turn.id, baseline: baseline, expectedSourceRevision: revision - 1))
+        var settlementChecks = 0
+        XCTAssertFalse(session.stampQuietCheckInMembers(members, wakeID: id(900), turnID: turn.id, baseline: baseline, expectedSourceRevision: revision, beforeSourceChange: {
+            settlementChecks += 1
+            return false
+        }))
+        XCTAssertEqual(settlementChecks, 1)
+        XCTAssertEqual(session.sourceItemsRevision, revision)
+        XCTAssertTrue(session.items.allSatisfy { $0.quietCheckInWakeID == nil })
+        XCTAssertNil(session.transcript.turns.last?.quietLocal)
+        XCTAssertTrue(publishedStampCounts.isEmpty)
         XCTAssertEqual(callbacks, 0)
         XCTAssertTrue(session.stampQuietCheckInMembers(members, wakeID: id(900), turnID: turn.id, baseline: baseline, expectedSourceRevision: revision))
         XCTAssertEqual(callbacks, 1)

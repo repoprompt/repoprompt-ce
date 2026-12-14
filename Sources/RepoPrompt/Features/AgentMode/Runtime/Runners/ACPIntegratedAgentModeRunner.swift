@@ -27,6 +27,7 @@ final class ACPIntegratedAgentModeRunner {
     let hooks: AgentModeRunService.Hooks
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
+    let antigravityHostIsDrained: (UUID) -> Bool
     let toolTrackingState = ToolTrackingState()
 
     func log(_ message: String, runID: UUID) {
@@ -52,6 +53,7 @@ final class ACPIntegratedAgentModeRunner {
         hooks: AgentModeRunService.Hooks,
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
         toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false },
         antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
             let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
             return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
@@ -61,6 +63,7 @@ final class ACPIntegratedAgentModeRunner {
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
+        self.antigravityHostIsDrained = antigravityHostIsDrained
     }
 
     typealias ExistingControllerProbe = ACPExistingControllerProbe
@@ -791,6 +794,9 @@ final class ACPIntegratedAgentModeRunner {
 
         do {
             guard inputResourcesAreCurrent() else { return false }
+            if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
+                session.quietLedger.noteOccurrence(owner: owner)
+            }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
             guard released?.mustAbortDispatch != true else { return false }

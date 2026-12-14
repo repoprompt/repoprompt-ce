@@ -715,7 +715,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
+        func testKeepAliveOnlyInvitesQuietCloseWithCurrentToolProofAndNoOrdinaryWork() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .periodicQuiet)
+            }
+        }
+
         private enum W2Probe {
+            case periodicQuiet
             case coldCatalogOverlap
             case repeatDisplay(tools: Int)
             case lateMarker
@@ -1694,6 +1701,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         try await w2CatalogProof(window: window, session: observer, provider: provider, endpoint: endpoint, route: route, runID: runID, withdraw: withdraw, replaced: replaced, ordinaryCandidate: ordinaryCandidate)
                     case .lateAttention:
                         try await w2LateAttention(window: window, session: observer, target: target, endpoint: endpoint)
+                    case .periodicQuiet:
+                        try await exercisePeriodicQuietHandoff(window: window, session: observer, endpoint: endpoint, provider: provider, connection: connection, runID: runID)
                     }
                     await cleanup()
                     return
@@ -3195,6 +3204,76 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             } catch {
                 await cleanup()
                 throw error
+            }
+        }
+
+        private func exercisePeriodicQuietHandoff(
+            window: WindowState, session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+            provider: HeldDiscoveryProvider, connection: PersistentMCPTestEndpoint, runID: UUID
+        ) async throws {
+            let vm = window.agentModeViewModel
+            let runtime = vm.linkExecutionRuntime
+            let manager = ServerNetworkManager.shared
+            var originalProjection = try XCTUnwrap(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint])
+            let originalLiveness = vm.agentSessionLinkPeriodicObserverIsLive
+            let originalEnabled = session.oversight.periodicIdleWakeEnabled
+            vm.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
+            session.oversight.periodicIdleWakeEnabled = true
+            defer {
+                session.oversight.pendingAutoWake = nil
+                session.oversight.periodicIdleWakeEnabled = originalEnabled
+                vm.agentSessionLinkPeriodicObserverIsLive = originalLiveness
+                vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = originalProjection
+            }
+            session.appendItem(.user("Earlier request", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.assistant("Earlier answer", sequenceIndex: session.nextSequenceIndex))
+            session.runState = .completed
+            vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            for (hasCatalog, hasWork) in [(false, false), (true, true), (true, false)] {
+                if !hasCatalog {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape(copies: 0))
+                    _ = try await provider.listTools()
+                    vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = originalProjection
+                } else if hasWork {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape())
+                    _ = try await provider.listTools()
+                    originalProjection = try XCTUnwrap(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint])
+                }
+                let wakeID = UUID()
+                let dispatch = AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID())
+                session.oversight.pendingAutoWake = .init(
+                    wakeID: wakeID, observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                    wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                    physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil
+                )
+                let context = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatch)
+                XCTAssertTrue(context.isPeriodic)
+                let owner = session.beginRunAttempt(source: "periodic-quiet-fixture")
+                let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: nil)
+                XCTAssertTrue(runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatch))
+                if hasWork {
+                    session.noteAcceptedTaskInput()
+                }
+                let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatch, claim: nil, proof: proof)
+                let expectedQuiet = hasCatalog && !hasWork
+                XCTAssertFalse(released.mustAbortDispatch)
+                XCTAssertNil(released.claim)
+                XCTAssertEqual(
+                    released.message(AgentMessage(systemPrompt: "fixture", userMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage)).userMessage.contains("Nothing needed? Call self_noop, then reply briefly."),
+                    expectedQuiet
+                )
+                XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), expectedQuiet ? wakeID : nil)
+                runtime.acceptAgentSessionLinkDispatch(session: session, context: context, claim: nil)
+                XCTAssertNil(session.oversight.pendingAutoWake)
+                if expectedQuiet {
+                    try await w2RegisteredTerminal(
+                        window: window, session: session, connection: connection, runID: runID,
+                        delayed: false, nativeResult: true, closing: false, leading: false,
+                        cancel: false, w3Owner: owner
+                    )
+                } else {
+                    XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "periodic-quiet-fixture"))
+                }
             }
         }
 

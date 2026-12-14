@@ -761,6 +761,15 @@ final class AgentSessionStreamRuntime {
         }
 
         guard AgentDisplayableText.hasDisplayableBody(delta) else {
+            // Display filtering must not make a malformed token qualify only because it arrived
+            // in separate flushes. Keep the existing canonical rendering and veto the exact owner.
+            if let owner = session.activeRunOwnership,
+               session.isCurrentRunAttemptForCurrentBinding(owner),
+               session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
+               !delta.utf8.allSatisfy(AgentQuietCheckInMode.isTokenBoundaryWhitespace)
+            {
+                session.quietLedger.noteOccurrence(owner: owner)
+            }
             return false
         }
         var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)
