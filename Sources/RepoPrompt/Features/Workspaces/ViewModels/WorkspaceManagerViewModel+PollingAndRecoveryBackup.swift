@@ -1099,21 +1099,14 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    /// Read a single destination without replacing the presenting window's catalog or restore classification.
-    func savedAgentOpenDestination(id: UUID, client: DomainWorkspaceAuthorityClient) async -> WorkspaceModel? {
-        guard let record = await client.canonicalWorkspaceSnapshot(id),
-              let model = try? decodeDomainWorkspaceCatalogRecord(record),
-              Self.qualifiesAsAgentOpenDestination(model) else { return nil }
-        if record.revisions.dirtyRevision != nil {
-            let candidate = AuthorityIncompleteRestoreCandidate(workspaceID: id, savedFileURL: record.document.fileURL)
-            let isUnmarked: Bool? = await DomainWorkspaceAuthorityClient.folderProbe.read {
-                if case .unmarked = Self.savedConsolidationMarkerStatus(for: candidate) { return true }
-                return false
-            }
-            guard isUnmarked == true,
-                  await client.canonicalWorkspaceSnapshot(id) == record else { return nil }
+    /// Check the persisted marker without changing the presenting window's restore classification.
+    static func savedWorkspaceIsUnmarked(id: UUID, fileURL: URL) async -> Bool {
+        let candidate = AuthorityIncompleteRestoreCandidate(workspaceID: id, savedFileURL: fileURL)
+        let isUnmarked: Bool? = await DomainWorkspaceAuthorityClient.folderProbe.read {
+            if case .unmarked = Self.savedConsolidationMarkerStatus(for: candidate) { return true }
+            return false
         }
-        return pendingConsolidatedRestoreIDs.contains(id) ? nil : model
+        return isUnmarked == true
     }
 
     private nonisolated static func authorityIncompleteRestoreIDs(

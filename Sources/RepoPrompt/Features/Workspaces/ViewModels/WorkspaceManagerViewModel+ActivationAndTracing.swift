@@ -56,6 +56,85 @@ extension WorkspaceManagerViewModel {
         return decodeDomainWorkspaceRoutingSnapshot(snapshot)
     }
 
+    nonisolated static func qualifiesAsAgentOpenDestination(_ workspace: some WorkspaceMenuItem) -> Bool {
+        !workspace.isTemporaryWorkspace && !workspace.isSystemWorkspace
+            && !workspace.isHiddenInMenus && workspace.consolidatedIntoWorkspaceID == nil
+    }
+
+    private static let agentOpenDirectoryProbe = WorkspaceRootDirectoryProbe()
+
+    static func agentOpenRootsExist(
+        _ paths: [String], agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if paths.isEmpty { return agentFolder == nil }
+        let probe = agentOpenDirectoryProbe
+        let available = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                do { return try await probe.run(paths: paths, attemptID: UUID(), checkpoint: nil) == nil }
+                catch { return false }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return false
+            }
+            let eligible = await group.next() ?? false
+            group.cancelAll()
+            return eligible && !Task.isCancelled
+        }
+        guard available else { return false }
+        guard let agentFolder else { return true }
+        return await agentFolder.isCurrent(in: paths)
+    }
+
+    func agentOpenDestinationIsEligible(
+        _ workspace: WorkspaceModel, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        publish: @MainActor @Sendable () -> Bool = { true }
+    ) async -> Bool {
+        let id = workspace.id
+        let paths = workspace.repoPaths
+        let requestedName = workspace.name
+        guard !Task.isCancelled, Self.qualifiesAsAgentOpenDestination(workspace) else {
+            return false
+        }
+        if let client = domainWorkspaceAuthorityClient {
+            #if DEBUG
+                await agentOpenPublicationBoundaryForTesting?(id, true)
+            #endif
+            // The bounded, off-main probe starts only after the catalog gate is held.
+            let published = await client.withCanonicalWorkspacePublication(id, validate: { await Self.agentOpenRootsExist(paths, agentFolder: agentFolder) }) { snapshot in
+                guard let metadata = snapshot?.document.metadata,
+                      metadata.workspaceID == id, metadata.name == requestedName, metadata.repoPaths == paths,
+                      !self.pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
+                      Self.qualifiesAsAgentOpenDestination(metadata) else { return false }
+                return publish()
+            }
+            #if DEBUG
+                await agentOpenPublicationBoundaryForTesting?(id, false)
+            #endif
+            return published
+        }
+        let current = try? await Self.loadWorkspaceFromFileAsync(
+            at: workspaceFileURL(for: workspace), scheduleNormalizationWriteback: false
+        )
+        guard let current, current.agentOpenDestination == workspace.agentOpenDestination,
+              !pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
+              Self.qualifiesAsAgentOpenDestination(current), await Self.agentOpenRootsExist(paths, agentFolder: agentFolder), !Task.isCancelled else { return false }
+        return publish()
+    }
+
+    /// Read a single destination without replacing the presenting window's catalog or restore classification.
+    func savedAgentOpenDestination(id: UUID, client: DomainWorkspaceAuthorityClient) async -> WorkspaceModel? {
+        guard let record = await client.canonicalWorkspaceSnapshot(id),
+              let model = try? decodeDomainWorkspaceCatalogRecord(record),
+              Self.qualifiesAsAgentOpenDestination(model) else { return nil }
+        if record.revisions.dirtyRevision != nil {
+            guard await Self.savedWorkspaceIsUnmarked(id: id, fileURL: record.document.fileURL),
+                  await client.canonicalWorkspaceSnapshot(id) == record else { return nil }
+        }
+        return pendingConsolidatedRestoreIDs.contains(id) ? nil : model
+    }
+
     enum PersistentFolderOpenSelection {
         case matched(WorkspaceModel)
         case noMatch
