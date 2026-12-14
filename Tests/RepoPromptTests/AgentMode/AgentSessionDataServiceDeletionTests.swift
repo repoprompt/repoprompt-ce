@@ -302,6 +302,50 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         }
     }
 
+    func testLateSiblingRefusesOrdinaryAndTabDeletionWithoutCommittingTombstone() async throws {
+        for byTab in [false, true] {
+            let fixture = try makeFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+            let root = fixture.storageURL
+            await fixture.service.test_setWorkspaceRootOverride(root)
+            let id = UUID()
+            let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+            let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+            try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(workspace).write(to: document)
+            let session = AgentSession(workspaceID: id, composeTabID: fixture.tabID, name: "Keep")
+            let file = try await fixture.service.saveAgentSession(session, for: workspace)
+            let folder = file.deletingLastPathComponent()
+            let index = folder.appendingPathComponent("AgentSessionIndex.json")
+            let image = folder.appendingPathComponent("attachments/\(session.id)/image.png")
+            try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: image)
+            let original = try Data(contentsOf: file)
+            let previousIndex = try Data(contentsOf: index)
+            let other = root.appendingPathComponent("Workspace-Renamed-\(id)/AgentSessions/\(file.lastPathComponent)")
+            try FileManager.default.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fence: @Sendable () async -> Bool = {
+                (try? original.write(to: other)) != nil
+            }
+            do {
+                try await AgentSessionDataService.destructiveCommitFence.withValue(fence) {
+                    if byTab {
+                        try await fixture.service.deleteAgentSessions(forComposeTabID: fixture.tabID, for: workspace)
+                    } else {
+                        try await fixture.service.deleteAgentSession(id: session.id, for: workspace)
+                    }
+                }
+                XCTFail("Late history conflict was ignored")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertEqual(try Data(contentsOf: other), original)
+            XCTAssertEqual(try Data(contentsOf: index), previousIndex)
+            XCTAssertEqual(try Data(contentsOf: image), Data([1]))
+            try FileManager.default.removeItem(at: other)
+            _ = try await fixture.service.saveAgentSession(session, for: workspace)
+        }
+    }
+
     func testDestructiveCommitFenceRefusesAfterAuthorityEndsAndKeepsTheFile() async throws {
         for authorityHolds in [false, true] {
             let fixture = try makeFixture()

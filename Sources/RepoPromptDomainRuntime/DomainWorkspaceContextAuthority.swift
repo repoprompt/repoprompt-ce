@@ -2531,7 +2531,10 @@ actor DomainWorkspaceContextAuthority {
 
             if record.document.metadata.name != patchedDocument.metadata.name,
                record.document.metadata.customStoragePath == nil,
-               !DomainWorkspaceStoragePath.permitsRename(id: record.document.workspaceID, name: record.document.metadata.name, document: record.document.fileURL)
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: patchedDocument.metadata.name, document: record.document.fileURL
+               )
             {
                 return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
             }
@@ -2771,7 +2774,10 @@ actor DomainWorkspaceContextAuthority {
             }
             if record.document.metadata.name != document.metadata.name,
                record.document.metadata.customStoragePath == nil,
-               !DomainWorkspaceStoragePath.permitsRename(id: record.document.workspaceID, name: record.document.metadata.name, document: record.document.fileURL)
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: document.metadata.name, document: record.document.fileURL
+               )
             {
                 return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
             }

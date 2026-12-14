@@ -170,13 +170,25 @@ actor ChatDataService {
         return defaultWorkspaceRootURL()
     }
 
-    private nonisolated static func removeItem(at url: URL) async throws {
+    private nonisolated static func validateRemoval(
+        _ url: URL, id: UUID?, location: WorkspaceSessionLocation, pruning: Bool
+    ) throws {
+        let folder = location.directory.appendingPathComponent("Chats")
+        guard url.isFileURL, url.deletingLastPathComponent().standardizedFileURL.path == folder.path,
+              id.map({ url.lastPathComponent == "ChatSession-\($0.uuidString).json" }) != false
+        else { throw WorkspaceSessionLocation.Failure.unavailable }
+        try AppProfileLocations.current.validateMetadataFile(url)
+        try location.validate(folder: "Chats", filename: url.lastPathComponent)
+        if pruning, try location.hasSecondaryFolder("Chats") { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+    }
+
+    private nonisolated static func removeItem(at url: URL, id: UUID?, location: WorkspaceSessionLocation, pruning: Bool) async throws {
         let keys = beginFileMutation(folders: [url.deletingLastPathComponent()])
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             fileSaveQueue.async {
                 let outcome = Result {
-                    try AppProfileLocations.current.validateMetadataFile(url)
+                    try validateRemoval(url, id: id, location: location, pruning: pruning)
                     try FileManager.default.removeItem(at: url)
                 }
                 endFileMutation(keys)
@@ -787,7 +799,7 @@ actor ChatDataService {
             }
             switch key {
             case let .single(id):
-                for url in urls where await Self.pruneInactiveSingle(at: url, id: id) {
+                for url in urls where await Self.pruneInactiveSingle(at: url, id: id, location: location) {
                     deletedURLs.insert(url)
                 }
             case let .group(rawGroupID):
@@ -807,10 +819,17 @@ actor ChatDataService {
                     try await store.delete(
                         groupID: group.group.id,
                         owner: owner,
-                        expectedRevision: group.revision
+                        expectedRevision: group.revision,
+                        validateDeletion: { _ in
+                            try location.validate(folder: "Chats")
+                            if try location.hasSecondaryFolder("Chats") { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+                        }
                     )
-                    for url in urls where await (try? Self.removeItem(at: url)) != nil {
-                        deletedURLs.insert(url)
+                    for url in urls {
+                        guard let id = sessionsByURL[url]?.id else { continue }
+                        if await (try? Self.removeItem(at: url, id: id, location: location, pruning: true)) != nil {
+                            deletedURLs.insert(url)
+                        }
                     }
                 } catch {
                     continue
@@ -821,13 +840,13 @@ actor ChatDataService {
     }
 
     @MainActor
-    private static func pruneInactiveSingle(at url: URL, id: UUID) -> Bool {
+    static func pruneInactiveSingle(at url: URL, id: UUID, location: WorkspaceSessionLocation) -> Bool {
         guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil,
               OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
         else { return false }
         do {
             return try fileSaveQueue.sync {
-                try AppProfileLocations.current.validateMetadataFile(url)
+                try validateRemoval(url, id: id, location: location, pruning: true)
                 // The listing prefetched the date used for ranking. A turn may have
                 // finished since then and atomically replaced this formerly stale file.
                 let current = URL(fileURLWithPath: url.path)
@@ -1003,9 +1022,19 @@ actor ChatDataService {
         return nil
     }
 
-    /// Delete a particular chat session file.
-    func deleteChatSessionFile(_ fileURL: URL) async throws {
-        try await Self.removeItem(at: fileURL)
+    /// Validate every member before the group store journals a destructive transaction.
+    nonisolated func groupDeletionGuard(for workspace: WorkspaceModel) -> @Sendable (OracleGroupDocument) throws -> Void {
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        return { group in
+            for member in group.members {
+                try location.validate(folder: "Chats", filename: "ChatSession-\(member.memberID.rawValue.uuidString).json")
+            }
+        }
+    }
+
+    func deleteChatSessionFile(_ fileURL: URL, id: UUID?, for workspace: WorkspaceModel) async throws {
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        try await Self.removeItem(at: fileURL, id: id, location: location, pruning: false)
     }
 
     // MARK: - Folder Helpers

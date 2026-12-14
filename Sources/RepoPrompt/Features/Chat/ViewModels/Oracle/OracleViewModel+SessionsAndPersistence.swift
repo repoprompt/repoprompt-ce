@@ -54,7 +54,10 @@ extension OracleViewModel {
             if target == nil, let id = session.workspaceID, let workspace = workspaceManager.workspace(withID: id) {
                 target = try await chatData.oracleSession(id: session.id, workspace: workspace)?.fileURL
             }
-            if let target, invalidateDeletedSnapshot.isCurrent() { try await chatData.deleteChatSessionFile(target) }
+            if let target, invalidateDeletedSnapshot.isCurrent() {
+                guard let workspace = workspaceForOracleAdmission(session.workspaceID) else { throw OracleGroupClaimError.conflict }
+                try await chatData.deleteChatSessionFile(target, id: session.id, for: workspace)
+            }
         } catch {
             setSessionOperationError(error.asFriendlyString())
             return
@@ -117,11 +120,12 @@ extension OracleViewModel {
             let store = AppDomainRuntimeComposition.shared.oracleConversationStore
             try await store.deleteAllGroups(
                 ownerKind: "app-tab",
-                identifierPrefix: "workspace:\(activeWS.id.uuidString):tab:"
+                identifierPrefix: "workspace:\(activeWS.id.uuidString):tab:",
+                validateDeletion: chatData.groupDeletionGuard(for: activeWS)
             )
             let files = try await chatData.listChatSessions(for: activeWS)
             for file in files {
-                try await chatData.deleteChatSessionFile(file)
+                try await chatData.deleteChatSessionFile(file, id: nil, for: activeWS)
             }
         } catch {
             setSessionOperationError(error.asFriendlyString())

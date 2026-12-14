@@ -2,16 +2,12 @@ import Darwin
 import Foundation
 
 package extension DomainWorkspaceStoragePath {
-    static func permitsRename(id: UUID, name: String, document: URL) -> Bool {
-        let history = SecondaryHistory(id: id, name: name, registered: document.deletingLastPathComponent().standardizedFileURL)
-        do {
-            for (folder, prefix) in [("AgentSessions", "AgentSession-"), ("Chats", "ChatSession-")] {
-                if try history.matches(folder: folder, check: { try SecondaryHistory.containsTranscript($0, prefix: prefix) }) {
-                    return false
-                }
-            }
-            return true
-        } catch { return false }
+    /// Outstanding writes still carry the old name. Neither spelling may hide prior history.
+    static func permitsRename(id: UUID, name: String, to newName: String, document: URL) -> Bool {
+        let directory = document.deletingLastPathComponent().standardizedFileURL
+        let outgoing = SecondaryHistory(id: id, name: name, registered: directory, correctingName: true)
+        let incoming = SecondaryHistory(id: id, name: newName, registered: directory)
+        return outgoing.permitsRename && incoming.permitsRename
     }
 
     /// Earlier writers interpolated the untrimmed display name, including slashes.
@@ -21,10 +17,17 @@ package extension DomainWorkspaceStoragePath {
         private let candidates: [String]
 
         package init(id: UUID, name: String, registered: URL) {
+            self.init(id: id, name: name, registered: registered, correctingName: false)
+        }
+
+        fileprivate init(id: UUID, name: String, registered: URL, correctingName: Bool) {
             self.registered = registered
             let sanitized = DomainWorkspaceStoragePath.directoryName(name: name, id: id)
             let raw = DomainWorkspaceStoragePath.rawDirectoryName(name: name, id: id)
-            let names = sanitized.utf8.elementsEqual(raw.utf8) ? [sanitized] : [sanitized, raw]
+            // An existing dot-navigation name can only be corrected. Never follow that raw
+            // spelling, but still check the sanitized directory before allowing recovery.
+            let skipRaw = sanitized.utf8.elementsEqual(raw.utf8) || (correctingName && Self.components(raw).contains { $0 == "." || $0 == ".." })
+            let names = skipRaw ? [sanitized] : [sanitized, raw]
             candidates = names.filter { !$0.utf8.elementsEqual(registered.lastPathComponent.utf8) }
         }
 
@@ -46,7 +49,20 @@ package extension DomainWorkspaceStoragePath {
             !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(0) && !name.utf8.contains(UInt8(ascii: "/"))
         }
 
-        fileprivate func matches(folder: String, check: (Int32) throws -> Bool) throws -> Bool {
+        fileprivate var permitsRename: Bool {
+            do {
+                for (folder, prefix) in [("AgentSessions", "AgentSession-"), ("Chats", "ChatSession-")] {
+                    if try matches(folder: folder, check: { try Self.containsTranscript($0, prefix: prefix) }) { return false }
+                }
+                return true
+            } catch { return false }
+        }
+
+        private static func components(_ name: String) -> [String] {
+            name.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+        }
+
+        private func matches(folder: String, check: (Int32) throws -> Bool) throws -> Bool {
             guard !candidates.isEmpty else { return false }
             guard Self.validComponent(folder) else { throw CocoaError(.fileReadUnknown) }
             let flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC
@@ -64,7 +80,7 @@ package extension DomainWorkspaceStoragePath {
             for name in candidates {
                 // POSIX treats repeated separators as one. Keep dot components for rejection
                 // and preserve every slash in the separately sanitized spelling.
-                let parts = name.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+                let parts = Self.components(name)
                 guard parts.allSatisfy(Self.validComponent) else {
                     throw CocoaError(.fileReadUnknown)
                 }
@@ -86,7 +102,7 @@ package extension DomainWorkspaceStoragePath {
         }
 
         /// Only rename needs a listing. Stop on the first potential transcript.
-        fileprivate static func containsTranscript(_ directory: Int32, prefix: String) throws -> Bool {
+        private static func containsTranscript(_ directory: Int32, prefix: String) throws -> Bool {
             let fd = fcntl(directory, F_DUPFD_CLOEXEC, 0)
             guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
             guard let stream = fdopendir(fd) else {

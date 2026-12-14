@@ -312,7 +312,10 @@ extension WorkspaceManagerViewModel {
         // Check before publishing an optimistic name that would bypass the sibling veto.
         let current = workspaces[index]
         if previousName != finalName, !current.isEphemeral, current.customStoragePath == nil,
-           !DomainWorkspaceStoragePath.permitsRename(id: current.id, name: previousName, document: current.registeredDocumentURL ?? workspaceFileURL(for: current))
+           !DomainWorkspaceStoragePath.permitsRename(
+               id: current.id, name: previousName, to: finalName,
+               document: current.registeredDocumentURL ?? workspaceFileURL(for: current)
+           )
         {
             return
         }
