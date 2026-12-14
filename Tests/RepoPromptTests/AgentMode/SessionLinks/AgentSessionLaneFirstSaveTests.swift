@@ -34,6 +34,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     private func withFixture(
         ephemeral: Bool = true,
         runtimeBacked: Bool = false,
+        missingWorkspaceID: UUID? = nil,
         repoPaths: [String]? = nil,
         beforeAdoption: (@MainActor () async -> Void)? = nil,
         _ body: (Fixture) async throws -> Void
@@ -43,6 +44,15 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let runtime: MCPDomainRuntime?
         if runtimeBacked {
+            if let missingWorkspaceID {
+                let storage = root.appendingPathComponent("storage")
+                try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+                let missing = WorkspaceIndexEntry(
+                    id: missingWorkspaceID, name: "Missing", customStoragePath: root.appendingPathComponent("missing"),
+                    isSystemWorkspace: false, isHiddenInMenus: false
+                )
+                try JSONEncoder().encode([missing]).write(to: storage.appendingPathComponent("workspacesIndex.json"))
+            }
             let authority = MCPDomainRuntime(configuration: .init(
                 mode: .app,
                 profileIdentifier: "lane-admission",
@@ -469,6 +479,39 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: saved.document.documentBytes)
             XCTAssertEqual(canonical.name, peer.name)
             XCTAssertEqual(canonical.composeTabs.filter { $0.activeAgentSessionID == lane.sessionID }.map(\.id), [lane.tabID])
+        }
+    }
+
+    func testCanonicalLaneRetirementIgnoresMissingWorkspaceOnlyWhenSessionStorageIsAbsent() async throws {
+        let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
+        OverseerGlobalAutoApprove.isEnabled = { true }
+        defer { OverseerGlobalAutoApprove.isEnabled = previousFullAccess }
+        let missingID = UUID()
+        try await withFixture(ephemeral: false, runtimeBacked: true, missingWorkspaceID: missingID) { fixture in
+            let runtime = try XCTUnwrap(fixture.runtime)
+            let linked = try await makeLinkedOverseer(fixture: fixture)
+            defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
+            let lane = try await createLinkedLane(
+                fixture: fixture, overseer: linked, name: "Healthy lane",
+                idempotencyKey: "missing-peer-retirement", omitWorkspaceSelector: true
+            )
+            let presentation = try XCTUnwrap(fixture.window.domainWorkspacePresentationBridgeForTesting)
+            let refreshed = await presentation.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let catalog = await runtime.workspaceStore.snapshot()
+            XCTAssertTrue(catalog.unavailableWorkspaceIDs.contains(missingID))
+            let sessions = fixture.root.appendingPathComponent("missing/AgentSessions")
+            try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+            let child = AgentSession(
+                id: UUID(), name: "Running child", lastRunState: AgentSessionRunState.running.rawValue, parentSessionID: lane.sessionID
+            )
+            try JSONEncoder().encode(child).write(to: sessions.appendingPathComponent("AgentSession-\(child.id.uuidString).json"))
+            let blocked = await linked.bridge.retireLane(observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID)
+            XCTAssertEqual(blocked, .notRetired(sessionID: lane.sessionID, reason: .laneInUseDiskChild))
+
+            try FileManager.default.removeItem(at: sessions)
+            let retired = await linked.bridge.retireLane(observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID)
+            XCTAssertEqual(retired, .retired(sessionID: lane.sessionID))
         }
     }
 

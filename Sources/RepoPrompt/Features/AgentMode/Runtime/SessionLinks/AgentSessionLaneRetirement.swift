@@ -63,7 +63,7 @@ struct AgentSessionLaneRetirement {
 
     func hasBlockingPersistedDescendant(live: @MainActor () -> [AgentSessionLaneChildRetirementRecord]) async -> Bool {
         let catalog = await activation.authority.snapshot()
-        guard ownsWorkspace, let disk = try? await Self.persistedChildRecords(catalog), ownsWorkspace else { return true }
+        guard ownsWorkspace, let disk = try? await persistedChildRecords(catalog), ownsWorkspace else { return true }
         return AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
             of: command.identity.sessionID,
             in: AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: disk)
@@ -102,7 +102,7 @@ struct AgentSessionLaneRetirement {
               let baseline = catalog.workspaces.first(where: { $0.document.workspaceID == workspaceID }),
               baseline.health.acceptsMutations, !baseline.document.metadata.isEphemeral,
               let origin = activation.workspaceLease?.snapshot, baseline.hasSamePlacement(as: origin),
-              let disk = try? await Self.persistedChildRecords(catalog)
+              let disk = try? await persistedChildRecords(catalog)
         else { return nil }
         let records = AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: disk)
         guard !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(of: sessionID, in: records) else { return nil }
@@ -137,7 +137,7 @@ struct AgentSessionLaneRetirement {
         let latest = await activation.authority.snapshot()
         guard let rebased = latest.workspaces.first(where: { $0.document.workspaceID == workspaceID }),
               rebased.health.acceptsMutations, rebased.hasSamePlacement(as: baseline),
-              latest.unavailableWorkspaceIDs.isEmpty,
+              await canCheckDescendants(in: latest),
               Self.carrierTargets(ids, in: latest, workspaceID: workspaceID) == targets,
               let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation
               .decode([rebased]).models[workspaceID],
@@ -249,8 +249,16 @@ struct AgentSessionLaneRetirement {
         }
     }
 
-    private static func persistedChildRecords(_ catalog: DomainWorkspaceCatalogSnapshot) async throws -> [AgentSessionLaneChildRetirementRecord] {
-        guard catalog.isBootstrapped, catalog.unavailableWorkspaceIDs.isEmpty else {
+    private func canCheckDescendants(in catalog: DomainWorkspaceCatalogSnapshot) async -> Bool {
+        let workspaceID = command.identity.workspaceID
+        guard catalog.isBootstrapped, !catalog.unavailableWorkspaceIDs.contains(workspaceID),
+              catalog.workspaces.contains(where: { $0.document.workspaceID == workspaceID && $0.health.acceptsMutations })
+        else { return false }
+        return await activation.authority.store.unavailableSessionStorageIsAbsent(for: catalog.unavailableWorkspaceIDs)
+    }
+
+    private func persistedChildRecords(_ catalog: DomainWorkspaceCatalogSnapshot) async throws -> [AgentSessionLaneChildRetirementRecord] {
+        guard await canCheckDescendants(in: catalog) else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         var records: [AgentSessionLaneChildRetirementRecord] = []

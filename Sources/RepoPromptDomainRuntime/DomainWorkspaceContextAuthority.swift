@@ -26,6 +26,22 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.readySnapshot()
     }
 
+    /// A stale registration with neither a workspace document nor session storage cannot
+    /// contribute a carrier or a persisted child. Probe off the authority actor and only
+    /// for explicit retirement checks. Permission errors and ambiguous locations block.
+    package func unavailableSessionStorageIsAbsent(for ids: Set<UUID>) async -> Bool {
+        guard !ids.isEmpty else { return true }
+        let documents = await authority.unavailableDocumentURLs(for: ids)
+        guard documents.count == ids.count else { return false }
+        func isAbsent(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) != 0 && errno == ENOENT
+        }
+        return documents.allSatisfy { document in
+            isAbsent(document) && isAbsent(document.deletingLastPathComponent().appendingPathComponent("AgentSessions"))
+        }
+    }
+
     /// Lightweight catalog read backed by `workspace-catalog-cache.json` + `stat()` validation.
     /// Does not block on whole-catalog full-document bootstrap when not yet bootstrapped.
     package func fastCatalogSummarySnapshot() async -> DomainWorkspaceCatalogSummarySnapshot {
@@ -865,6 +881,14 @@ actor DomainWorkspaceContextAuthority {
         )
         readRegistrations[document.workspaceID] = registration
         return registration
+    }
+
+    func unavailableDocumentURLs(for ids: Set<UUID>) -> [URL] {
+        ids.compactMap { id in
+            guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
+                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL else { return nil }
+            return entry.fileURL
+        }
     }
 
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {
