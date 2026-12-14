@@ -1,6 +1,7 @@
 import AppKit
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
+import RepoPromptSettingsCore
 import RepoPromptVCS
 import SwiftUI
 
@@ -37,6 +38,7 @@ struct AgentWorkspaceRootsSectionView: View {
     @State private var showModelsPopover = false
     @State private var showPermissionsPopover = false
     @State private var showCodemapPopover = false
+    @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     @State private var isAddFolderHovered = false
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -251,6 +253,8 @@ struct AgentWorkspaceRootsSectionView: View {
         .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: -2)
         .padding(.horizontal, panelHorizontalPadding)
         .padding(.bottom, panelBottomPadding)
+        .onAppear { updateCodeMapButtonVisibility(GlobalSettingsStore.shared.shownOptionalToolbarButtons) }
+        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
         .alert("Error Adding Folder", isPresented: Binding(
             get: { addFolderError != nil },
             set: { if !$0 { addFolderError = nil } }
@@ -260,6 +264,15 @@ struct AgentWorkspaceRootsSectionView: View {
             if let error = addFolderError {
                 Text(error)
             }
+        }
+    }
+
+    private func updateCodeMapButtonVisibility(_ buttons: Set<OptionalToolbarButton>) {
+        let shown = OptionalToolbarButton.codeMaps.isVisible(in: buttons)
+        guard showCodeMapButtons != shown else { return }
+        showCodeMapButtons = shown
+        if !shown {
+            showCodemapPopover = false
         }
     }
 
@@ -288,8 +301,10 @@ struct AgentWorkspaceRootsSectionView: View {
                 workspaceDropdown
                     .layoutPriority(1)
 
-                codemapStatusTag
-                    .layoutPriority(2)
+                if showCodeMapButtons {
+                    codemapStatusTag
+                        .layoutPriority(2)
+                }
             }
 
             Spacer(minLength: 0)

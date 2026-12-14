@@ -430,7 +430,7 @@ final class AgentRepromptTestFixture {
     let viewModel: AgentModeViewModel
     let session: AgentModeViewModel.TabSession
 
-    init() async throws {
+    init(promptManager: PromptViewModel? = nil) async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         suite = "AgentRepromptTests.\(UUID().uuidString)"
@@ -445,6 +445,7 @@ final class AgentRepromptTestFixture {
             codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Re-prompt tests must not start Codex") },
             headlessProviderFactory: { _, _ in UnsupportedHeadlessAgentProvider(reason: "test terminal") },
             mcpServerEnabler: { await gate.wait() },
+            testPromptManager: promptManager,
             testModelRouterSettingsStore: store
         )
         viewModel.modelRouterRuntime = runtime
