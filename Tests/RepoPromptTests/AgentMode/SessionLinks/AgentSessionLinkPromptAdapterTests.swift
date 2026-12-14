@@ -1657,6 +1657,134 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
     // MARK: Queued fallback
 
+    func testQueuedResetWithdrawsControlledRequest() async throws {
+        try await checkQueuedReset(.controlled)
+    }
+
+    func testQueuedResetWithdrawsLinkedRequest() async throws {
+        try await checkQueuedReset(.linked)
+    }
+
+    func testQueuedResetWithdrawsLinkedRequestWithHandoff() async throws {
+        try await checkQueuedReset(.linkedWithHandoff)
+    }
+
+    func testQueuedResetPreservesLeadingResponseAfterCondensedPrefix() async throws {
+        try await checkQueuedReset(.leading)
+    }
+
+    private enum QueuedResetCase { case controlled, linked, linkedWithHandoff, leading }
+
+    private func checkQueuedReset(_ scenario: QueuedResetCase) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let controller = fixture.controller
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.queuedReset")
+        let prime = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "prime", attachments: []
+        )
+        XCTAssertEqual(prime, .sent)
+        controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: controller
+        )
+        // Keep the fallback pump from draining B before control is torn down.
+        controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        defer { session.codexFallbackPumpTask?.cancel() }
+
+        func submit(_ text: String) async throws -> (UUID, CodexSteerAckTracker.TerminalState) {
+            let tracker = session.codexSteerAckTracker
+            let attempt = tracker.beginAttempt()
+            let result = fixture.viewModel.submitUserTurn(
+                text: text, tabID: fixture.tabID, codexAttemptID: attempt, isLocalComposerInput: false
+            )
+            guard result == .submitted else {
+                tracker.cancel(attemptID: attempt)
+                XCTFail("Unexpected submission result for \(text): \(result)")
+                throw CancellationError()
+            }
+            tracker.authorizeDispatch(attemptID: attempt)
+            let receipt = await tracker.awaitTerminalState(attemptID: attempt, timeoutSeconds: 5)
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user && $0.text == text })
+            return (row.id, receipt)
+        }
+
+        func snapshot() -> AgentTranscript {
+            AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "test"
+            ).snapshot.transcript
+        }
+
+        let prior = AgentChatItem.user("condensed", sequenceIndex: session.nextSequenceIndex)
+        session.transcript.turns.append(.init(
+            request: .init(from: prior), retentionTier: .condensed, terminalState: .completed,
+            startedAt: prior.timestamp, completedAt: prior.timestamp
+        ))
+        session.nextSequenceIndex = prior.sequenceIndex + 1
+        var earlier: [UUID] = []
+        if scenario != .leading {
+            let (a, first) = try await submit("accepted A")
+            XCTAssertEqual(first, .steerAccepted)
+            earlier.append(a)
+        }
+        controller.steerFailure = .noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        let b: UUID
+        if scenario == .linked || scenario == .linkedWithHandoff {
+            if scenario == .linkedWithHandoff {
+                session.pendingHandoff = .init(payload: "prior context", createdAt: Date())
+            }
+            let vm = fixture.viewModel
+            let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+                tabID: session.tabID, sessionID: fixture.sessionID, tabName: "Review", isWindowClosing: false
+            ))
+            let result = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: candidate, request: .init(
+                    linkID: UUID(), linkGeneration: 1, observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()),
+                    observerDisplayName: "Manager", message: "queued B", workflow: nil
+                ),
+                liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                commitAuthorization: { .committed }
+            )
+            guard case let .delivered(receipt) = result else { return XCTFail("Unexpected linked delivery \(result)") }
+            XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+            let row = try XCTUnwrap(session.items.last { $0.crossSessionAttribution != nil && $0.kind == .user })
+            if scenario == .linkedWithHandoff {
+                let wrapped = try XCTUnwrap(row.dispatchedProviderText)
+                XCTAssertEqual(session.codexFallbackQueue.first?.providerText, "prior context\n\n" + wrapped)
+            }
+            b = row.id
+        } else {
+            let (id, queued) = try await submit("queued B")
+            let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+            XCTAssertEqual(queued, .durablyQueued(queueID: entry.id))
+            b = id
+        }
+        controller.steerFailure = nil
+        let reply = AgentChatItem.assistant("intervening reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        let (c, last) = try await submit("accepted C")
+        XCTAssertEqual(last, .steerAccepted)
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(entry.optimisticUserItemID, b)
+        XCTAssertEqual(entry.state, .queued)
+
+        // Materialize B before cancellation so the save must reconcile an existing turn.
+        let before = snapshot()
+        let prefix = try XCTUnwrap(before.turns.first)
+        XCTAssertEqual(prefix.retentionTier, .condensed)
+        XCTAssertEqual(before.turns.compactMap { $0.request?.id }, [prior.id] + earlier + [b, c])
+        await fixture.viewModel.teardownMCPControl(for: session, cleanupSessionStore: false)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), earlier + [c])
+
+        let decoded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(snapshot()))
+        XCTAssertEqual(decoded.turns.first, prefix)
+        XCTAssertEqual(decoded.turns.compactMap { $0.request?.id }, [prior.id] + earlier + [c])
+        XCTAssertEqual(decoded.turns.dropFirst().map(\.id), [earlier.first ?? reply.id, c])
+        XCTAssertEqual(AgentTranscriptIO.workingSourceItems(from: decoded).map(\.id), earlier + [reply.id, c])
+    }
+
     func testQueuedFallbackComposesAtDrainTimeWithCurrentMembership() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
