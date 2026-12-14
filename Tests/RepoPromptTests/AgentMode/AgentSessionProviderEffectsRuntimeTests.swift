@@ -1227,7 +1227,7 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
                 tabID: session.tabID, lifecycle: session.runLifecycle, hooks: hooks,
                 validatesOwnership: { owner, runID in session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) },
                 providerDrainGeneration: { 0 }, terminalTurnID: { nil },
-                queuedFollowUp: { session.pendingInstructions.first?.providerText },
+                queuedFollowUp: { session.pendingInstructions.first },
                 setFollowUpPending: { session.mcpFollowUpRunPending = $0 },
                 removeFirstQueuedFollowUp: { session.pendingInstructions.isEmpty ? nil : session.pendingInstructions.removeFirst() },
                 appendError: { _ in },

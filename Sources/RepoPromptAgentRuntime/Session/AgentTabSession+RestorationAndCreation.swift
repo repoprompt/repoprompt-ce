@@ -81,8 +81,20 @@ package extension AgentTabSession {
             oversight.clearWakeSuppression()
             resetQuietLedgerForBinding()
         }
+        let replacesSession = persistentSessionBindingIdentity.map { $0.sessionID != binding?.sessionID } ?? false
         bindingRestoration.persistentSessionBindingIdentity = binding
-        persistentSessionBindingDidChange?()
+        let discardedRecovery = replacesSession && !composerState.recoveredQueue.isEmpty
+        if discardedRecovery {
+            // Recovered queue entries belong to the outgoing saved session. A plain tab draft
+            // without that recovery metadata remains owned by the tab.
+            var editor = composerState
+            editor.recoveredQueue.removeAll()
+            editor.draftText = ""
+            editor.pendingTaggedFileAttachments.removeAll()
+            editor.selectedWorkflow = nil
+            composerState = editor
+        }
+        persistentSessionBindingDidChange?(discardedRecovery)
         bindingTransitionInProgress = false
         restorationReadiness = currentRestorationBindingToken.map { .pending($0) } ?? .unbound
     }

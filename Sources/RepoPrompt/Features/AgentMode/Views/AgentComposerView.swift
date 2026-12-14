@@ -161,6 +161,7 @@ struct AgentComposerView: View, Equatable {
     @State var acknowledgedDraftRestorationSequenceByTab: [UUID: UInt64] = [:]
     @State var acknowledgedRepromptPublicationsByTab: [UUID: AgentRepromptUIStore.PublicationIdentity] = [:]
     @State var repromptStripHeight: CGFloat = 0
+    @State private var queuedStripHeight: CGFloat = 0
     @State var composerFocusRestoreRequest: UUID?
     @State var composerFocusActivationRequest: TextFieldFocusActivationRequest?
     @State var lastActivationRoutedTabID: UUID?
@@ -366,11 +367,16 @@ struct AgentComposerView: View, Equatable {
         return steeringUnsupportedInfoBoxHeight + AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent
     }
 
+    private var queuedStripReservedHeight: CGFloat {
+        guard !props.queuedMessages.isEmpty, queuedStripHeight > 0 else { return 0 }
+        return queuedStripHeight + AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent
+    }
+
     var mainContentHeight: CGFloat {
         editorTextFieldHeight + AgentAttachmentStripLayout.reservedHeight(
             hasAttachments: hasPendingFileAttachments,
             hasTaggedFiles: hasPendingTaggedFileAttachments
-        ) + steeringUnsupportedInfoBoxReservedHeight + repromptStripHeight
+        ) + steeringUnsupportedInfoBoxReservedHeight + repromptStripHeight + queuedStripReservedHeight
     }
 
     var composerChromeVerticalPadding: CGFloat {
@@ -508,6 +514,10 @@ struct AgentComposerView: View, Equatable {
             guard let tabID = currentTabID, !isSyncingDraftFromSession else { return }
             actions.storeDraft(tabID, newValue, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
         }
+        .onChange(of: props.draftReplacementSequence) { _, replacement in
+            guard let tabID = currentTabID, (acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0) < replacement else { return }
+            loadDraftFromSession(for: tabID)
+        }
         .onChange(of: props.draftText) { _, text in
             guard !subject.isCurrent, let text, text != localInputText, let tabID = currentTabID else { return }
             loadDraftFromSession(for: tabID)
@@ -540,7 +550,7 @@ struct AgentComposerView: View, Equatable {
         }
         .onChange(of: props.draftRestorationEvent) { _, event in
             guard let event, event.tabID == currentTabID else { return }
-            if !subject.isCurrent {
+            if !subject.isCurrent || (acknowledgedDraftRestorationSequenceByTab[event.tabID] ?? 0) < props.draftReplacementSequence {
                 // The canonical snapshot already includes all rejection fragments and any
                 // newer typing. Never replay a throttled window-global event over that truth.
                 loadDraftFromSession(for: event.tabID)
@@ -657,6 +667,21 @@ struct AgentComposerView: View, Equatable {
                 steeringUnsupportedInfoBox
             }
 
+            if !props.queuedMessages.isEmpty {
+                AgentQueuedComposerStrip(
+                    items: props.queuedMessages,
+                    onPromoteNow: promoteQueuedMessage,
+                    onCancel: cancelQueuedMessage
+                )
+                .equatable()
+                .fixedSize(horizontal: false, vertical: true)
+                .background(GeometryReader { geometry in
+                    Color.clear
+                        .onAppear { queuedStripHeight = geometry.size.height }
+                        .onChange(of: geometry.size.height) { _, height in queuedStripHeight = height }
+                })
+            }
+
             if hasPendingAttachments {
                 AgentAttachmentsStrip(
                     snapshot: props.attachments,
@@ -709,6 +734,8 @@ struct AgentComposerView: View, Equatable {
                 },
                 onCommandReturn: repromptViewModel == nil ? nil : repromptAgain,
                 commandReturnMatcher: { LocalKeyboardShortcut.matches($0, .repromptDraft) },
+                onQueueReturn: queueComposerMessageFromEditor,
+                queueReturnMatcher: { LocalKeyboardShortcut.matches($0, .queueMessage) },
                 focusRestoreRequest: composerFocusRestoreRequest,
                 focusActivationRequest: composerFocusActivationRequest,
                 nativeEditor: nativeComposerEditor,
@@ -790,6 +817,10 @@ struct AgentComposerView: View, Equatable {
                     transaction.animation = nil
                 }
 
+                if props.canQueueWhileRunning {
+                    queueMessageChip
+                }
+
                 if props.isRoutingFreshTask, let tabID = props.currentTabID {
                     CancelButton(action: { Task { await actions.cancelRouting(tabID) } })
                 } else if let cancelTarget = props.cancelTarget {
@@ -854,5 +885,60 @@ struct AgentComposerView: View, Equatable {
         .background(Color.orange.opacity(0.10))
         .cornerRadius(4)
         .hoverTooltip("This session is controlled by an MCP agent")
+    }
+
+    private var canTriggerQueueButton: Bool {
+        props.canQueueWhileRunning
+            && !hasPendingFileAttachments
+            && (!isInputEmpty || hasPendingTaggedFileAttachments || props.hasSelectedWorkflow)
+    }
+
+    private var queueMessageChip: some View {
+        Button {
+            _ = queueComposerMessageFromEditor()
+        } label: {
+            Text("Queue")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(canTriggerQueueButton ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.45))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(canTriggerQueueButton ? 0.14 : 0.07), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canTriggerQueueButton)
+        .localShortcutTooltip("Queue", for: .queueMessage)
+        .accessibilityLabel("Queue message")
+        .transaction { transaction in
+            transaction.animation = nil
+        }
+    }
+
+    private func queueComposerMessageFromEditor() -> Bool {
+        guard let tabID = currentTabID else { return false }
+        let liveText = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))?.text ?? localInputText
+        switch actions.queueMessage(tabID, liveText) {
+        case .queued:
+            setLocalInputText("")
+            resetTextFieldTrigger = true
+            return true
+        case let .refused(message):
+            showSteeringUnsupportedNotice(message)
+            return true
+        case .notEligible:
+            return false
+        }
+    }
+
+    private func cancelQueuedMessage(_ id: UUID) {
+        guard let tabID = currentTabID else { return }
+        _ = actions.cancelQueuedMessage(tabID, id)
+    }
+
+    private func promoteQueuedMessage(_ id: UUID) {
+        guard let tabID = currentTabID else { return }
+        let result = actions.promoteQueuedMessage(tabID, id)
+        if case let .blocked(message) = result, !message.isEmpty {
+            showSteeringUnsupportedNotice(message)
+        }
     }
 }

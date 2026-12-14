@@ -143,6 +143,8 @@ package struct AgentDirectRunStartOptions: Equatable {
     package var initialUserItemID: UUID?
     /// Original composer snapshot, separate from provider text containing prepared file bytes.
     package var restorationDraftText: String?
+    /// Captured tags in a queued user turn have not passed the manual send check.
+    package var requiresCompleteTaggedFiles: Bool
 
     package init(
         skipsSlashExpansion: Bool = false,
@@ -156,7 +158,8 @@ package struct AgentDirectRunStartOptions: Equatable {
         localComposerCandidate: UUID? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         initialUserItemID: UUID? = nil,
-        restorationDraftText: String? = nil
+        restorationDraftText: String? = nil,
+        requiresCompleteTaggedFiles: Bool = false
     ) {
         self.skipsSlashExpansion = skipsSlashExpansion
         self.ignoresPendingHandoff = ignoresPendingHandoff
@@ -170,6 +173,7 @@ package struct AgentDirectRunStartOptions: Equatable {
         self.autoEffortSelection = autoEffortSelection
         self.initialUserItemID = initialUserItemID
         self.restorationDraftText = restorationDraftText
+        self.requiresCompleteTaggedFiles = requiresCompleteTaggedFiles
     }
 
     package var skipsUserAugmentation: Bool {

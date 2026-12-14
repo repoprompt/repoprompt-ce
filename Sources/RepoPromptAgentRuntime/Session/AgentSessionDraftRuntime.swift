@@ -13,6 +13,18 @@ package final class AgentSessionDraftRuntime {
         self.scope = scope
     }
 
+    /// A dequeued turn can be refused after the scope has fenced new starts. Put it
+    /// ahead of its still-queued siblings and leave the retiring editor untouched.
+    @discardableResult
+    package func recoverRetiringTurn(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) -> Bool {
+        guard let scope, scope.isRetiring, scope.membership(of: session)?.isCurrent == true,
+              let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity,
+              let draft = AgentQueuedDraft(instruction) else { return false }
+        session.composerState.recoveredQueue.insert(draft, at: 0)
+        session.isDirty = true
+        return true
+    }
+
     package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
         .init(
             restoreDraftText: { [self] session, text, message, strategy in
@@ -31,6 +43,31 @@ package final class AgentSessionDraftRuntime {
                 _ = restoreRouteRefusedUnsentTurn(session: session, userItemID: userItemID, message: message)
             }
         )
+    }
+
+    /// Keep the user's own files and workflow associated with the undelivered
+    /// instruction. A reused tab cannot inherit another binding's draft.
+    package static func restoreLocalFollowUpInputs(_ session: AgentTabSession) -> [String] {
+        let pending = session.pendingInstructions.filter {
+            $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
+        }
+        let turns = pending.compactMap(\.queuedTurn)
+        if !turns.isEmpty {
+            var paths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
+            let tags = turns.flatMap(\.tags).filter { paths.insert($0.relativePath).inserted }
+            if !tags.isEmpty { session.pendingTaggedFileAttachments = tags + session.pendingTaggedFileAttachments }
+            session.isDirty = true
+        }
+        let local = pending.filter { $0.localDraftText != nil }
+        if local.count == 1, let turn = turns.first,
+           session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
+        {
+            session.selectedWorkflow = turn.workflow
+            return local.compactMap(\.localDraftText)
+        }
+        return local.compactMap { instruction in
+            AgentQueuedDraft(instruction)?.reviewText(selecting: nil) ?? instruction.localDraftText
+        }
     }
 
     /// Prepend undelivered files in submission order without replacing newer chips.
@@ -105,7 +142,14 @@ package final class AgentSessionDraftRuntime {
     package func write(tabID: UUID, text: String) {
         if let scope, let session = scope.sessions[tabID] {
             let previous = session.draftText
-            if previous != text { session.draftText = text }
+            if previous != text {
+                let editingRecovery = !session.composerState.recoveredQueue.isEmpty
+                session.draftText = text
+                if editingRecovery {
+                    session.isDirty = true
+                    scope.persistence.scheduleSave(for: session)
+                }
+            }
             scope.presentation.draftChanged(session, previousText: previous)
         } else if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             pendingTabDrafts.removeValue(forKey: tabID)

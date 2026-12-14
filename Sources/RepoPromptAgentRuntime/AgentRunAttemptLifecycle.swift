@@ -77,6 +77,19 @@ package final class AgentRunAttemptLifecycle {
     package var onTerminalCommitPhaseChange: (() -> Void)?
     package private(set) var lastTerminalCommitRevision: AgentRunTerminalCommitRevision?
     package private(set) var lastTerminalPublicationResult: AgentRunTerminalPublicationResult?
+
+    /// A retried terminal publication can arrive with a fresh binding. Keep the one-shot
+    /// dequeue permission with the attempt, keyed to the revision that reserved it.
+    private(set) var queuedFollowUpReservation: (commitID: UUID, composerTurnID: UUID?)?
+
+    func reserveQueuedFollowUp(commitID: UUID, composerTurnID: UUID?) {
+        queuedFollowUpReservation = (commitID, composerTurnID)
+    }
+
+    func invalidateQueuedFollowUpReservation() {
+        queuedFollowUpReservation = nil
+    }
+
     private var terminalResources: AgentRunAttemptTerminalResources?
 
     package var activeOwnership: AgentRunOwnership? {
@@ -106,6 +119,7 @@ package final class AgentRunAttemptLifecycle {
         terminalCommitInProgress = false
         lastTerminalCommitRevision = nil
         lastTerminalPublicationResult = nil
+        invalidateQueuedFollowUpReservation()
         providerTerminalDrainGeneration = 0
         return tracker.begin(
             tabID: context.tabID,

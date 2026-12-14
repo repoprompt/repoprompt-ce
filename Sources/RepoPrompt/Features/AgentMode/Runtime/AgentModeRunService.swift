@@ -1626,7 +1626,7 @@ final class AgentModeRunService {
         )
         let drafts = (
             claude.map(\.draftText) + acp.map(\.draftText)
-                + session.pendingInstructions.compactMap(\.localDraftText)
+                + AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session)
         )
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
@@ -1688,9 +1688,7 @@ final class AgentModeRunService {
                 )
             }
         }
-        let localPending = session.pendingInstructions
-            .filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity || $0.stopFence == nil }
-            .compactMap(\.localDraftText)
+        let localPending = AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session)
         if !localPending.isEmpty {
             hooks.queuedWorkRecovery.restoreDraftText(
                 session, localPending.joined(separator: "\n"),
@@ -1818,7 +1816,9 @@ final class AgentModeRunService {
         case .executionLocationChange:
             restoreAllQueuedDraftsForExecutionLocationChange(tabID: tabID, session: session, strategy: .prependAlways)
         case .runtimeShutdown:
-            break
+            // The cancelled terminal save must not overwrite durable local drafts with an empty queue.
+            // Leave only editable recovery, never a provider instruction that could run on restart.
+            session.composerState.recoveredQueue = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
         }
 
         let hadPendingTokenQueue = !session.pendingNonCodexUserInputTokenQueue.isEmpty

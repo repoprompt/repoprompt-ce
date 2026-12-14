@@ -455,7 +455,8 @@ final class AgentSessionRuntimeHost {
         return .init { [startup = scope.startup, claudeCoordinator] session, instruction, outcome in
             _ = await startup.start(
                 session: session, initialMessage: instruction.providerText,
-                directStartOptions: .init(skipsSlashExpansion: instruction.skipsSlashExpansion, stopFence: instruction.stopFence),
+                taggedFileAttachments: instruction.queuedTurn?.tags ?? [],
+                directStartOptions: instruction.followUpOptions,
                 startOutcome: outcome, claudeCoordinator: claudeCoordinator, links: links, environment: environment
             )
         }

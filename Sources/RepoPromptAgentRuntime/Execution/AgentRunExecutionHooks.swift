@@ -487,7 +487,10 @@ package struct AgentRunCoreHooks {
                 session.items.last(where: { $0.kind == .user })?.id
             },
             queuedFollowUp: {
-                session.pendingInstructions.first?.providerText
+                guard let first = session.pendingInstructions.first else { return nil }
+                // The native fallback queue owns ordinary retries for this provider.
+                guard session.selectedAgent != .codexExec || first.queuedTurn != nil else { return nil }
+                return first
             },
             setFollowUpPending: { pending in
                 session.mcpFollowUpRunPending = pending
@@ -496,6 +499,7 @@ package struct AgentRunCoreHooks {
                 guard !session.pendingInstructions.isEmpty else { return nil }
                 return session.pendingInstructions.removeFirst()
             },
+            preservesStaleQueuedInput: { session.pendingInstructions.first?.queuedTurn != nil },
             appendError: { errorText in
                 session.appendItem(
                     AgentChatItem.error(

@@ -376,6 +376,11 @@ final class AgentSessionRunStartRuntime {
                 )
             }
             guard inputIsCurrent() else { return nil }
+            if directStartOptions.requiresCompleteTaggedFiles, !taggedFileFailures.isEmpty {
+                let message = taggedFileFailures.map(\.message).joined(separator: "\n")
+                startOutcome?.recordStartFailure(message: message)
+                return .failed(message: message)
+            }
             // A provider control command is exactly its fixed native text: prepending initial-thread
             // context would make it ordinary prose the provider no longer recognizes as a command.
             initialMessageForRun = if let switchMessages { switchMessages.initial } else { directStartOptions.providerControlCommand != nil

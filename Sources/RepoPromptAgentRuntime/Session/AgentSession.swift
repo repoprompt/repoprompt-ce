@@ -239,6 +239,7 @@ package struct AgentSession: Codable, Identifiable {
     /// Workflow applied to the first accepted run. The identity is write-once.
     package var originWorkflowID: String?
     package var originWorkflowDisplayName: String?
+    package var pendingComposerQueueRecovery: [AgentQueuedDraft]?
 
     /// Start time of the most recently accepted run. This is durable and is not
     /// the transient elapsed-timer value used while a run is active.
@@ -490,6 +491,7 @@ package struct AgentSession: Codable, Identifiable {
         case lastRunState
         case originWorkflowID
         case originWorkflowDisplayName
+        case pendingComposerQueueRecovery
         case lastRunStartedAt
         case providerSessionID
         case providerCleanupHandle
@@ -557,6 +559,7 @@ package struct AgentSession: Codable, Identifiable {
         )
         lastRunState = try container.decodeIfPresent(String.self, forKey: .lastRunState)
         originWorkflowID = try container.decodeIfPresent(String.self, forKey: .originWorkflowID)
+        pendingComposerQueueRecovery = try? container.decode([AgentQueuedDraft].self, forKey: .pendingComposerQueueRecovery)
         originWorkflowDisplayName = try container.decodeIfPresent(String.self, forKey: .originWorkflowDisplayName)
         lastRunStartedAt = try container.decodeIfPresent(Date.self, forKey: .lastRunStartedAt)
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)

@@ -58,6 +58,7 @@ package struct AgentComposerDraftRestorationLedger {
         package var nextSequence: UInt64
         package var acknowledgedSequence: UInt64
         package var storedDraftSequence: UInt64
+        package var replacementSequence: UInt64 = 0
         package var pendingFragments: [AgentComposerDraftRestorationOperation.Fragment]
 
         package init(
@@ -88,6 +89,18 @@ package struct AgentComposerDraftRestorationLedger {
         return state.pendingFragments
     }
 
+    /// A tab can keep the same editor when its saved session changes. Retire the old
+    /// fragments and place the replacement after every snapshot the editor could hold.
+    mutating func retireRecovery(tabID: UUID) {
+        var state = tabs[tabID] ?? TabState()
+        state.nextSequence += 1
+        state.replacementSequence = state.nextSequence
+        state.storedDraftSequence = state.nextSequence
+        state.acknowledgedSequence = state.nextSequence
+        state.pendingFragments.removeAll()
+        tabs[tabID] = state
+    }
+
     package mutating func acknowledge(tabID: UUID, through sequence: UInt64) {
         guard var state = tabs[tabID] else { return }
         state.acknowledgedSequence = max(state.acknowledgedSequence, min(sequence, state.nextSequence))
@@ -97,7 +110,7 @@ package struct AgentComposerDraftRestorationLedger {
 
     package mutating func markStoredDraft(tabID: UUID, through sequence: UInt64) {
         guard var state = tabs[tabID] else { return }
-        state.storedDraftSequence = min(sequence, state.nextSequence)
+        state.storedDraftSequence = max(state.replacementSequence, min(sequence, state.nextSequence))
         tabs[tabID] = state
     }
 

@@ -573,7 +573,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         store.replaceSessions([tabID: replacement])
         XCTAssertNil(old.persistentSessionBindingDidChange)
         old.installPersistentSessionBinding(.init(tabID: tabID, sessionID: UUID()))
-        retiredCallback()
+        retiredCallback(false)
         XCTAssertTrue(store.sessions[tabID] === replacement)
         XCTAssertTrue(store.liveSessionTabIDs(for: oldID).isEmpty)
         XCTAssertEqual(store.liveSessionTabIDs(for: newID), [tabID])
@@ -597,7 +597,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         store = nil
         XCTAssertNil(weakStore)
         XCTAssertNil(weakSession, "The derived-index callback must not form a retain cycle.")
-        callback?()
+        callback?(false)
     }
 
     func testWriterResolutionPinsWorkspaceObjectAndIncarnation() {

@@ -2375,7 +2375,11 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     vm.updateBindingsFromSession(session)
                     settings.setAutoEffortEnabled(managed, commit: false)
                     settings.setModelRouterEnabled(managed, commit: false)
-                    XCTAssertEqual(vm.makeComposerProps(), vm.referenceCurrentComposerProps(), "\(agent) / \(state) / managed \(managed)")
+                    var expected = vm.referenceCurrentComposerProps()
+                    // The pre-queue projection has no queue capability. This fixture
+                    // has no ACP controller and no Codex Computer Use or compaction.
+                    expected.canQueueWhileRunning = state == .running && (agent == .claudeCode || agent == .codexExec)
+                    XCTAssertEqual(vm.makeComposerProps(), expected, "\(agent) / \(state) / managed \(managed)")
                     XCTAssertEqual(vm.makeStatusPillsSnapshot(), vm.referenceCurrentStatusSnapshot(), "Status \(agent) / \(state) / managed \(managed)")
                 }
             }

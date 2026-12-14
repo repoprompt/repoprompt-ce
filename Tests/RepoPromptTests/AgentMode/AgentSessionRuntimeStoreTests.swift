@@ -171,7 +171,14 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
     /// M9.4 phase 0 pins today's cancelling policy; later detach phases must flip this deliberately.
     func testLegacyWindowCloseCancelsOwnedRunBeforeDetachingPresentation() async {
         let (vm, session, ownership) = makeLegacyRunningFixture()
+        let local = AgentQueuedComposerTurn(displayText: "later", tags: [], workflow: nil, workflowGeneration: 0)
+        session.pendingInstructions = [
+            .providerOnly("private"),
+            .init(providerText: "expanded", localDraftText: "later", stopFence: .init(session: session), queuedTurn: local)
+        ]
         await vm.prepareForWindowClose()
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session), [.init(text: "later", tags: [], workflow: nil)])
         XCTAssertEqual(session.runState, .cancelled)
         XCTAssertNil(session.activeRunOwnership)
         XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, ownership)
