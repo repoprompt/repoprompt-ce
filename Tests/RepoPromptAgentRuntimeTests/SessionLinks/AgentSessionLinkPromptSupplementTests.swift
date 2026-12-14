@@ -1797,7 +1797,7 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
     func testAcceptanceRetiresSiblingClaimsAtOrBelowThatRevision() throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let live = inventory(revision: 1, targetCount: 1)
-        let abandoned = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: UUID())
+        let abandoned = AgentSessionLinkPromptDispatchID.acpActiveSteering(batchID: UUID())
         let delivered = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: UUID())
 
         _ = claim(store, dispatchID: abandoned, inventory: live)

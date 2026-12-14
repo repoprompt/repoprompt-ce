@@ -708,7 +708,7 @@ extension AgentModeViewModel {
         let waitID = UUID()
 
         // Check for queued instructions first
-        if let index = session.pendingInstructions.firstIndex(where: { $0.queuedTurn == nil }) {
+        if let index = session.pendingInstructions.firstIndex(where: \.canDeliverThroughInstructionWait) {
             let queuedText = session.pendingInstructions.remove(at: index)
             let inputFence = AgentRunStartStopFence(session: session)
             var returnedInstruction = false

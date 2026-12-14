@@ -12,36 +12,97 @@ package actor ACPAgentSessionController {
     /// that retrying after a lost response could duplicate input. Independent of controller
     /// teardown so the caller can classify an interrupted, dequeued steering batch.
     package final class PromptWriteReceipt: Sendable {
-        let onWritten: (@Sendable () -> Void)?
-
-        package init(onWritten: (@Sendable () -> Void)? = nil) {
-            self.onWritten = onWritten
+        private enum WriteAdmissionState {
+            case pending
+            case admitted
+            case revoked
         }
 
-        let written = OSAllocatedUnfairLock(initialState: false)
-        let writeAttempted = OSAllocatedUnfairLock(initialState: false)
+        private struct ReceiptState {
+            var admission: WriteAdmissionState = .pending
+            var writeAttempted = false
+            var written = false
+            var onWritten: (@Sendable () -> Void)?
+        }
+
+        private let state: OSAllocatedUnfairLock<ReceiptState>
+
+        package init(onWritten: (@Sendable () -> Void)? = nil) {
+            state = OSAllocatedUnfairLock(initialState: ReceiptState(onWritten: onWritten))
+        }
+
+        /// Atomically revokes write admission before the controller crosses the write boundary.
+        /// Returns `true` only when no write has been admitted, attempted, or completed; once
+        /// revoked, `tryClaimWriteAdmission()` fails closed before sending any bytes.
+        package func tryRevokeBeforeWrite() -> Bool {
+            state.withLock { current in
+                guard current.admission == .pending, !current.writeAttempted, !current.written else {
+                    return false
+                }
+                current.admission = .revoked
+                return true
+            }
+        }
+
+        /// Atomically claims physical write admission for the controller. Once claimed, recovery
+        /// cannot reclaim this batch as unwritten.
+        package func tryClaimWriteAdmission() -> Bool {
+            state.withLock { current in
+                guard current.admission == .pending else { return false }
+                current.admission = .admitted
+                return true
+            }
+        }
+
+        package var isRevokedBeforeWrite: Bool {
+            state.withLock { $0.admission == .revoked }
+        }
 
         package var mayHaveBeenWritten: Bool {
-            wasWritten || writeAttempted.withLock { $0 }
+            state.withLock { $0.written || $0.writeAttempted }
         }
 
         func noteWriteAttempted() {
-            writeAttempted.withLock { $0 = true }
+            state.withLock { $0.writeAttempted = true }
         }
 
         package var wasWritten: Bool {
-            written.withLock { $0 }
+            state.withLock { $0.written }
         }
 
         func noteWritten() {
-            let firstWrite = written.withLock { written in
-                guard !written else { return false }
-                written = true
-                return true
+            let callback = state.withLock { current -> (@Sendable () -> Void)? in
+                current.written = true
+                let taken = current.onWritten
+                current.onWritten = nil
+                return taken
             }
-            if firstWrite { onWritten?() }
+            callback?()
         }
     }
+
+    package struct SteeringReplacementToken: Hashable {
+        package let predecessorPromptTurnID: UUID
+        package let replacementBatchID: UUID
+
+        package init(predecessorPromptTurnID: UUID, replacementBatchID: UUID) {
+            self.predecessorPromptTurnID = predecessorPromptTurnID
+            self.replacementBatchID = replacementBatchID
+        }
+    }
+
+    package enum SteeringInterruptDisposition: Equatable {
+        case interrupted(SteeringReplacementToken)
+        case predecessorCompleted
+        case readyWithoutPredecessor
+    }
+
+    struct HeldSteeringReplacement {
+        let token: SteeringReplacementToken
+        var heldTerminal: (state: AgentSessionRunState, errorText: String?)?
+    }
+
+    var heldSteeringReplacement: HeldSteeringReplacement?
 
     package struct RequestTimeouts {
         package let bootstrapSeconds: TimeInterval
@@ -831,6 +892,7 @@ package actor ACPAgentSessionController {
             }
         #endif
         guard state == .sessionOpen, process != nil, sessionID != nil else { return false }
+        heldSteeringReplacement = nil
         didEmitTerminal = false
         lastPromptFailurePreservedSession = false
         eventStreamFinished = false
@@ -1084,6 +1146,7 @@ package actor ACPAgentSessionController {
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
+        replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
@@ -1097,15 +1160,22 @@ package actor ACPAgentSessionController {
             }
         }
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
+            if let replacementToken {
+                abandonSteeringReplacement(token: replacementToken)
+            }
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
         if !steeringActivePrompt, state == .promptRunning, activePromptTurnID != nil {
+            if let replacementToken {
+                abandonSteeringReplacement(token: replacementToken)
+            }
             throw ControllerError.invalidState(expected: "no active prompt turn", actual: state)
         }
         try await submitPromptTurn(
             .message(message), sessionID: sessionID, overrideRunRequest: overrideRunRequest,
             writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes,
-            steeringActivePrompt: steeringActivePrompt, acknowledgeBeforeTerminal: acknowledgeBeforeTerminal
+            steeringActivePrompt: steeringActivePrompt, replacementToken: replacementToken,
+            acknowledgeBeforeTerminal: acknowledgeBeforeTerminal
         )
     }
 

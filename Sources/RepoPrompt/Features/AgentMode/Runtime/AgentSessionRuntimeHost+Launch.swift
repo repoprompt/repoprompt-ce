@@ -78,7 +78,7 @@ extension AgentSessionRuntimeHost {
             }
             _ = await startCanonicalRequest(
                 command: command, message: instruction.providerText,
-                taggedFileAttachments: instruction.queuedTurn?.tags ?? [],
+                attachments: instruction.followUpAttachments, taggedFileAttachments: instruction.followUpTags,
                 options: instruction.followUpOptions,
                 outcome: outcome
             )

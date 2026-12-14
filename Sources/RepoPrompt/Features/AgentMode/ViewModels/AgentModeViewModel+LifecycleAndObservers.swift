@@ -263,7 +263,7 @@ extension AgentModeViewModel {
         return .init { session, instruction, outcome in
             _ = await startup.start(
                 session: session, initialMessage: instruction.providerText,
-                taggedFileAttachments: instruction.queuedTurn?.tags ?? [],
+                attachments: instruction.followUpAttachments, taggedFileAttachments: instruction.followUpTags,
                 directStartOptions: instruction.followUpOptions,
                 startOutcome: outcome, claudeCoordinator: coordinator, links: links, environment: environment
             )

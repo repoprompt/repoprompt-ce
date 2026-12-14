@@ -169,9 +169,10 @@ package struct AgentScheduledACPFollowUp {
     }
 
     package let id: UUID
-    package let instruction: AgentRunPendingInstruction
+    package internal(set) var instruction: AgentRunPendingInstruction
     package let stopFence: AgentRunStartStopFence
     package var queuedInstructions: [QueuedInstruction]
+    package var initialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?
 
     package init(
         id: UUID,
@@ -204,6 +205,7 @@ package struct AgentClaudeSteeringFlushTask {
 
 /// Managed steering metadata for serialized live ACP steering.
 package struct AgentACPSteeringManagedContext {
+    package let liveness: AgentSessionLinkSendLivenessProbe?
     package let sink: AgentSessionLinkManagedSteerSink
     package let attributedItemID: UUID
     package let endpoint: DomainAgentSessionLinkEndpointIdentity
@@ -213,9 +215,11 @@ package struct AgentACPSteeringManagedContext {
         sink: AgentSessionLinkManagedSteerSink,
         attributedItemID: UUID,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
-        attribution: AgentCrossSessionAttribution?
+        attribution: AgentCrossSessionAttribution?,
+        liveness: AgentSessionLinkSendLivenessProbe? = nil
     ) {
         self.sink = sink
+        self.liveness = liveness
         self.attributedItemID = attributedItemID
         self.endpoint = endpoint
         self.attribution = attribution
@@ -225,11 +229,12 @@ package struct AgentACPSteeringManagedContext {
         sink: AgentSessionLinkManagedSteerSink,
         attributedItemID: UUID,
         candidate: AgentSessionLinkEndpointCandidate,
-        attribution: AgentCrossSessionAttribution
+        attribution: AgentCrossSessionAttribution,
+        liveness: AgentSessionLinkSendLivenessProbe? = nil
     ) {
         self.init(
             sink: sink, attributedItemID: attributedItemID,
-            endpoint: candidate.domainEndpoint, attribution: attribution
+            endpoint: candidate.domainEndpoint, attribution: attribution, liveness: liveness
         )
     }
 }
