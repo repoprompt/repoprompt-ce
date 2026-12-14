@@ -1202,7 +1202,6 @@ import XCTest
             let runID: UUID
             let sessionID: UUID
             let originalName: String
-            let fileURL: URL
         }
 
         private func assertQueuedSessionAdminPolicy(
@@ -1242,9 +1241,6 @@ import XCTest
                         await manager.cleanupRunRoutingState(for: agent.runID, windowID: agent.host.routeID)
                     }
                     await fixture.cleanup()
-                    for agent in agents {
-                        try await AgentSessionDataService.shared.deleteAgentSessionFile(agent.fileURL)
-                    }
                     try await fixture.assertCleanedUp()
                 }
 
@@ -1472,7 +1468,7 @@ import XCTest
             configuredWorkspace.composeTabs[tabIndex].activeAgentSessionID = sessionID
             let name = configuredWorkspace.composeTabs[tabIndex].name
             let workspace = try await fixture.commitCanonicalAgentWorkspace(configuredWorkspace, in: context)
-            let fileURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+            _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
                 id: sessionID, workspaceID: workspace.id, composeTabID: context.tabID,
                 name: name, agentKind: AgentProviderKind.claudeCode.rawValue, autoEditEnabled: false,
                 autoWakeOnOversightUpdates: false
@@ -1511,7 +1507,7 @@ import XCTest
                 OpenWindowsDelegationProvenanceSource().placement(for: sessionID)?.workspaceID == context.workspaceID
             }
             XCTAssertTrue(placementReady, "Restored fixture placement must be published by the real workspace index")
-            return QueuedSessionAdminAgent(context: context, endpoint: endpoint, host: host, runID: runID, sessionID: sessionID, originalName: name, fileURL: fileURL)
+            return QueuedSessionAdminAgent(context: context, endpoint: endpoint, host: host, runID: runID, sessionID: sessionID, originalName: name)
         }
 
         private func withReadyRunCatalogAgent(
@@ -1537,7 +1533,7 @@ import XCTest
                     configuredWorkspace.composeTabs[tabIndex].activeAgentSessionID = sessionID
                     let name = configuredWorkspace.composeTabs[tabIndex].name
                     let workspace = try await fixture.commitCanonicalAgentWorkspace(configuredWorkspace, in: context)
-                    let fileURL = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
                         id: sessionID, workspaceID: workspace.id, composeTabID: context.tabID,
                         name: name, agentKind: AgentProviderKind.claudeCode.rawValue, autoEditEnabled: false,
                         autoWakeOnOversightUpdates: false
@@ -1575,7 +1571,7 @@ import XCTest
                     )
                     let agent = QueuedSessionAdminAgent(
                         context: context, endpoint: endpoint, host: host,
-                        runID: runID, sessionID: sessionID, originalName: name, fileURL: fileURL
+                        runID: runID, sessionID: sessionID, originalName: name
                     )
                     preparedAgent = agent
                     let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
@@ -1598,7 +1594,6 @@ import XCTest
                     if let preparedReceipt { await manager.cleanupRunRoutingState(ownedBy: preparedReceipt) }
                     if let preparedAgent {
                         await Self.cleanupEndpoint(preparedAgent.endpoint, manager: manager)
-                        try? FileManager.default.removeItem(at: preparedAgent.fileURL)
                     }
                     await manager.setEnabled(wasEnabled)
                     await fixture.cleanup()
@@ -1610,7 +1605,6 @@ import XCTest
                 if let preparedReceipt { await manager.cleanupRunRoutingState(ownedBy: preparedReceipt) }
                 if let preparedAgent {
                     await Self.cleanupEndpoint(preparedAgent.endpoint, manager: manager)
-                    try? FileManager.default.removeItem(at: preparedAgent.fileURL)
                 }
                 await manager.setEnabled(wasEnabled)
                 await fixture.cleanup()
@@ -1755,15 +1749,31 @@ import XCTest
         }
 
         func testSlowFirstCatalogListResamplesInvalidatedResponse() async throws {
-            try await checkSlowFirstCatalogList(invalidateAgain: false)
+            try await checkSlowFirstCatalogList(.fresh)
         }
 
         func testSlowFirstCatalogListRejectsTwoInvalidatedResponses() async throws {
-            try await checkSlowFirstCatalogList(invalidateAgain: true)
+            try await checkSlowFirstCatalogList(.invalidatedAgain)
         }
 
-        private func checkSlowFirstCatalogList(invalidateAgain: Bool) async throws {
-            let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        func testSlowFirstCatalogListRejectsExpiredResampleBeforeCommit() async throws {
+            try await checkSlowFirstCatalogList(.expired)
+        }
+
+        func testSlowFirstCatalogListDoesNotResampleAcrossAdmissionReplacement() async throws {
+            try await checkSlowFirstCatalogList(.replacedAdmission)
+        }
+
+        func testSlowFirstCatalogListRejectsAdmissionReplacementDuringResample() async throws {
+            try await checkSlowFirstCatalogList(.replacedDuringResample)
+        }
+
+        private enum SlowListScenario {
+            case fresh, invalidatedAgain, expired, replacedAdmission, replacedDuringResample
+        }
+
+        private func checkSlowFirstCatalogList(_ scenario: SlowListScenario) async throws {
+            let stagedSamples = OSAllocatedUnfairLock(initialState: 0)
             try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID, client in
                 let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
                 let route = try XCTUnwrap(liveRoute)
@@ -1773,31 +1783,59 @@ import XCTest
                 await manager.notifyToolListChangedForAgentSession(route.observerEndpoint.sessionID, forceRelist: true)
                 let before = await manager.debugRunCatalogProjection(for: runID)
                 await manager.debugSetBeforeCatalogResponseCommitForTesting {
-                    // The elapsed time is the input. Cross the 400 ms retry window at the commit fence.
-                    try? await Task.sleep(for: .milliseconds(450))
-                    if invalidateAgain {
-                        await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                    stagedSamples.withLock { $0 += 1 }
+                    // Cross the settling window at the first commit fence. Its start is already
+                    // later than request entry, so two seconds from here guarantees expiry.
+                    let clock = ContinuousClock()
+                    let start = clock.now
+                    try? await clock.sleep(until: start.advanced(by: .milliseconds(450)))
+                    @Sendable func replaceAdmission() async {
+                        // Restore identical policy on the same socket with a new admission revision.
+                        guard let original = await manager.runPolicyStateByRunID[runID] else { return XCTFail("Missing run policy") }
+                        await manager.debugSeedRunPolicyState(
+                            runID: runID, windowID: original.windowID, workspaceID: original.workspaceID,
+                            tabID: original.tabID, restrictedTools: original.restrictedTools, additionalTools: original.additionalTools,
+                            purpose: original.purpose, allowsAgentExternalControlTools: !original.allowsAgentExternalControlTools,
+                            updatedAt: original.updatedAt.addingTimeInterval(1)
+                        )
+                        await manager.setRunPolicyState(original, for: runID)
+                        let restored = await manager.runPolicyStateByRunID[runID]
+                        XCTAssertNotEqual(restored?.admissionRevision, original.admissionRevision)
+                    }
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                        stagedSamples.withLock { $0 += 1 }
+                        switch scenario {
+                        case .invalidatedAgain:
                             await manager.advanceRunCatalogCausalWatermark(for: runID)
-                            invalidations.withLock { $0 += 1 }
+                        case .expired:
+                            try? await clock.sleep(until: start.advanced(by: .seconds(2)))
+                        case .replacedDuringResample:
+                            await replaceAdmission()
+                        case .fresh, .replacedAdmission:
+                            break
                         }
                     }
-                    await manager.advanceRunCatalogCausalWatermark(for: runID)
-                    invalidations.withLock { $0 += 1 }
+                    if scenario == .replacedAdmission {
+                        await replaceAdmission()
+                    } else {
+                        await manager.advanceRunCatalogCausalWatermark(for: runID)
+                    }
                 }
-                if invalidateAgain {
+                if scenario != .fresh {
                     let response = try await client.request(method: "tools/list", params: [:])
                     let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
                     XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
                     XCTAssertNil(object["result"])
                     let error = try XCTUnwrap(object["error"] as? [String: Any])
                     XCTAssertTrue((error["message"] as? String)?.contains("Tool catalog not ready. Please retry.") == true)
-                    XCTAssertEqual(invalidations.withLock { $0 }, 2)
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    XCTAssertEqual(stagedSamples.withLock { $0 }, scenario == .replacedAdmission ? 1 : 2)
                     let rejected = await manager.debugRunCatalogProjection(for: runID)
                     XCTAssertEqual(rejected, before)
                     // The fixture's normal list now verifies recovery on a separate request.
                 }
             }) { manager, agent, _, route in
-                XCTAssertEqual(invalidations.withLock { $0 }, invalidateAgain ? 2 : 1)
+                XCTAssertEqual(stagedSamples.withLock { $0 }, scenario == .replacedAdmission ? 1 : 2)
                 let latest = await manager.debugRunCatalogProjection(for: agent.runID)
                 XCTAssertEqual(latest?.routeToken, route)
                 XCTAssertEqual(latest?.returnedCatalog?[MCPWindowToolName.agentSessionLink]?.count, 1)
@@ -6347,12 +6385,13 @@ import XCTest
             await contextB.window.tearDown()
             await contextA.window.tearDown()
             for (id, fixture) in canonicalAgentWorkspaces {
+                await AgentSessionDataService.shared.test_drainWorkspaceSidecarIO(
+                    forAgentSessionsFolder: fixture.directory.appendingPathComponent("AgentSessions", isDirectory: true)
+                )
+                await ChatDataService.test_drainFileSaveQueue()
                 let outcome = await fixture.authority.delete(workspaceID: id, expectedCatalogRevision: nil, expectedWorkspaceRevision: nil)
                 XCTAssertEqual(outcome.disposition, .applied)
-                if FileManager.default.fileExists(atPath: fixture.directory.path) {
-                    do { try FileManager.default.removeItem(at: fixture.directory) }
-                    catch { XCTFail("Remove canonical Agent fixture storage: \(error)") }
-                }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.path))
             }
             canonicalAgentWorkspaces.removeAll()
             await contextA.window.mcpServer.shutdownListener()
@@ -6472,20 +6511,28 @@ import XCTest
             precondition(candidate.id == context.workspaceID && canonicalAgentWorkspaces[candidate.id] == nil)
             var workspace = candidate
             workspace.isEphemeral = false
-            workspace = storage.track(workspace)
+            workspace.customStoragePath = nil
+            let sandbox = try WorkspaceTestProcessSandbox.validate()
+            let runtime = AppDomainRuntimeComposition.shared.runtime
+            let root = runtime.configuration.workspaceStorageDirectory
             let window = context.window
+            // Durable admission requires the document and its sidecars to share the registered directory.
+            let fileURL = window.workspaceManager.workspaceFileURL(for: workspace, baseRoot: root)
+            let directory = fileURL.deletingLastPathComponent()
+            let agentRoot = await AgentSessionDataService.shared.test_workspaceRootURL()
+            let sidecars = window.workspaceManager.workspaceDirectory(for: workspace, baseRoot: agentRoot)
+            guard directory.resolvingSymlinksInPath().path.hasPrefix(sandbox.path + "/"),
+                  sidecars.standardizedFileURL.path == directory.standardizedFileURL.path,
+                  !FileManager.default.fileExists(atPath: directory.path)
+            else { throw MCPError.internalError("Agent fixture requires a fresh, sandboxed authority directory shared with its sidecars.") }
             let authority = DomainWorkspaceAuthorityClient(
-                store: AppDomainRuntimeComposition.shared.runtime.workspaceStore, windowID: window.windowID
+                store: runtime.workspaceStore, windowID: window.windowID, metadataPathPolicy: runtime.configuration.metadataPathPolicy
             )
-            // Keep the document in the configured authority root and the sidecars in fixture storage.
-            var documentLocation = workspace
-            documentLocation.customStoragePath = nil
-            let fileURL = window.workspaceManager.workspaceFileURL(for: documentLocation)
             let committed = try await authority.create(workspace, fileURL: fileURL)
             guard committed.disposition == .applied else {
                 throw MCPError.internalError("Agent fixture workspace commit refused: \(committed.diagnostic ?? committed.disposition.rawValue)")
             }
-            canonicalAgentWorkspaces[workspace.id] = (authority, fileURL.deletingLastPathComponent())
+            canonicalAgentWorkspaces[workspace.id] = (authority, directory)
             window.workspaceManager.workspaces.removeAll { $0.id == workspace.id && $0.isEphemeral }
             let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
             let refreshed = await projection.refreshForAgentAdmission()

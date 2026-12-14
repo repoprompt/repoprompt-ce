@@ -101,7 +101,11 @@ extension ServerNetworkManager {
         let listSocketIncarnation = runCatalogSocketIncarnation(for: connectionID)
         await server.withMethodHandler(ListTools.self) { [weak self] _ in
             guard let self, let listSocketIncarnation else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-            return try await listTools(incarnation: listSocketIncarnation)
+            do {
+                return try await listTools(incarnation: listSocketIncarnation)
+            } catch is CatalogSampleRejected {
+                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            }
         }
 
         // ------------------------------------------------------------------
@@ -152,14 +156,6 @@ extension ServerNetworkManager {
     }
 
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
-        do {
-            return try await listToolsWithResampling(incarnation: incarnation)
-        } catch is CatalogSampleRejected {
-            throw MCPError.internalError(Self.runCatalogNotReadyDetail)
-        }
-    }
-
-    private func listToolsWithResampling(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
         let connectionID = incarnation.connectionID
         guard let runID = runIDByConnectionID[connectionID],
               let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
@@ -225,8 +221,11 @@ extension ServerNetworkManager {
         guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let completed = try await listToolsWithinScope(incarnation: incarnation, readinessDeadline: readinessDeadline)
         try Task.checkCancellation()
+        func resampleIsCurrent() -> Bool {
+            (readinessDeadline.map { ContinuousClock.now < $0 } ?? true) && admissionIsCurrent()
+        }
         func responseIsCurrent() -> Bool {
-            admissionIsCurrent() && runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
+            resampleIsCurrent() && runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
                 && Self.catalogAdvertisementRevision == completed.advertisementRevision
                 && (completed.offerExpiresAt.map { Date() < $0 } ?? true)
                 && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
@@ -247,7 +246,7 @@ extension ServerNetworkManager {
                 await finishCatalogList(incarnation: incarnation, runID: runID, needsRelist: needsRelist)
             }
         } else {
-            guard admissionIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
+            guard resampleIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
             await finishCatalogList(
                 incarnation: incarnation,
                 runID: completed.runID,
