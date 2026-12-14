@@ -1395,15 +1395,24 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return descriptors
     }
 
-    /// Current discovery level of every registered, non-closing window.
+    /// Current discovery levels for windows that can contribute bindings.
     ///
     /// An empty result is meaningful: it means no window has described its bindings yet, and the
     /// coordinator must wait rather than conclude a saved session is absent.
     func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
         guard !isTerminating else { return [] }
-        return allWindows
-            .filter { !$0.isClosing }
-            .map(\.agentModeViewModel.agentSessionLinkDiscoveryState)
+        return allWindows.compactMap { window in
+            guard !window.isClosing else { return nil }
+            let state = window.agentModeViewModel.agentSessionLinkDiscoveryState
+            // A failed assignment can leave a window without an activation to finish discovery.
+            // Keep pending restores and every started epoch in the barrier.
+            if state.epoch.generation == 0, window.workspaceManager.activeWorkspaceID == nil,
+               !window.hasUnfinishedRestoreExecution
+            {
+                return nil
+            }
+            return state
+        }
     }
 
     func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {

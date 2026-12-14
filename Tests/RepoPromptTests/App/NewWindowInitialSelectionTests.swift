@@ -1661,6 +1661,35 @@ import XCTest
             }
         }
 
+        func testFailedWorkspaceAssignmentReleasesOversightDiscoveryForRestoredWindow() async throws {
+            try await Fixture.run { f in
+                let restored = f.makeWindow()
+                let unassigned = f.makeWindow()
+                let windows = WindowStatesManager.makeForTesting(windowSessionFileURL: f.base.appendingPathComponent("windows.json"))
+                windows.allWindows = [restored, unassigned]
+                defer { windows.allWindows = [] }
+
+                let ready = Signal("workspace restored")
+                restored.applyWindowRestoreEntry(f.restoreEntry(for: Fixture.requestedID, window: restored)) { ready.fire() }
+                try await f.wait(ready)
+                XCTAssertEqual(restored.workspaceManager.activeWorkspaceID, Fixture.requestedID)
+                try await AsyncTestWait.waitUntil("restored workspace discovery completed") {
+                    restored.agentModeViewModel.agentSessionLinkDiscoveryState.isComplete
+                }
+
+                let failed = Signal("missing workspace restore finished")
+                unassigned.applyWindowRestoreEntry(f.restoreEntry(for: UUID(), window: unassigned)) { failed.fire() }
+                XCTAssertTrue(windows.agentSessionLinkDiscoveryStates().contains { !$0.isComplete })
+                try await f.wait(failed)
+                XCTAssertNil(unassigned.workspaceManager.activeWorkspaceID)
+                XCTAssertEqual(unassigned.agentModeViewModel.agentSessionLinkDiscoveryState.epoch.generation, 0)
+
+                let discovery = windows.agentSessionLinkDiscoveryStates()
+                XCTAssertEqual(discovery.map(\.epoch.windowID), [restored.windowID])
+                XCTAssertTrue(discovery.allSatisfy(\.isComplete))
+            }
+        }
+
         func testMissingSavedWorkspaceIDNeverSubstitutesMatchingPathOrName() async throws {
             for matchesPath in [false, true] {
                 for isRecovery in [false, true] {
