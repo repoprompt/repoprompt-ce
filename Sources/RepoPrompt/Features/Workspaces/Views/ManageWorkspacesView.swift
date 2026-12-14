@@ -317,9 +317,7 @@ struct ManageWorkspacesView: View {
                             onSetColor: { color in
                                 workspaceManager.setWorkspaceColor(ws, color: color)
                             },
-                            onRelocate: workspaceManager.workspace(withID: ws.id) == nil ? nil : { path, url in
-                                try await workspaceManager.relocateFolder(path, to: url, workspaceID: ws.id)
-                            }
+                            onRelocate: relocationAction(for: ws.id)
                         )
                     }
                 }
@@ -328,6 +326,13 @@ struct ManageWorkspacesView: View {
             if !managementSelection.isSelecting, !filteredConsolidatedWorkspaces.isEmpty {
                 consolidatedWorkspacesSection(filteredConsolidatedWorkspaces)
             }
+        }
+    }
+
+    private func relocationAction(for workspaceID: UUID) -> (@MainActor (String, URL) async throws -> Void)? {
+        guard workspaceManager.workspace(withID: workspaceID) != nil else { return nil }
+        return { path, url in
+            try await workspaceManager.relocateFolder(path, to: url, workspaceID: workspaceID)
         }
     }
 
