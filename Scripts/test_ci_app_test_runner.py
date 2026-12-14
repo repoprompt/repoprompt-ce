@@ -668,6 +668,22 @@ class DirectXCTestExecutionTests(unittest.TestCase):
         executor.assert_called_once()
         self.assertIn("No matching test cases were run", stdout.getvalue())
 
+    def test_discovery_refusal_does_not_retry_with_swiftpm(self) -> None:
+        executor = mock.Mock(return_value=0)
+        lister = runner.helper_bundle_lister(Path('/helper'))
+
+        def discover(**kwargs):
+            return lister(Path('/b.xctest'), kwargs['environment'])
+
+        refusal = subprocess.CalledProcessError(78, ['/helper'], stderr='preflight refused')
+        with mock.patch.object(subprocess, 'run', side_effect=refusal), contextlib.redirect_stderr(io.StringIO()) as err:
+            status = runner.run_local_tests(
+                swift_binary='swift', cwd=None, test_filter='S', executor=executor, direct_command=discover,
+            )
+        self.assertEqual(status, 78)
+        executor.assert_called_once()  # Build only.
+        self.assertIn('preflight refused', err.getvalue())
+
     def test_run_local_tests_falls_back_to_swiftpm(self) -> None:
         executor = mock.Mock(return_value=0)
         runner.run_local_tests(
@@ -707,6 +723,11 @@ class ModuleExecutionTests(unittest.TestCase):
         with mock.patch.dict(runner.os.environ, {"PATH": "/usr/bin", "HOME": "/real"}, clear=True), \
                 mock.patch("sys.stdout", new_callable=io.StringIO):
             return runner.run_module_tests(**options), calls
+
+    def test_module_refusal_stops_before_swift_testing(self) -> None:
+        status, calls = self.run_mixed(statuses=[0, 78, 0])
+        self.assertEqual(status, 78)
+        self.assertEqual(len(calls), 2)  # Build and XCTest only.
 
     def test_module_run_builds_only_its_product_and_runs_bundle(self) -> None:
         calls = []

@@ -676,6 +676,14 @@ def flatten_listed_tests(document: Mapping[str, object]) -> list[str]:
     return sorted(set(specifiers))
 
 
+# The bundle constructor refuses unsafe launches with EX_CONFIG. Never retry that refusal.
+PREFLIGHT_REFUSED = 78
+
+
+class PreflightRefused(Exception):
+    pass
+
+
 def helper_bundle_lister(helper: Path) -> BundleTestLister:
     def list_tests(bundle: Path, environment: Mapping[str, str]) -> Optional[list[str]]:
         with tempfile.TemporaryDirectory(prefix="rpce-test-list-") as directory:
@@ -691,6 +699,8 @@ def helper_bundle_lister(helper: Path) -> BundleTestLister:
                 return flatten_listed_tests(json.loads(output.read_text(encoding="utf-8")))
             except subprocess.CalledProcessError as error:
                 details = ((error.stderr or "") + "\n" + (error.stdout or "")).strip()
+                if error.returncode == PREFLIGHT_REFUSED:
+                    raise PreflightRefused(details) from error
                 if details:
                     print(f"swiftpm-xctest-helper failed for {bundle} (exit {error.returncode}):\n{details}",
                           file=sys.stderr, flush=True)
@@ -895,10 +905,14 @@ def run_local_tests(
         environment = isolated_suite_environment(Path(directory), "local", environment)
         command: tuple[str, ...] | None = None
         if test_product is None:
-            command = direct_command(
-                swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
-                scratch_path=scratch_path,
-            )
+            try:
+                command = direct_command(
+                    swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
+                    scratch_path=scratch_path,
+                )
+            except PreflightRefused as error:
+                print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+                return PREFLIGHT_REFUSED
         if command == ():
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' and executor is execute_command else 0
@@ -1017,7 +1031,11 @@ def run_module_tests(
                 print("::error::swiftpm-xctest-helper is unavailable; cannot list module tests")
                 return 2
             lister = helper_bundle_lister(helper)
-        specifiers = lister(bundle, environment)
+        try:
+            specifiers = lister(bundle, environment)
+        except PreflightRefused as error:
+            print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+            return PREFLIGHT_REFUSED
         if specifiers is None:
             print(f"::error::could not list tests in {bundle}")
             return 2
@@ -1046,7 +1064,7 @@ def run_module_tests(
         elif testing_helper_binary is None:
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' else 0
-        if testing_helper_binary is None:
+        if xctest_status == PREFLIGHT_REFUSED or testing_helper_binary is None:
             return xctest_status
         testing_env = (testing_environment or developer_library_environment)(environment)
         if testing_env is None:
