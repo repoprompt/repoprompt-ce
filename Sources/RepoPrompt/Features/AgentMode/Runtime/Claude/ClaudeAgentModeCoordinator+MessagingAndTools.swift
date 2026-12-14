@@ -275,14 +275,14 @@ extension ClaudeAgentModeCoordinator {
             }
             guard let controller = session.claudeController else {
                 if isCooperativeSteering {
-                    return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                    return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
                 }
                 return .superseded
             }
             if let cooperativeSteering,
                ObjectIdentifier(controller as AnyObject) != cooperativeSteering.expectedControllerID
             {
-                return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
             }
             guard await retainRoutingCleanup(from: routingLease, on: controller, for: session),
                   inputResourcesAreCurrent(), intentIsCurrent(intent, for: session),
@@ -305,7 +305,7 @@ extension ClaudeAgentModeCoordinator {
             if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
                 if proactiveCompact != nil { return .superseded }
                 if isCooperativeSteering {
-                    return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                    return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
                 }
                 if let refusal = await prepareClearTurn(controller) { return refusal }
                 guard await recycleAndRefreshTracking(controller) else { return .superseded }
@@ -408,7 +408,7 @@ extension ClaudeAgentModeCoordinator {
             if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session, providerLaunchInput: providerLaunchInput) {
                 if proactiveCompact != nil { return .superseded }
                 if isCooperativeSteering {
-                    return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                    return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
                 }
                 guard await recycleAndRefreshTracking(controller) else { return .superseded }
                 continue
@@ -498,7 +498,7 @@ extension ClaudeAgentModeCoordinator {
                     let applicationError = (error as? NativeAgentRuntimeConfigurationFailure)?.underlyingError ?? error
                     if case NativeAgentRuntimeControllerError.liveModelSwitchRequiresRestart = applicationError {
                         if isCooperativeSteering {
-                            return recordSendFailure(Self.inputNotSentMessage, session: session, intent: intent)
+                            return recordSendFailure(ClaudeCoordinatorPolicy.inputNotSentMessage, session: session, intent: intent)
                         }
                         await recycleClaudeControllerForLaunchSettingsChange(
                             session: session, existingController: controller, runtimeVariantChanged: false
