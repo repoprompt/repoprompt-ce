@@ -181,16 +181,23 @@ extension AgentModeViewModel {
     func attachFiles(
         tabID: UUID,
         urls: [URL],
+        failures: [AgentAttachmentFailure] = [],
         completion: (@MainActor (Bool) -> Void)? = nil,
         admission: @escaping @MainActor () -> Bool = { true }
     ) -> Task<Void, Never> {
-        guard !urls.isEmpty, admission() else { completion?(false)
+        guard admission() else { completion?(false)
+            return Task {}
+        }
+        let failureMessages = failures.map(Self.attachmentFailureMessage)
+        guard !urls.isEmpty else {
+            reportAttachmentFailures(tabID: tabID, messages: failureMessages)
+            completion?(false)
             return Task {}
         }
         guard let workspaceDirectory = attachmentWorkspaceDirectoryURL() else {
             reportAttachmentFailures(
                 tabID: tabID,
-                messages: ["Attachments require an active workspace."]
+                messages: failureMessages + ["Attachments require an active workspace."]
             )
             completion?(false)
             return Task {}
@@ -224,8 +231,8 @@ extension AgentModeViewModel {
                 store.clearConsumedLocalFiles(outcome.imported, workspaceDirectory: workspaceDirectory)
                 return
             }
-            commitAttachmentIntake(outcome, to: session)
-            succeeded = outcome.failures.isEmpty
+            commitAttachmentIntake(outcome, loaderMessages: failureMessages, to: session)
+            succeeded = failureMessages.isEmpty && outcome.failures.isEmpty
         }
         Self.attachmentIntakeTail = intake
         return intake
@@ -244,11 +251,17 @@ extension AgentModeViewModel {
 
     private func reportAttachmentFailures(tabID: UUID, messages: [String]) {
         guard !messages.isEmpty else { return }
-        appendAttachmentFailures(messages, to: session(for: tabID))
+        publishAttachmentFailures(messages, to: session(for: tabID))
     }
 
-    private func appendAttachmentFailures(_ messages: [String], to session: TabSession) {
+    private func publishAttachmentFailures(_ messages: [String], to session: TabSession) {
         guard !messages.isEmpty else { return }
+        // Streaming providers can still own the last transcript row during settlement.
+        if session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress {
+            session.attachmentNotice = (UUID(), messages.joined(separator: "\n"))
+            if session.tabID == currentTabID { syncComposerUIState(tabID: session.tabID) }
+            return
+        }
         for message in messages {
             session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
         }
@@ -258,8 +271,8 @@ extension AgentModeViewModel {
 
     /// Publishes into the exact session the admission fence just revalidated; it never looks the tab up
     /// again, so it cannot create or reach a replacement runtime.
-    private func commitAttachmentIntake(_ outcome: AgentAttachmentIntakeOutcome, to session: TabSession) {
-        appendAttachmentFailures(outcome.failures.map(Self.attachmentFailureMessage), to: session)
+    private func commitAttachmentIntake(_ outcome: AgentAttachmentIntakeOutcome, loaderMessages: [String], to session: TabSession) {
+        publishAttachmentFailures(loaderMessages + outcome.failures.map(Self.attachmentFailureMessage), to: session)
         guard !outcome.imported.isEmpty else { return }
         session.pendingFileAttachments.append(contentsOf: outcome.imported)
         session.isDirty = true
@@ -321,17 +334,9 @@ extension AgentModeViewModel {
 
     /// The rule shared by the attach button, paste, and drop for `tabID`'s session.
     func imageAttachmentBlockReason(tabID: UUID?) -> AgentImageAttachmentBlockReason? {
-        var agent: AgentProviderKind = selectedAgent
-        var isBusy = false
-        if let tabID, let tabSession = session(for: tabID, createIfNeeded: false) {
-            agent = tabSession.selectedAgent
-            isBusy = tabSession.runState == AgentSessionRunState.running
-        } else if let tabID, tabID == currentTabID {
-            isBusy = isAgentBusy
-        }
+        let agent = tabID.flatMap { sessions[$0]?.selectedAgent } ?? selectedAgent
         return AgentImageAttachmentGuard.blockReason(
             hasTab: tabID != nil,
-            isAgentBusy: isBusy,
             providerSupportsImages: Self.providerSupportsImageAttachments(agent),
             providerName: agent.displayName
         )
@@ -340,66 +345,88 @@ extension AgentModeViewModel {
     /// Capture the drop's live owner before asynchronous item providers load. Switching tabs is
     /// allowed; replacing its session, rebinding it, or switching workspaces invalidates the intake.
     func prepareAttachmentIntake(tabID: UUID) -> ([URL], [AgentAttachmentFailure]) async -> Void {
-        guard let session = session(for: tabID, createIfNeeded: false) else { return { _, _ in } }
+        prepareAttachmentIntake(tabID: tabID, allowCreatingSession: false, admission: { true }) ?? { _, _ in }
+    }
+
+    func prepareAttachmentIntake(
+        tabID: UUID,
+        allowCreatingSession: Bool,
+        admission: @escaping @MainActor () -> Bool
+    ) -> (([URL], [AgentAttachmentFailure]) async -> Void)? {
+        guard admission() else { return nil }
         let workspaceID = workspaceManager?.activeWorkspaceID
-        let sessionID = session.activeAgentSessionID
-        return { [weak self, weak session] urls, failures in
-            guard let self, let session,
-                  sessions[tabID] === session,
-                  workspaceManager?.activeWorkspaceID == workspaceID,
-                  session.activeAgentSessionID == sessionID,
-                  !session.bindingTransitionInProgress,
-                  repromptUIStore.allowsAttachmentMutation(tabID: tabID, currentTabID: tabID)
-            else { return }
-            // Even a failure-only drop must respect the live turn's last-row streaming owner.
-            if let reason = imageAttachmentBlockReason(tabID: tabID) {
-                reportImageAttachmentBlocked(reason, tabID: tabID)
-                return
+        let workspaceDirectory = attachmentWorkspaceDirectoryURL()
+        guard let session = sessions[tabID] else {
+            guard allowCreatingSession, tabID == currentTabID else { return nil }
+            return { [weak self] urls, failures in
+                guard let self, !urls.isEmpty, admission(), tabID == currentTabID,
+                      sessions[tabID] == nil, workspaceManager?.activeWorkspaceID == workspaceID,
+                      attachmentWorkspaceDirectoryURL() == workspaceDirectory
+                else { return }
+                _ = session(for: tabID)
+                let intake = prepareAttachmentIntake(tabID: tabID, allowCreatingSession: false, admission: admission)
+                await intake?(urls, failures)
             }
-            reportAttachmentFailures(tabID: tabID, failures)
-            await attachImagesIfAllowed(tabID: tabID, urls: urls)
         }
+        guard allowsAttachmentIntake(session) else { return nil }
+        let binding = session.persistentSessionBindingIdentity
+        let generation = session.bindingTransitionGeneration
+        let isCurrent: @MainActor () -> Bool = { [weak self, weak session] in
+            guard let self, let session else { return false }
+            return sessions[tabID] === session
+                && workspaceManager?.activeWorkspaceID == workspaceID
+                && attachmentWorkspaceDirectoryURL() == workspaceDirectory
+                && session.persistentSessionBindingIdentity == binding
+                && session.bindingTransitionGeneration == generation
+                && allowsAttachmentIntake(session)
+                && admission()
+        }
+        return { [weak self] urls, failures in
+            _ = await self?.attachImagesIfAllowed(tabID: tabID, urls: urls, failures: failures, admission: isCurrent)
+        }
+    }
+
+    func allowsAttachmentIntake(_ session: TabSession) -> Bool {
+        !session.bindingTransitionInProgress
+            && session.activeComposerSubmitAttempt == nil
+            && repromptUIStore.allowsAttachmentMutation(tabID: session.tabID, currentTabID: session.tabID)
     }
 
     /// Paste and drop entry point: attaches when the guard allows it, otherwise explains why not.
     @discardableResult
-    func attachImagesIfAllowed(tabID: UUID, urls: [URL]) async -> Bool {
-        guard !urls.isEmpty,
-              // A delayed paste/drop must not recreate a tab removed while its providers loaded.
-              let session = session(for: tabID, createIfNeeded: false),
-              !session.bindingTransitionInProgress,
-              // Pane drops retain their drag-start tab even after a tab switch, but must not
-              // mutate a draft while that tab's reprompt operation owns it.
-              repromptUIStore.allowsAttachmentMutation(tabID: tabID, currentTabID: tabID)
+    func attachImagesIfAllowed(
+        tabID: UUID,
+        urls: [URL],
+        failures: [AgentAttachmentFailure] = [],
+        admission: @escaping @MainActor () -> Bool = { true }
+    ) async -> Bool {
+        // A delayed intake must not recreate a tab removed while its files loaded.
+        guard !urls.isEmpty || !failures.isEmpty,
+              let session = sessions[tabID], allowsAttachmentIntake(session), admission()
         else { return false }
         if let reason = imageAttachmentBlockReason(tabID: tabID) {
             reportImageAttachmentBlocked(reason, tabID: tabID)
             return false
         }
-        await attachFiles(tabID: tabID, urls: urls, admission: { [weak self, weak session] in
+        await attachFiles(tabID: tabID, urls: urls, failures: failures, admission: { [weak self, weak session] in
             guard let self, let session else { return false }
             return sessions[tabID] === session
-                && !session.bindingTransitionInProgress
-                && repromptUIStore.allowsAttachmentMutation(tabID: tabID, currentTabID: tabID)
+                && allowsAttachmentIntake(session)
+                && admission()
                 && imageAttachmentBlockReason(tabID: tabID) == nil
         }).value
         return true
     }
 
-    /// A running turn streams into the last transcript row, so a busy block is reported as a
-    /// composer notice; other block reasons append a short error row.
-    func reportImageAttachmentBlocked(_ reason: AgentImageAttachmentBlockReason, tabID: UUID) {
-        if reason == .agentBusy {
-            imageAttachmentNotice = AgentImageAttachmentNoticeProps(id: UUID(), tabID: tabID, message: reason.message)
-            if tabID == currentTabID {
-                syncComposerUIState(tabID: tabID)
-            }
-            return
-        }
-        let session = session(for: tabID)
-        session.appendItem(AgentChatItem.error(reason.message, sequenceIndex: session.nextSequenceIndex))
-        updateBindingsFromSession(session)
-        persistenceRuntime.scheduleSave(for: tabID)
+    func acknowledgeAttachmentNotice(_ notice: AgentImageAttachmentNoticeProps, session: TabSession) {
+        guard sessions[notice.tabID] === session, session.attachmentNotice?.id == notice.id else { return }
+        session.attachmentNotice = nil
+        if notice.tabID == currentTabID { syncComposerUIState(tabID: notice.tabID) }
+    }
+
+    private func reportImageAttachmentBlocked(_ reason: AgentImageAttachmentBlockReason, tabID: UUID) {
+        guard let session = sessions[tabID] else { return }
+        publishAttachmentFailures([reason.message], to: session)
     }
 
     func removePendingFileAttachment(tabID: UUID, attachmentID: UUID) {

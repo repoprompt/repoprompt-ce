@@ -95,6 +95,7 @@ extension AgentSessionComposerSubmitRuntime {
 
                 let row = turn.publication.item
                 let route = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
+                if route == .followUp, !row.attachments.isEmpty { return AgentSessionAttachmentRuntime.activeSendRefusalMessage }
                 switch route {
                 case .codex, .start:
                     enqueueCanonicalStart(turn, claim: claim, host: host, stop: stop, receipt: receipt)
@@ -278,15 +279,17 @@ extension AgentSessionComposerSubmitRuntime {
         guard owner.submissions === self, receipt.command.writer.scope === owner, receipt.command.writer.ownsPersistentClaim,
               claim.attempt.id == receipt.attemptID,
               owner.membership(of: session)?.identity == receipt.membership.identity,
-              turn.userItemID == receipt.item.id,
-              session.sourceItemsRevision == receipt.expectedSourceRevision,
-              session.items.contains(receipt.item),
-              session.draftMutationGeneration == receipt.draftGeneration
-              || (
-                  session === claim.sourceSession && session.draftText.isEmpty
-                      && session.draftMutationGeneration == claim.cancellation.ownedDraftClearGeneration
-              ),
-              session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
+              turn.userItemID == receipt.item.id else { return false }
+        let draftIsCurrent = session.draftMutationGeneration == receipt.draftGeneration
+            || (
+                session === claim.sourceSession && session.draftText.isEmpty
+                    && session.draftMutationGeneration == claim.cancellation.ownedDraftClearGeneration
+            )
+        let canRemoveRow = draftIsCurrent && session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
+            && session.sourceItemsRevision == receipt.expectedSourceRevision && session.items.contains(receipt.item)
+        // Streaming may invalidate row removal after the composer released the files.
+        // Restore unsent input only to its exact writer, retaining the diagnostic and newer edits.
+        guard canRemoveRow || (!turn.attachments.isEmpty && claim.cancellation.hasAdmittedProducer && receipt.command.writer.isCurrent)
         else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.
         let originalDraftIsStillPresent = session.draftMutationGeneration == receipt.draftGeneration
@@ -297,7 +300,7 @@ extension AgentSessionComposerSubmitRuntime {
             session: session, draftText: draft,
             attachments: turn.attachments, taggedFiles: turn.taggedFiles,
             workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
-        ), owner.membership(of: session)?.identity == receipt.membership.identity,
+        ), canRemoveRow, owner.membership(of: session)?.identity == receipt.membership.identity,
         session.sourceItemsRevision == receipt.expectedSourceRevision,
         let index = session.items.firstIndex(of: receipt.item)
         else { return false }
@@ -459,6 +462,9 @@ extension AgentSessionComposerSubmitRuntime {
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim,
         message: String, rejectedPresentation: ((String) -> Void)?
     ) -> Bool {
+        // Pending-start Stop has already recovered the input. A late receipt cannot
+        // reattach files the user removed after Stop.
+        if claim.cancellation.isWithdrawn { return true }
         let restored = rollbackCanonicalPublication(turn, claim: claim, message: message)
         let session = turn.publication.command.writer.session
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)

@@ -441,6 +441,48 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.agentTask)
     }
 
+    func testCodexRunnerRejectsFilesBeforeReplacingTheNewlyActiveTurnReservation() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let original = AgentFileAttachment(source: .localFile(path: "/tmp/active-image.png"))
+        let later = AgentFileAttachment(source: .localFile(path: "/tmp/waiting-image.png"))
+        let owner = session.beginRunAttempt(source: "test.codex.earlierProducer")
+        let preparing = Task<Void, Never> {}
+        session.agentTask = preparing
+        defer { session.agentTask = nil }
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, attachmentHooks: command.writer.scope.attachments.makeRunHooks())
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { XCTFail("Refusal must happen before provider preparation")
+                return false
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        // The first producer owns startup before publishing a run state or reserving any files.
+        XCTAssertFalse(session.runState.isActive)
+        let early = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "during startup", attachments: [later], fallbackContext: nil
+        )
+        guard case .preDispatchRejected = early else { return XCTFail("An existing startup already owns the attempt") }
+        XCTAssertEqual(session.attachmentTurnState, .idle)
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertEqual(session.agentTask, preparing)
+
+        session.runState = .running
+        let reservation = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let result = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "look at this too", attachments: [later], fallbackContext: nil
+        )
+        guard case let .preDispatchRejected(message) = result,
+              case let .reserved(heldID, heldFiles) = session.attachmentTurnState
+        else { return XCTFail("The delayed file send must be refused without taking the current reservation") }
+        XCTAssertFalse(message.isEmpty)
+        XCTAssertEqual(heldID, reservation)
+        XCTAssertEqual(heldFiles, [original])
+        XCTAssertEqual(session.activeRunOwnership, owner)
+    }
+
     func testCodexEarlyWaitsCannotPublishThroughAReplacementWriterOrAttempt() async throws {
         for boundary in ["observer", "drain"] {
             for drift in ["none", "reacquire", "retire", "successor", "cancelReacquired", "stop"] {

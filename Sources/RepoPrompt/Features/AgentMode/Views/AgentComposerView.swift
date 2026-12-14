@@ -175,6 +175,7 @@ struct AgentComposerView: View, Equatable {
     @State var showClaudeToolsPopover: Bool = false
     @State var steeringUnsupportedMessage: String? = nil
     @State var steeringUnsupportedDismissTask: Task<Void, Never>?
+    @State var presentedAttachmentNotice: (tabID: UUID, revision: UInt64)?
     @State var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
@@ -241,8 +242,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     var canAttachFiles: Bool {
-        // Grok Build advertises no ACP image capability; its provider rejects attachments.
-        !props.isAgentBusy && currentTabID.map(canMutateAttachments) == true && props.selectedAgent != .grokBuild
+        currentTabID.map(canMutateAttachments) == true && AgentModeViewModel.providerSupportsImageAttachments(props.selectedAgent)
     }
 
     var renderedSubmitTarget: AgentComposerSubmitTarget? {
@@ -473,6 +473,14 @@ struct AgentComposerView: View, Equatable {
             modelMenuSnapshotByAgent = nil
         }
         .onChange(of: currentTabID) { oldTabID, newTabID in
+            if let presentedAttachmentNotice, presentedAttachmentNotice.tabID != newTabID {
+                if presentedAttachmentNotice.revision == submissionLatch.noticeRevision {
+                    steeringUnsupportedDismissTask?.cancel()
+                    steeringUnsupportedDismissTask = nil
+                    steeringUnsupportedMessage = nil
+                }
+                self.presentedAttachmentNotice = nil
+            }
             composerFocusRestoreRequest = nil
             // Switch drafts when tab changes
             if let oldTabID {
@@ -582,9 +590,11 @@ struct AgentComposerView: View, Equatable {
                 showSteeringUnsupportedNotice(event.message)
             }
         }
-        .onChange(of: props.imageAttachmentNotice) { _, notice in
+        .onChange(of: props.imageAttachmentNotice, initial: true) { _, notice in
             guard let notice, notice.tabID == currentTabID else { return }
             showSteeringUnsupportedNotice(notice.message)
+            presentedAttachmentNotice = (notice.tabID, submissionLatch.noticeRevision)
+            actions.acknowledgeAttachmentNotice(notice)
         }
     }
 
@@ -600,6 +610,8 @@ struct AgentComposerView: View, Equatable {
                 Text(message)
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .lineLimit(2)
+                    .hoverTooltip(message)
+                    .accessibilityLabel(message)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

@@ -2547,6 +2547,59 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testFileBearingStartupRejectsStaleClaudeEventsWithoutAddingTranscriptError() async throws {
+        let (h, session, controller, listener) = try await spyFixture()
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        let scope = try XCTUnwrap(h.host.runtimeCommand(sessionID: binding.sessionID)).writer.scope
+        let workspaceID = binding.workspaceID
+        let links = try XCTUnwrap(scope.linkExecution)
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        let row = AgentChatItem.user("Unsent input", attachments: [attachment], sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let outcome = AgentRunStartOutcomeRecorder()
+        var preparations = 0
+        var successor: AgentRunOwnership?
+        let environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { workspaceID },
+            prepareSession: { exact in
+                preparations += 1
+                guard preparations == 2 else { return }
+                XCTAssertTrue(listener.isCurrent())
+                XCTAssertNotNil(listener.subscription, "Startup has already reserved the original events")
+                exact.installRunID(UUID())
+                successor = exact.beginRunAttempt(source: "test.claude.successor")
+                exact.runState = .running
+                XCTAssertFalse(listener.isCurrent())
+            },
+            availabilityFailure: { _ in nil },
+            bindSession: { _ in .init(sessionID: binding.sessionID, creation: nil) },
+            providerSwitchRefusal: { _ in "Unexpected switch" },
+            input: AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog()),
+            workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+            composition: {
+                XCTFail("The stale startup must not reach the provider")
+                return h.host.test_composeRunService(h.service)
+            }
+        )
+        let result = await scope.startup.start(
+            session: session, initialMessage: row.text, attachments: [attachment],
+            directStartOptions: .init(localComposerCandidate: candidate, initialUserItemID: row.id),
+            startOutcome: outcome, claudeCoordinator: h.host.claudeCoordinator, links: links, environment: environment
+        )
+        if case let .preDispatchRejected(message)? = result {
+            XCTAssertFalse(message.isEmpty)
+        } else {
+            XCTFail("Unsent files need a pre-dispatch rejection for composer recovery")
+        }
+        XCTAssertEqual(preparations, 2)
+        XCTAssertEqual(session.activeRunOwnership, try XCTUnwrap(successor))
+        XCTAssertEqual(session.items.map(\.id), [row.id])
+        let sends = await controller.sentMessages
+        XCTAssertTrue(sends.isEmpty)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testAlreadyAdoptedLocalSendSteersAndCompetingStartupCannotClaimAcceptance() async throws {
         let (h, session, controller, listener) = try await spyFixture()
         let providerID = UUID()

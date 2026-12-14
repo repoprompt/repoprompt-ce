@@ -44,6 +44,13 @@ final class CodexIntegratedAgentModeRunner {
             }
         }
         guard stopFence?.permitsStart(of: session) ?? true else { return .cancelled }
+        // A delayed fresh start cannot borrow a running turn's attachment reservation.
+        // Composer steers carry their own serial ticket and immutable fallback payload.
+        if !attachments.isEmpty, session.runState.isActive || session.activeRunOwnership != nil || session.attachmentTurnState != .idle,
+           fallbackContext?.dispatchTicket == nil
+        {
+            return .preDispatchRejected(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        }
         let ownership: AgentRunOwnership
         let createdOwnership: Bool
         if let activeOwnership = session.activeRunOwnership {
@@ -56,7 +63,13 @@ final class CodexIntegratedAgentModeRunner {
             createdOwnership = true
             session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
         }
-        let attachmentReservationID = hooks.attachments.reserveAttachmentsForTurn(attachments, session)
+        // Keep the current turn's files reserved until its own cleanup. An accepted steer
+        // stages its files for deferred cleanup, or activates its own ID on fallback.
+        let attachmentReservationID: UUID? = if !createdOwnership, session.attachmentTurnState != .idle {
+            fallbackContext?.queueID ?? UUID()
+        } else {
+            hooks.attachments.reserveAttachmentsForTurn(attachments, session)
+        }
         let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
 
         let sendTask = Task<CodexAgentModeCoordinator.NativeSendOutcome, Never> { [weak self, weak session, hooks] in

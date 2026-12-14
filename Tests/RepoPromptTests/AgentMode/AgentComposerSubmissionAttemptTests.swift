@@ -1374,9 +1374,15 @@ private actor ComposerRoutingBackend: DecisionService {
 }
 
 private final class ComposerRoutingCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
+    struct Submission: Equatable {
+        let text: String
+        let attachments: [AgentFileAttachment]
+        let expectedTurnID: String?
+    }
+
     private let lock = NSLock()
     private var models: [String?] = []
-    private var userTexts: [String] = []
+    private var submissions: [Submission] = []
     private var active = false
     private let stream = AsyncStream<CodexNativeSessionController.Event>.makeStream()
     var hasActiveThread: Bool {
@@ -1391,16 +1397,16 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
         lock.withLock { models }
     }
 
-    var submittedUserTexts: [String] {
-        lock.withLock { userTexts }
+    var submittedTurns: [Submission] {
+        lock.withLock { submissions }
     }
 
     func steerUserTurn(
         text: String,
-        attachments _: [AgentFileAttachment],
+        attachments: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
-        lock.withLock { userTexts.append(text) }
+        lock.withLock { submissions.append(.init(text: text, attachments: attachments, expectedTurnID: expectedTurnID)) }
         return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
     }
 
@@ -1417,14 +1423,14 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
 
     func startUserTurn(
         text: String,
-        attachments _: [AgentFileAttachment],
+        attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort _: String?,
         serviceTier _: String?
     ) async throws -> CodexTurnStartReceipt {
         lock.withLock {
             models.append(model)
-            userTexts.append(text)
+            submissions.append(.init(text: text, attachments: attachments, expectedTurnID: nil))
         }
         return CodexTurnStartReceipt(provisionalSubmissionID: "scope-preference-test")
     }
@@ -2291,7 +2297,7 @@ private extension AgentModeViewModel {
             : nil
         return AgentComposerProps(
             computerUse: computerUseComposerProps(session: session),
-            imageAttachmentNotice: imageAttachmentNotice,
+            imageAttachmentNotice: session?.imageAttachmentNotice,
             submitDisabledReason: composerSubmitDisabledReason(tabID: tabID, session: session),
             currentTabID: tabID,
             submitTarget: submitTarget,
@@ -2399,9 +2405,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         vm.storeDraftText(for: foregroundID, "foreground untouched")
         actions.storeDraft(targetID, "newer typing", 0)
         vm.restoreComposerDraft(tabID: targetID, text: "rejected message\nnewer typing", message: "attachment refused", strategy: .replaceAlways)
-        vm.reportImageAttachmentBlocked(.agentBusy, tabID: targetID)
+        target.runState = .running
+        vm.reportAttachmentFailures(tabID: targetID, [.init(fileName: "image.png", reason: "Unreadable")])
         let props = AgentComposerProjection.props(vm: vm, subject: subject)
         XCTAssertEqual(props.imageAttachmentNotice?.tabID, targetID)
+        if let notice = props.imageAttachmentNotice {
+            actions.acknowledgeAttachmentNotice(notice)
+            XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: subject).imageAttachmentNotice)
+        }
         XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: .tab(foregroundID)).imageAttachmentNotice)
         XCTAssertEqual(props.draftRestorationEvent?.tabID, targetID)
         XCTAssertEqual(props.draftRestorationEvent?.text, "rejected message\nnewer typing")
@@ -2776,6 +2787,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
     /// before a pre-dispatch refusal must record an explicit `.notDispatched` diagnostic rather than
     /// failing silently.
     func testCanonicalMidTurnCodexComposerInputStreamingRefusalRecordsNotDispatchedDiagnostic() async throws {
+        try await assertStreamingRefusal(files: [])
+    }
+
+    func testCanonicalMidTurnCodexStopRestoresUnsentFileAboveNewerDraftAfterStreaming() async throws {
+        try await assertStreamingRefusal(files: [.init(source: .url("https://example.invalid/unsent.png"))])
+    }
+
+    private func assertStreamingRefusal(files: [AgentFileAttachment]) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalMidTurnCodexRefusal-\(UUID().uuidString)", isDirectory: true)
         let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
@@ -2874,6 +2893,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         // Hold Codex's serial dispatch gate so the mid-turn submission queues behind the active turn.
         let predecessorTicket = session.codexDispatchSerialGate.issueTicket()
         defer { session.codexDispatchSerialGate.finish(predecessorTicket) }
+        session.pendingFileAttachments = files
         let prompt = "Mid-turn Codex follow-up"
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex composer publishes submit target") {
@@ -2891,6 +2911,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertEqual(submission, .submitted)
         XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
 
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         // Simulate active-run streaming advancing `sourceItemsRevision` while the mid-turn input
         // is queued on the serial gate, then invalidate scheduled starts to force pre-dispatch refusal.
         let revisionBeforeStreaming = session.sourceItemsRevision
@@ -2911,9 +2932,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Refused mid-turn input must surface an explicit notDispatched diagnostic"
         )
+        XCTAssertEqual(session.pendingFileAttachments, files)
         XCTAssertEqual(
             agent.draftRuntime.text(for: sourceTab.id),
-            "Later unsent draft typing",
+            files.isEmpty ? "Later unsent draft typing" : prompt + "\nLater unsent draft typing",
             "Failed rollback must never clobber later user draft typing"
         )
         let compactedTranscript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .idle)
@@ -2927,6 +2949,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
     /// must dispatch the second input physically exactly once (no fictitious owner-change refusal)
     /// while keeping the composer claim free for subsequent user input.
     func testCanonicalMidTurnCodexQueuedInputReleasesComposerAndDispatchesExactlyOnce() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false)
+    }
+
+    func testCanonicalMidTurnCodexComposerSteersNewFileOnceAndPreservesOriginalReservation() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true)
+    }
+
+    private func assertCanonicalMidTurnCodexDispatch(withAttachment: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalMidTurnCodexPositive-\(UUID().uuidString)", isDirectory: true)
         let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
@@ -3049,6 +3079,22 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             _ = session.endRunAttempt(ifCurrent: ownership, source: "codex-row1-positive")
         }
 
+        var files: [AgentFileAttachment] = []
+        if withAttachment {
+            let original = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+            let reservation = try XCTUnwrap(agent.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+            agent.attachmentRuntime.markAttachmentsConsumed(for: session, reservationID: reservation)
+            XCTAssertEqual(session.attachmentTurnState, .consumed(reservationID: reservation, attachments: [original]))
+
+            // Seed the draft directly so the dispatch regression is observable even when busy intake is disabled.
+            let image = directory.appendingPathComponent("second.png")
+            let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+            try png.write(to: image)
+            files = [AgentFileAttachment(source: .localFile(path: image.path), fileName: image.lastPathComponent)]
+            session.pendingFileAttachments = files
+        }
+        let originalTurnState = session.attachmentTurnState
+
         // Hold Codex's serial dispatch gate while submitting the second input.
         let serialGate = session.codexDispatchSerialGate
         let predecessorTicket = serialGate.issueTicket()
@@ -3072,7 +3118,9 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             host.scope.linkExecution?.composerSubmitClaimIsCurrent(claim) ?? true,
             "Composer claim must be released immediately after handing the queued input to the active run"
         )
-        XCTAssertTrue(controller.submittedUserTexts.isEmpty)
+        XCTAssertTrue(controller.submittedTurns.isEmpty)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertEqual(session.attachmentTurnState, originalTurnState)
 
         // Join the queued producer before checking the complete set of physical dispatches.
         let drainTicket = serialGate.issueTicket()
@@ -3088,8 +3136,12 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         serialGate.finish(predecessorTicket)
         try await AsyncTestWait.waitUntil("queued second input producer drains", timeout: 5) { drained }
         await drain.value
-        XCTAssertEqual(controller.submittedUserTexts, [secondPrompt])
-        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == secondPrompt }), 1)
+        let expectedText = AgentSessionProviderInputRuntime.renderProviderMessage(text: secondPrompt, attachments: files, agent: .codexExec)
+        XCTAssertEqual(controller.submittedTurns, [.init(text: expectedText, attachments: files, expectedTurnID: "row1-active-turn")])
+        XCTAssertEqual(session.items.filter { $0.kind == .user && $0.text == secondPrompt }.map(\.attachments), [files])
+        XCTAssertEqual(session.activeRunOwnership, ownership)
+        XCTAssertEqual(session.attachmentTurnState, originalTurnState)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         XCTAssertFalse(
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Valid mid-turn queued input must not suffer a fictitious owner-change refusal"

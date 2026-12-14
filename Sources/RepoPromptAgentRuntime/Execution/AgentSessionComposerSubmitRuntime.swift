@@ -269,13 +269,14 @@ package final class AgentSessionComposerSubmitRuntime {
               scope.sessions[session.tabID] === session,
               session.composerStartCancellation === cancellation else { return false }
         if let source = cancellation.source, scope.sessions[source.tabID] === source {
-            guard source.composerStartCancellation === cancellation,
+            guard source.composerStartCancellation === cancellation, !source.bindingTransitionInProgress,
+                  cancellation.destination == nil || source.bindingTransitionGeneration == cancellation.sourceBindingGeneration,
                   source.activeComposerSubmitAttempt?.id == cancellation.attemptID else { return false }
             if let identity = cancellation.sourceWriterIdentity {
                 guard let id = source.activeAgentSessionID,
                       case let .unique(writer) = scope.resolveWriter(sessionID: id),
                       writer.session === source, writer.identity == identity, writer.isCurrent else { return false }
-            } else if source.bindingTransitionInProgress { return false }
+            }
         } else {
             // After L2, the admitted destination owns its exact start even if the old compose
             // source closes first. This receipt never authorizes commands on a replacement source.
@@ -304,7 +305,25 @@ package final class AgentSessionComposerSubmitRuntime {
         guard let scope, let session = cancellation.runTarget,
               scope.sessions[session.tabID] === session,
               let itemID = cancellation.optimisticUserItemID else { return }
-        if let index = session.items.firstIndex(where: { $0.id == itemID }) { _ = session.removeItem(at: index) }
+        if let index = session.items.firstIndex(where: { $0.id == itemID }) {
+            let row = session.items[index]
+            if !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
+                // A first send may publish on a different tab. Restore to its original composer
+                // while it exists, otherwise keep the files with the exact destination.
+                let source = cancellation.source.flatMap { scope.sessions[$0.tabID] === $0 ? $0 : nil }
+                let generation = session.bindingTransitionGeneration
+                scope.drafts.restoreRejectedSubmission(
+                    session: source ?? session, draftText: source == nil ? "" : cancellation.takeOwedDraft() ?? "",
+                    attachments: row.attachments, taggedFiles: row.taggedFileAttachments,
+                    workflow: source == nil ? nil : cancellation.sourceWorkflow,
+                    workflowMutationGeneration: cancellation.sourceWorkflowGeneration,
+                    message: "Send cancelled. Your draft was restored."
+                )
+                guard isCurrent(cancellation, on: session), session.bindingTransitionGeneration == generation,
+                      session.items.indices.contains(index), session.items[index].id == itemID else { return }
+            }
+            _ = session.removeItem(at: index)
+        }
         session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }
         session.isDirty = true
         scope.persistence.scheduleSave(for: session)
@@ -361,6 +380,9 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     private let allowsPendingStartWithdrawal: Bool
     private let originatingSteerAttempt: (runID: UUID, attemptID: UUID)?
     private var preparationOwners: Set<ObjectIdentifier> = []
+    fileprivate let sourceBindingGeneration: UInt64
+    fileprivate let sourceWorkflow: AgentWorkflowDefinition?
+    fileprivate let sourceWorkflowGeneration: UInt64
     private var owedDraft: String?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
@@ -382,6 +404,9 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
         attemptID = attempt.id
         sourceTabID = source.tabID
         sourceObjectIdentity = ObjectIdentifier(source)
+        sourceBindingGeneration = source.bindingTransitionGeneration
+        sourceWorkflow = source.selectedWorkflow
+        sourceWorkflowGeneration = source.userWorkflowSelectionMutationGeneration
         sourceWriterIdentity = attempt.target.expectedWriterIdentity
         self.source = source
         self.runtime = runtime
@@ -511,7 +536,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
 
     package func canWithdraw(on session: AgentTabSession) -> Bool {
         guard allowsPendingStartWithdrawal, !isWithdrawn, !hasHandedOffInput, !isFinalized, let target = runTarget,
-              !target.runState.isActive, target.activeRunOwnership == nil,
+              !target.runState.isActive, target.activeRunOwnership == nil, !target.bindingTransitionInProgress,
               !session.isChangingExecutionLocation, !session.selfCompactState.blocksManagedStop,
               !session.isPreparingInitialWorktree || preparationOwners.contains(ObjectIdentifier(session)),
               runtime?.isCurrent(self, on: session) == true else { return false }

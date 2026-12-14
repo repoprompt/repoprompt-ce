@@ -86,21 +86,20 @@ extension AgentComposerActions {
             cancelRouting: { tabID in guard isCurrent() else { return }
                 await agentModeVM.cancelFreshTaskRouting(tabID: tabID)
             },
-            attachFiles: { tabID, urls in
-                guard attachmentAdmission(tabID) else { return }
-                if let reason = agentModeVM.imageAttachmentBlockReason(tabID: tabID) {
-                    agentModeVM.reportImageAttachmentBlocked(reason, tabID: tabID)
-                    return
-                }
-                await agentModeVM.attachFiles(tabID: tabID, urls: urls, admission: {
-                    attachmentAdmission(tabID) && agentModeVM.imageAttachmentBlockReason(tabID: tabID) == nil
-                }).value
+            prepareFileAttachment: { tabID in
+                guard tabID == currentTabID, agentModeVM.sessions[tabID] === exactSession,
+                      let intake = agentModeVM.prepareAttachmentIntake(tabID: tabID, allowCreatingSession: active, admission: { attachmentAdmission(tabID) })
+                else { return nil }
+                return { urls in await intake(urls, []) }
             },
-            reportAttachmentFailures: { tabID, failures in
-                guard attachmentAdmission(tabID) else { return }
-                agentModeVM.reportAttachmentFailures(tabID: tabID, failures)
+            acknowledgeAttachmentNotice: { notice in
+                guard isCurrent(), let exactSession else { return }
+                agentModeVM.acknowledgeAttachmentNotice(notice, session: exactSession)
             },
-            removePendingAttachment: { tabID, attachmentID in guard isCurrent() else { return }
+            removePendingAttachment: { tabID, attachmentID in
+                guard tabID == currentTabID, attachmentAdmission(tabID), let exactSession,
+                      agentModeVM.sessions[tabID] === exactSession, agentModeVM.allowsAttachmentIntake(exactSession)
+                else { return }
                 agentModeVM.removePendingFileAttachment(tabID: tabID, attachmentID: attachmentID)
             },
             commitTaggedFile: { tabID, suggestion, displayName in guard isCurrent() else { return }
@@ -207,8 +206,10 @@ extension AgentComposerActions {
             cancelRun: { _ in notify("No session is running for this draft.") },
             cancelBackground: { _ in notify("No background work belongs to this unbound draft.") },
             cancelRouting: { _ in notify("No routing operation belongs to this draft.") },
-            attachFiles: { _, urls in if isCurrent() { attach(urls) } },
-            reportAttachmentFailures: { _, failures in notify(failures.map(\.reason).joined(separator: "\n")) },
+            prepareFileAttachment: { _ in
+                guard isCurrent() else { return nil }
+                return { urls in if isCurrent() { attach(urls) } }
+            },
             removePendingAttachment: { _, id in if isCurrent() { remove(id) } },
             commitTaggedFile: { _, _, _ in open() }, removeTaggedFile: { _, _ in open() },
             agentWorkspaceLookupContext: { _ in .visibleWorkspace },
