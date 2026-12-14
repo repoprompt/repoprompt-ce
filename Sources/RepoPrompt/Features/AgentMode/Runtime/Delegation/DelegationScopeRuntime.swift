@@ -199,6 +199,9 @@ final class DelegationScopeRuntime: ObservableObject {
     // request ledger so an unchanged client key can inspect a partial result without redelivery.
     private var overseeInitialRequests: Set<UUID> = []
     private var overseeInitialOutcomes: [UUID: Value] = [:]
+    // A resumed waiter can still be cancelled or fail its caller check. Only
+    // the original invocation can acknowledge or release this fallback.
+    private var pendingOverseeConfirmations: [UUID: @MainActor () -> Void] = [:]
     private var overseeInitialWaiters: [UUID: [UUID: CheckedContinuation<Value, Never>]] = [:]
 
     // Retain only process-local task identity, never consent. A short completed-task window
@@ -206,6 +209,10 @@ final class DelegationScopeRuntime: ObservableObject {
     private var overseeContinuationTasks: [UUID: (scopeID: UUID, task: Task<Void, Never>, request: DelegationScopeRequest, digest: String, completedAt: Date?)] = [:]
     private static let completedOverseeRetryWindow: TimeInterval = 30
     #if DEBUG
+        func test_hasOriginalOverseeWaiter(_ id: UUID) -> Bool {
+            overseeInitialWaiters[id]?[id] != nil
+        }
+
         var test_scopeDecision: ((UUID, String) -> Void)?
         var test_decisionDeliveryAttempted: ((DelegationDecisionDeliveryOutcome) -> Void)?
         var test_decisionStartRetryDelay: Duration?
@@ -489,6 +496,7 @@ final class DelegationScopeRuntime: ObservableObject {
             running.task.cancel()
         }
         overseeContinuationTasks.removeAll()
+        pendingOverseeConfirmations.removeAll()
         let waiters = overseeInitialWaiters
         overseeInitialWaiters.removeAll()
         for (id, pending) in waiters {
@@ -841,18 +849,33 @@ final class DelegationScopeRuntime: ObservableObject {
         overseeInitialOutcomes[requestID]
     }
 
-    /// Returns whether the original tool call received the outcome directly. A retry joining
-    /// after card approval must not consume the original requester's asynchronous notice.
-    @discardableResult
-    func completeOverseeInitialOutcome(requestID: UUID, value: Value) -> Bool {
-        guard overseeInitialOutcomes[requestID] == nil else { return false }
+    /// A retry joining after card approval cannot consume the original caller's notice.
+    func completeOverseeInitialOutcome(
+        requestID: UUID, value: Value, ifNotReturned notify: (@MainActor () -> Void)? = nil
+    ) {
+        guard overseeInitialOutcomes[requestID] == nil else { return }
         overseeInitialOutcomes[requestID] = value
         overseeInitialRequests.remove(requestID)
         let waiters = overseeInitialWaiters.removeValue(forKey: requestID) ?? [:]
         for waiter in waiters.values {
             waiter.resume(returning: value)
         }
-        return waiters[requestID] != nil
+        if waiters[requestID] != nil {
+            pendingOverseeConfirmations[requestID] = notify
+        } else {
+            notify?()
+        }
+    }
+
+    /// Settle synchronously at the last return fence, after endpoint validation.
+    @discardableResult
+    func settleOverseeInitialResponse(requestID: UUID, callerIsCurrent: Bool) -> Bool {
+        let notify = pendingOverseeConfirmations.removeValue(forKey: requestID)
+        guard callerIsCurrent, !Task.isCancelled else {
+            notify?()
+            return false
+        }
+        return true
     }
 
     /// Waiting on the first committed outcome never joins the ongoing target-status watch.

@@ -98,7 +98,11 @@ extension AgentSessionLinkRuntimeBridge {
             // Join only preparation/link/initial delivery, never the ongoing status watch. A
             // standing grant is not a successful assignment until these effects actually settle.
             let outcome = await scopes.waitForOverseeInitialOutcome(requestID: request.id, originalCaller: originalCaller)
-            guard await revalidateObserver(endpoint: observer) else {
+            let current = await revalidateObserver(endpoint: observer)
+            let canReturn = originalCaller
+                ? scopes.settleOverseeInitialResponse(requestID: request.id, callerIsCurrent: current)
+                : current && !Task.isCancelled
+            guard canReturn else {
                 return Self.overseeInitialResult(
                     result: "partial",
                     code: "caller_changed",
@@ -229,12 +233,20 @@ extension AgentSessionLinkRuntimeBridge {
                 receipt: acceptedReceipt,
                 retryable: retryable
             )
-            let returnedDirectly = scopes.completeOverseeInitialOutcome(requestID: requestID, value: value)
-            if returnedDirectly, code == "task_delivered" {
-                return
+            // Only closed app codes/static detail enter this notice, never handler text.
+            let detailText = "\(code); result=\(result); subreason=\(subreason); detail=\(detail); link_committed=\(linkCommitted); link_id=\(linkID?.uuidString ?? "unavailable"); next_call=session_admin {op:\"scope_status\"}; retryable=\(retryable)"
+            if code == "task_delivered" {
+                scopes.completeOverseeInitialOutcome(requestID: requestID, value: value) { [weak scopes] in
+                    scopes?.notifyOverseeContinuation(
+                        sessionID: observer.sessionID, tabID: observer.tabID, requestID: requestID,
+                        result: "oversee target=\(targetSessionID.uuidString); \(detailText)",
+                        continuing: continuing, outcome: code, targetSessionID: targetSessionID
+                    )
+                }
+            } else {
+                scopes.completeOverseeInitialOutcome(requestID: requestID, value: value)
+                notify(detailText, continuing: continuing, deliveredNothing: result == "not_applied")
             }
-            // Only closed app codes/static detail enter this authority notice, never handler text.
-            notify("\(code); result=\(result); subreason=\(subreason); detail=\(detail); link_committed=\(linkCommitted); link_id=\(linkID?.uuidString ?? "unavailable"); next_call=session_admin {op:\"scope_status\"}; retryable=\(retryable)", continuing: continuing, deliveredNothing: result == "not_applied")
         }
         func consentIsCurrent() -> Bool {
             scopes.reconcileGlobalAutoApprove()

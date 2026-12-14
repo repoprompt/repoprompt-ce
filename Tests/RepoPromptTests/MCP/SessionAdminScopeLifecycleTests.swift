@@ -237,6 +237,33 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         runtime.freezeForTermination()
     }
 
+    func testOverseeConfirmationWaitsForFinalCallerCheckAndSurvivesSameTurnCancellation() async throws {
+        for scenario in ["cancel", "replaced", "delivered"] {
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            defer { runtime.freezeForTermination() }
+            let id = UUID()
+            let committed: Value = .object(["code": .string("task_delivered")])
+            var notices = 0
+            let waiter = Task { @MainActor in
+                _ = await runtime.waitForOverseeInitialOutcome(requestID: id, originalCaller: true)
+                return runtime.settleOverseeInitialResponse(requestID: id, callerIsCurrent: scenario != "replaced")
+            }
+            try await AsyncTestWait.waitUntil("original observer waiting") { runtime.test_hasOriginalOverseeWaiter(id) }
+            if scenario == "cancel" { waiter.cancel() }
+            // Do not yield between cancellation and completion. The cancellation
+            // handler has not removed the original continuation yet.
+            runtime.completeOverseeInitialOutcome(requestID: id, value: committed) { notices += 1 }
+            XCTAssertEqual(notices, 0)
+            let received = await waiter.value
+            XCTAssertEqual(received, scenario == "delivered")
+            XCTAssertEqual(notices, received ? 0 : 1)
+            let retry = await runtime.waitForOverseeInitialOutcome(requestID: id)
+            XCTAssertEqual(retry, committed)
+            runtime.settleOverseeInitialResponse(requestID: id, callerIsCurrent: false)
+            XCTAssertEqual(notices, received ? 0 : 1)
+        }
+    }
+
     func testCancellingInitialOutcomeWaitDoesNotReplaceTheTaskReceipt() async throws {
         let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
         let request = try runtime.requestScope(
@@ -256,7 +283,9 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         XCTAssertEqual(interrupted.objectValue?["code"], .string("continuation_pending"))
         XCTAssertNil(runtime.overseeInitialOutcome(requestID: request.id))
         let committed: Value = .object(["result": .string("applied"), "code": .string("task_delivered")])
-        XCTAssertFalse(runtime.completeOverseeInitialOutcome(requestID: request.id, value: committed), "A cancelled caller still needs asynchronous delivery")
+        var notices = 0
+        runtime.completeOverseeInitialOutcome(requestID: request.id, value: committed) { notices += 1 }
+        XCTAssertEqual(notices, 1, "A cancelled caller still needs asynchronous delivery")
         let outcome = await runtime.waitForOverseeInitialOutcome(requestID: request.id)
         XCTAssertEqual(outcome, committed)
         runtime.freezeForTermination()
@@ -10667,9 +10696,13 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 XCTAssertEqual(decisions.count { $0.contains("task_delivered") }, 1, "Existing consent returns delivery directly without a second wake")
                 try await AsyncTestWait.waitUntil("follow-up reaches provider") { await controller.sentCount == 2 }
                 await controller.completeLastTurn(text: "Hi again!")
-                try await AsyncTestWait.waitUntil("direct delivery still watches for completion") {
-                    decisions.count { $0.contains(terminalNotice) } == 2
+                try await AsyncTestWait.waitUntil("direct delivery still watches for completion", timeout: 30) {
+                    await observerController.completeLastTurn()
+                    return await observerController.sentMessages.count(where: { $0.contains(terminalNotice) }) == 2
                 }
+                let replies = await observerController.sentMessages
+                XCTAssertEqual(replies.count(where: { $0.contains("task_delivered") }), 1)
+                XCTAssertEqual(decisions.count { $0.contains(terminalNotice) }, 2)
             }
             if checksConnectionChanges {
                 let disconnected = AgentRunStartOutcomeRecorder()
