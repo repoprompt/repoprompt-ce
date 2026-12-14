@@ -1181,15 +1181,19 @@ extension AgentSessionLinkExecutionRuntime {
             }
             session.noteMonitorObservationInputsChanged()
         }
-        if let claim {
-            agentSessionLinkPromptClaimStore.accept(claim)
-            if let passive = claim.passive {
-                AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
-                    passive.receipt, observerEndpoint: passive.observerEndpoint
-                )
-            }
-        }
+        acceptAgentSessionLinkReceipt(claim)
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
+    }
+
+    /// Settle the captured claim without touching the session now occupying the tab.
+    func acceptAgentSessionLinkReceipt(_ claim: AgentSessionLinkOutboundPromptClaim?) {
+        guard commands.isAvailable(), let claim else { return }
+        agentSessionLinkPromptClaimStore.accept(claim)
+        if let passive = claim.passive {
+            AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
+                passive.receipt, observerEndpoint: passive.observerEndpoint
+            )
+        }
     }
 
     func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?, markerPlacement: AgentSessionLinkHostMarkerPlacement? = nil) {

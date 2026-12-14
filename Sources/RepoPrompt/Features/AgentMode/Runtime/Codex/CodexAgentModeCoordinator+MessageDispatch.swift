@@ -150,6 +150,7 @@ extension CodexAgentModeCoordinator {
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?
         var unconfirmedSteerRetry = false
+        var unattemptedSteerOutcome: NativeSendOutcome = .cancelled
         let sendRunAttemptIDAtEntry = session.activeRunAttemptID
         let activeSendRunID = wasRunAlreadyActive ? session.runID : nil
         let activeSendRunAttemptID = wasRunAlreadyActive ? session.activeRunAttemptID : nil
@@ -941,6 +942,11 @@ extension CodexAgentModeCoordinator {
                     func refuseRetry() -> CancellationError {
                         if writerReceipt.disposition(for: session) == .current, session.activeRunOwnership == ownership {
                             attemptedPhysicalSend = false
+                            // The canonical composer restores only proven non-delivery. An ordinary
+                            // cancellation, including one after a possible write, cannot prove that.
+                            if fallbackContext?.origin == .manual {
+                                unattemptedSteerOutcome = .preDispatchRejected(message: "Codex send was cancelled before provider dispatch.")
+                            }
                         }
                         return CancellationError()
                     }
@@ -976,7 +982,11 @@ extension CodexAgentModeCoordinator {
                             expectedTurnID: actualTurnID
                         )
                         session.oracleBackgroundAwareness.accept(oracleAwareness)
-                        recordAcceptedSteer()
+                        func ownsRetrySettlement() -> Bool {
+                            writerReceipt.disposition(for: session) != .claimLost && session.activeRunOwnership == ownership
+                                && authoritativeCodexTurnIsCurrent(identity, session: session)
+                        }
+                        if ownsRetrySettlement() { recordAcceptedSteer() }
                         /// A receipt proves delivery even when lifecycle preparation is unavailable.
                         func ownsReconciliation(_ current: AgentTabSession.CodexAuthoritativeTurnIdentity) -> Bool {
                             if current == identity {
@@ -984,8 +994,7 @@ extension CodexAgentModeCoordinator {
                             }
                             return current.turnID == actualTurnID && session.codexPendingSteerLifecycleReconciliation == nil
                         }
-                        if writerReceipt.disposition(for: session) != .claimLost, session.activeRunOwnership == ownership,
-                           authoritativeCodexTurnIsCurrent(identity, session: session),
+                        if ownsRetrySettlement(),
                            let current = session.codexAuthoritativeActiveTurn, authoritativeCodexTurnIsCurrent(current, session: session),
                            ownsReconciliation(current)
                         {
@@ -999,6 +1008,15 @@ extension CodexAgentModeCoordinator {
                                     expectedCurrentTurnID: identity.turnID, acceptedDispatchTurnID: receipt.acceptedTurnID
                                 )
                             }
+                        }
+                        // Either await can outlive the writer. Settle only the original receipts
+                        // without publishing status, attachment or replay state to its successor.
+                        guard ownsRetrySettlement() else {
+                            linkExecutionRuntime?.acceptAgentSessionLinkReceipt(releasedMonitoringClaim)
+                            if case let .mcp(attemptID) = fallbackContext?.origin {
+                                session.codexSteerAckTracker.resolve(attemptID: attemptID, state: .steerAccepted)
+                            }
+                            return .sent
                         }
                     } catch {
                         guard writerReceipt.disposition(for: session) != .claimLost else { throw error }
@@ -1160,7 +1178,7 @@ extension CodexAgentModeCoordinator {
                     attachmentRuntime?.finalizeAttachmentsForTurn(
                         for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
                     )
-                    return .cancelled
+                    return unattemptedSteerOutcome
                 }
                 session.codexPendingTurnKind = nil
                 clearCodexPendingAuthRetryTurn(session)
