@@ -353,6 +353,8 @@ extension ServerNetworkManager {
     ) async -> Bool {
         automaticAgentAdmissions.removeValue(forKey: connectionID)
         guard let generation = connectionLifecycleGenerationByID[connectionID] else { return false }
+        let helper = MCPClientIdentity.sameFamily(clientName, AgentProviderKind.antigravity.mcpClientNameHint)
+            ? pid_t(exactly: verifiedBundledHelperPID).flatMap { MCPApprovalProcessIdentity.read(pid: $0) } : nil
         let deadline = Date().addingTimeInterval(2)
         // Launchers register the parent PID just after Process.run(). The helper may win
         // that race. Wait only while a PID-gated policy exists, using observed identity
@@ -365,7 +367,10 @@ extension ServerNetworkManager {
             if tryAuthorizeAutomaticAppManagedAgentAdmission(
                 connectionID: connectionID, clientName: clientName,
                 verifiedBundledHelperPID: verifiedBundledHelperPID
-            ) { return true }
+            ) {
+                automaticAgentAdmissions[connectionID]?.helperIdentity = helper
+                return true
+            }
             guard hasPIDGatedPendingPolicy(for: clientName), Date() < deadline else { return false }
             try? await Task.sleep(for: .milliseconds(50))
         } while true
@@ -511,6 +516,11 @@ extension ServerNetworkManager {
                 runIDByConnectionID[connectionID] == automaticAdmission.runID,
                 admittedPolicyRunIDs.contains(automaticAdmission.runID)
             else { return false }
+            if MCPClientIdentity.sameFamily(clientName, AgentProviderKind.antigravity.mcpClientNameHint),
+               let peer = automaticAdmission.helperIdentity, MCPApprovalProcessIdentity.read(pid: peer.pid) == peer
+            {
+                identityContextByConnection[connectionID]?.verifiedAgentHelper = peer
+            }
         }
         notifyConnectionWaiters(
             connectionID: connectionID,
@@ -589,6 +599,12 @@ extension ServerNetworkManager {
 
     func clearExpectedAgentPID(_ pid: pid_t, for clientName: String, runID: UUID? = nil, registration: MCPRunRoutingCleanupReceipt? = nil) {
         if let registration {
+            if registration.managerIdentity == ObjectIdentifier(self), let runID, registration.runID == runID,
+               let transport = deferredTransports[runID], transport.provider.pid == pid,
+               transport.origin == registration.policyID || transport.policyID == registration.policyID
+            {
+                deferredTransports.removeValue(forKey: runID)
+            }
             guard registration.runID == runID, registration.managerIdentity == ObjectIdentifier(self),
                   var state = runPolicyStateByRunID[registration.runID] else { return }
             let ownsCurrent = ownsRunRegistration(registration)
@@ -929,6 +945,10 @@ extension ServerNetworkManager {
         reusingProcess: MCPRunRoutingProcessRegistration? = nil
     ) async -> MCPRunRoutingCleanupReceipt? {
         guard originatingContextSource == nil || (routingOwner?.identity.routeID == windowID && runID != nil) else { return nil }
+        if let origin = reusingProcess?.receipt, origin.runID == runID, origin.routeOwner === routingOwner {
+            await joinDeferredCleanup(origin)
+            guard !Task.isCancelled else { return nil }
+        }
         let storageKey = Self.clientStorageKey(clientName)
         pruneExpiredPolicies(for: clientName)
         let sanitizedRestricted = Self.sanitizedRoutingRestrictedTools(restrictedTools)
@@ -975,20 +995,38 @@ extension ServerNetworkManager {
             let committedConnectionID = purpose == .agentModeRun
                 ? lateCommittedRunRouteCandidate(runID: runID, windowID: windowID, tabID: tabID) : nil
             let committedWorkspaceID = committedConnectionID.flatMap { cachedModelRunRoute(connectionID: $0)?.workspaceID }
+            let deferred = deferredTransports[runID]
+            if let deferred, deferredCleanupWaiters[deferred.policyID] != nil { return nil }
+            let generation = max(previousGeneration, deferred?.route.routingAuthorityGeneration ?? 0)
+            guard generation < UInt64.max else { return nil }
             let receipt = MCPRunRoutingCleanupReceipt(
                 managerIdentity: ObjectIdentifier(self), policyID: policy.id, runID: runID,
-                routeID: windowID, routingAuthorityGeneration: previousGeneration &+ 1,
+                routeID: windowID, routingAuthorityGeneration: generation + 1,
                 routingWaitGeneration: routingWaitGeneration, routeOwner: routingOwner,
                 providerContextResolver: providerContextResolver,
                 usesExplicitProviderContext: originatingContextSource != nil
             )
             var transferredPIDOrigin: UUID?
-            if purpose == .agentModeRun, let process = reusingProcess, let routingOwner,
-               process.receipt.routeOwner === routingOwner, process.receipt.runID == runID,
-               process.receipt.routeID == windowID, ownsRunRegistration(process.receipt),
-               runPolicyStateByRunID[runID]?.tabID == tabID,
-               revocationFenceGenerationByRunID[runID] != previousGeneration,
-               runPolicyStateByRunID[runID]?.expectedAgentPIDsByClient[storageKey]?.contains(process.pid) == true
+            if let deferred, let process = reusingProcess, let routingOwner,
+               process.receipt.isConsumed, process.receipt.managerIdentity == ObjectIdentifier(self),
+               process.receipt.policyID == deferred.policyID, process.receipt.routeOwner === routingOwner,
+               process.receipt.runID == runID, process.receipt.routeID == windowID,
+               process.receipt.routingAuthorityGeneration == deferred.route.routingAuthorityGeneration,
+               process.pid == deferred.provider.pid, deferred.route.observerEndpoint.tabID == tabID,
+               deferred.route.observerEndpoint.windowID == windowID, deferred.role == taskLabelKind,
+               deferred.allowsControl == allowsAgentExternalControlTools, purpose == .agentModeRun,
+               requiresExpectedAgentPID, oneShot, runPolicyStateByRunID[runID] == nil,
+               runIDByConnectionID[deferred.socket.connectionID] == nil, revocationFenceGenerationByRunID[runID] == nil,
+               transportIsCurrent(deferred, client: clientName)
+            {
+                policy.deferredTransport = deferred
+                transferredPIDOrigin = deferred.origin
+            } else if purpose == .agentModeRun, let process = reusingProcess, let routingOwner,
+                      process.receipt.routeOwner === routingOwner, process.receipt.runID == runID,
+                      process.receipt.routeID == windowID, ownsRunRegistration(process.receipt),
+                      runPolicyStateByRunID[runID]?.tabID == tabID,
+                      revocationFenceGenerationByRunID[runID] != previousGeneration,
+                      runPolicyStateByRunID[runID]?.expectedAgentPIDsByClient[storageKey]?.contains(process.pid) == true
             {
                 let origin = process.receipt
                 transferredPIDOrigin = runPolicyStateByRunID[runID]?.expectedAgentPIDOriginsByClient[storageKey]?[process.pid] ?? origin.policyID
@@ -1009,6 +1047,7 @@ extension ServerNetworkManager {
                     }
                 }
             }
+            deferredTransports.removeValue(forKey: runID)
             runRoutingAuthorityGenerationByRunID[runID] = receipt.routingAuthorityGeneration
             revocationFenceGenerationByRunID.removeValue(forKey: runID)
             policy.cleanupReceipt = receipt
@@ -1117,8 +1156,9 @@ extension ServerNetworkManager {
         for clientName: String,
         runID: UUID,
         windowID: Int? = nil,
-        registration: MCPRunRoutingCleanupReceipt? = nil
-    ) -> Bool {
+        registration: MCPRunRoutingCleanupReceipt? = nil,
+        onDeferredReservation: (@Sendable () async -> Void)? = nil
+    ) async -> Bool {
         guard registration.map({ ownsRunRegistration($0) && $0.runID == runID && (windowID == nil || $0.routeID == windowID) }) ?? true else { return false }
         pruneExpiredPolicies(for: clientName)
         let keys = matchingClientKeys(for: clientName, in: Array(pendingPoliciesByClient.keys))
@@ -1156,6 +1196,18 @@ extension ServerNetworkManager {
                 ]
             )
         #endif
-        return armed
+        guard armed, let registration, let transport = oldestPendingPolicyEntry(for: clientName, where: {
+            $0.id == registration.policyID
+        })?.policy.deferredTransport else { return armed }
+        let id = transport.socket.connectionID
+        guard transportIsCurrent(transport, client: clientName), runIDByConnectionID[id] == nil,
+              pendingPolicyApplicationIDByConnectionID[id] == nil, !admittedPolicyRunIDs.contains(runID)
+        else { return false }
+        let result = await applyPendingPolicyIfAvailable(
+            clientName: clientName, connectionID: id, clientPid: Int(transport.peer.pid), pidGateTimeout: 0,
+            expectedLifecycleGeneration: transport.socket.lifecycleGeneration, deferredPolicyID: registration.policyID,
+            onDeferredReservation: onDeferredReservation
+        )
+        return result == .applied(runID: runID) && ownsRunRegistration(registration)
     }
 }

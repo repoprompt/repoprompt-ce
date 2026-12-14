@@ -42,9 +42,15 @@ extension AgentSessionInteractionRuntime {
             return command.isCurrent && owns(session) && session.persistentSessionBindingIdentity == binding
                 && session.bindingTransitionGeneration == transition && endpointIsCurrent()
         }
-        guard let interaction = scope?.mcp.mcpPendingInteraction(for: session) else { return .noPendingInteraction }
-        guard interaction.id == request.interactionID else {
-            return .interactionMismatch(currentInteractionID: interaction.id)
+        let interaction: AgentRunMCPSnapshot.Interaction
+        if let exactApproval = session.pendingApproval(matching: request.interactionID) {
+            interaction = owner.mcp.mcpApprovalInteraction(for: exactApproval, session: session)
+        } else {
+            guard let visibleInteraction = scope?.mcp.mcpPendingInteraction(for: session) else { return .noPendingInteraction }
+            guard visibleInteraction.id == request.interactionID else {
+                return .interactionMismatch(currentInteractionID: visibleInteraction.id)
+            }
+            interaction = visibleInteraction
         }
         if AgentSessionLinkPendingInteractionInspection.rawPromptExceedsWorkLimit(interaction) {
             return .manualOnly(.tooLarge)
@@ -65,7 +71,7 @@ extension AgentSessionInteractionRuntime {
         }
 
         if request.readOnlyAutoApproval {
-            guard let approval = session.pendingApproval, approval.id == interaction.id,
+            guard let approval = session.pendingApproval(matching: interaction.id),
                   AgentSessionLinkReadOnlyApprovalPolicy.allows(approval),
                   request.payload.responseArgument == .scalar("accept")
             else {
@@ -111,12 +117,14 @@ extension AgentSessionInteractionRuntime {
         // Final compare-and-set. No suspension between here and submission.
         guard owns(session), isCurrent()
         else { return .unavailable }
-        guard let current = scope?.mcp.mcpPendingInteraction(for: session) else { return .noPendingInteraction }
-        guard current.id == request.interactionID else {
-            return .interactionMismatch(currentInteractionID: current.id)
+        if session.pendingApproval(matching: request.interactionID) == nil {
+            guard let current = scope?.mcp.mcpPendingInteraction(for: session) else { return .noPendingInteraction }
+            guard current.id == request.interactionID else {
+                return .interactionMismatch(currentInteractionID: current.id)
+            }
         }
         if request.readOnlyAutoApproval {
-            guard let approval = session.pendingApproval, approval.id == current.id,
+            guard let approval = session.pendingApproval(matching: request.interactionID),
                   AgentSessionLinkReadOnlyApprovalPolicy.allows(approval) else { return .unavailable }
         }
         do {
@@ -177,8 +185,7 @@ extension AgentSessionInteractionRuntime {
         session: AgentTabSession
     ) -> Set<String> {
         guard interaction.kind == .approval,
-              let approval = session.pendingApproval,
-              approval.id == interaction.id,
+              let approval = session.pendingApproval(matching: interaction.id),
               !Self.overseerMayAccept(approval)
         else { return [] }
         return ["accept"]
@@ -307,18 +314,15 @@ extension AgentSessionInteractionRuntime {
             guard await authorize(),
                   let self, let session,
                   owns(session), isCurrent(),
-                  session.pendingApproval?.id == approvalID
+                  session.pendingApproval(matching: approvalID) != nil
             else { return false }
             return true
         }
         switch result {
         case .submitted:
-            if owns(session), session.pendingApproval?.id == approvalID {
-                session.pendingApproval = nil
-                // Mirrors the manual ACP path in `submitApprovalDecision`.
-                if session.runState == .waitingForApproval {
-                    session.runState = .running
-                }
+            if owns(session), session.removePendingApproval(id: approvalID) != nil {
+                Self.reconcileInteractiveRunState(session)
+                publishRunInteractionStateChange(for: session, reason: .approvalResponseSubmitted)
                 scope?.presentation.makeRunHooks().requestUIRefresh(session, true)
             }
             return .submitted(kind: .approval, decision: decisionLabel)

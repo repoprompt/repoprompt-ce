@@ -239,7 +239,7 @@ extension CodexAgentModeCoordinator {
             || !session.queuedMCPElicitationRequests.isEmpty
             || session.pendingUserInputRequest != nil
             || !session.queuedUserInputRequests.isEmpty
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         if session.hasActiveCodexHookGateOperation {
             session.resetCodexHookGateBinding()
         }
@@ -252,7 +252,7 @@ extension CodexAgentModeCoordinator {
     }
 
     private func pendingCodexInteractionMatches(turnID: String, session: AgentTabSession) -> Bool {
-        session.pendingApproval?.turnID == turnID
+        session.pendingApprovals.contains { $0.turnID == turnID }
             || session.pendingPermissionsRequest?.turnID == turnID
             || session.pendingMCPElicitationRequest?.turnID == turnID
             || session.queuedMCPElicitationRequests.contains { $0.turnID == turnID }
@@ -268,12 +268,18 @@ extension CodexAgentModeCoordinator {
         // server request. A turnStarted event must never stale-match or clear it.
         guard !session.hasPendingCodexHookReviewWait,
               let turnID,
-              hasPendingCodexInteraction(for: session),
-              !pendingCodexInteractionMatches(turnID: turnID, session: session)
-        else {
-            return
+              !turnID.isEmpty, hasPendingCodexInteraction(for: session) else { return }
+        if pendingCodexInteractionMatches(turnID: turnID, session: session) {
+            // A matching non-head request must survive, but it must not
+            // keep an explicitly stale head in front of it.
+            let removed = session.removePendingApprovals {
+                guard case .codex = $0.requestID else { return false }
+                return !$0.turnID.isEmpty && $0.turnID != turnID
+            }
+            guard !removed.isEmpty else { return }
+        } else {
+            guard clearCodexPendingInteractions(in: session) else { return }
         }
-        guard clearCodexPendingInteractions(in: session) else { return }
         AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
         mcpRuntime?.handleObservedMCPStateChange(for: session)
         handleRunInteractionStateChange(for: session, reason: .pendingQuestionCancelled)

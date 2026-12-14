@@ -2248,7 +2248,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             command: "git status",
             plainApproveAvailable: true
         )
-        session.pendingApproval = approval
+        session.enqueuePendingApproval(approval)
         host.scope.mcp.handleObservedMCPStateChange(for: session)
 
         // Open a separate window on a different workspace (simulating A -> B switch).
@@ -2490,7 +2490,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             command: "ls",
             plainApproveAvailable: true
         )
-        session.pendingApproval = approval
+        session.enqueuePendingApproval(approval)
 
         XCTAssertTrue(WindowRemoteAgentControlService.hasActiveRetainedCodexRun())
 
@@ -2736,7 +2736,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             plainApproveAvailable: true
         )
         session.appendItem(.assistant("need approval", sequenceIndex: 3))
-        session.pendingApproval = approval
+        session.enqueuePendingApproval(approval)
         session.runState = .waitingForApproval
         await gateway.test_publishLiveStateChanges()
         let waitingEvents = await gateway.test_replayEvents(after: baselineCursor)
@@ -2744,7 +2744,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertTrue(waitingEvents.contains(where: { $0.type == .runWaitingForInput || $0.type == .interactionCreated }))
 
         let waitingCursor = waitingEvents.last?.sequence ?? baselineCursor
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         session.runState = .completed
         await gateway.test_publishLiveStateChanges()
         let completedEvents = await gateway.test_replayEvents(after: waitingCursor)
@@ -2811,13 +2811,13 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
         // 1. Pending blocking approval returns a clean Remote rejection (never leaking MCP tool names).
         session.runState = .waitingForApproval
-        session.pendingApproval = AgentApprovalRequest(
+        session.enqueuePendingApproval(AgentApprovalRequest(
             requestID: .acp("blocking-approval"),
             method: "session/request_permission",
             kind: .commandExecution,
             threadID: "t", turnID: "turn", itemID: "item", command: "rm -rf /tmp/x",
             plainApproveAvailable: true
-        )
+        ))
         do {
             _ = try await remoteService.execute(
                 RemoteCommandRequest(
@@ -2832,7 +2832,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         } catch let RemoteAgentControlServiceError.commandRejected(reason) {
             XCTAssertFalse(reason.contains("agent_run.respond"))
         }
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
 
         // 2. Active waiting-instruction run delivers detached steer without switching windowB.
         let links = try XCTUnwrap(host.scope.linkExecution)

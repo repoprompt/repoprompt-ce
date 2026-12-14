@@ -193,7 +193,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pollTimerSaveTaskID: UUID?
     /// The workspace the running poll save was scheduled for (it may no longer be active).
     var pollTimerSaveWorkspaceID: UUID?
-    typealias AgentAdmissionRecoveryMutation = WorkspaceAgentAdmissionDocument.RecoveryMutation
+    typealias AgentAdmissionRecoveryMutation = AgentProvisionalAdmissionClaim.RecoveryMutation
     struct AgentAdmissionRecoveryKey: Hashable {
         let identity: AgentProvisionalAdmissionIdentity
         let mutation: AgentAdmissionRecoveryMutation

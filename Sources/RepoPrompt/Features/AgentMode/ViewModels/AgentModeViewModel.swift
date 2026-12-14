@@ -1141,7 +1141,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// authority has crossed every suspension point where it could still mutate session state.
     var mcpSessionTargetDiscardAuthorityBySessionID: [UUID: MCPSessionTargetDiscardAuthority] = [:]
     var retiringMCPSessionTargetDiscardSessionIDByRecoveryID: [UUID: UUID] = [:]
-    var bindingOnlyMCPSessionTargetRecoveryIDs: Set<UUID> = []
     var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
     let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()

@@ -750,7 +750,7 @@ extension AgentModeViewModel {
             {
                 return .init(tabID: tabID, identity: identity)
             }
-            return .init(tabID: tabID, identity: nil)
+            return .init(tabID: tabID, identity: nil, unboundWorkspaceID: workspaceManager?.activeWorkspaceID)
         }
 
         guard let current = agentSessionLifecycleClaim(

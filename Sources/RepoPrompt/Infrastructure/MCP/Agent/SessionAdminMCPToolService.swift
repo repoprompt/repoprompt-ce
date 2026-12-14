@@ -443,12 +443,19 @@ struct SessionAdminMCPToolService {
                 throw MCPError.invalidParams("session_admin \(op) names no target; '\(key)' is not supported.")
             }
         }
+        if operation == .adminRename,
+           args["session_id"] == nil, args["targets"] == nil, args["filter"] == nil
+        {
+            throw MCPError.invalidParams(
+                "session_admin rename requires session_id: \"self\" (or your session UUID), targets, or filter; set_status with session_name also renames the current session."
+            )
+        }
         let request = try AgentSessionAdministrationRequest(
             operation: operation,
             caller: caller,
             callerTabID: endpoint.tabID,
             scopeID: Self.parseUUID(args["scope_id"], field: "scope_id"),
-            targetSessionIDs: Self.parseTargets(args),
+            targetSessionIDs: Self.parseTargets(args, selfSessionID: operation == .adminRename ? endpoint.sessionID : nil),
             idempotencyKey: Self.parseIdempotencyKey(args["idempotency_key"], required: false),
             confirmationID: Self.parseUUID(args["confirmation_id"], field: "confirmation_id"),
             preview: Self.parsePreview(args["preview"]),
@@ -876,9 +883,15 @@ struct SessionAdminMCPToolService {
         return uuid
     }
 
-    static func parseTargets(_ args: [String: Value]) throws -> [UUID] {
+    static func parseTargets(_ args: [String: Value], selfSessionID: UUID? = nil) throws -> [UUID] {
         if args["session_id"] != nil, args["targets"] != nil {
             throw MCPError.invalidParams("session_admin takes session_id or targets, not both.")
+        }
+        if args["session_id"] != nil, args["filter"] != nil {
+            throw MCPError.invalidParams("session_admin takes session_id or filter, not both.")
+        }
+        if let text = args["session_id"]?.stringValue, text == "self", let selfSessionID {
+            return [selfSessionID]
         }
         if let single = try parseUUID(args["session_id"], field: "session_id") {
             return [single]

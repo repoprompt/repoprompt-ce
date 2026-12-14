@@ -5225,6 +5225,9 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         var archiveAuthorizationChecks = 0
         /// Fail archive after the normal commit-time authority check, without changing stored state.
         var rejectedArchiveSessionIDs: Set<UUID> = []
+        /// Models the production carrier rejecting a write while its mutation context is closed.
+        var rejectedRenameSessionIDs: Set<UUID> = []
+        var carrierTabs: [UUID: UUID] = [:]
         /// Run state of the same session in another window (production aggregates every window).
         var otherWindowRunStates: [UUID: DomainDelegationScopeTargetState] = [:]
         /// Runs inside each per-session stash, at its suspension point before the commit-time check.
@@ -5236,7 +5239,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             group: String? = nil, archived: Bool = false, run: DomainDelegationScopeTargetState = .idle
         ) {
             states[id] = AgentSessionOrganizeState(
-                sessionID: id, workspaceID: workspace, tabID: UUID(), name: name, isArchived: archived,
+                sessionID: id, workspaceID: workspace, tabID: carrierTabs[id] ?? UUID(), name: name, isArchived: archived,
                 isPinned: pinned, pinnedOrder: pinnedOrder, sidebarGroup: group, sidebarGroupOrder: group == nil ? nil : 0,
                 runState: run
             )
@@ -5265,6 +5268,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         }
 
         func rename(_ sessionID: UUID, to name: String) -> Bool {
+            guard !rejectedRenameSessionIDs.contains(sessionID) else { return false }
             states[sessionID]?.name = name
             return true
         }
@@ -5493,6 +5497,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             tabBindings.sessions[tab] = overseer
             frontDoor.registerOrganizingHandlers(backend: organizer, links: links)
             provenance.add(overseer, parent: nil, workspace: workspace)
+            organizer.carrierTabs[overseer] = tab
             organizer.add(overseer, workspace: workspace, name: "Overseer")
         }
 
@@ -5604,6 +5609,215 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         XCTAssertEqual(denied["code"], .string("scope_capability_missing"))
         XCTAssertEqual(denied["capability"], .string("organize"))
         XCTAssertEqual(observeOnly.organizer.states[b]?.name, "B")
+    }
+
+    // MARK: - Inherent self-rename
+
+    func testUnscopedSelfRenameUsesExactCallerAcrossAuthorityStates() async throws {
+        for mode in ["none", "observe", "organize", "full"] {
+            let fixture = Fixture()
+            switch mode {
+            case "observe": _ = try fixture.grant([.observe])
+            case "organize": _ = try fixture.grant([.observe, .organize])
+            case "full":
+                fixture.runtime.isGlobalAutoApproveEnabled = { true }
+                _ = fixture.runtime.ensureGlobalAutoApproveScope(for: fixture.overseer)
+            default: break
+            }
+            let name = "Self \(mode)"
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string(name)
+            ])
+            XCTAssertEqual(reply["result"], .string("applied"), mode)
+            XCTAssertEqual(reply["changed_count"], .int(1), mode)
+            XCTAssertEqual(items(reply)[fixture.overseer.uuidString], "changed", mode)
+            XCTAssertNil(reply["undo_token"], "inherent rename is not scope-generation-bound: \(mode)")
+            XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, name, mode)
+        }
+    }
+
+    func testUnscopedSelfRenameAcceptsOwnUUIDCaseInsensitively() async throws {
+        let fixture = Fixture()
+        let reply = try await fixture.call([
+            "op": .string("rename"),
+            "session_id": .string(fixture.overseer.uuidString.lowercased()),
+            "name": .string("Lowercase identity")
+        ])
+        XCTAssertEqual(reply["result"], .string("applied"))
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Lowercase identity")
+    }
+
+    func testUnscopedSelfRenamePreviewAndValidationHaveNoSideEffects() async throws {
+        let fixture = Fixture()
+        let preview = try await fixture.call([
+            "op": .string("rename"), "session_id": .string("self"), "name": .string("Previewed"),
+            "preview": .bool(true)
+        ])
+        XCTAssertEqual(preview["result"], .string("preview"))
+        XCTAssertEqual(preview["item_count"], .int(1))
+        XCTAssertEqual(preview["requires_confirmation"], .bool(false))
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Overseer")
+
+        for name in [nil, "", "   \n\t  "] {
+            var args: [String: Value] = ["op": .string("rename"), "session_id": .string("self")]
+            if let name { args["name"] = .string(name) }
+            do {
+                _ = try await fixture.call(args)
+                XCTFail("missing/empty rename name must fail")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("rename requires a non-empty name"), "\(error)")
+            }
+        }
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Overseer")
+    }
+
+    func testSelfRenamePreviewReportsUnchangedAndSkippedItems() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        for reason in [nil, "archived", "workspace_not_loaded"] {
+            if reason == "archived" {
+                fixture.organizer.add(caller, workspace: fixture.workspace, name: "Archived", archived: true)
+            } else if reason == "workspace_not_loaded" {
+                fixture.organizer.states.removeValue(forKey: caller)
+            }
+            let before = fixture.organizer.states[caller]?.name
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string("Overseer"), "preview": .bool(true)
+            ])
+            XCTAssertEqual(reply["result"], .string("preview"))
+            let item = try XCTUnwrap(reply["items"]?.arrayValue?.single?.objectValue)
+            XCTAssertEqual(item["status"], .string(reason == nil ? "unchanged" : "skipped"))
+            XCTAssertEqual(item["reason"], reason.map(Value.string))
+            XCTAssertEqual(fixture.organizer.states[caller]?.name, before)
+        }
+    }
+
+    func testUnscopedSelfRenameFailsClosedForWorkspaceAndMutationState() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        let args: [String: Value] = ["op": .string("rename"), "session_id": .string("self"), "name": .string("Renamed")]
+
+        fixture.organizer.states.removeValue(forKey: caller)
+        let unloaded = try await fixture.call(args)
+        let unloadedItem = try XCTUnwrap(unloaded["items"]?.arrayValue?.single?.objectValue)
+        XCTAssertEqual(unloadedItem["status"], .string("skipped"))
+        XCTAssertEqual(unloadedItem["reason"], .string("workspace_not_loaded"))
+
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Original", archived: true)
+        let archived = try await fixture.call(args)
+        let archivedItem = try XCTUnwrap(archived["items"]?.arrayValue?.single?.objectValue)
+        XCTAssertEqual(archivedItem["status"], .string("skipped"))
+        XCTAssertEqual(archivedItem["reason"], .string("archived"))
+
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Original")
+        fixture.organizer.rejectedRenameSessionIDs = [caller]
+        let rejected = try await fixture.call(args)
+        let rejectedItem = try XCTUnwrap(rejected["items"]?.arrayValue?.single?.objectValue)
+        XCTAssertEqual(rejectedItem["status"], .string("failed"))
+        XCTAssertEqual(rejectedItem["reason"], .string("mutation_rejected"))
+        XCTAssertEqual(fixture.organizer.states[caller]?.name, "Original")
+    }
+
+    func testUnscopedSelfRenameRejectsAStaleCallerTab() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        fixture.organizer.carrierTabs[caller] = UUID()
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Moved")
+        for preview in [true, false] {
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string("New"),
+                "preview": .bool(preview)
+            ])
+            let row = try XCTUnwrap(reply["items"]?.arrayValue?.single?.objectValue)
+            XCTAssertEqual(row["reason"], .string("session_moved"))
+            if preview { XCTAssertEqual(row["title"], .string(caller.uuidString)) }
+            XCTAssertEqual(fixture.organizer.states[caller]?.name, "Moved")
+        }
+    }
+
+    func testUnscopedSelfRenameIdempotencyReplaysAndConflicts() async throws {
+        let fixture = Fixture()
+        let args: [String: Value] = [
+            "op": .string("rename"), "session_id": .string("self"), "name": .string("Once"),
+            "idempotency_key": .string("self-rename-1")
+        ]
+        let first = try await fixture.call(args)
+        XCTAssertEqual(first["result"], .string("applied"))
+        fixture.organizer.states[fixture.overseer]?.name = "User edit"
+        let replay = try await fixture.call(args)
+        XCTAssertEqual(replay["idempotent_replay"], .bool(true))
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "User edit")
+        var conflict = args
+        conflict["name"] = .string("Different")
+        let conflictReply = try await fixture.call(conflict)
+        XCTAssertEqual(conflictReply["result"], .string("idempotency_conflict"))
+    }
+
+    func testSelfRenameSelectorsStayExplicitAndNeverBypassScopeValidation() async throws {
+        let fixture = Fixture()
+        let original = fixture.organizer.states[fixture.overseer]?.name
+
+        do {
+            _ = try await fixture.call(["op": .string("rename"), "name": .string("Implicit")])
+            XCTFail("rename without a target must fail fast")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("session_id"), "\(error)")
+            XCTAssertTrue(String(describing: error).contains("set_status"), "\(error)")
+        }
+        for op in ["get", "archive"] {
+            do {
+                _ = try await fixture.call(["op": .string(op), "session_id": .string("self")])
+                XCTFail("self is rename-only")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("session_id"), "\(error)")
+            }
+        }
+        do {
+            _ = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "filter": .object([:]), "name": .string("X")
+            ])
+            XCTFail("session_id and filter remain exclusive")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("not both"), "\(error)")
+        }
+
+        let targetArray = try await fixture.call([
+            "op": .string("rename"), "targets": ids([fixture.overseer]), "name": .string("Array")
+        ])
+        XCTAssertEqual(targetArray["result"], .string("denied"), "targets never activates the inherent self path")
+        let other = try await fixture.call([
+            "op": .string("rename"), "session_id": .string(fixture.member("Other").uuidString), "name": .string("Other")
+        ])
+        XCTAssertEqual(other["result"], .string("denied"), "another session never activates the inherent self path")
+        let unknownScope = try await fixture.call([
+            "op": .string("rename"), "session_id": .string("self"), "scope_id": .string(UUID().uuidString),
+            "name": .string("Scoped")
+        ])
+        XCTAssertEqual(unknownScope["result"], .string("denied"), "explicit scope identity is still validated normally")
+        do {
+            _ = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "scope_id": .string("not-a-uuid"),
+                "name": .string("Scoped")
+            ])
+            XCTFail("malformed explicit scope identity must fail closed")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("scope_id"), "\(error)")
+        }
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, original)
+    }
+
+    func testInherentSelfRenameNeverAdmitsAnAdministrativePrincipal() async throws {
+        let fixture = Fixture()
+        let outcome = try await fixture.frontDoor.perform(.init(
+            operation: .adminRename,
+            caller: .administrativePrincipal,
+            targetSessionIDs: [fixture.overseer],
+            arguments: ["name": .string("Forbidden")]
+        ))
+        guard case .denied(.callerNotAgentSession, _) = outcome else {
+            return XCTFail("administrative caller must stay on the core denial path: \(outcome)")
+        }
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Overseer")
     }
 
     // MARK: - Idempotency
