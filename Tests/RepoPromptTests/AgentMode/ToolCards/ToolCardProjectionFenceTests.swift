@@ -79,11 +79,11 @@ final class ToolCardProjectionFenceTests: XCTestCase {
         func header(
             detail: String? = nil, badge: String? = nil, trailing: AnyView? = nil, running: Bool = false,
             managesExpansion: Bool = false, expanded: Bool = false, showsTimestamp: Bool = true,
-            timestamp: Date? = date, subtitle: String = "Source"
+            timestamp: Date? = date, subtitle: String = "Source", accessory: AnyView? = nil
         ) -> ToolCardSingleLineHeader? {
             ToolCardContainer(
                 iconName: "folder", iconColor: .orange, title: "List Files", headerStatusText: badge, detailText: detail,
-                subtitle: subtitle, status: running ? .running : .success, timestamp: timestamp,
+                subtitle: subtitle, subtitleAccessory: accessory, status: running ? .running : .success, timestamp: timestamp,
                 showsTimestamp: showsTimestamp, headerTrailingView: trailing,
                 managesOwnExpansion: managesExpansion, isExpanded: .constant(expanded)
             ) { EmptyView() }.singleLineHeader
@@ -98,6 +98,8 @@ final class ToolCardProjectionFenceTests: XCTestCase {
         XCTAssertNil(header(detail: "Details"))
         XCTAssertNil(header(badge: "Busy"))
         XCTAssertNil(header(trailing: AnyView(Button("Cancel") {})))
+        XCTAssertNil(header(accessory: AnyView(Button("Open session") {})))
+        XCTAssertNil(header(expanded: true, accessory: AnyView(Button("Open session") {})))
         XCTAssertNil(header(running: true))
         XCTAssertNil(header(managesExpansion: true))
     }
