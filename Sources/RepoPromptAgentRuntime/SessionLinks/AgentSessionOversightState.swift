@@ -143,6 +143,26 @@ package struct AgentSessionOversightState {
         let producerWakeID: UUID
     }
 
+    /// Shared logical wakes can have overlapping provider writes. Retain a
+    /// physical owner only while its exact occurrence is still in the queue.
+    package var overseerMessageOwners: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity: AgentSessionLinkPromptDispatchID] = [:]
+
+    package mutating func releaseOverseerMessages(for dispatchID: AgentSessionLinkPromptDispatchID) {
+        overseerMessageOwners = overseerMessageOwners.filter { $0.value != dispatchID }
+    }
+
+    /// Exact message debt may outlive several failed wakes. Retain only still-pending occurrences.
+    package private(set) var suppressedOverseerMessageOccurrences: Set<AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity> = []
+
+    package mutating func reconcileOverseerMessageSuppression(
+        pending: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity],
+        suppressing attempted: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] = []
+    ) {
+        suppressedOverseerMessageOccurrences.formUnion(attempted)
+        suppressedOverseerMessageOccurrences.formIntersection(pending)
+        overseerMessageOwners = overseerMessageOwners.filter { pending.contains($0.key) }
+    }
+
     private var wakeSuppression: WakeSuppression?
     package var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
         wakeSuppression?.fingerprint

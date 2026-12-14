@@ -32,6 +32,10 @@ extension AgentSessionLinkEndpointHost {
         nil
     }
 
+    func agentSessionLinkIsExcludedFromOverseerMessages(for _: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        true
+    }
+
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
         nil
     }
@@ -238,6 +242,9 @@ protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
 protocol AgentSessionLinkRuntimeHost: AnyObject {
     /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+
+    /// Fail closed when the exact observer's Computer Use eligibility cannot be established.
+    func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
 
     /// Fresh MainActor reads, without hydration, focus changes, or full candidate discovery.
     func agentSessionLinkCandidate(

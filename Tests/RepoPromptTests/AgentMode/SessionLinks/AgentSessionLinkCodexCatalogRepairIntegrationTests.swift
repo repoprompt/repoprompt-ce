@@ -1398,7 +1398,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 try DiscoveryArtifactCapture.write(beforeDefinitions, name: inbound ? "inbound-before" : (activate ? "activation-before" : "grant-before"))
                 if inbound {
                     let reduced = try XCTUnwrap(beforeDefinitions.first { $0["name"] as? String == MCPWindowToolName.agentSessionLink })
-                    XCTAssertEqual(DiscoveryArtifactCapture.operations(reduced), ["set_waiting_on", "request_attention", "create_lane"])
+                    XCTAssertEqual(DiscoveryArtifactCapture.operations(reduced), ["set_waiting_on", "request_attention", "message_overseer", "create_lane"])
                 }
                 let policy = await manager.debugConnectionPolicyState(for: connection.connectionID)
                 XCTAssertEqual(policy.purpose, .agentModeRun)
@@ -1715,7 +1715,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 let afterDefinitions = try await provider.definitions(wireCaptureName: inbound ? "inbound-after" : (activate ? "activation-after" : "grant-after"))
                 try DiscoveryArtifactCapture.write(afterDefinitions, name: inbound ? "inbound-after" : (activate ? "activation-after" : "grant-after"))
                 let full = try XCTUnwrap(afterDefinitions.first { $0["name"] as? String == MCPWindowToolName.agentSessionLink })
-                XCTAssertGreaterThan(DiscoveryArtifactCapture.operations(full).count, 3)
+                XCTAssertGreaterThan(DiscoveryArtifactCapture.operations(full).count, 4)
                 if activate {
                     let noLinks = await authority.links(forObserver: observerID)
                     XCTAssertTrue(noLinks.items.isEmpty)

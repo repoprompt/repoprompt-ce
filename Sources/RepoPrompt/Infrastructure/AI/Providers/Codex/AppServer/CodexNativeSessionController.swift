@@ -370,6 +370,8 @@ final class CodexNativeSessionController {
         method: String,
         timeout: TimeInterval?,
         useDefaultTimeout: Bool = true,
+        isolation _: isolated (any Actor)? = #isolation,
+        prepareRetry: (inout [String: Any]) throws -> Void = { _ in },
         paramsBuilder: (CodexAgentToolPreferences.AppServerRequestValueStyle) -> [String: Any]
     ) async throws -> [String: Any] {
         let attemptedStyle = appServerRequestValueStyle
@@ -390,7 +392,9 @@ final class CodexNativeSessionController {
             Self.logCodexDebug(
                 "[CodexNativeController] retrying \(method) with alternate request value style=\(String(describing: fallbackStyle)) after error=\(error.localizedDescription)"
             )
-            let params = paramsBuilder(fallbackStyle)
+            var params = paramsBuilder(fallbackStyle)
+            try Task.checkCancellation()
+            try prepareRetry(&params)
             try Task.checkCancellation()
             let result = try await performRequest(
                 method: method,

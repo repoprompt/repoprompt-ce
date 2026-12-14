@@ -602,12 +602,13 @@ extension CodexNativeSessionController {
         )
     }
 
-    func startUserTurnWithPreparedPermissions(
+    @MainActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
-        serviceTier: String?
+        serviceTier: String?,
+        retryText: () throws -> String? = { nil }
     ) async throws -> CodexTurnStartReceipt {
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
         let input = try Self.turnInput(text: text, attachments: attachments)
@@ -637,7 +638,13 @@ extension CodexNativeSessionController {
             let result = try await requestWithCompatibleAppServerRequestValueStyle(
                 method: "turn/start",
                 timeout: nil,
-                useDefaultTimeout: false
+                useDefaultTimeout: false,
+                prepareRetry: { retryParams in
+                    guard self.threadID == threadID else { throw CancellationError() }
+                    if let replacement = try retryText() {
+                        retryParams["input"] = try Self.turnInput(text: replacement, attachments: attachments)
+                    }
+                }
             ) { requestValueStyle in
                 var requestParams = params
                 let permissions = currentRequestPermissions()

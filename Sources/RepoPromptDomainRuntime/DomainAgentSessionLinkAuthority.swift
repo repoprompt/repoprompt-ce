@@ -589,12 +589,27 @@ package actor DomainAgentSessionLinkAuthority {
     package func activeGrant(
         for reference: DomainAgentSessionLinkReference
     ) -> DomainAgentSessionLinkGrant? {
+        activeRecord(for: reference)?.grant
+    }
+
+    private func activeRecord(for reference: DomainAgentSessionLinkReference) -> LinkRecord? {
         guard let record = links[reference.linkID],
               record.grant.generation == reference.generation, hasSourceConsent(record.grant)
-        else {
-            return nil
-        }
-        return record.grant
+        else { return nil }
+        return record
+    }
+
+    /// Pin the issuing record, not the observer's entire inventory. A relink has a new fence.
+    package func overseerMessageWithdrawal(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        reference: DomainAgentSessionLinkReference,
+        source: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainOverseerMessageWithdrawal? {
+        guard !isDraining, !isShutDown, let record = activeRecord(for: reference),
+              record.grant.observer == observer, record.grant.target == source else { return nil }
+        return DomainOverseerMessageWithdrawal(
+            grant: record.grant, fence: record.revocationFence, consent: scopeConsent, now: now
+        )
     }
 
     // MARK: - Inventory

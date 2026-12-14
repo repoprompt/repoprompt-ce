@@ -24,12 +24,12 @@ final class AgentSessionLinkToolSurfaceTests: XCTestCase {
     func testReducedDefinitionRetainsCreationFieldsTypesAndOnlyOfferedTags() throws {
         let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentSessionLink))
         let reduced = AgentSessionLinkToolSurface.overseenOnly.project(full)
-        XCTAssertEqual(reduced.description, "Declare what you are waiting on, ask a linked overseer for attention, or create a lane. Attention grants no authority.")
+        XCTAssertEqual(reduced.description, "Declare a dependency, create a lane, or contact a linked overseer: request_attention for a textless ping; message_overseer for substantive updates or requests. Avoid duplicate pings and acknowledgement loops. Neither grants authority.")
         XCTAssertEqual(reduced.annotations, full.annotations)
         XCTAssertEqual(reduced.isEnabledByDefault, full.isEnabledByDefault)
         let properties = try XCTUnwrap(reduced.inputSchema.objectValue?["properties"]?.objectValue)
         let fullProperties = try XCTUnwrap(full.inputSchema.objectValue?["properties"]?.objectValue)
-        let offered: Set = ["set_waiting_on", "request_attention", "create_lane"]
+        let offered: Set = ["set_waiting_on", "request_attention", "message_overseer", "create_lane"]
         XCTAssertEqual(Set(properties["op"]?.objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []), offered)
         XCTAssertEqual(Set(properties.keys), [
             "op", "summary", "clear", "observer_session_id", "idempotency_key", "role", "model_id",

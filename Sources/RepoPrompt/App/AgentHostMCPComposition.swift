@@ -21,30 +21,6 @@ extension AgentSessionRuntimeHost {
 }
 
 extension MCPHostRouteResources {
-    struct HostInvocation {
-        let host: AgentSessionRuntimeHost
-        let command: AgentSessionRuntimeStore.Command
-    }
-
-    /// A connection's immutable writer receipt, not the presentation or a tab-only lookup,
-    /// identifies the activation. A same-ID replacement cannot use the old registration.
-    func canonicalHostInvocation(_ metadata: MCPRequestMetadata) -> HostInvocation? {
-        guard let (host, connection) = canonicalHostConnection(metadata),
-              let command = host.hostFileCommand(connection) else { return nil }
-        return .init(host: host, command: command)
-    }
-
-    private func canonicalHostConnection(_ metadata: MCPRequestMetadata) -> (AgentSessionRuntimeHost, FileReadConnection)? {
-        guard identity.kind == .independent, let connection = try? fileReadConnection(metadata: metadata),
-              let original = connection.writerAtBinding,
-              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                  sessionID: original.sessionID, expectedWorkspaceID: original.workspaceID
-              ), writer.identity == original,
-              let host = writer.scope.executableHost, host.route === self
-        else { return nil }
-        return (host, connection)
-    }
-
     func registerHostCapabilities(service: MCPService, workspaceID: UUID) async throws {
         guard identity.kind == .independent,
               await ensureRegistered(workspaceID: workspaceID, contextID: nil, revision: 0) != nil
@@ -171,8 +147,7 @@ extension MCPHostRouteResources {
             _ = try await registerCatalog(MCPAppToolCatalogRegistration(
                 windowID: identity.routeID, routeToolSupport: MCPIndependentHostCapabilities.independentRouteToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
                 hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
-                    guard let (host, connection) = self?.canonicalHostConnection(metadata) else { return nil }
-                    return host.hostCatalogObserver(connection)
+                    self?.canonicalHostCatalogObserver(metadata)
                 }
             ))
         } catch RegistrationFailure.differentCatalog {
@@ -427,7 +402,8 @@ extension AgentSessionRuntimeHost {
                     connectionID: connectionID, tool: tool, stage: stage, message: message,
                     invocation: invocation, operation: operation
                 )
-            }, resolveCanonicalObserverEndpoint: resolve, resolveModelObserverEndpoint: resolve
+            }, resolveCanonicalObserverEndpoint: resolve, resolveModelObserverEndpoint: resolve,
+            captureMessageOrigin: { [route] in route.captureOverseerMessageOrigin(invocation) }
         ).execute(args: args)
     }
 }

@@ -1,6 +1,94 @@
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
+
+extension MCPHostRouteResources {
+    struct HostInvocation {
+        let host: AgentSessionRuntimeHost
+        let command: AgentSessionRuntimeStore.Command
+    }
+
+    /// A connection's immutable writer receipt, not the presentation or a tab-only lookup,
+    /// identifies the activation. A same-ID replacement cannot use the old registration.
+    func canonicalHostInvocation(_ metadata: MCPRequestMetadata) -> HostInvocation? {
+        guard let (host, connection) = canonicalHostConnection(metadata),
+              let command = host.hostFileCommand(connection) else { return nil }
+        return .init(host: host, command: command)
+    }
+
+    /// Recheck the original tool route after the domain link authorization hop.
+    /// Neither a new socket for the same session nor a reused socket for a new
+    /// run owns the suspended message.
+    func captureOverseerMessageOrigin(
+        _ invocation: ToolInvocationContext, windowRuntime: AgentSessionLinkExecutionRuntime? = nil
+    ) -> (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
+        guard case .network = invocation.origin, !isClosing,
+              invocation.toolName == MCPWindowToolName.agentSessionLink,
+              let auth = invocation.dispatchAuthorization,
+              let window = auth.windowIdentity, window.windowID == identity.routeID,
+              window.catalogRegistrationHandle == catalogHandle,
+              let connectionID = invocation.connectionID, connectionID == auth.connectionID,
+              let original = runRouteBindings.tabContextByConnectionID[connectionID],
+              original.windowID == identity.routeID, invocation.metadata.windowID == identity.routeID,
+              let runID = original.runID, let sessionID = original.activeAgentSessionID,
+              original.savedCarrierSessionID == nil || original.savedCarrierSessionID == sessionID,
+              let sender = overseerSender(original, metadata: invocation.metadata, windowRuntime: windowRuntime),
+              sender.endpoint.windowID == original.windowID, sender.endpoint.workspaceID == original.workspaceID,
+              sender.endpoint.tabID == original.tabID, sender.endpoint.sessionID == sessionID
+        else { return nil }
+        return { [weak self, weak windowRuntime] target in
+            guard let self, !self.isClosing,
+                  catalogHandle == window.catalogRegistrationHandle, target == sender.endpoint,
+                  fileReadContextIsCurrent(original, connectionID: connectionID),
+                  runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == auth.runRoutingRegistrationID,
+                  runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: target.tabID),
+                  let current = overseerSender(original, metadata: invocation.metadata, windowRuntime: windowRuntime),
+                  current.endpoint == sender.endpoint, current.writer == sender.writer
+            else { return false }
+            return ServerNetworkManager.shared.connectionLifecycleState.isLive(
+                connectionID: connectionID, generation: auth.lifecycleGeneration
+            )
+        }
+    }
+
+    private func overseerSender(
+        _ tab: MCPTabContextSnapshot, metadata: MCPRequestMetadata,
+        windowRuntime: AgentSessionLinkExecutionRuntime?
+    ) -> ModelEndpoint? {
+        switch identity.kind {
+        case .independent:
+            guard let origin = canonicalHostInvocation(metadata),
+                  let endpoint = origin.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tab.tabID)
+            else { return nil }
+            return .init(endpoint: endpoint, writer: origin.command.identity)
+        case .legacyWindow:
+            guard let windowRuntime,
+                  let endpoint = windowRuntime.agentSessionLinkObserverEndpoint(tabID: tab.tabID),
+                  let command = windowRuntime.admit(endpoint: endpoint),
+                  command.writer.session.runID == tab.runID,
+                  tab.runAttemptIDAtBinding.map({ $0 == command.writer.session.activeRunAttemptID }) ?? true
+            else { return nil }
+            return .init(endpoint: endpoint, writer: command.identity)
+        }
+    }
+
+    private func canonicalHostConnection(_ metadata: MCPRequestMetadata) -> (AgentSessionRuntimeHost, FileReadConnection)? {
+        guard identity.kind == .independent, let connection = try? fileReadConnection(metadata: metadata),
+              let original = connection.writerAtBinding,
+              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+                  sessionID: original.sessionID, expectedWorkspaceID: original.workspaceID
+              ), writer.identity == original,
+              let host = writer.scope.executableHost, host.route === self
+        else { return nil }
+        return (host, connection)
+    }
+
+    func canonicalHostCatalogObserver(_ metadata: MCPRequestMetadata) -> ModelEndpoint? {
+        guard let (host, connection) = canonicalHostConnection(metadata) else { return nil }
+        return host.hostCatalogObserver(connection)
+    }
+}
 
 extension AgentSessionRuntimeHost {
     /// Route registration contributes the original writer incarnation; workspace/tab identifiers

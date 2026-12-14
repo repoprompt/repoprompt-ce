@@ -13,7 +13,7 @@ package enum AgentSessionLinkToolSurface: Hashable {
     }
 
     private static let overseenOperations: Set<String> = [
-        "set_waiting_on", "request_attention", "create_lane"
+        "set_waiting_on", "request_attention", "message_overseer", "create_lane"
     ]
     private static let overseenFields: Set<String> = [
         "op", "summary", "clear", "observer_session_id", "idempotency_key", "role", "model_id",
@@ -50,12 +50,13 @@ package enum AgentSessionLinkToolSurface: Hashable {
         schema["properties"] = .object(properties)
         schema["description"] = .string(
             "set_waiting_on: summary or clear:true. request_attention: observer_session_id?. "
+                + "message_overseer: message, observer_session_id?. "
                 + "create_lane: idempotency_key; role or model_id, not both; session_name?, workspace?, message?, "
                 + "workflow_id or workflow_name (with message)."
         )
         return MCPDomainToolDefinition(
             name: definition.name,
-            description: "Declare what you are waiting on, ask a linked overseer for attention, or create a lane. Attention grants no authority.",
+            description: "Declare a dependency, create a lane, or contact a linked overseer: request_attention for a textless ping; message_overseer for substantive updates or requests. Avoid duplicate pings and acknowledgement loops. Neither grants authority.",
             inputSchema: .object(schema),
             annotations: definition.annotations,
             isEnabledByDefault: definition.isEnabledByDefault

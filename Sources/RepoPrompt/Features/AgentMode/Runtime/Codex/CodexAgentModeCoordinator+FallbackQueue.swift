@@ -593,6 +593,7 @@ extension CodexAgentModeCoordinator {
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let ordinaryText = released?.text(head.providerText) ?? monitoring?.text ?? head.providerText
+            var carryingClaim = released == nil ? monitoring?.claim : released?.claim
             try await startCodexHookGateOwnerTurn(ownerToken: reconnectHookGateToken, controller: controller, session: session) {
                 try await controller.startUserTurnWithPreparedPermissions(
                     text: oracle?.decorating(ordinaryText) ?? ordinaryText,
@@ -600,7 +601,19 @@ extension CodexAgentModeCoordinator {
                     model: head.model,
                     reasoningEffort: head.reasoningEffort,
                     serviceTier: head.serviceTier
-                )
+                ) {
+                    guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                    guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
+                          head.stopFence?.permitsStart(of: session) ?? true, reconnectLaunchInput?.isCurrent(for: session) != false,
+                          session.codexControllerFeatureState?.computerUseEnabled != true, let linkExecutionRuntime,
+                          linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification)
+                    else { throw CancellationError() }
+                    carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                        for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                    )
+                    let retry = AgentSessionLinkPromptComposer.decorated(head.providerText, with: carryingClaim)
+                    return oracle?.decorating(retry) ?? retry
+                }
             }
             reconnectDispatchAccepted = true
             session.oracleBackgroundAwareness.accept(oracle)
@@ -615,7 +628,7 @@ extension CodexAgentModeCoordinator {
                 }
                 persistenceRuntime?.scheduleSave(for: session)
             }
-            linkExecutionRuntime?.acceptAgentSessionLinkDispatch(session: session, context: monitoring?.dispatchContext, claim: released == nil ? monitoring?.claim : released?.claim)
+            linkExecutionRuntime?.acceptAgentSessionLinkDispatch(session: session, context: monitoring?.dispatchContext, claim: carryingClaim)
             guard var inFlight = session.codexFallbackDispatchInFlight,
                   inFlight.id == head.id,
                   session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID

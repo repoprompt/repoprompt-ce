@@ -162,7 +162,6 @@ extension CodexAgentModeCoordinator {
                 if attemptedPhysicalSend { providerLaunchInput?.dispatchObservation?.beginAttempt() }
             }
         }
-        let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?
         var unconfirmedSteerRetry = false
         var unattemptedSteerOutcome: NativeSendOutcome = .cancelled
@@ -288,6 +287,7 @@ extension CodexAgentModeCoordinator {
             reasoningEffort: initialSelection.reasoningEffort,
             serviceTier: initialSelection.serviceTier
         )
+        let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         if !isSelfNote { session.codexPendingAuthRetryTurn = .init(
             text: text,
             attachments: attachments,
@@ -302,6 +302,13 @@ extension CodexAgentModeCoordinator {
             autoEffortApplied: initialSelection.isAuto,
             externalInputFence: fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         ) }
+        let submissionID = isSelfNote ? nil : session.codexPendingAuthRetryTurn?.submissionID
+        func ownsAuthRetryTurn() -> Bool {
+            submissionID != nil && session.codexPendingAuthRetryTurn?.submissionID == submissionID
+        }
+        func clearSubmittedAuthTurn() {
+            if ownsAuthRetryTurn() { session.codexPendingAuthRetryTurn = nil }
+        }
 
         let handoffRevision = session.pendingHandoffRevision
         let handoverStartup = recoverRejectedCodexStart.map { recover in
@@ -329,7 +336,7 @@ extension CodexAgentModeCoordinator {
             // invalidates it, so re-check cancellation here rather than trusting the controller guard,
             // and unwind without dispatching a first turn. Cancellation owns the terminal state, so this
             // publishes no failure.
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -338,7 +345,7 @@ extension CodexAgentModeCoordinator {
             return .cancelled
         }
         if session.activeRunAttemptID != sendRunAttemptIDAtEntry {
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -347,7 +354,7 @@ extension CodexAgentModeCoordinator {
             return .stale(reason: "Codex startup was superseded before turn dispatch.")
         }
         if hasCodexStartupClaim(for: session) {
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -360,7 +367,7 @@ extension CodexAgentModeCoordinator {
         else {
             logCodex("[AgentModeVM] sendCodexNativeMessage: no active thread after ensure, failing run")
             clearCodexAuthRecoveryAttempt(for: session.runID)
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             let reportedFailure = session.items.last.flatMap { item -> AgentChatItem? in
                 item.kind == .error && Self.isCodexNativeSessionFailureText(
                     item.text, disposition: session.codexNativeStartupDisposition
@@ -397,7 +404,7 @@ extension CodexAgentModeCoordinator {
         }
 
         guard await validateCodexComputerUseScope(session: session, controller: controller, activationID: computerUseActivationID) else {
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(for: session, reservationID: attachmentReservationID, disposition: .restoreToPending)
             return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
         }
@@ -432,7 +439,7 @@ extension CodexAgentModeCoordinator {
         }
 
         guard let sendRunID = session.runID else {
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             let message = "Codex native send failed: run not ready"
             await finalizeRejectedSend(message: message, reason: "send-no-run")
             return .failed(message: message)
@@ -461,7 +468,7 @@ extension CodexAgentModeCoordinator {
             if isSelfNote {
                 return .preDispatchRejected(message: "Codex did not send the continuation note because a direct turn was unavailable.")
             }
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             return enqueueCodexFallback(
                 session: session,
                 context: fallbackContext,
@@ -477,7 +484,12 @@ extension CodexAgentModeCoordinator {
             )
         }
 
-        let promptDispatchID = AgentSessionLinkPromptDispatchID.codexNativeSend(sendRunID)
+        // Independent steers can overlap in one run. Only a bounded retry shares its ID.
+        let promptDispatchID: AgentSessionLinkPromptDispatchID = if case .steer = dispatchPlan {
+            .codexNativeSend(UUID())
+        } else {
+            .codexNativeSend(sendRunID)
+        }
         let expectedControllerID = ObjectIdentifier(controller)
         var routeReadiness: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness = if isSelfNote {
             .notRequired
@@ -489,7 +501,7 @@ extension CodexAgentModeCoordinator {
                 for: session,
                 dispatchID: promptDispatchID
             )
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -540,7 +552,7 @@ extension CodexAgentModeCoordinator {
                 for: session,
                 dispatchID: promptDispatchID
             )
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             attachmentRuntime?.finalizeAttachmentsForTurn(
                 for: session,
                 reservationID: attachmentReservationID,
@@ -581,6 +593,12 @@ extension CodexAgentModeCoordinator {
         // Auth replay only reattaches an acknowledged auto-wake claim; it never accepts it again.
         defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var releasedMonitoringClaim: AgentSessionLinkOutboundPromptClaim?
+        defer { session.oversight.releaseOverseerMessages(for: promptDispatchID) }
+        func acceptMonitoring() {
+            linkExecutionRuntime?.acceptAgentSessionLinkDispatch(
+                session: session, context: monitoring?.dispatchContext, claim: releasedMonitoringClaim
+            )
+        }
         var oracleAwareness: OracleBackgroundAwareness.Reservation?
         defer { session.oracleBackgroundAwareness.release(oracleAwareness) }
         var acquiredAgentSessionLinkPhysicalDispatch = false
@@ -614,7 +632,7 @@ extension CodexAgentModeCoordinator {
                     for: session,
                     dispatchID: promptDispatchID
                 )
-                self.clearCodexPendingAuthRetryTurn(session)
+                clearSubmittedAuthTurn()
                 self.attachmentRuntime?.finalizeAttachmentsForTurn(
                     for: session,
                     reservationID: attachmentReservationID,
@@ -657,7 +675,7 @@ extension CodexAgentModeCoordinator {
                     for: session,
                     dispatchID: promptDispatchID
                 )
-                self.clearCodexPendingAuthRetryTurn(session)
+                clearSubmittedAuthTurn()
                 self.attachmentRuntime?.finalizeAttachmentsForTurn(
                     for: session,
                     reservationID: attachmentReservationID,
@@ -673,7 +691,7 @@ extension CodexAgentModeCoordinator {
                 }
                 return .cancelled
             }
-            if let monitoringDispatchID = candidate?.dispatchContext?.dispatchID,
+            if ownsAuthRetryTurn(), let monitoringDispatchID = candidate?.dispatchContext?.dispatchID,
                var pendingAuthTurn = session.codexPendingAuthRetryTurn
             {
                 pendingAuthTurn.monitoringDispatchID = monitoringDispatchID
@@ -770,7 +788,7 @@ extension CodexAgentModeCoordinator {
                         let physicalSelection = autoEffortSelection == nil
                             ? (model: selection.model, reasoningEffort: selection.reasoningEffort, serviceTier: selection.serviceTier, isAuto: false)
                             : turnSelection()
-                        if var pendingTurn = session.codexPendingAuthRetryTurn {
+                        if ownsAuthRetryTurn(), var pendingTurn = session.codexPendingAuthRetryTurn {
                             pendingTurn.model = physicalSelection.model
                             pendingTurn.reasoningEffort = physicalSelection.reasoningEffort
                             pendingTurn.serviceTier = physicalSelection.serviceTier
@@ -837,7 +855,16 @@ extension CodexAgentModeCoordinator {
                                 model: physicalSelection.model,
                                 reasoningEffort: physicalSelection.reasoningEffort,
                                 serviceTier: physicalSelection.serviceTier
-                            )
+                            ) {
+                                guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                                guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
+                                releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                                    for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
+                                )
+                                let baseline = AgentSessionLinkPromptComposer.decorated(text, with: releasedMonitoringClaim)
+                                let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
+                                return oracleAwareness?.decorating(retry) ?? retry
+                            }
                             session.oracleBackgroundAwareness.accept(oracleAwareness)
                         } catch {
                             if let noteDispatchID {
@@ -884,6 +911,8 @@ extension CodexAgentModeCoordinator {
                     persistenceRuntime?.scheduleSave(for: session)
                 }
                 func recordAcceptedSteer() {
+                    // A returned receipt consumes the message even if lifecycle reconciliation lags.
+                    acceptMonitoring()
                     guard let auditTurnID else { return }
                     session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexSteerAccepted() }
                     persistenceRuntime?.scheduleSave(for: session)
@@ -992,13 +1021,15 @@ extension CodexAgentModeCoordinator {
                           await providerLaunchInput?.validate(for: session) ?? true,
                           ownsRetry(), await validateInputResources?() ?? true,
                           ownsRetry(), await computerUsePhysicalDispatchIsCurrent(), ownsRetry() else { throw refuseRetry() }
-                    if let claim = releasedMonitoringClaim, !claim.managedMetadataRequirements.isEmpty,
-                       linkExecutionRuntime?.agentSessionLinkCanRetryManagedBaseline(
-                           for: session, dispatchID: promptDispatchID, claim: claim, proof: steerProof
-                       ) != true
-                    {
-                        guard !claim.dispatchID.isAutoWakeFamily else { throw refuseRetry() }
-                        releasedMonitoringClaim = nil
+                    if let claim = releasedMonitoringClaim, claim.requiresProviderInputProof {
+                        guard let linkExecutionRuntime else { throw refuseRetry() }
+                        do {
+                            releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                                for: session, dispatchID: promptDispatchID, claim: claim, proof: steerProof
+                            )
+                        } catch {
+                            throw refuseRetry()
+                        }
                     }
                     guard ownsRetry() else { throw refuseRetry() }
                     logCodex(
@@ -1081,15 +1112,12 @@ extension CodexAgentModeCoordinator {
             case .fallback:
                 preconditionFailure("Fallback dispatch plans return before provider dispatch")
             }
-            // Acceptance for both Codex plans is a non-throwing controller return: a successful
-            // `startUserTurn`, or a `steerUserTurn` receipt carrying an accepted turn ID. Acknowledge
-            // before the staleness guard below, because a dispatch the provider accepted after the
-            // local run changed still delivered the supplement exactly once.
-            linkExecutionRuntime?.acceptAgentSessionLinkDispatch(session: session, context: monitoring?.dispatchContext, claim: releasedMonitoringClaim)
+            // Steers settle at the receipt, before any lifecycle reconciliation can suspend.
+            if case .start = dispatchPlan { acceptMonitoring() }
             // Managed-auth recovery can still replay this exact turn after acceptance. Hand it the
             // acknowledged claim so the replay can re-attach the identical fragment instead of
             // shipping the bare stored text and silently dropping the revision forever.
-            if let acceptedClaim = releasedMonitoringClaim,
+            if ownsAuthRetryTurn(), let acceptedClaim = releasedMonitoringClaim,
                var pendingAuthTurn = session.codexPendingAuthRetryTurn
             {
                 pendingAuthTurn.monitoringDispatchID = pendingAuthTurn.monitoringDispatchID
@@ -1163,7 +1191,7 @@ extension CodexAgentModeCoordinator {
             case let .activeTurnNotSteerable(turnKind, failure):
                 .activeTurnNotSteerable(turnKind: turnKind, failure: failure)
             }
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             if isSelfNote {
                 return .preDispatchRejected(message: "Codex did not queue the continuation note.")
             }
@@ -1222,7 +1250,7 @@ extension CodexAgentModeCoordinator {
                     return .stale(reason: "Codex ignored a late send cancellation because the active run/controller changed.")
                 }
                 if case .steer = dispatchPlan, !attemptedPhysicalSend {
-                    if session.codexPendingAuthRetryTurn == preparedSteerAuthRetryTurn {
+                    if ownsAuthRetryTurn(), session.codexPendingAuthRetryTurn == preparedSteerAuthRetryTurn {
                         session.codexPendingAuthRetryTurn = priorAuthRetryTurn
                     }
                     // Cancelling optional input preparation is not a terminal event for the
@@ -1233,7 +1261,7 @@ extension CodexAgentModeCoordinator {
                     return unattemptedSteerOutcome
                 }
                 session.codexPendingTurnKind = nil
-                clearCodexPendingAuthRetryTurn(session)
+                clearSubmittedAuthTurn()
                 if terminalizeRejectedSend {
                     await finalizeCodexRun(
                         session,
@@ -1263,7 +1291,7 @@ extension CodexAgentModeCoordinator {
             }
             session.codexPendingTurnKind = nil
             logCodex("[AgentModeVM] sendCodexNativeMessage: error - \(error)")
-            if !unconfirmedSteerRetry, await attemptManagedCodexAuthRecovery(
+            if ownsAuthRetryTurn(), !unconfirmedSteerRetry, await attemptManagedCodexAuthRecovery(
                 for: session,
                 issue: nil,
                 message: error.localizedDescription,
@@ -1275,7 +1303,7 @@ extension CodexAgentModeCoordinator {
             }
             markCodexReconnectNeeded(for: session, source: "send-error")
             clearCodexAuthRecoveryAttempt(for: session.runID)
-            clearCodexPendingAuthRetryTurn(session)
+            clearSubmittedAuthTurn()
             let message = "Codex native send failed: \(error.localizedDescription)"
             await finalizeRejectedSend(message: message, reason: "send-error")
             return .failed(message: message)

@@ -220,6 +220,69 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertNil(fixture.session.scheduledACPFollowUp)
     }
 
+    func testParkedNoteRefusalAfterAcquisitionDoesNotSuppressUnsentWakeMessage() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let service = fixture.viewModel.test_initializeRunService()
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: session.tabID)
+        let peer = Self.observer
+        let reference = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        runtime.agentSessionLinkPublishPromptInventory(.init(
+            observerSessionID: endpoint.sessionID, linkSetRevision: 1,
+            items: [.init(targetSessionID: peer.sessionID, displayName: "Worker", capabilityNames: ["poll"], reference: reference)]
+        ), to: endpoint)
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: endpoint)
+        reducer.setAutoWakeLanes([.init(reference: reference, targetEndpoint: peer, targetSessionID: peer.sessionID, isEffectivelySelected: false)])
+        reducer.enable(samples: [.init(
+            reference: reference, targetEndpoint: peer, targetSessionID: peer.sessionID, displayName: "Worker", status: .idle
+        )], linkSetRevision: 1)
+        XCTAssertEqual(reducer.enqueueOverseerMessage(
+            reference: reference, sourceEndpoint: peer, linkSetRevision: 1, body: "Still awaiting handoff"
+        ), .accepted)
+        let snapshot = reducer.snapshot
+        let message = try XCTUnwrap(snapshot.overseerMessages.first)
+        let owner = try AgentSelfCompactOwner(
+            windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+            sessionID: endpoint.sessionID, persistentBindingGeneration: XCTUnwrap(endpoint.persistentBindingGeneration),
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration,
+            runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID)
+        )
+        var state = AgentSelfCompactState()
+        _ = state.reserve(note: "continue safely", idempotencyKey: "parked-wake", maximumNoteUTF8Bytes: 1024, owner: owner)
+        state.active?.compactTurnSucceeded = true
+        state.active?.phase = .parked
+        session.selfCompactState = state
+        session.selfCompactVerifiedWakeRequestID = try XCTUnwrap(state.active?.id)
+
+        // Let the real ACP carry pass preparation, then refuse it at the final note-owner check.
+        var refused = false
+        session.selfCompactNoteOwnerIsCurrent = { [weak session] in
+            guard session?.oversight.pendingAutoWake?.phase == .dispatching else { return true }
+            refused = true
+            return false
+        }
+        defer { session.selfCompactNoteOwnerIsCurrent = nil }
+        runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        let wake = try XCTUnwrap(session.oversight.pendingAutoWake)
+        wake.task?.cancel()
+        XCTAssertNotNil(runtime.agentSessionLinkPrepareAutoWakeDispatch(wakeID: wake.wakeID, endpoint: endpoint))
+        let sent = await service.submitActiveACPPromptIfSupported(
+            session: session, messageForRun: "Wake", attachments: [],
+            targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            targetController: fixture.controller
+        )
+        XCTAssertTrue(refused)
+        XCTAssertFalse(sent)
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+        XCTAssertEqual(session.oversight.suppressedWakeFingerprint?.overseerMessageOccurrences, [])
+        XCTAssertFalse(session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence))
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence, message.occurrence)
+        runtime.cancelAgentSessionLinkAutoWake(for: endpoint, reason: .eligibilityLost)
+    }
+
     func testActiveACPRefusesMissingOrPreviousAttemptWorkspaceWithoutProviderWrite() async throws {
         let fixture = try await makeFixture()
         let session = fixture.session
