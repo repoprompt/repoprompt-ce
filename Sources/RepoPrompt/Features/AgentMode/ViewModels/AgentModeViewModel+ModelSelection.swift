@@ -386,7 +386,28 @@ extension AgentModeViewModel {
         guard !hasPreparedForWindowClose, !hasDetachedClosingPresentation else { return }
         let host = runtimeHost
         host.scope.installDetachedNotificationSink(routeID: host.routeID)
-        for (tabID, session) in sessions where previous[tabID] !== session {
+        attachRunPresentations(sessions.values.lazy.filter { previous[$0.tabID] !== $0 }, host: host)
+    }
+
+    /// A managed lane or saved writer can be installed directly in the host between
+    /// workspace adoptions. Only a local visit to its own carrier may pick it up.
+    func attachSelectedHostWriterIfNeeded(_ session: TabSession) {
+        let host = runtimeHost
+        guard runPresentationAttachments[ObjectIdentifier(session)] == nil,
+              isAgentModeActive, currentTabID == session.tabID, sessions[session.tabID] === session,
+              !hasPreparedForWindowClose, !hasDetachedClosingPresentation, !isAwaitingWorkspaceAdoption,
+              !host.scope.isRetiring, let activation = host.workspaceActivation, activation.retainedCarrierSessionID == nil,
+              session.parentSessionID == nil, let sessionID = session.activeAgentSessionID,
+              let workspaceID = workspaceManager?.activeWorkspaceID, workspaceID == activation.key.owner.workspaceID,
+              session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
+              workspaceManager?.activeAgentSessionID(forTabID: session.tabID) == sessionID,
+              session.qualifiedRestorationReadiness.isAuthoritative else { return }
+        attachRunPresentations([session], host: host)
+    }
+
+    private func attachRunPresentations(_ candidates: some Sequence<TabSession>, host: AgentSessionRuntimeHost) {
+        for session in candidates {
+            let tabID = session.tabID
             let workspaceOwner = sessionIndexOwner
             let sink = AgentSessionPresentationRuntime.Sink(
                 activityChanged: { [weak self] session, isActive in
@@ -542,7 +563,7 @@ extension AgentModeViewModel {
                       writer.scope === host.scope, writer.session === session
                 else { continue }
                 let writerIdentity = writer.identity
-                runPresentationAttachments[identity] = host.scope.presentation.attachCurrent(
+                if let attachment = host.scope.presentation.attachCurrent(
                     session, sink: sink, isDestinationCurrent: { [weak self, weak host, weak session] in
                         guard let self, let host, let session, runtimeHost === host,
                               !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
@@ -554,7 +575,9 @@ extension AgentModeViewModel {
                     }, seed: { [weak self] session in
                         self?.seedAttachedRunPresentation(session)
                     }
-                )
+                ) {
+                    runPresentationAttachments[identity] = attachment
+                }
             } else {
                 runPresentationAttachments[identity] = host.scope.presentation.attach(session, sink: sink)
             }

@@ -107,6 +107,7 @@ extension AgentModeViewModel {
         guard !session.hasLoadedPersistedState else {
             workspaceSwitchInFlight = false
             activeSessionLoadInProgressTabID = nil
+            attachSelectedHostWriterIfNeeded(session)
             applySessionToBindings(session)
             return
         }
@@ -148,6 +149,7 @@ extension AgentModeViewModel {
                 publishRetainedLocalProjection(session)
                 return
             }
+            attachSelectedHostWriterIfNeeded(session)
             applySessionToBindings(session)
             activeSessionLoadInProgressTabID = nil
             if session.operationAdmissionFailureMessage == nil,
