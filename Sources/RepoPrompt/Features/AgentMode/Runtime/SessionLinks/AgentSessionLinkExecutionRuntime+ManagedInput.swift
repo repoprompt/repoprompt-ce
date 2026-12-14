@@ -128,7 +128,7 @@ extension AgentSessionLinkExecutionRuntime {
         }, ownsCleanup: { [weak session] in
             guard let session else { return false }
             return receipt.disposition(for: session) != .claimLost
-        })
+        }, externalInputFence: environment.externalInputFence)
         let wrapped = workflow?.wrapUserText(
             session.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: turn.providerText) : turn.providerText,
@@ -142,7 +142,8 @@ extension AgentSessionLinkExecutionRuntime {
         session.noteAcceptedTaskInput()
         let row = AgentChatItem.user(
             displayText, sequenceIndex: session.nextSequenceIndex, workflow: workflow,
-            crossSessionAttribution: turn.attribution, dispatchedProviderText: wrapped
+            crossSessionAttribution: turn.attribution, externalInputMetadata: turn.externalInputMetadata,
+            dispatchedProviderText: wrapped
         )
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
         session.appendItem(row)
@@ -160,7 +161,8 @@ extension AgentSessionLinkExecutionRuntime {
         cancelAgentSessionLinkAutoWake(for: turn.endpoint, reason: .localUserWon)
         owner.presentation.bindingChanged(session)
         owner.persistence.scheduleSave(for: session)
-        wakeInputWaiters(session: session, message: displayText, environment: environment, isManaged: true)
+        // Wait results are provider-facing, not transcript display text.
+        wakeInputWaiters(session: session, message: turn.externalInputMetadata == nil ? displayText : turn.providerText, environment: environment, isManaged: true)
 
         if session.selectedAgent != .codexExec {
             let preview = AgentSessionProviderInputRuntime.renderProviderMessage(text: wrapped, attachments: [], agent: session.selectedAgent)
@@ -260,7 +262,7 @@ extension AgentSessionLinkExecutionRuntime {
     static func interruptedACPProviderText(for session: TabSession, before row: AgentChatItem) -> String? {
         guard let prior = session.items.last(where: { $0.kind == .user && $0.sequenceIndex < row.sequenceIndex }) else { return nil }
         if let dispatched = prior.dispatchedProviderText { return dispatched }
-        guard prior.crossSessionAttribution == nil else { return nil }
+        guard !prior.hasNonLocalProvenance else { return nil }
         let text = AgentSessionProviderInputRuntime.renderProviderMessage(text: prior.text, attachments: prior.attachments, agent: session.selectedAgent)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
@@ -348,7 +350,7 @@ extension AgentSessionLinkExecutionRuntime {
             let fallback = TabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(), providerText: augmented, attachments: [], taggedFileAttachments: [], draftText: "",
                 optimisticUserItemID: row.id, origin: .mcp(attemptID: attemptID), dispatchTicket: ticket,
-                stopFence: stopFence, isLocalUserInput: false
+                stopFence: stopFence, isLocalUserInput: false, externalInputFence: environment.externalInputFence
             )
             var inputWasAttempted = false
             let outcome: CodexAgentModeCoordinator.NativeSendOutcome

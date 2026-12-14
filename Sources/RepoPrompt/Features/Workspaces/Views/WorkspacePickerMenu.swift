@@ -92,6 +92,34 @@ struct WorkspacePickerMenu<Label: View>: View {
 
             divider
 
+            if let workspace = workspaceManager.activeWorkspace,
+               let select = workspaceManager.activeWorkspaceColorAction(for: workspace.id)
+            {
+                Menu {
+                    WorkspaceColorMenuSection(selection: workspace.workspaceColor) { color in
+                        select(color)
+                        isPresented = false
+                    }
+                } label: {
+                    HStack(spacing: rowSpacing) {
+                        Group {
+                            if let color = workspace.workspaceColor {
+                                WorkspaceColorDot(color: color)
+                            } else {
+                                Color.clear
+                            }
+                        }
+                        .frame(width: checkmarkColumnWidth, height: 12)
+                        Text("Workspace Color")
+                            .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
+                        Spacer()
+                    }
+                    .frame(minHeight: rowMinHeight)
+                }
+                .menuStyle(.borderlessButton)
+                .padding(.horizontal, rowHorizontalPadding)
+            }
+
             menuRow(title: "Manage Workspaces…", isSelected: false, isDisabled: false) {
                 isPresented = false
                 onManageWorkspaces()
