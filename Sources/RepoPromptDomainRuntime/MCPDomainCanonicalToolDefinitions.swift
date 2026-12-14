@@ -1580,6 +1580,15 @@ package enum MCPDomainCanonicalToolDefinitions {
         if definition.name == MCPWindowToolName.history {
             return canonicalizeHistoryWorkspaceDiscovery(definition)
         }
+        if definition.name == MCPWindowToolName.setStatus {
+            return MCPDomainToolDefinition(
+                name: definition.name,
+                description: "Rename the current agent session/tab at any time.",
+                inputSchema: definition.inputSchema,
+                annotations: definition.annotations,
+                isEnabledByDefault: definition.isEnabledByDefault
+            )
+        }
         if definition.name == MCPWindowToolName.readFile {
             return MCPDomainToolDefinition(
                 name: definition.name,

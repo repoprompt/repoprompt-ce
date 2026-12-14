@@ -271,6 +271,14 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     // MARK: - Perform
 
+    /// Canonical rename validation shared by scoped administration and inherent self-rename.
+    static func validatedRenameName(_ args: [String: Value]) throws -> String {
+        guard let raw = try AgentSessionAdminArguments.string(args, "name"),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw AgentSessionAdminArguments.invalid("rename requires a non-empty name.") }
+        return AgentSession.validatedName(raw)
+    }
+
     func perform(_ batch: AgentSessionAdministrationAuthorizedBatch) async throws -> Value {
         let leases = Dictionary(batch.leases.map { ($0.targetSessionID, $0) }, uniquingKeysWith: { first, _ in first })
         let context = Context(
@@ -280,10 +288,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let args = batch.request.arguments
         switch batch.request.operation {
         case .adminRename:
-            guard let raw = try AgentSessionAdminArguments.string(args, "name"),
-                  !AgentSession.validatedName(raw).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { throw AgentSessionAdminArguments.invalid("rename requires a non-empty name.") }
-            return finish(context, payload: rename(context, name: AgentSession.validatedName(raw)))
+            return try finish(context, payload: rename(context, name: Self.validatedRenameName(args)))
         case .adminSetPin:
             guard let pinned = try AgentSessionAdminArguments.bool(args, "pinned") else {
                 throw AgentSessionAdminArguments.invalid("set_pin requires pinned (boolean).")
