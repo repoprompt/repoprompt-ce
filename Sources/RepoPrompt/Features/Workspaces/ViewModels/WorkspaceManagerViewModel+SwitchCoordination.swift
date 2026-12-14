@@ -520,7 +520,7 @@ extension WorkspaceManagerViewModel {
     @MainActor
     func requestWorkspaceSwitch(
         to newWorkspace: WorkspaceModel, saveState: Bool = true, reason: String = "userOrInternal", silent: Bool = false,
-        requiresEligibleAgentDestination: Bool = false
+        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
     ) async -> WorkspaceSwitchResult {
         func userVisibleWorkspaceSwitchResult(_ result: WorkspaceSwitchResult, blockingOperationID: UUID? = nil) -> WorkspaceSwitchResult {
             silent ? result : self.userVisibleWorkspaceSwitchResult(result, blockingOperationID: blockingOperationID)
@@ -587,9 +587,9 @@ extension WorkspaceManagerViewModel {
             )
         }
         if newWorkspace.id == activeWorkspaceID {
-            if requiresEligibleAgentDestination {
+            if requiresEligibleAgentDestination || agentFolder != nil {
                 let id = newWorkspace.id
-                let confirmed = await agentOpenDestinationIsEligible(newWorkspace) { self.activeWorkspaceID == id && !self.isSwitchingWorkspace }
+                let confirmed = await agentOpenDestinationIsEligible(newWorkspace, agentFolder: agentFolder) { self.activeWorkspaceID == id && !self.isSwitchingWorkspace }
                 if let cancellation = explicitActivationCancellation(for: newWorkspace) { return cancellation }
                 return confirmed ? .switched : .blocked("Saved workspace is unavailable.")
             }
@@ -630,7 +630,7 @@ extension WorkspaceManagerViewModel {
             reason: reason,
             operationID: operationID,
             silent: silent,
-            requiresEligibleAgentDestination: requiresEligibleAgentDestination
+            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder
         )
         let finalResult = await completeWorkspaceSwitchOperation(
             operationID,
@@ -798,7 +798,7 @@ extension WorkspaceManagerViewModel {
         reason: String,
         operationID: UUID,
         silent: Bool,
-        requiresEligibleAgentDestination: Bool
+        requiresEligibleAgentDestination: Bool, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?
     ) async -> WorkspaceSwitchResult {
         let activeSessions = activeSessionSnapshot()
         let preservedAgentProvider = agentSwitchSessionProvider.flatMap { provider in
@@ -876,7 +876,7 @@ extension WorkspaceManagerViewModel {
             saveState: saveState,
             reason: reason,
             operationID: operationID,
-            requiresEligibleAgentDestination: requiresEligibleAgentDestination
+            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder
         )
     }
 

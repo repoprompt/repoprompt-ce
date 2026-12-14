@@ -79,6 +79,15 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.execute(command)
     }
 
+    /// A folder selected by an overseer needs a live, one-use origin check
+    /// after waiting for the catalog writer. The proof never enters the journal.
+    package func createAgentWorkspace(
+        _ envelope: DomainWorkspaceCommandEnvelope, validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        guard case .createWorkspace = envelope.command else { preconditionFailure("Expected a workspace creation") }
+        return await authority.executeContextMutation(envelope, validatesOrigin: validatesOrigin)
+    }
+
     // MARK: - Headless Atomic Metadata Mutations
 
     @discardableResult
@@ -1148,7 +1157,7 @@ actor DomainWorkspaceContextAuthority {
 
         let outcome: DomainCommandOutcome = switch envelope.command {
         case let .createWorkspace(document):
-            await createWorkspace(document, envelope: envelope, fingerprint: fingerprint)
+            await createWorkspace(document, envelope: envelope, fingerprint: fingerprint, validatesOrigin: validatesOrigin)
         case let .resolveOrCreateWorkspaceForExactRoot(document, canonicalRootPath):
             await resolveOrCreateWorkspaceForExactRoot(
                 document,
@@ -2247,7 +2256,8 @@ actor DomainWorkspaceContextAuthority {
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String,
         acquireMutationGate: Bool = true,
-        exactRootResolution: DomainExactRootResolution? = nil
+        exactRootResolution: DomainExactRootResolution? = nil,
+        validatesOrigin: (@Sendable () async -> Bool)? = nil
     ) async -> DomainCommandOutcome {
         if acquireMutationGate {
             await acquireCatalogMutation()
@@ -2313,6 +2323,14 @@ actor DomainWorkspaceContextAuthority {
             outcome: provisional,
             resultingWorkspaceID: document.workspaceID
         )
+        if let validatesOrigin {
+            guard await validatesOrigin(), !Task.isCancelled else {
+                return recordTransientOutcome(
+                    envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                    errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
+                )
+            }
+        }
         do {
             let persisted = try await persistence.persistCreated(
                 document: document,

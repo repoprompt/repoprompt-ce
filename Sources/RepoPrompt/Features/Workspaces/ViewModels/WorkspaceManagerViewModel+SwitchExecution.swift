@@ -14,18 +14,20 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceManagerViewModel {
-    static func qualifiesAsAgentOpenDestination(_ workspace: WorkspaceModel) -> Bool {
+    nonisolated static func qualifiesAsAgentOpenDestination(_ workspace: some WorkspaceMenuItem) -> Bool {
         !workspace.isTemporaryWorkspace && !workspace.isSystemWorkspace
             && !workspace.isHiddenInMenus && workspace.consolidatedIntoWorkspaceID == nil
     }
 
     private static let agentOpenDirectoryProbe = WorkspaceRootDirectoryProbe()
 
-    static func agentOpenRootsExist(_ paths: [String]) async -> Bool {
+    static func agentOpenRootsExist(
+        _ paths: [String], agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
+    ) async -> Bool {
         guard !Task.isCancelled else { return false }
-        if paths.isEmpty { return true }
+        if paths.isEmpty { return agentFolder == nil }
         let probe = agentOpenDirectoryProbe
-        return await withTaskGroup(of: Bool.self) { group in
+        let available = await withTaskGroup(of: Bool.self) { group in
             group.addTask {
                 do { return try await probe.run(paths: paths, attemptID: UUID(), checkpoint: nil) == nil }
                 catch { return false }
@@ -38,10 +40,13 @@ extension WorkspaceManagerViewModel {
             group.cancelAll()
             return eligible && !Task.isCancelled
         }
+        guard available else { return false }
+        guard let agentFolder else { return true }
+        return await agentFolder.isCurrent(in: paths)
     }
 
     func agentOpenDestinationIsEligible(
-        _ workspace: WorkspaceModel,
+        _ workspace: WorkspaceModel, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
         publish: @MainActor @Sendable () -> Bool = { true }
     ) async -> Bool {
         let id = workspace.id
@@ -55,12 +60,11 @@ extension WorkspaceManagerViewModel {
                 await agentOpenPublicationBoundaryForTesting?(id, true)
             #endif
             // The bounded, off-main probe starts only after the catalog gate is held.
-            let published = await client.withCanonicalWorkspacePublication(id, validate: { await Self.agentOpenRootsExist(paths) }) { snapshot in
+            let published = await client.withCanonicalWorkspacePublication(id, validate: { await Self.agentOpenRootsExist(paths, agentFolder: agentFolder) }) { snapshot in
                 guard let metadata = snapshot?.document.metadata,
                       metadata.workspaceID == id, metadata.name == requestedName, metadata.repoPaths == paths,
                       !self.pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
-                      !metadata.isTemporaryWorkspace, !metadata.isSystemWorkspace,
-                      !metadata.isHiddenInMenus, metadata.consolidatedIntoWorkspaceID == nil else { return false }
+                      Self.qualifiesAsAgentOpenDestination(metadata) else { return false }
                 return publish()
             }
             #if DEBUG
@@ -73,18 +77,18 @@ extension WorkspaceManagerViewModel {
         )
         guard let current, current.agentOpenDestination == workspace.agentOpenDestination,
               !pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
-              Self.qualifiesAsAgentOpenDestination(current), await Self.agentOpenRootsExist(paths), !Task.isCancelled else { return false }
+              Self.qualifiesAsAgentOpenDestination(current), await Self.agentOpenRootsExist(paths, agentFolder: agentFolder), !Task.isCancelled else { return false }
         return publish()
     }
 
     private func publishAgentOpenDestination(
         _ workspace: WorkspaceModel,
-        matching requested: WorkspaceModel,
+        matching requested: WorkspaceModel, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?,
         operationID: UUID,
         publish: @MainActor @Sendable () -> Void
     ) async -> WorkspaceSwitchResult? {
         let accepted = workspace.agentOpenDestination == requested.agentOpenDestination
-        if accepted, await agentOpenDestinationIsEligible(workspace, publish: {
+        if accepted, await agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder, publish: {
             guard self.cancellationResult(
                 operationID: operationID, targetWorkspace: requested, boundary: "publishing active workspace"
             ) == nil else { return false }
@@ -256,7 +260,7 @@ extension WorkspaceManagerViewModel {
         reason: String,
         operationID: UUID,
         deletionToken: WorkspaceDeletionCancellationToken? = nil,
-        requiresEligibleAgentDestination: Bool = false
+        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
     ) async -> WorkspaceSwitchResult {
         guard !newWorkspace.isSystemWorkspace else {
             return .blocked("Legacy system workspace \"\(newWorkspace.name)\" cannot be opened.")
@@ -449,8 +453,8 @@ extension WorkspaceManagerViewModel {
             if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "detaching previous file resources") {
                 return cancellation
             }
-            if requiresEligibleAgentDestination {
-                if let refusal = await publishAgentOpenDestination(workspace, matching: newWorkspace, operationID: operationID, publish: {
+            if requiresEligibleAgentDestination || agentFolder != nil {
+                if let refusal = await publishAgentOpenDestination(workspace, matching: newWorkspace, agentFolder: agentFolder, operationID: operationID, publish: {
                     self.setActiveWorkspaceID(workspace.id)
                 }) { return refusal }
             } else {
@@ -797,8 +801,8 @@ extension WorkspaceManagerViewModel {
         // Publishing the activated workspace to listeners is the switch commit boundary.
         // Cancellation observed after this point cannot turn a committed activation into
         // a cancelled result.
-        if requiresEligibleAgentDestination {
-            if let refusal = await publishAgentOpenDestination(activeWS, matching: newWorkspace, operationID: operationID, publish: {
+        if requiresEligibleAgentDestination || agentFolder != nil {
+            if let refusal = await publishAgentOpenDestination(activeWS, matching: newWorkspace, agentFolder: agentFolder, operationID: operationID, publish: {
                 self.commitWorkspaceSwitchAndNotifyListeners(operationID, workspace: activeWS, reason: reason)
             }) { return refusal }
         } else {

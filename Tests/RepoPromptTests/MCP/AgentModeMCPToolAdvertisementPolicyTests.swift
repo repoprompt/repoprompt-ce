@@ -195,8 +195,9 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 let operations = try XCTUnwrap(fields["op"]?.objectValue?["enum"]?.arrayValue)
                 XCTAssertEqual(operations.contains(.string("open_workspace")), support == .unrestricted)
                 XCTAssertTrue(operations.contains(.string("request_scope")))
-                XCTAssertEqual(Set(fields.keys), Set(canonical.keys))
-                for key in canonical.keys where key != "workspace" && key != "op" {
+                let unavailable: Set<String> = support == .unrestricted ? [] : ["workspace_id", "folder_path"]
+                XCTAssertEqual(Set(fields.keys), Set(canonical.keys).subtracting(unavailable))
+                for key in fields.keys where key != "workspace" && key != "op" {
                     XCTAssertEqual(fields[key], canonical[key], "Changed unrelated session_admin argument: \(key)")
                 }
                 let guidance = support.project(full).description

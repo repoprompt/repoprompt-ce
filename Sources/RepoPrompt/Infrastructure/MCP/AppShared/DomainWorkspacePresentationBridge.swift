@@ -1,6 +1,7 @@
 #if DEBUG
     import Combine
 #endif
+import Darwin
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptShared
@@ -332,6 +333,135 @@ struct DomainWorkspaceAuthorityClient {
             )
         }
         return resolution
+    }
+
+    enum AgentFolderResolution: Equatable {
+        case resolved(UUID)
+        case ambiguous([DomainWorkspaceCatalogEntry])
+        case unavailable
+        case ineligible
+    }
+
+    nonisolated static func canonicalAgentFolder(_ path: String) -> String? {
+        guard let root = StandardizedPath.canonicalWorkspaceRootPath(path) else { return nil }
+        let resolved = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath()
+        return StandardizedPath.canonicalWorkspaceRootPath(resolved.path)
+    }
+
+    static let folderProbe = WorkspaceRootDirectoryProbe()
+
+    /// Compare real directories. A case-folded path can select a different
+    /// project on case-sensitive volumes, and a symlink can move during consent.
+    struct AgentFolder: Equatable {
+        let input: String
+        let path: String
+        private let device: dev_t
+        private let inode: ino_t
+
+        init?(_ input: String) {
+            guard let path = DomainWorkspaceAuthorityClient.canonicalAgentFolder(input) else { return nil }
+            var info = stat()
+            guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, access(path, R_OK | X_OK) == 0 else { return nil }
+            self.input = input
+            self.path = path
+            device = info.st_dev
+            inode = info.st_ino
+        }
+
+        func matches(_ root: String) -> Bool {
+            guard let other = Self(root) else { return false }
+            return device == other.device && inode == other.inode
+        }
+
+        func isCurrent(in roots: [String]) async -> Bool {
+            let result: Bool? = await DomainWorkspaceAuthorityClient.folderProbe.read {
+                Self(input) == self && roots.contains(where: matches)
+            }
+            return result == true
+        }
+    }
+
+    struct AgentFolderPlan {
+        let folder: AgentFolder
+        let matches: [DomainWorkspaceCatalogEntry]
+        let creation: WorkspaceModel?
+        let catalogRevision: UInt64
+
+        var destination: WorkspaceModel.AgentOpenDestination? {
+            if let creation { return creation.agentOpenDestination }
+            guard matches.count == 1, let entry = matches.first else { return nil }
+            return .init(id: entry.workspaceID, name: entry.name, repoPaths: entry.repoPaths)
+        }
+    }
+
+    /// Resolve the whole saved destination before displaying an approval.
+    /// An unmatched folder creates only an in-memory proposal at this point.
+    @MainActor
+    func planAgentFolder(_ input: String) async -> AgentFolderPlan? {
+        let summary = await store.catalogSummarySnapshot()
+        guard summary.isBootstrapped, !Task.isCancelled else { return nil }
+        let entries = summary.entries
+        let sample: (AgentFolder, [DomainWorkspaceCatalogEntry])? = await Self.folderProbe.read {
+            guard let folder = AgentFolder(input) else { return nil }
+            let matches = try entries.filter { entry in
+                try Task.checkCancellation()
+                return WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(entry) && entry.repoPaths.contains(where: folder.matches)
+            }
+            return (folder, matches)
+        }
+        guard let (folder, matches) = sample, !Task.isCancelled else { return nil }
+        var proposed: WorkspaceModel?
+        if matches.isEmpty {
+            guard summary.health.acceptsMutations, summary.unavailableWorkspaceIDs.isEmpty else { return nil }
+            let name = Self.uniqueFolderWorkspaceName(
+                baseName: URL(fileURLWithPath: folder.path, isDirectory: true).lastPathComponent,
+                existingNames: summary.entries.map(\.name)
+            )
+            proposed = WorkspaceModel(name: name, repoPaths: [folder.path], isSavedWorkspace: true)
+        }
+        return AgentFolderPlan(folder: folder, matches: matches, creation: proposed, catalogRevision: summary.catalogRevision)
+    }
+
+    @MainActor
+    func resolveAgentFolder(
+        _ input: String, approved: AgentFolderPlan? = nil,
+        fileURL: (WorkspaceModel) -> URL,
+        canDispatch: @escaping @MainActor @Sendable () -> Bool
+    ) async throws -> AgentFolderResolution {
+        try Task.checkCancellation()
+        guard canDispatch() else { return .ineligible }
+        guard let current = await planAgentFolder(input) else { return .unavailable }
+        guard canDispatch() else { return .ineligible }
+        let plan = approved ?? current
+        guard plan.folder == current.folder else { return .unavailable }
+        if current.matches.count > 1 { return .ambiguous(current.matches) }
+        if let existing = current.matches.first {
+            guard plan.creation == nil, plan.destination == current.destination else { return .unavailable }
+            return .resolved(existing.workspaceID)
+        }
+        guard let workspace = plan.creation, current.catalogRevision == plan.catalogRevision,
+              workspace.repoPaths == [plan.folder.path], current.creation?.name == workspace.name else { return .unavailable }
+        let document = try Self.document(for: workspace, fileURL: fileURL(workspace))
+        let envelope = DomainWorkspaceCommandEnvelope(
+            operationID: UUID(), expectedCatalogRevision: plan.catalogRevision, expectedWorkspaceRevision: 0,
+            conflictRecoveryPolicy: .failClosed, origin: .appPresentation(windowID: windowID), command: .createWorkspace(document)
+        )
+        #if DEBUG
+            await commandWillExecuteForTesting?(envelope)
+        #endif
+        // An edit to another workspace's roots can change the match without
+        // advancing the catalog revision. Re-read under the authority's gate.
+        let validatesCreation: @MainActor @Sendable () async -> Bool = {
+            guard let latest = await planAgentFolder(input), latest.folder == plan.folder,
+                  latest.creation?.name == workspace.name, latest.matches.isEmpty else { return false }
+            return !Task.isCancelled && canDispatch()
+        }
+        let outcome = await store.createAgentWorkspace(envelope, validatesOrigin: validatesCreation)
+        guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else {
+            return canDispatch() ? .unavailable : .ineligible
+        }
+        NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])
+        return .resolved(workspace.id)
     }
 
     private static func uniqueFolderWorkspaceName(baseName: String, existingNames: [String]) -> String {

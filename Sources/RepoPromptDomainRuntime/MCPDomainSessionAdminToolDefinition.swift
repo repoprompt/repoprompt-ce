@@ -43,8 +43,8 @@ package enum MCPDomainSessionAdminToolDefinition {
     /// Shared static playbook; runtime receipts additionally identify the current setting.
     package static let overseerPlaybook = "Overseer full access ON: just call the operation; no request_scope or cards. OFF: use a covering grant, or request_scope with needed capabilities. Existing standing consent may avoid a card; otherwise one card appears and RepoPrompt notifies you of the decision. scope_status lists operations, capabilities and grants."
 
-    private static let openWorkspaceGuide = "- `open_workspace`: open a saved workspace in a new window, or reuse one already showing it. Pass its UUID as `workspace`. With Overseer Full Access off, opening requires one-time approval. Does not change your window or grant session access. No `idempotency_key`."
-    private static let openWorkspaceParameter = " [open_workspace] Exact saved workspace UUID."
+    private static let openWorkspaceGuide = "- `open_workspace`: pass either `workspace_id` or `folder_path`. Reuses a window or opens a new one without switching yours. Creates a saved workspace for an unmatched folder. For multiple matches, retry with a candidate UUID. Requires one-time approval unless Overseer Full Access is on."
+    private static let openWorkspaceParameter = " [open_workspace] Alias for workspace_id."
 
     /// Session Admin uses grouped descriptions such as [bulk ops]. Those
     /// headings are prose, so the generic per-operation tag filter is lossy.
@@ -57,6 +57,8 @@ package enum MCPDomainSessionAdminToolDefinition {
               let operations = op["enum"]?.arrayValue else { return source }
         op["enum"] = .array(operations.filter { $0 != .string("open_workspace") })
         properties["op"] = .object(op)
+        properties["workspace_id"] = nil
+        properties["folder_path"] = nil
         if case var .object(workspace)? = properties["workspace"], let text = workspace["description"]?.stringValue {
             workspace["description"] = .string(text.replacingOccurrences(of: openWorkspaceParameter, with: ""))
             properties["workspace"] = .object(workspace)
@@ -120,6 +122,14 @@ package enum MCPDomainSessionAdminToolDefinition {
                 "workspace": .object([
                     "type": .string("string"),
                     "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID.\(openWorkspaceParameter)")
+                ]),
+                "workspace_id": .object([
+                    "type": .string("string"),
+                    "description": .string("[open_workspace] Saved workspace UUID. Omit folder_path.")
+                ]),
+                "folder_path": .object([
+                    "type": .string("string"),
+                    "description": .string("[open_workspace] Absolute folder path or ~/path. Matches an exact workspace root.")
                 ]),
                 "capabilities": .object([
                     "type": .string("array"),

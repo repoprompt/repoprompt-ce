@@ -97,8 +97,11 @@ final class WindowRoutingService: Service {
     private final class AgentWorkspaceOpen {
         let destination: WorkspaceModel.AgentOpenDestination
 
-        init(destination: WorkspaceModel.AgentOpenDestination) {
+        let agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?
+
+        init(destination: WorkspaceModel.AgentOpenDestination, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?) {
             self.destination = destination
+            self.agentFolder = agentFolder
         }
 
         let requestID = UUID()
@@ -1171,7 +1174,7 @@ final class WindowRoutingService: Service {
         agentOpen: AgentWorkspaceOpen? = nil,
         admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
     ) async throws -> WindowState {
-        let newWindow = if let agentOpen {
+        let newWindow: WindowState = if let agentOpen {
             try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
         } else {
             try await openRoutingWindow()
@@ -1187,7 +1190,7 @@ final class WindowRoutingService: Service {
             }
             try Task.checkCancellation()
             if let existing = readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) {
-                let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace)
+                let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentOpen?.agentFolder)
                 try Task.checkCancellation()
                 guard eligible else { throw MCPError.invalidRequest("Saved workspace is unavailable.") }
                 if readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) === existing {
@@ -1198,7 +1201,7 @@ final class WindowRoutingService: Service {
         }
         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(
             to: workspace, saveState: true, silent: agentOpen != nil,
-            requiresEligibleAgentDestination: agentOpen != nil
+            requiresEligibleAgentDestination: agentOpen != nil, agentFolder: agentOpen?.agentFolder
         )
         if agentOpen != nil {
             guard switchResult.didSwitch, !newWindow.isClosing, newWindow.nsWindow != nil,
@@ -1213,6 +1216,9 @@ final class WindowRoutingService: Service {
     }
 
     func savedWorkspaceForAgentOpen(id: UUID, source: WindowState) async -> WorkspaceModel? {
+        if let client = source.workspaceManager.domainWorkspaceAuthorityClient {
+            return await source.workspaceManager.savedAgentOpenDestination(id: id, client: client)
+        }
         let matches = await loadWorkspaceInventorySnapshot(from: source.workspaceManager, includeHidden: true)
             .filter { $0.id == id }
         guard let workspace = matches.only,
@@ -1223,13 +1229,14 @@ final class WindowRoutingService: Service {
     func ensureAgentWorkspaceWindow(
         _ workspace: WorkspaceModel,
         sourceWindowID: Int,
+        agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
         canDispatch: @escaping @MainActor () -> Bool,
         claimDispatch: @escaping @MainActor (@Sendable () -> Bool) -> Bool
     ) async throws -> AgentWorkspaceOpenResult {
         try Task.checkCancellation()
         guard canDispatch() else { return .ineligible }
         if let window = readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) {
-            let eligible = await window.workspaceManager.agentOpenDestinationIsEligible(workspace)
+            let eligible = await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
             try Task.checkCancellation()
             guard canDispatch() else { return .ineligible }
             guard eligible else { return .failed }
@@ -1242,11 +1249,11 @@ final class WindowRoutingService: Service {
         let pending: AgentWorkspaceOpen
         let joins: Bool
         if let existing = agentWorkspaceOpens[workspace.id] {
-            guard existing.destination == workspace.agentOpenDestination else { return .failed }
+            guard existing.destination == workspace.agentOpenDestination, existing.agentFolder == agentFolder else { return .failed }
             pending = existing
             joins = true
         } else {
-            pending = AgentWorkspaceOpen(destination: workspace.agentOpenDestination)
+            pending = AgentWorkspaceOpen(destination: workspace.agentOpenDestination, agentFolder: agentFolder)
             joins = false
             agentWorkspaceOpens[workspace.id] = pending
             // The SwiftUI open request cannot be retracted; keep tracking it even if all callers leave.
@@ -1307,11 +1314,14 @@ final class WindowRoutingService: Service {
         try Task.checkCancellation()
         guard canDispatch() else { return .ineligible }
         if joins {
+            if let agentFolder {
+                guard await agentFolder.isCurrent(in: workspace.repoPaths), canDispatch() else { return .failed }
+            }
             if case let .opened(id) = result { return .alreadyOpen(id) }
             if case .ineligible = result, canDispatch() {
                 // The first caller lost authority before creating any window. Use this caller's fence.
                 return try await ensureAgentWorkspaceWindow(
-                    workspace, sourceWindowID: sourceWindowID, canDispatch: canDispatch, claimDispatch: claimDispatch
+                    workspace, sourceWindowID: sourceWindowID, agentFolder: agentFolder, canDispatch: canDispatch, claimDispatch: claimDispatch
                 )
             }
         }
