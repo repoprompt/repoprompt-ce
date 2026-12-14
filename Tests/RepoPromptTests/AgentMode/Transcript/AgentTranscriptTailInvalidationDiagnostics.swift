@@ -3,6 +3,7 @@
     import Combine
     import Darwin
     @testable import RepoPromptApp
+    import RepoPromptCodexProvider
     @testable import RepoPromptDesignSystem
     import RepoPromptSettingsCore
     import SwiftUI
