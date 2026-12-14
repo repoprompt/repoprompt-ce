@@ -338,7 +338,9 @@ final class AppGlobalMCPServiceComposition {
     }
 
     /// Single process listener shared by explicit app startup and independent provider hosts.
-    static let transport = MCPService()
+    static let transport = MCPService(onPendingApproval: {
+        Task { @MainActor in WindowStatesManager.shared.scheduleMCPApprovalHostUpdate() }
+    })
 
     static let shared = AppGlobalMCPServiceComposition(
         runtime: AppDomainRuntimeComposition.shared.runtime,

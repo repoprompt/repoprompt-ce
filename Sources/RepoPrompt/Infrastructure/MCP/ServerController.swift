@@ -48,6 +48,16 @@ final actor ServerController: ObservableObject {
         "claude-code", "codex-mcp-client", "gemini-cli-mcp-client",
         "opencode", "cursor", "cursor-mcp-client", "claude-ai"
     ]
+    // Additional defaults must remain removable from the dashboard. Persist
+    // only the opt-out, without seeding or rewriting the saved client list.
+    private static let antigravityClient = "antigravity-client"
+    private static let antigravityOptOutKey = "mcp.antigravityDefaultRemoved"
+
+    private var defaultClients: Set<String> {
+        if approvalDefaults.bool(forKey: Self.antigravityOptOutKey) { return Self.defaultAlwaysAllowedClients }
+        return Self.defaultAlwaysAllowedClients.union([Self.antigravityClient])
+    }
+
     private var alwaysAllowedClients: Set<String>
     private let approvalDefaults: UserDefaults
     private let strictConnectionApprovalEnabled: @Sendable () async -> Bool
@@ -242,17 +252,21 @@ final actor ServerController: ObservableObject {
             log.warning("RepoPrompt CLI name matched but executable path verification failed for connectionID=\(connectionID)")
         }
 
-        if await !strictConnectionApprovalEnabled(), isClientAlwaysAllowed(clientName) {
-            serverControllerDebugLog("Auto-approving '\(clientName)' (always-allowed client name)")
-            await mcpService?.clientConnectedSuccessfully(name: clientName)
-            return true
-        }
-
         // Reconnect consent belongs to an OS-observed process lifetime, never
         // to initialize metadata. Bundled transports use their immediate launcher.
         let principal = await approvalPrincipal(
             connectionID: connectionID, bundledHelper: verifiedBundledCLI
         )
+
+        // Strict-mode denial remains effective for this process lifetime
+        // during cooldown even when approval mode changes before a reconnect.
+        let strict = await strictConnectionApprovalEnabled()
+        let hasSessionDecision = principal.map { sessionDecisions[$0] != nil } ?? false
+        if !strict, !hasSessionDecision, isClientAlwaysAllowed(clientName) {
+            serverControllerDebugLog("Auto-approving '\(clientName)' (always-allowed client name)")
+            await mcpService?.clientConnectedSuccessfully(name: clientName)
+            return true
+        }
 
         let peerIdentity = await approvalPeerIdentity(connectionID: connectionID)
 
@@ -327,7 +341,7 @@ final actor ServerController: ObservableObject {
     private func isClientAlwaysAllowed(_ clientID: String) -> Bool {
         // RepoPrompt CLI names must still pass bundled executable verification.
         guard !Self.isRepoPromptCLIClientName(clientID) else { return false }
-        if Self.isBuiltInAlwaysAllowedClient(clientID) { return true }
+        if defaultClients.contains(where: { MCPClientIdentity.matches($0, clientID) }) { return true }
         return alwaysAllowedClients.contains { MCPClientIdentity.matches($0, clientID) }
     }
 
@@ -416,7 +430,7 @@ final actor ServerController: ObservableObject {
     func alwaysAllowedClientIDs() -> [String] {
         var seen = Set<String>()
         var values: [String] = []
-        for clientID in alwaysAllowedClients.union(Self.defaultAlwaysAllowedClients).sorted() {
+        for clientID in alwaysAllowedClients.union(defaultClients).sorted() {
             let dedupeKey = MCPClientIdentity.storageKey(clientID) ?? clientID
             guard seen.insert(dedupeKey).inserted else { continue }
             values.append(clientID)
@@ -431,6 +445,9 @@ final actor ServerController: ObservableObject {
             addAlwaysAllowed(clientID: clientID)
         } else {
             guard !Self.isBuiltInAlwaysAllowedClient(clientID) else { return }
+            if MCPClientIdentity.matches(Self.antigravityClient, clientID) {
+                approvalDefaults.set(true, forKey: Self.antigravityOptOutKey)
+            }
             alwaysAllowedClients = alwaysAllowedClients.filter { !MCPClientIdentity.matches($0, clientID) }
             approvalDefaults.set(
                 Array(alwaysAllowedClients),
@@ -766,11 +783,12 @@ final actor ServerController: ObservableObject {
                 request.deny()
                 continue
             }
-            if await !strictConnectionApprovalEnabled(), isClientAlwaysAllowed(request.clientID) {
+            let strict = await strictConnectionApprovalEnabled()
+            if await resolveSessionDecision(request) { continue }
+            if !strict, isClientAlwaysAllowed(request.clientID) {
                 if await request.validate() { request.approve() } else { request.deny() }
                 continue
             }
-            if await resolveSessionDecision(request) { continue }
             await beginApprovalRequest(request)
         }
     }
@@ -787,15 +805,19 @@ final actor ServerController: ObservableObject {
         pendingConnectionID = nil
         activeApprovalDialogs.remove(clientID)
         rememberDecision(for: request, allow: false)
-        request.deny()
+        var timedOutRequests = [request]
         // With no process identity, preserve the old denial-only duplicate drain.
         // This never grants trust to a name and avoids a backlog of timeout dialogs.
         if request.principal == nil {
             while let index = pendingApprovals.firstIndex(where: { $0.principal == nil && $0.clientID == clientID }) {
-                pendingApprovals.remove(at: index).deny()
+                timedOutRequests.append(pendingApprovals.remove(at: index))
             }
         }
+        // Revoke the pending presentation before sending the timeout denials.
         await mcpService?.clearPendingApproval(generation: expectedGeneration)
+        for timedOutRequest in timedOutRequests {
+            timedOutRequest.deny()
+        }
         onApprovalResolved?(false)
 
         if let service = mcpService {

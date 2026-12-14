@@ -56,6 +56,7 @@ extension WindowState {
     }
 
     func updateAttachedWindow(_ window: NSWindow?) {
+        defer { windowStatesManager?.scheduleMCPApprovalHostUpdate() }
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
             let oldWindow = nsWindow

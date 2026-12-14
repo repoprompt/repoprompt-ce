@@ -27,7 +27,7 @@ struct ContentRootShellView: View {
 
     private var isBlockingOverlayVisible: Bool {
         showWorkspaceSwitchOverlay
-            || (viewModel.state.mcpServer.pendingClientID != nil && viewModel.state.mcpServer.isApprovalOverlayVisible)
+            || viewModel.isMCPApprovalPresentedHere
             || presentedWorkspaceApprovalRequest != nil
     }
 
@@ -61,18 +61,19 @@ struct ContentRootShellView: View {
             }
 
             // MCP Client Approval Overlay
-            if let clientID = viewModel.state.mcpServer.pendingClientID,
-               let generation = viewModel.state.mcpServer.pendingApprovalGeneration,
-               viewModel.state.mcpServer.isApprovalOverlayVisible
+            if viewModel.isMCPApprovalPresentedHere,
+               let clientID = viewModel.state.mcpServer.pendingClientID,
+               let generation = viewModel.state.mcpServer.pendingApprovalGeneration
             {
                 MCPApprovalOverlayView(
                     clientID: clientID,
                     generation: generation,
-                    executablePath: viewModel.state.mcpServer.pendingApprovalExecutablePath
+                    executablePath: viewModel.state.mcpServer.pendingApprovalExecutablePath,
+                    windowStatesManager: viewModel.windowStatesManager
                 )
                 .id(generation)
                 .environmentObject(viewModel.state.mcpServer)
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                .transition(.identity)
                 .zIndex(1000)
             }
 

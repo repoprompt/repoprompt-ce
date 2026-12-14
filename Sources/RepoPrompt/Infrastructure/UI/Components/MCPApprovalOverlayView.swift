@@ -13,7 +13,6 @@ import SwiftUI
 struct MCPApprovalOverlayView: View {
     @EnvironmentObject private var server: MCPServerViewModel
     @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    @State private var alwaysAllow = true
     @State private var isAnimating = false
     @State private var isResolving = false
     @State private var pulseScale: CGFloat = 1.0
@@ -21,6 +20,11 @@ struct MCPApprovalOverlayView: View {
     let clientID: String
     let generation: UInt64
     let executablePath: String?
+    @ObservedObject var windowStatesManager: WindowStatesManager
+
+    private var alwaysAllow: Bool {
+        windowStatesManager.mcpApprovalSessionOnlyGeneration != generation
+    }
 
     var body: some View {
         ZStack {
@@ -161,8 +165,11 @@ struct MCPApprovalOverlayView: View {
             clientInfoCard
 
             if offersAlwaysAllow {
-                Toggle("Always allow this client", isOn: $alwaysAllow)
-                    .toggleStyle(.switch)
+                Toggle("Always allow this client", isOn: Binding(
+                    get: { alwaysAllow },
+                    set: { windowStatesManager.setMCPApprovalAlwaysAllow($0, generation: generation) }
+                ))
+                .toggleStyle(.switch)
                 Text("Skip approval for future connections, including after RepoPrompt restarts. This trusts the client's self-reported name.")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -250,7 +257,7 @@ struct MCPApprovalOverlayView: View {
     private var actionsSection: some View {
         HStack(spacing: 12) {
             // Deny button
-            Button(action: { Task { await deny() } }) {
+            Button(action: { resolve(allow: false) }) {
                 HStack(spacing: 6) {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
@@ -263,7 +270,7 @@ struct MCPApprovalOverlayView: View {
             .buttonStyle(MCPDenyButtonStyle())
 
             // Allow button
-            Button(action: { Task { await allow() } }) {
+            Button(action: { resolve(allow: true) }) {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 12, weight: .semibold))
@@ -288,32 +295,13 @@ struct MCPApprovalOverlayView: View {
             && ServerController.canSaveAlwaysAllowed(clientName: clientID)
     }
 
-    private func allow() async {
+    private func resolve(allow: Bool) {
         guard !isResolving else { return }
         isResolving = true
-        // Capture what the user saw when clicking; a mode change during the
-        // animation must not turn a session grant into a saved one.
-        let persist = offersAlwaysAllow && alwaysAllow
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isAnimating = false
-        }
-        // Small delay for animation
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        await server.resolveApproval(
-            allow: true, generation: generation,
-            alwaysAllow: persist
-        )
-    }
-
-    private func deny() async {
-        guard !isResolving else { return }
-        isResolving = true
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isAnimating = false
-        }
-        // Small delay for animation
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        await server.resolveApproval(allow: false, generation: generation)
+        // Snapshot the displayed choice at click time. A host change must not
+        // leave an animated-away request available in another window.
+        let persist = allow && offersAlwaysAllow && alwaysAllow
+        Task { await server.resolveApproval(allow: allow, generation: generation, alwaysAllow: persist) }
     }
 }
 
