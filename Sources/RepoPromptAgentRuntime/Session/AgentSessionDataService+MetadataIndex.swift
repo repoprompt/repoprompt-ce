@@ -324,19 +324,20 @@ package extension AgentSessionDataService {
         try await writeMetadataIndex(index, folder: folder)
     }
 
-    private func agentSessionFiles(in folder: URL) throws -> [URL] {
+    private func agentSessionFiles(in folder: URL, newestFirst: Bool = true) throws -> [URL] {
         #if DEBUG
             let scanStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         let contents = try FileManager.default.contentsOfDirectory(
             at: folder,
-            includingPropertiesForKeys: [.contentModificationDateKey],
+            includingPropertiesForKeys: newestFirst ? [.contentModificationDateKey] : [],
             options: [.skipsHiddenFiles]
         )
         let jsonFiles = contents.filter {
             $0.pathExtension.lowercased() == "json"
                 && $0.lastPathComponent.hasPrefix("AgentSession-")
         }
+        guard newestFirst else { return jsonFiles }
         let sorted = jsonFiles.sorted { lhs, rhs in
             let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             let rhsDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
@@ -352,15 +353,23 @@ package extension AgentSessionDataService {
         return sorted
     }
 
+    /// Retirement scans every workspace. Unrelated restore metadata must not invalidate
+    /// the entire inventory, but unreadable identities or parent edges must still throw.
+    private struct RetirementHeader: Decodable {
+        let id: UUID
+        let parentSessionID: UUID?
+        let lastRunState: String?
+    }
+
     /// Complete disk lineage for retirement. Read raw run state: list stubs normalize active
     /// states to idle on restore and cannot prove that a descendant's work has settled.
     func persistedChildRetirementRecords(workspace: some AgentSessionWorkspaceTarget) throws -> [AgentSessionLaneChildRetirementRecord] {
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
         let files = try Self.retirementDirectoryContents(at: folder) {
-            try agentSessionFiles(in: folder)
+            try agentSessionFiles(in: folder, newestFirst: false)
         }
         return try files.map { file in
-            let header = try decoder.decode(AgentSessionHeader.self, from: Data(contentsOf: file, options: .mappedIfSafe))
+            let header = try decoder.decode(RetirementHeader.self, from: Data(contentsOf: file, options: .mappedIfSafe))
             return AgentSessionLaneChildRetirementRecord(
                 sessionID: header.id, parentSessionID: header.parentSessionID,
                 blocksRetirement: header.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))?.isActive ?? true
