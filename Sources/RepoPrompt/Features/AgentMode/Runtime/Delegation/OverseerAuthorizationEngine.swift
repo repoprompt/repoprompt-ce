@@ -176,6 +176,10 @@ final class OverseerAuthorizationEngine {
         waives(.scopeCoverage)
     }
 
+    var mayOpenWorkspaceWithoutApproval: Bool {
+        waives(.confirmationRequirement)
+    }
+
     // MARK: - Presentation
 
     /// The `become_overseer` next-turn guidance for the current mode.

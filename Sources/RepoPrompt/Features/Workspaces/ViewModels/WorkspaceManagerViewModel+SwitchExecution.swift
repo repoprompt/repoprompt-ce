@@ -14,6 +14,51 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceManagerViewModel {
+    private func publishAgentOpenDestination(
+        _ workspace: WorkspaceModel,
+        matching requested: WorkspaceModel, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?,
+        operationID: UUID,
+        publish: @MainActor @Sendable () -> Void
+    ) async -> WorkspaceSwitchResult? {
+        let accepted = workspace.agentOpenDestination == requested.agentOpenDestination
+        if accepted, await agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder, publish: {
+            guard self.cancellationResult(
+                operationID: operationID, targetWorkspace: requested, boundary: "publishing active workspace"
+            ) == nil else { return false }
+            publish()
+            return true
+        }) {
+            return nil
+        }
+        return cancellationResult(operationID: operationID, targetWorkspace: requested, boundary: "publishing active workspace")
+            ?? .blocked("Saved workspace is unavailable.")
+    }
+
+    private func commitWorkspaceSwitchAndNotifyListeners(_ operationID: UUID, workspace activeWS: WorkspaceModel, reason: String) {
+        markWorkspaceSwitchCommitted(operationID)
+        let listenerNotifySpan = StartupPhaseLog.begin(.switchListenerNotify, window: promptViewModel.windowID)
+        #if DEBUG
+            let listenerStartMS = restorePerfRecorder.timestampMSIfEnabled()
+        #endif
+        notifyWorkspaceDidSwitch(activeWorkspace)
+        listenerNotifySpan.end()
+        #if DEBUG
+            if let listenerStartMS {
+                restorePerfRecorder.event(
+                    "workspaceSwitch.listeners",
+                    fields: debugWorkspaceOpenTraceFields().merging([
+                        "reason": reason,
+                        "restored": "\(reason == "restore")",
+                        "workspaceID": restorePerfRecorder.shortID(activeWS.id),
+                        "listenerCount": "\(workspaceDidSwitchListeners.count)",
+                        "duration": restorePerfRecorder.formatElapsedMS(since: listenerStartMS)
+                    ], uniquingKeysWith: { _, new in new })
+                )
+            }
+        #endif
+        logWorkspaceSwitch("notifyWorkspaceDidSwitch fired workspace=\"\(activeWS.name)\"")
+    }
+
     @discardableResult
     func switchWorkspace(
         to newWorkspace: WorkspaceModel,
@@ -147,7 +192,8 @@ extension WorkspaceManagerViewModel {
         saveState: Bool,
         reason: String,
         operationID: UUID,
-        deletionToken: WorkspaceDeletionCancellationToken? = nil
+        deletionToken: WorkspaceDeletionCancellationToken? = nil,
+        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
     ) async -> WorkspaceSwitchResult {
         guard !newWorkspace.isSystemWorkspace else {
             return .blocked("Legacy system workspace \"\(newWorkspace.name)\" cannot be opened.")
@@ -332,11 +378,7 @@ extension WorkspaceManagerViewModel {
         }
 
         func publishActiveWorkspace(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult? {
-            guard let awaitWorkspaceFileResources else {
-                setActiveWorkspaceID(workspace.id)
-                return nil
-            }
-            if activeWorkspaceID != workspace.id, !rootsUnloadedBeforeFolderLoad {
+            if awaitWorkspaceFileResources != nil, activeWorkspaceID != workspace.id, !rootsUnloadedBeforeFolderLoad {
                 await fileManager.detachAllRootFolderPresentations()
                 rootsUnloadedBeforeFolderLoad = true
                 markWorkspaceSwitchRootsUnloaded(operationID)
@@ -344,7 +386,14 @@ extension WorkspaceManagerViewModel {
             if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "detaching previous file resources") {
                 return cancellation
             }
-            setActiveWorkspaceID(workspace.id)
+            if requiresEligibleAgentDestination || agentFolder != nil {
+                if let refusal = await publishAgentOpenDestination(workspace, matching: newWorkspace, agentFolder: agentFolder, operationID: operationID, publish: {
+                    self.setActiveWorkspaceID(workspace.id)
+                }) { return refusal }
+            } else {
+                setActiveWorkspaceID(workspace.id)
+            }
+            guard let awaitWorkspaceFileResources else { return nil }
             guard await awaitWorkspaceFileResources(workspace.id) else { return .cancelled("Workspace activation was superseded.") }
             return cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "attaching workspace runtime")
         }
@@ -685,30 +734,13 @@ extension WorkspaceManagerViewModel {
         // Publishing the activated workspace to listeners is the switch commit boundary.
         // Cancellation observed after this point cannot turn a committed activation into
         // a cancelled result.
-        markWorkspaceSwitchCommitted(operationID)
-        let listenerNotifySpan = StartupPhaseLog.begin(.switchListenerNotify, window: promptViewModel.windowID)
-
-        // Notify listeners that workspace switched.
-        #if DEBUG
-            let listenerStartMS = restorePerfRecorder.timestampMSIfEnabled()
-        #endif
-        notifyWorkspaceDidSwitch(activeWorkspace)
-        listenerNotifySpan.end()
-        #if DEBUG
-            if let listenerStartMS {
-                restorePerfRecorder.event(
-                    "workspaceSwitch.listeners",
-                    fields: debugWorkspaceOpenTraceFields().merging([
-                        "reason": reason,
-                        "restored": "\(reason == "restore")",
-                        "workspaceID": restorePerfRecorder.shortID(activeWS.id),
-                        "listenerCount": "\(workspaceDidSwitchListeners.count)",
-                        "duration": restorePerfRecorder.formatElapsedMS(since: listenerStartMS)
-                    ], uniquingKeysWith: { _, new in new })
-                )
-            }
-        #endif
-        logWorkspaceSwitch("notifyWorkspaceDidSwitch fired workspace=\"\(activeWS.name)\"")
+        if requiresEligibleAgentDestination || agentFolder != nil {
+            if let refusal = await publishAgentOpenDestination(activeWS, matching: newWorkspace, agentFolder: agentFolder, operationID: operationID, publish: {
+                self.commitWorkspaceSwitchAndNotifyListeners(operationID, workspace: activeWS, reason: reason)
+            }) { return refusal }
+        } else {
+            commitWorkspaceSwitchAndNotifyListeners(operationID, workspace: activeWS, reason: reason)
+        }
 
         // Give post-switch listeners one turn to enqueue their own restore work
         // before exposing the main UI again.

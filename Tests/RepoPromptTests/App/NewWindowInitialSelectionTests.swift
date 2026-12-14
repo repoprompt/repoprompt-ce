@@ -27,6 +27,479 @@ import XCTest
     final class NewWindowInitialSelectionTests: XCTestCase {
         private typealias Fixture = NewWindowInitialSelectionFixture
 
+        func testJoinedWorkspaceOpenRechecksTheExactDestinationAfterFolderValidation() async throws {
+            typealias Result = WindowRoutingService.AgentWorkspaceOpenResult
+            for result in [Result.opened(17), .alreadyOpen(17)] {
+                for remaining in [nil, 18, 17] as [Int?] {
+                    var ready: Int? = 17
+                    let confirmed = try await result.confirmingDestination(joining: true, folderIsCurrent: {
+                        // The original window closes or switches while the folder check is outstanding.
+                        await Task.yield()
+                        ready = remaining
+                        return true
+                    }, canDispatch: { true }, readyWindowID: { requested in
+                        XCTAssertEqual(requested, 17)
+                        return ready
+                    })
+                    XCTAssertEqual(confirmed, remaining == 17 ? .alreadyOpen(17) : .unconfirmed(17))
+                }
+            }
+        }
+
+        func testCorrelatedOpenChecksAdmissionBeforeCallingTheOpener() async throws {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("open-admission-\(UUID()).json"),
+                openMainWindow: { _ in XCTFail("A revoked request must never dispatch a SwiftUI open") },
+                discardPendingIntent: { _ in }
+            )
+            do {
+                _ = try await manager.openNewMainWindow(admitDispatch: { false })
+                XCTFail("Expected cancellation at the dispatch boundary")
+            } catch is CancellationError {}
+        }
+
+        func testAgentFolderCreatesOneSavedWorkspaceAndReusesItThroughSymlink() async throws {
+            try await Fixture.run { f in
+                let root = f.base.appendingPathComponent("project", isDirectory: true)
+                let alias = f.base.appendingPathComponent("alias")
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let path = try XCTUnwrap(DomainWorkspaceAuthorityClient.canonicalAgentFolder(alias.path))
+                XCTAssertEqual(path, DomainWorkspaceAuthorityClient.canonicalAgentFolder(root.path))
+                let denied = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { false })
+                XCTAssertEqual(denied, .ineligible)
+                let before = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(before.entries.count, Fixture.standardSeeds.count)
+                let first = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                guard case let .resolved(id) = first else { return XCTFail("Expected a new saved workspace") }
+                let record = await client.canonicalWorkspaceSnapshot(id)
+                XCTAssertEqual(record?.document.metadata.isSavedWorkspace, true)
+                XCTAssertEqual(record?.document.metadata.repoPaths, [path])
+                let manager = f.makeManager()
+                let destination = await manager.savedAgentOpenDestination(id: id, client: client)
+                XCTAssertEqual(destination?.id, id)
+                XCTAssertNotEqual(manager.activeWorkspaceID, id)
+                let second = try await client.resolveAgentFolder(alias.path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                XCTAssertEqual(second, .resolved(id))
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, before.entries.count + 1)
+            }
+        }
+
+        func testAgentFolderApprovalCannotBeReusedForANewMultiRootMatch() async throws {
+            try await Fixture.run { f in
+                let root = f.base.appendingPathComponent("chosen", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let proposed = await client.planAgentFolder(root.path)
+                let approved = try XCTUnwrap(proposed)
+                XCTAssertEqual(approved.destination?.repoPaths, [approved.folder.path])
+                let competing = WorkspaceModel(name: "Other", repoPaths: [root.path, "/Applications"], isSavedWorkspace: true)
+                let saved = try await client.create(competing, fileURL: f.workspaceURL(for: competing))
+                XCTAssertEqual(saved.disposition, .applied)
+                let result = try await client.resolveAgentFolder(
+                    root.path, approved: approved, fileURL: f.workspaceURL(for:), canDispatch: { true }
+                )
+                XCTAssertEqual(result, .unavailable)
+                let current = await client.planAgentFolder(root.path)
+                XCTAssertEqual(current?.destination, competing.agentOpenDestination)
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count + 1)
+            }
+        }
+
+        func testAgentFolderChecksRouteAtCreationAndRejectsRetargetedSymlink() async throws {
+            #if DEBUG
+                @MainActor final class Gate {
+                    var eligible = true
+                }
+                try await Fixture.run { f in
+                    let gate = Gate()
+                    let root = f.base.appendingPathComponent("origin", isDirectory: true)
+                    let other = f.base.appendingPathComponent("elsewhere", isDirectory: true)
+                    let alias = f.base.appendingPathComponent("link")
+                    for url in [root, other] {
+                        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                    }
+                    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+                    var client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                    let proposed = await client.planAgentFolder(alias.path)
+                    let approved = try XCTUnwrap(proposed)
+                    client.commandWillExecuteForTesting = { _ in await MainActor.run { gate.eligible = false } }
+                    let result = try await client.resolveAgentFolder(
+                        alias.path, approved: approved, fileURL: f.workspaceURL(for:), canDispatch: { gate.eligible }
+                    )
+                    XCTAssertFalse(gate.eligible)
+                    XCTAssertEqual(result, .ineligible)
+                    client.commandWillExecuteForTesting = nil
+                    try FileManager.default.removeItem(at: alias)
+                    try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: other)
+                    let changed = try await client.resolveAgentFolder(
+                        alias.path, approved: approved, fileURL: f.workspaceURL(for:), canDispatch: { true }
+                    )
+                    XCTAssertEqual(changed, .unavailable)
+                    let after = await client.store.catalogSummarySnapshot()
+                    XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count)
+                }
+            #endif
+        }
+
+        func testAgentOpenRejectsRetargetedRootWhilePublishingWindow() async throws {
+            try await Fixture.run(beforeRuntimeStart: { f in
+                let root = f.base.appendingPathComponent("chosen", isDirectory: true)
+                let alias = f.base.appendingPathComponent("shortcut")
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+                var saved = try XCTUnwrap(Fixture.standardSeeds.first { $0.id == Fixture.requestedID })
+                saved.repoPaths = [alias.path]
+                saved.isSavedWorkspace = true
+                try f.writeDocument(saved)
+            }) { f in
+                let manager = f.makeManager()
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let planned = await client.planAgentFolder(f.base.appendingPathComponent("chosen").path)
+                let plan = try XCTUnwrap(planned)
+                let lookup = await manager.savedAgentOpenDestination(id: Fixture.requestedID, client: client)
+                let saved = try XCTUnwrap(lookup)
+                XCTAssertEqual(plan.destination, saved.agentOpenDestination)
+                let alias = f.base.appendingPathComponent("shortcut")
+                let other = f.base.appendingPathComponent("replacement", isDirectory: true)
+                try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+                var changed = false
+                manager.agentOpenPublicationBoundaryForTesting = { _, entering in
+                    guard entering, !changed else { return }
+                    do {
+                        try FileManager.default.removeItem(at: alias)
+                        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: other)
+                        changed = true
+                    } catch { XCTFail(String(describing: error)) }
+                }
+                defer { manager.agentOpenPublicationBoundaryForTesting = nil }
+                let accepted = await manager.agentOpenDestinationIsEligible(saved, agentFolder: plan.folder) {
+                    XCTFail("A retargeted folder reached publication")
+                    return true
+                }
+                XCTAssertTrue(changed)
+                XCTAssertFalse(accepted)
+            }
+        }
+
+        func testAgentFolderCreationRefusesANewMatchBehindTheApprovalGate() async throws {
+            try await Fixture.run { f in
+                let root = f.base.appendingPathComponent("new-match", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let other = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let previous = await other.canonicalWorkspaceSnapshot(Fixture.requestedID)
+                let record = try XCTUnwrap(previous)
+                var saved = try XCTUnwrap(Fixture.standardSeeds.first { $0.id == Fixture.requestedID })
+                saved.repoPaths = [root.path]
+                saved.isSavedWorkspace = true
+                let updated = saved
+                let url = f.workspaceURL(for: updated)
+                var client = other
+                client.commandWillExecuteForTesting = { _ in
+                    do {
+                        let result = try await other.replaceWorking(
+                            updated, fileURL: url, expectedWorkspaceRevision: record.revisions.workingRevision
+                        )
+                        XCTAssertEqual(result.disposition, .applied)
+                    } catch { XCTFail(String(describing: error)) }
+                }
+                let result = try await client.resolveAgentFolder(root.path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                XCTAssertEqual(result, .unavailable)
+                let final = await client.planAgentFolder(root.path)
+                XCTAssertEqual(final?.destination?.id, updated.id)
+                let catalog = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(catalog.entries.count, Fixture.standardSeeds.count)
+            }
+        }
+
+        func testAgentFolderMatchesAnyExactRootAndRefusesTies() async throws {
+            for ambiguous in [false, true] {
+                var seeds = Fixture.standardSeeds
+                seeds[1].repoPaths = ["/Users", "/Applications"]
+                seeds[2].repoPaths = ["/Users"]
+                seeds[2].isSavedWorkspace = ambiguous
+                try await Fixture.run(seeds: seeds) { f in
+                    let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                    let result = try await client.resolveAgentFolder("/Users", fileURL: f.workspaceURL(for:), canDispatch: { true })
+                    if ambiguous {
+                        guard case let .ambiguous(candidates) = result else { return XCTFail("Expected a choice of workspaces") }
+                        XCTAssertEqual(Set(candidates.map(\.workspaceID)), Set(seeds.dropFirst().map(\.id)))
+                        XCTAssertEqual(Set(candidates.map(\.name)), Set(seeds.dropFirst().map(\.name)))
+                    } else {
+                        XCTAssertEqual(result, .resolved(seeds[1].id))
+                    }
+                    let after = await client.store.catalogSummarySnapshot()
+                    XCTAssertEqual(after.entries.count, seeds.count)
+                }
+            }
+        }
+
+        func testAgentFolderRejectsMissingPathsAndFilesWithoutCreating() async throws {
+            try await Fixture.run { f in
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let file = f.base.appendingPathComponent("regular-file")
+                try Data().write(to: file)
+                for path in [file.path, f.base.appendingPathComponent("missing").path] {
+                    let result = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                    XCTAssertEqual(result, .unavailable)
+                }
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count)
+            }
+        }
+
+        func testAgentOpenAcceptsLegacySavedWorkspaceAtLookupAndPublication() async throws {
+            var destination = Fixture.model(id: Fixture.requestedID, name: "Legacy saved project")
+            // Use an existing macOS directory outside the test runner's temporary tree.
+            destination.repoPaths = ["/Users"]
+            destination.isEphemeral = false
+            destination.isSavedWorkspace = nil
+
+            XCTAssertTrue(WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(destination))
+            try await Fixture.run(seeds: [Fixture.standardSeeds[0], destination]) { f in
+                let manager = f.makeManager()
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let snapshot = await client.canonicalWorkspaceSnapshot(destination.id)
+                let metadata = try XCTUnwrap(snapshot?.document.metadata)
+                XCTAssertNil(metadata.isSavedWorkspace)
+                XCTAssertEqual(metadata.repoPaths, destination.repoPaths)
+
+                // Pass the model gate even if it regresses, so this also tests the canonical gate independently.
+                var candidate = destination
+                candidate.isSavedWorkspace = true
+                var didPublish = false
+                let eligible = await manager.agentOpenDestinationIsEligible(candidate) {
+                    didPublish = true
+                    return true
+                }
+                XCTAssertTrue(eligible)
+                XCTAssertTrue(didPublish)
+            }
+        }
+
+        func testAgentOpenRejectsAChangedNameOrRootListAtPublication() async throws {
+            var current = Fixture.model(id: Fixture.requestedID, name: "Current")
+            current.repoPaths = ["/Users"]
+            current.isEphemeral = false
+            current.isSavedWorkspace = true
+            try await Fixture.run(seeds: [Fixture.standardSeeds[0], current]) { f in
+                let manager = f.makeManager()
+                var renamed = current
+                renamed.name = "Shown for approval"
+                var relocated = current
+                relocated.repoPaths = ["/Library"]
+                for displayed in [renamed, relocated] {
+                    XCTAssertNotEqual(displayed.agentOpenDestination, current.agentOpenDestination)
+                    let accepted = await manager.agentOpenDestinationIsEligible(displayed) {
+                        XCTFail("A different saved destination reached publication")
+                        return true
+                    }
+                    XCTAssertFalse(accepted)
+                }
+                let accepted = await manager.agentOpenDestinationIsEligible(current)
+                XCTAssertTrue(accepted)
+            }
+        }
+
+        func testAgentOpenRejectsTemporaryAndExcludedDestinations() {
+            let exclusions: [(String, (inout WorkspaceModel) -> Void)] = [
+                ("ephemeral", { $0.isEphemeral = true }),
+                ("explicitly unsaved", { $0.isSavedWorkspace = false }),
+                ("legacy temporary root", { $0.repoPaths = ["/tmp/project"] }),
+                ("legacy RepoPrompt worktree", { $0.repoPaths = ["/Users/test/.repoprompt-worktrees/project"] }),
+                ("legacy Codex worktree", { $0.repoPaths = ["/Users/test/.codex/worktrees/project"] }),
+                ("system", { $0.isSystemWorkspace = true }),
+                ("hidden", { $0.isHiddenInMenus = true }),
+                ("consolidated", { $0.consolidatedIntoWorkspaceID = Fixture.defaultID })
+            ]
+            for (label, exclude) in exclusions {
+                var workspace = Fixture.model(id: Fixture.requestedID, name: "Legacy saved project")
+                workspace.repoPaths = ["/Users/test/project"]
+                exclude(&workspace)
+                XCTAssertFalse(WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(workspace), label)
+            }
+        }
+
+        func testAgentOpenRefusesWorkspaceHiddenAfterReloadBeforePublication() async throws {
+            let seeds = Fixture.standardSeeds.map { workspace in
+                var saved = workspace
+                if saved.id == Fixture.requestedID { saved.isSavedWorkspace = true }
+                return saved
+            }
+            try await Fixture.run(seeds: seeds) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let destination = try XCTUnwrap(manager.workspaces.first { $0.id == Fixture.requestedID })
+                let eligible = await manager.agentOpenDestinationIsEligible(destination)
+                XCTAssertTrue(eligible)
+
+                let entered = Signal("agent open reached active workspace publication")
+                let gate = f.makeGate()
+                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
+                    guard id == destination.id else { return }
+                    entered.fire()
+                    await gate.wait()
+                }
+                defer {
+                    manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+                    gate.release()
+                }
+                let recorder = f.makeRecorder(manager: manager)
+                let opening = f.startOwned {
+                    await manager.requestWorkspaceSwitch(to: destination, silent: true, requiresEligibleAgentDestination: true)
+                }
+                try await f.wait(entered)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let snapshot = await client.canonicalWorkspaceSnapshot(destination.id)
+                let record = try XCTUnwrap(snapshot)
+                var hidden = destination
+                hidden.isHiddenInMenus = true
+                let document = try DomainWorkspaceAuthorityClient.document(for: hidden, fileURL: record.document.fileURL)
+                let result = try await client.saveFailClosed(
+                    document, expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(result.saved?.disposition, .applied)
+                gate.release()
+                let switchResult = await opening.value
+                XCTAssertEqual(switchResult, .blocked("Saved workspace is unavailable."))
+                XCTAssertNotEqual(manager.activeWorkspaceID, destination.id)
+                XCTAssertFalse(recorder.emittedIDs.contains(destination.id))
+
+                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+                let ordinarySwitch = await manager.requestWorkspaceSwitch(to: destination, silent: true)
+                XCTAssertTrue(ordinarySwitch.didSwitch, "Ordinary switches still allow an explicitly selected hidden workspace")
+                XCTAssertEqual(manager.activeWorkspaceID, destination.id)
+            }
+        }
+
+        func testAgentOpenRefusesRootRemovedWhilePublicationGateIsHeld() async throws {
+            var destination = Fixture.model(id: Fixture.requestedID, name: "Saved project")
+            destination.isSavedWorkspace = true
+            try await Fixture.run(seeds: [Fixture.standardSeeds[0], destination], beforeRuntimeStart: { f in
+                let root = f.base.appendingPathComponent("repo", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                var rooted = destination
+                rooted.repoPaths = [root.path]
+                try f.writeDocument(rooted)
+            }) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let requested = try XCTUnwrap(manager.workspace(withID: destination.id))
+                let root = try XCTUnwrap(requested.repoPaths.first)
+                let ready = Signal("agent open reached catalog gate")
+                let held = Signal("catalog gate occupied")
+                let enter = f.makeGate()
+                let release = f.makeGate()
+                var attempts = 0
+                manager.agentOpenPublicationBoundaryForTesting = { id, entering in
+                    guard id == requested.id, entering else { return }
+                    attempts += 1
+                    guard attempts == 2 else { return }
+                    ready.fire()
+                    await enter.wait()
+                }
+                defer {
+                    manager.agentOpenPublicationBoundaryForTesting = nil
+                    enter.release()
+                    release.release()
+                }
+                var listenerCalls = 0
+                let token = manager.addWorkspaceDidSwitchListener(label: "Agent open removed root test") { workspace in
+                    if workspace?.id == requested.id { listenerCalls += 1 }
+                }
+                defer { manager.removeWorkspaceDidSwitchListener(token) }
+                let opening = f.startOwned {
+                    await manager.requestWorkspaceSwitch(to: requested, silent: true, requiresEligibleAgentDestination: true)
+                }
+                try await f.wait(ready)
+                let store = try XCTUnwrap(f.runtime).workspaceStore
+                let holder = f.startOwned {
+                    await store.withCanonicalWorkspacePublication(requested.id) { _, _ in
+                        await held.fire()
+                        await release.wait()
+                    }
+                }
+                try await f.wait(held)
+                let queued = Signal("agent open queued behind catalog gate")
+                let queuedExpectation = queued.expectation
+                await store.testSetCanonicalPublicationQueued { queuedExpectation.fulfill() }
+                enter.release()
+                try await f.wait(queued)
+                await store.testSetCanonicalPublicationQueued(nil)
+                try FileManager.default.removeItem(atPath: root)
+                release.release()
+                await holder.value
+                let result = await opening.value
+                XCTAssertEqual(result, .blocked("Saved workspace is unavailable."))
+                XCTAssertEqual(listenerCalls, 0)
+                XCTAssertNotEqual(manager.activeWorkspaceID, requested.id)
+            }
+        }
+
+        func testAgentOpenOrdersListenerPublicationAgainstHide() async throws {
+            for hideBeforePublication in [true, false] {
+                var destination = Fixture.model(id: Fixture.requestedID, name: "Saved project")
+                destination.isSavedWorkspace = true
+                try await Fixture.run(seeds: [Fixture.standardSeeds[0], destination]) { f in
+                    let window = f.makeWindow()
+                    let manager = window.workspaceManager
+                    await manager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    let requested = try XCTUnwrap(manager.workspace(withID: destination.id))
+                    let reached = Signal("agent open reached listener publication boundary")
+                    let gate = f.makeGate()
+                    var publicationAttempts = 0
+                    manager.agentOpenPublicationBoundaryForTesting = { id, entering in
+                        guard id == requested.id else { return }
+                        if entering { publicationAttempts += 1 }
+                        guard publicationAttempts == 2, entering == hideBeforePublication else { return }
+                        reached.fire()
+                        await gate.wait()
+                    }
+                    var listenerCalls = 0
+                    let token = manager.addWorkspaceDidSwitchListener(label: "Agent open ordering test") { workspace in
+                        if workspace?.id == requested.id {
+                            XCTAssertTrue(DomainWorkspacePublicationFence.isHeldForTesting)
+                            listenerCalls += 1
+                        }
+                    }
+                    defer {
+                        manager.removeWorkspaceDidSwitchListener(token)
+                        manager.agentOpenPublicationBoundaryForTesting = nil
+                        gate.release()
+                    }
+                    let opening = f.startOwned {
+                        await manager.requestWorkspaceSwitch(to: requested, silent: true, requiresEligibleAgentDestination: true)
+                    }
+                    try await f.wait(reached)
+                    XCTAssertEqual(listenerCalls, hideBeforePublication ? 0 : 1)
+                    let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                    let snapshot = await client.canonicalWorkspaceSnapshot(requested.id)
+                    let record = try XCTUnwrap(snapshot)
+                    var hidden = requested
+                    hidden.isHiddenInMenus = true
+                    let document = try DomainWorkspaceAuthorityClient.document(for: hidden, fileURL: record.document.fileURL)
+                    let saved = try await client.saveFailClosed(
+                        document, expectedWorkspaceRevision: record.revisions.workingRevision,
+                        expectedContentDigest: record.document.contentDigest
+                    )
+                    XCTAssertEqual(saved.saved?.disposition, .applied)
+                    gate.release()
+                    let result = await opening.value
+                    XCTAssertEqual(result, hideBeforePublication ? .blocked("Saved workspace is unavailable.") : .switched)
+                    XCTAssertEqual(listenerCalls, hideBeforePublication ? 0 : 1)
+                }
+            }
+        }
+
         // MARK: Workspace links
 
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {
@@ -2404,6 +2877,7 @@ import XCTest
                 await manager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
                 hydration.gate.release()
                 try await f.wait(recoveryEntered)
+                XCTAssertFalse(manager.hasCommittedRequestedWorkspaceSwitch, "Fallback recovery does not own the requested destination")
 
                 let teardown = f.startOwned { await window.tearDown() }
                 f.markTornDown(window)

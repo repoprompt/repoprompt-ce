@@ -363,7 +363,7 @@ final class AppGlobalMCPServiceComposition {
 
     private let networkManager: ServerNetworkManager
     private let appSettingsService: AppSettingsMCPService
-    private let windowRoutingService: WindowRoutingService
+    let windowRoutingService: WindowRoutingService
     private var registrationHandles: RegistrationHandles?
     private let registrationAttempt = SharedRegistrationAttempt<RegistrationHandles>()
     private var status: RegistrationStatus = .idle

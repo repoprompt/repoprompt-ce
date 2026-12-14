@@ -33,17 +33,39 @@ final class WorkspaceRootDirectoryProbe: @unchecked Sendable {
         attemptID: UUID,
         checkpoint: Checkpoint?
     ) async throws -> WorkspaceRootReadinessFailure.Availability? {
+        try await run(attemptID: attemptID, checkpoint: checkpoint) { try Self.readDirectories(paths) }
+    }
+
+    /// A blocked filesystem call keeps its slot until the worker actually exits.
+    /// Cancelling a timed-out caller does not admit an unbounded number of reads.
+    func read<Value: Sendable>(_ operation: @escaping @Sendable () throws -> Value?) async -> Value? {
+        await withTaskGroup(of: Value?.self) { group in
+            group.addTask { try? await self.run(attemptID: UUID(), checkpoint: nil, work: operation) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return nil
+            }
+            let value = await group.next() ?? nil
+            group.cancelAll()
+            return Task.isCancelled ? nil : value
+        }
+    }
+
+    private func run<Value: Sendable>(
+        attemptID: UUID, checkpoint: Checkpoint?,
+        work: @escaping @Sendable () throws -> Value
+    ) async throws -> Value {
         try Task.checkCancellation()
         let workerID = UUID()
         guard reserve(workerID) else { throw CapacityExceeded() }
         return try await CancellableProbe.run { complete in
             Task.detached(priority: .utility) { [self] in
-                let result: Result<WorkspaceRootReadinessFailure.Availability?, Error>
+                let result: Result<Value, Error>
                 do {
                     try Task.checkCancellation()
                     await checkpoint?(.init(attemptID: attemptID, workerID: workerID, phase: .beforeFileSystem))
                     try Task.checkCancellation()
-                    let value = try Self.readDirectories(paths)
+                    let value = try work()
                     await checkpoint?(.init(attemptID: attemptID, workerID: workerID, phase: .afterFileSystem))
                     try Task.checkCancellation()
                     result = .success(value)

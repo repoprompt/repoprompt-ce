@@ -460,6 +460,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     var rootEditBlocks: [UUID: Set<UUID>] = [:]
     var rootActivationGeneration: UInt64 = 0
     var rootReconciliationClosing = false
+    #if DEBUG
+        var agentOpenPublicationBoundaryForTesting: (@MainActor (UUID, Bool) async -> Void)?
+    #endif
+
     let rootDirectoryProbe = WorkspaceRootDirectoryProbe()
     var rootFlight: RootFlight?
     var pendingRootRequests: [RootRequest] = []

@@ -1640,6 +1640,14 @@ extension ServerNetworkManager {
         }
     }
 
+    func overseerWorkspaceOpenRouteToken(
+        runID: UUID, windowID: Int, tabID: UUID
+    ) async -> AgentSessionLinkRunCatalogRouteToken? {
+        guard let token = await authoritativeRunCatalogRouteToken(runID: runID, windowID: windowID, tabID: tabID),
+              let state = runPolicyStateByRunID[runID], state.taskLabelKind != .explore else { return nil }
+        return token
+    }
+
     /// Returns exact actor-owned route/policy/connection proof, independently of catalog discovery.
     func authoritativeRunCatalogRouteToken(
         runID: UUID,
