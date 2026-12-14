@@ -17,6 +17,9 @@ class WindowState: ObservableObject {
 
     /// Single shared MCP service instance across all windows
     static let sharedMCPService = AppGlobalMCPServiceComposition.transport
+    static var sharedMCPWindowRouting: WindowRoutingService {
+        AppGlobalMCPServiceComposition.shared.windowRoutingService
+    }
 
     // MARK: - Window identification
 
@@ -40,6 +43,12 @@ class WindowState: ObservableObject {
 
     /// Why this window was created (`nil` for SwiftUI's own launch/reopen window).
     let openIntent: MainWindowOpenIntent?
+
+    /// Registration and pending-window lookup must match the same request.
+    var mcpOpenRequestID: UUID? {
+        guard case let .mcp(requestID)? = openIntent else { return nil }
+        return requestID
+    }
 
     /// Pending frame/tab-group restoration applied as soon as `nsWindow` (and any tab host) attaches.
     var pendingRestorePlacement: WindowRestorePlacementPlanner.Placement?

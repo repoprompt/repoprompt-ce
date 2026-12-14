@@ -54,7 +54,7 @@ extension MCPServerViewModel {
                 && AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint) != nil
         }
         guard eligible() else { return ineligible }
-        let routing = AppGlobalMCPServiceComposition.shared.windowRoutingService
+        let routing = WindowState.sharedMCPWindowRouting
         let destination: WorkspaceModel.AgentOpenDestination
         let folderPlan: DomainWorkspaceAuthorityClient.AgentFolderPlan?
         switch selector {
@@ -112,7 +112,7 @@ extension MCPServerViewModel {
             case .resolved, .unavailable: return unavailable
             }
         }
-        _ = await WindowStatesManager.shared.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
+        await routing.waitForAgentWorkspaceRestore(id: id)
         try Task.checkCancellation()
         guard eligible() else { return ineligible }
         guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: window),

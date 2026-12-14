@@ -1215,6 +1215,11 @@ final class WindowRoutingService: Service {
         return newWindow
     }
 
+    func waitForAgentWorkspaceRestore(id: UUID) async {
+        // Use the same window registry that chooses and creates the destination.
+        _ = await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
+    }
+
     func savedWorkspaceForAgentOpen(id: UUID, source: WindowState) async -> WorkspaceModel? {
         if let client = source.workspaceManager.domainWorkspaceAuthorityClient {
             return await source.workspaceManager.savedAgentOpenDestination(id: id, client: client)
@@ -1329,7 +1334,7 @@ final class WindowRoutingService: Service {
     }
 
     private func isPendingAgentWindow(_ window: WindowState) -> Bool {
-        guard case let .mcp(requestID)? = window.openIntent else { return false }
+        guard let requestID = window.mcpOpenRequestID else { return false }
         return agentWorkspaceOpens.values.contains { $0.requestID == requestID }
     }
 

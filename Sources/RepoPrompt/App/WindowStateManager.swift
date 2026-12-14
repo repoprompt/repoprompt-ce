@@ -1086,7 +1086,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func windowOpenWaiterIndex(for newState: WindowState) -> Int? {
-        guard case let .mcp(requestID) = newState.openIntent else { return nil }
+        guard let requestID = newState.mcpOpenRequestID else { return nil }
         return windowOpenWaiters.firstIndex { waiter in
             waiter.intentRequestID == requestID && !waiter.excludeWindowIDs.contains(newState.windowID)
         }
