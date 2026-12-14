@@ -1038,7 +1038,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             let window = fixture.window
             let creation = await window.promptManager.createBlankComposeTab(
                 schedulesWorkspaceSave: false,
-                onBlankTabCreated: { tab in
+                onAgentDraftCreated: { tab in
                     let draft = fixture.viewModel.makeSession(for: tab.id)
                     draft.initializeUnboundConversation(isForegroundDraft: true)
                     fixture.viewModel.installRuntimeSession(draft)

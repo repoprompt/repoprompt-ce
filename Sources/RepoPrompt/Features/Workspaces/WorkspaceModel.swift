@@ -124,7 +124,14 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     /// Order of `sidebarGroup` among the workspace's groups, mirrored on every tab in the group.
     var sidebarGroupOrder: Int?
     var activeChatSessionID: UUID?
-    var activeAgentSessionID: UUID?
+    /// Only New Session creates this unbound draft. Ordinary compose tabs, copies
+    /// and provisional handoff carriers must never acquire first-send privileges.
+    var isForegroundAgentDraft = false
+    var activeAgentSessionID: UUID? {
+        didSet {
+            if activeAgentSessionID != nil { isForegroundAgentDraft = false }
+        }
+    }
 
     var selection: StoredSelection
     var expandedFolders: [String]
@@ -218,6 +225,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         sidebarGroupOrder = sidebarGroup == nil ? nil : try? c.decode(Int.self, forKey: .sidebarGroupOrder)
         activeChatSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeChatSessionID)
         activeAgentSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeAgentSessionID)
+        isForegroundAgentDraft = activeAgentSessionID == nil && (try? c.decode(Bool.self, forKey: .isForegroundAgentDraft)) == true
         selection = (try? c.decodeIfPresent(StoredSelection.self, forKey: .selection)) ?? .init()
         expandedFolders = try c.decodeIfPresent([String].self, forKey: .expandedFolders) ?? []
         promptText = try c.decodeIfPresent(String.self, forKey: .promptText) ?? ""
@@ -238,6 +246,9 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(sidebarGroupOrder, forKey: .sidebarGroupOrder)
         try c.encodeIfPresent(activeChatSessionID, forKey: .activeChatSessionID)
         try c.encodeIfPresent(activeAgentSessionID, forKey: .activeAgentSessionID)
+        if isForegroundAgentDraft, activeAgentSessionID == nil {
+            try c.encode(true, forKey: .isForegroundAgentDraft)
+        }
         try c.encode(selection, forKey: .selection)
         try c.encode(expandedFolders, forKey: .expandedFolders)
         try c.encode(promptText, forKey: .promptText)
@@ -257,6 +268,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         case sidebarGroupOrder
         case activeChatSessionID
         case activeAgentSessionID
+        case isForegroundAgentDraft
         case selection
         case expandedFolders
         case promptText

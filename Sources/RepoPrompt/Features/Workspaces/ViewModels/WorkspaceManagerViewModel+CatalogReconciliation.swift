@@ -695,7 +695,7 @@ extension WorkspaceManagerViewModel {
             projectedDigestsByWorkspaceID: digestsByWorkspaceID
         )
         var reconciledWorkspaces = recoveryOverlay.workspaces
-        preserveLocalUnpublishedComposeTabs(in: &reconciledWorkspaces, from: workspaces)
+        preserveLocalUnpublishedComposeTabs(in: &reconciledWorkspaces)
         applyVisibleComposeTabSelection(to: &reconciledWorkspaces)
         for projected in reconciledWorkspaces
             where decodedWorkspaceIDs.contains(projected.id) && !staleWorkspaceIDs.contains(projected.id)
@@ -823,6 +823,12 @@ extension WorkspaceManagerViewModel {
             let identity = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
             if unpublishedComposeTabEdits[identity] == edit { unpublishedComposeTabEdits.removeValue(forKey: identity) }
         }
+        for (tabID, revision) in write.acknowledgedDraftPresentations {
+            let key = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
+            if pendingDraftPresentations[key]?.revision == revision {
+                pendingDraftPresentations.removeValue(forKey: key)
+            }
+        }
         if !write.acknowledgedLocalUnpublishedComposeTabIDs.isEmpty,
            var pendingTabIDs = localUnpublishedComposeTabIDs[write.workspaceID]
         {
@@ -833,84 +839,6 @@ extension WorkspaceManagerViewModel {
                 localUnpublishedComposeTabIDs[write.workspaceID] = pendingTabIDs
             }
         }
-    }
-
-    func recordLocalUnpublishedComposeTab(_ tabID: UUID, workspaceID: UUID) {
-        localUnpublishedComposeTabIDs[workspaceID, default: []].insert(tabID)
-    }
-
-    func pruneLocalUnpublishedComposeTabs() {
-        guard !localUnpublishedComposeTabIDs.isEmpty else { return }
-        var next: [UUID: Set<UUID>] = [:]
-        for (workspaceID, tabIDs) in localUnpublishedComposeTabIDs {
-            guard let workspaceIndex = workspaceIndexMap[workspaceID],
-                  workspaces.indices.contains(workspaceIndex)
-            else { continue }
-            let remaining = tabIDs.filter { tabID in
-                guard let tabIndex = modelRoutingTabIndexes[workspaceID]?[tabID],
-                      workspaces[workspaceIndex].composeTabs.indices.contains(tabIndex)
-                else { return false }
-                return workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID == nil
-            }
-            if !remaining.isEmpty {
-                next[workspaceID] = remaining
-            }
-        }
-        localUnpublishedComposeTabIDs = next
-    }
-
-    /// Preserves locally created unpublished unbound compose tabs and active unsent foreground
-    /// Agent drafts in this window's active workspace when a canonical projection (for example,
-    /// from another running session's MCP context update) does not include them yet.
-    func preserveLocalUnpublishedComposeTabs(
-        in projectedWorkspaces: inout [WorkspaceModel],
-        from currentWorkspaces: [WorkspaceModel]
-    ) {
-        guard let activeWorkspaceID,
-              let projectedIndex = projectedWorkspaces.firstIndex(where: { $0.id == activeWorkspaceID }),
-              let current = currentWorkspaces.first(where: { $0.id == activeWorkspaceID })
-        else { return }
-        projectedWorkspaces[projectedIndex] = preservingLocalUnpublishedComposeTabs(
-            in: projectedWorkspaces[projectedIndex],
-            from: current
-        )
-    }
-
-    func preservingLocalUnpublishedComposeTabs(
-        in projected: WorkspaceModel,
-        from current: WorkspaceModel,
-        excludingTabIDs: Set<UUID> = []
-    ) -> WorkspaceModel {
-        guard projected.id == activeWorkspaceID, current.id == projected.id else { return projected }
-        let unpublishedIDs = localUnpublishedComposeTabIDs[projected.id] ?? []
-        var next = projected
-        var projectedComposeTabIDs = Set(next.composeTabs.map(\.id))
-        let projectedStashedTabIDs = Set(next.stashedTabs.map(\.tab.id))
-        if !unpublishedIDs.isEmpty {
-            let stashedUnpublished = unpublishedIDs.intersection(projectedStashedTabIDs)
-            if !stashedUnpublished.isEmpty {
-                var remaining = unpublishedIDs
-                remaining.subtract(stashedUnpublished)
-                if remaining.isEmpty {
-                    localUnpublishedComposeTabIDs.removeValue(forKey: projected.id)
-                } else {
-                    localUnpublishedComposeTabIDs[projected.id] = remaining
-                }
-            }
-        }
-        for (localIndex, localTab) in current.composeTabs.enumerated() {
-            guard localTab.activeAgentSessionID == nil,
-                  !excludingTabIDs.contains(localTab.id),
-                  !projectedComposeTabIDs.contains(localTab.id),
-                  !projectedStashedTabIDs.contains(localTab.id),
-                  canPresentComposeTab(workspaceID: projected.id, tabID: localTab.id),
-                  unpublishedIDs.contains(localTab.id)
-                  || isLocalForegroundDraftComposeTab?(projected.id, localTab.id) == true
-            else { continue }
-            next.composeTabs.insert(localTab, at: min(localIndex, next.composeTabs.count))
-            projectedComposeTabIDs.insert(localTab.id)
-        }
-        return next
     }
 
     /// Mirror committed archive rows without changing the editor of a different tab.

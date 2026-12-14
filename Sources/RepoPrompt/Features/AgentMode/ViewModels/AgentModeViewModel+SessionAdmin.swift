@@ -811,7 +811,12 @@ extension AgentModeViewModel {
     /// Whether `tabID` is currently an unsent foreground draft opened by New Session
     /// and not yet bound to a canonical Agent session.
     func isUnsentForegroundDraft(tabID: UUID) -> Bool {
-        sessions[tabID]?.localConversationOrigin == .foregroundDraft
+        if let session = sessions[tabID] { return session.localConversationOrigin == .foregroundDraft }
+        guard let workspaceManager, let workspaceID = workspaceManager.activeWorkspaceID,
+              !isAwaitingWorkspaceAdoption, sidebarRuntimeWorkspaceID == workspaceID
+        else { return false }
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+        return workspaceManager.composeTab(for: identity)?.isForegroundAgentDraft == true
     }
 
     /// Opening a composer is a presentation request. The first message owns the new
@@ -826,7 +831,7 @@ extension AgentModeViewModel {
         guard !isAwaitingWorkspaceAdoption else { return }
         guard case let .created(tab) = await promptManager.createBlankComposeTab(
             schedulesWorkspaceSave: false,
-            onBlankTabCreated: { [self] tab in
+            onAgentDraftCreated: { [self] tab in
                 guard runtimeHost === host, sessions[tab.id] == nil else { return false }
                 let draft = makeSession(for: tab.id)
                 draft.initializeUnboundConversation(isForegroundDraft: true)

@@ -491,17 +491,9 @@ extension WorkspaceManagerViewModel {
                mutation: mutation
            )
         {
-            var reconciled = preservingLocalUnpublishedComposeTabs(
-                in: canonical,
-                from: workspaces[index],
-                excludingTabIDs: [identity.tabID]
+            let reconciled = reconcilingDraftsAfterAdmission(
+                in: canonical, from: workspaces[index], excluding: identity.tabID
             )
-            if reconciled.id == activeWorkspaceID {
-                let selected = projectedComposeTabSelection(in: reconciled)
-                if reconciled.activeComposeTabID != selected {
-                    reconciled.activeComposeTabID = selected
-                }
-            }
             workspaces[index] = reconciled
             appliedCanonicalToUnchangedState = true
             localMatchesCanonical = reconciled == canonical
@@ -626,17 +618,9 @@ extension WorkspaceManagerViewModel {
         let managerProjection: WorkspaceModel
         let localMatchesCanonical: Bool
         if stateVersionUnchanged {
-            var reconciled = preservingLocalUnpublishedComposeTabs(
-                in: canonical,
-                from: workspaces[index],
-                excludingTabIDs: [identity.tabID]
+            let reconciled = reconcilingDraftsAfterAdmission(
+                in: canonical, from: workspaces[index], excluding: identity.tabID
             )
-            if reconciled.id == activeWorkspaceID {
-                let selected = projectedComposeTabSelection(in: reconciled)
-                if reconciled.activeComposeTabID != selected {
-                    reconciled.activeComposeTabID = selected
-                }
-            }
             managerProjection = reconciled
             localMatchesCanonical = reconciled == canonical
         } else {
@@ -775,17 +759,9 @@ extension WorkspaceManagerViewModel {
                workspaces.indices.contains(currentRemoval.workspaceIndex),
                workspaces[currentRemoval.workspaceIndex].id == identity.workspaceID
             {
-                var reconciled = preservingLocalUnpublishedComposeTabs(
-                    in: verified,
-                    from: workspaces[currentRemoval.workspaceIndex],
-                    excludingTabIDs: [identity.tabID]
+                let reconciled = reconcilingDraftsAfterAdmission(
+                    in: verified, from: workspaces[currentRemoval.workspaceIndex], excluding: identity.tabID
                 )
-                if reconciled.id == activeWorkspaceID {
-                    let selected = projectedComposeTabSelection(in: reconciled)
-                    if reconciled.activeComposeTabID != selected {
-                        reconciled.activeComposeTabID = selected
-                    }
-                }
                 workspaces[currentRemoval.workspaceIndex] = reconciled
                 if let promptMutation = currentRemoval.promptMutation {
                     switch promptMutation {

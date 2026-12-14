@@ -415,7 +415,7 @@ extension AgentModeViewModel {
     }
 
     /// Session-linked sidebar data source for runtime behavior and navigation.
-    /// Compose tabs stay hidden until they are explicitly linked to an Agent session.
+    /// Include foreground Agent drafts alongside bound sessions, keeping ordinary compose tabs hidden.
     func sidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
         buildSidebarSessions(
             for: tabs,
@@ -433,10 +433,14 @@ extension AgentModeViewModel {
         )
     }
 
-    private func sidebarUnsentForegroundDraftTabIDs(for workspaceID: UUID?) -> Set<UUID> {
-        guard sidebarRuntimeWorkspaceID == workspaceID else { return [] }
-        return Set(sessions.compactMap { tabID, session in
-            session.localConversationOrigin == .foregroundDraft ? tabID : nil
+    private func sidebarUnsentForegroundDraftTabIDs(for workspaceID: UUID?, tabs: [ComposeTabState]) -> Set<UUID> {
+        guard let workspaceID, sidebarRuntimeWorkspaceID == workspaceID else { return [] }
+        return Set(tabs.compactMap { tab in
+            guard tab.activeAgentSessionID == nil else { return nil }
+            if let live = sessions[tab.id] {
+                return live.localConversationOrigin == .foregroundDraft ? tab.id : nil
+            }
+            return tab.isForegroundAgentDraft ? tab.id : nil
         })
     }
 
@@ -446,7 +450,7 @@ extension AgentModeViewModel {
         includeComposeTabsWithoutAgentSessions: Bool
     ) -> [SidebarSession] {
         let restorePresentation = sidebarRestorePresentationKey
-        let unsentForegroundDraftTabIDs = sidebarUnsentForegroundDraftTabIDs(for: workspaceID)
+        let unsentForegroundDraftTabIDs = sidebarUnsentForegroundDraftTabIDs(for: workspaceID, tabs: tabs)
         let cacheKey = SidebarSessionRowsCacheKey(
             workspaceID: workspaceID,
             rowContentRevision: ui.sessionSidebar.snapshot.rowContentRevision,
@@ -630,7 +634,7 @@ extension AgentModeViewModel {
             restorePresentation: sidebarRestorePresentationKey,
             liveOverseerRelations: liveOverseerRelations,
             liveActiveTabIDs: sidebarSnapshot.sidebarTab == .active ? sidebarLiveActiveTabIDs() : [],
-            unsentForegroundDraftTabIDs: sidebarUnsentForegroundDraftTabIDs(for: workspaceID)
+            unsentForegroundDraftTabIDs: sidebarUnsentForegroundDraftTabIDs(for: workspaceID, tabs: composeTabs)
         )
         if let cached = sidebarListProjectionCache, cached.key == key {
             return cached.projection

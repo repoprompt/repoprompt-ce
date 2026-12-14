@@ -628,14 +628,18 @@ extension AgentModeViewModel {
             )
         }
         workspaceManager?.setLocalForegroundDraftComposeTabPredicate { [weak self] workspaceID, tabID in
-            guard let self,
-                  workspaceManager?.activeWorkspaceID == workspaceID,
-                  !isAwaitingWorkspaceAdoption,
-                  let session = sessions[tabID],
-                  session.isUnsentForegroundComposer
+            guard let self, !isAwaitingWorkspaceAdoption,
+                  let tab = workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+                  tab.activeAgentSessionID == nil
             else { return false }
+            guard let session = sessions[tabID] else {
+                // Reopening does not hydrate every tab. A stored pin still protects
+                // its own draft without creating a runtime writer for it.
+                return tab.isForegroundAgentDraft && tab.isPinned
+            }
+            guard session.isUnsentForegroundComposer else { return false }
             return tabID == currentTabID
-                || workspaceManager?.composeTab(with: tabID)?.isPinned == true
+                || tab.isPinned
                 || !draftRuntime.text(for: tabID).isEmpty
                 || !session.pendingFileAttachments.isEmpty
                 || !session.pendingTaggedFileAttachments.isEmpty
@@ -662,7 +666,7 @@ extension AgentModeViewModel {
                 }
                 if sessionID == nil,
                    workspace.id == ownedWorkspaceID,
-                   sessions[tab.id]?.isUnsentForegroundComposer == true
+                   tab.isForegroundAgentDraft || sessions[tab.id]?.isUnsentForegroundComposer == true
                 {
                     // Unsent foreground drafts (including pinned drafts and drafts entering
                     // first-send `.creating`) are preserved by unpublished-tab reconciliation

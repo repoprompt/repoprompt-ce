@@ -552,6 +552,7 @@ extension WorkspaceManagerViewModel {
         for (tabIndex, value) in updates {
             let previous = workspace.composeTabs[tabIndex]
             value.apply(to: &workspace.composeTabs[tabIndex])
+            recordDraftPresentation(workspace.composeTabs[tabIndex], replacing: previous, workspaceID: workspaceID)
             recordUnpublishedComposeTabEdit(workspace.composeTabs[tabIndex], replacing: previous, workspaceID: workspaceID)
         }
         composeTabPresentationPublication = (workspaceID, changed)

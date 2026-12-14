@@ -236,6 +236,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let requiredLocalProposal: WorkspaceModel?
         let acknowledgedComposeTabEdits: [UUID: ComposeTabState]
         let acknowledgedLocalUnpublishedComposeTabIDs: Set<UUID>
+        let acknowledgedDraftPresentations: [UUID: UUID]
     }
 
     struct PendingMetadataPatchWrite {
@@ -254,6 +255,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Unbound compose tabs created locally in this window that have not yet been acknowledged in
     /// canonical storage, keyed by workspace ID.
     var localUnpublishedComposeTabIDs: [UUID: Set<UUID>] = [:]
+    var pendingDraftPresentations: [WorkspaceSelectionIdentity: DraftPresentationEdit] = [:]
     var workspaceRenameIntentByID: [UUID: UUID] = [:]
     var workspaceHiddenIntentByID: [UUID: UUID] = [:]
     /// For each field with a pending choice in this window: the values observed before each of

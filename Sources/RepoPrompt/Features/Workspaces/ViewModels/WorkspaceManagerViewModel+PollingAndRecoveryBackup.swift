@@ -382,7 +382,8 @@ extension WorkspaceManagerViewModel {
             contentDigest: digest,
             requiredLocalProposal: permitsLocalDescendants ? nil : workspace,
             acknowledgedComposeTabEdits: acknowledgedComposeTabEdits,
-            acknowledgedLocalUnpublishedComposeTabIDs: acknowledgedLocalUnpublishedComposeTabIDs
+            acknowledgedLocalUnpublishedComposeTabIDs: acknowledgedLocalUnpublishedComposeTabIDs,
+            acknowledgedDraftPresentations: draftPresentationsIncluded(in: workspace)
         )
         for operationID in operationIDs {
             pendingFullDocumentWrites[operationID] = pending
