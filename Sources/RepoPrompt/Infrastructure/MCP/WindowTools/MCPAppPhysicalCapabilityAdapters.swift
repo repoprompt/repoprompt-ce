@@ -282,7 +282,8 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ input: WorkspaceExactFileInput,
         _ startLine1Based: Int?,
         _ lineCount: Int?,
-        _ lookupContext: WorkspaceLookupContext
+        _ lookupContext: WorkspaceLookupContext,
+        _ worktreeScope: ToolResultDTOs.WorktreeScopeDTO?
     ) async throws -> MCPAppFileReadResult
     typealias ReadSelectedAuthorizedGitArtifact = @MainActor @Sendable (
         _ requestedPath: String,
@@ -290,7 +291,8 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ startLine1Based: Int?,
         _ lineCount: Int?,
         _ metadata: MCPRequestMetadata,
-        _ lookupContext: WorkspaceLookupContext
+        _ lookupContext: WorkspaceLookupContext,
+        _ worktreeScope: ToolResultDTOs.WorktreeScopeDTO?
     ) async throws -> ToolResultDTOs.ReadFileReply?
     typealias EnqueueReadFileAutoSelection = @MainActor @Sendable (
         _ reply: ToolResultDTOs.ReadFileReply,

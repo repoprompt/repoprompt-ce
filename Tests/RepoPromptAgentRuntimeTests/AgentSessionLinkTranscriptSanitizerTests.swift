@@ -30,6 +30,59 @@ final class AgentSessionLinkTranscriptSanitizerTests: XCTestCase {
         XCTAssertTrue(items.allSatisfy { $0.toolName == nil && $0.toolStatus == nil })
     }
 
+    func testExternalContextIsRedactedAndClippedBeforeReadSerialization() throws {
+        let reference = "password=fixture \(home)/notes " + String(repeating: "é", count: 900)
+        let row = AgentChatItem.user("message", sequenceIndex: 0, externalInputMetadata: .init(
+            origin: .externalClient, clientLabel: "Private label", context: reference
+        ))
+        let full = try XCTUnwrap(AgentSessionLinkTranscriptSanitizer.sanitize(row: row, homeDirectory: home))
+        XCTAssertEqual(full.externalSource, .localClient)
+        let fullContext = try XCTUnwrap(full.externalContext)
+        XCTAssertTrue(fullContext.hasPrefix("password=[redacted] ~/notes "))
+        XCTAssertFalse(fullContext.contains(home))
+        XCTAssertFalse(fullContext.contains("fixture"))
+        XCTAssertLessThanOrEqual(fullContext.utf8.count, AgentSessionLinkTranscriptBudget.externalContextMaxBytes)
+        let page = AgentSessionLinkTranscriptSanitizer.page(
+            rows: [row], anchor: nil, direction: .start, maxItems: 1,
+            maxOutputBytes: 800, homeDirectory: home
+        )
+        let clipped = try XCTUnwrap(page.items.first)
+        let context = try XCTUnwrap(clipped.externalContext)
+        XCTAssertTrue(page.truncated)
+        XCTAssertLessThanOrEqual(page.outputUTF8Bytes, 800)
+        XCTAssertEqual(page.outputUTF8Bytes, AgentSessionLinkTranscriptBudget.pageEnvelopeBytes + clipped.utf8Cost)
+        XCTAssertEqual(clipped.text, "message")
+        XCTAssertTrue(fullContext.hasPrefix(context))
+        XCTAssertLessThan(context.utf8.count, fullContext.utf8.count)
+        XCTAssertEqual(clipped.externalSource, .localClient)
+        XCTAssertNil(clipped.crossSessionOrigin)
+
+        let longMessage = AgentChatItem.user(String(repeating: "x", count: 2000), sequenceIndex: 0, externalInputMetadata: row.externalInputMetadata)
+        let messagePage = AgentSessionLinkTranscriptSanitizer.page(
+            rows: [longMessage], anchor: nil, direction: .start, maxItems: 1,
+            maxOutputBytes: 800, homeDirectory: home
+        )
+        let message = try XCTUnwrap(messagePage.items.first)
+        XCTAssertEqual(message.externalSource, .localClient)
+        XCTAssertNil(message.externalContext)
+        XCTAssertTrue(message.text?.hasSuffix(AgentSessionLinkTranscriptBudget.clippedRowMarker) == true)
+        XCTAssertLessThanOrEqual(messagePage.outputUTF8Bytes, 800)
+    }
+
+    func testExternalProvenanceDoesNotChangeOversightOrLocalOrigin() throws {
+        let reader = UUID()
+        let attributed = AgentChatItem.user("link message", sequenceIndex: 1, crossSessionAttribution: .init(
+            sourceSessionID: reader, sourceName: "Private name", linkID: UUID()
+        ))
+        let local = AgentChatItem.user("human message", sequenceIndex: 0, userInputOrigin: .localComposer)
+        for (row, expected) in [(local, nil), (attributed, AgentSessionLinkTranscriptCrossSessionOrigin.thisSession)] {
+            let item = try XCTUnwrap(AgentSessionLinkTranscriptSanitizer.sanitize(row: row, readerSessionID: reader))
+            XCTAssertEqual(item.crossSessionOrigin, expected)
+            XCTAssertNil(item.externalSource)
+            XCTAssertNil(item.externalContext)
+        }
+    }
+
     func testToolRowsExposeOnlyNormalizedNameAndStatusWord() {
         let call = AgentChatItem.toolCall(
             name: "apply_edits",

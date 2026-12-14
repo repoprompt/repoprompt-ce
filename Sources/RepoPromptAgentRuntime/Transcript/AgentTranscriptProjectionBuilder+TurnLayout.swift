@@ -242,7 +242,7 @@ extension AgentTranscriptProjectionBuilder {
                 if context.replyPresentation {
                     archivedReplyBlocks(for: turn, archived: archived, context: context)
                 } else {
-                    compactedBlocks(for: turn, archived: archived, excludingQuiet: context.excludingQuiet)
+                    compactedBlocks(for: turn, archived: archived, context: context)
                 }
             }
         }
@@ -255,7 +255,8 @@ extension AgentTranscriptProjectionBuilder {
     }
 
     static func blockSequenceIndex(_ block: AgentTranscriptRenderBlock) -> Int {
-        if let rowSequence = block.rows.map(\.sequenceIndex).min() {
+        // Inline messages are only a subset of a group's children, not its ordering key.
+        if block.kind != .groupedHistory, let rowSequence = block.rows.map(\.sequenceIndex).min() {
             return rowSequence
         }
         if let groupedHistory = block.groupedHistory {

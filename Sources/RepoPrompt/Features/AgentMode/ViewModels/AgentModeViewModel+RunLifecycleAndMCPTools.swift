@@ -101,6 +101,34 @@ extension AgentModeViewModel {
         return .init(store: store, lookupSource: lookupSource)
     }
 
+    /// Visual starts borrow the window's existing workspace, not a prepared-host lease.
+    /// Freeze its launch path and bindings so an external input cannot follow a later projection.
+    private func captureVisualProviderLaunchInput(for command: AgentSessionRuntimeStore.Command) throws -> AgentProviderLaunchInput {
+        try command.requireCurrent()
+        let session = command.writer.session
+        let workspaceID = command.identity.workspaceID
+        guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
+              !session.worktreeBindingTransitionInProgress
+        else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        let fallback = workspacePathProvider()
+        let roots = manager.activeWorkspace?.repoPaths
+        let contextStore = promptManager?.workspaceFileContextStore
+        let bindings = session.worktreeBindings
+        return try .init(
+            origin: command, workspace: .init(fallbackWorkspacePath: fallback), bindings: bindings,
+            resourcesAreCurrent: { [weak self, weak manager, weak session] in
+                guard let self, let manager, let session else { return false }
+                return workspaceManager === manager && manager.activeWorkspaceID == workspaceID
+                    && manager.activeWorkspace?.repoPaths == roots
+                    && promptManager?.workspaceFileContextStore === contextStore
+                    && workspacePathProvider() == fallback && !session.worktreeBindingTransitionInProgress
+                    && session.worktreeBindings == bindings
+            }
+        )
+    }
+
     func makeRunStartEnvironment() -> AgentSessionRunStartRuntime.Environment {
         _ = persistenceRuntime
         var environment = AgentSessionRunStartRuntime.Environment(
@@ -123,6 +151,7 @@ extension AgentModeViewModel {
                 self.captureInitialThreadInput(tabID: session.tabID, workspace: self.runtimeInputWorkspaceSource(session: session))
             },
             composition: { self.runComposition },
+            captureVisualProviderLaunchInput: { try self.captureVisualProviderLaunchInput(for: $0) },
             workspaceCaptureOrder: .afterSkillExpansion
         )
         #if DEBUG
