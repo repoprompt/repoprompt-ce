@@ -1653,6 +1653,65 @@ private final class ExecutionCounter: @unchecked Sendable {
             await controller.resolvePendingApproval(allow: false, generation: events.generations[1])
         }
 
+        func testStrictDenialSurvivesDefaultApprovalModeChangeUntilCooldownEnds() async throws {
+            let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let strict = AdmissionLiveness()
+            let clock = AdmissionClock()
+            let events = AdmissionEvents()
+            let controller = ServerController(
+                installNetworkCallbacks: false, approvalDefaults: defaults,
+                strictConnectionApprovalEnabled: { strict.isLive },
+                monotonicNow: { clock.now }, processIsCurrent: { _ in true }
+            )
+            await controller.setApprovalCallback { _, generation, _ in events.prompt(generation) }
+            func reconnect() async {
+                await controller.test_requestApproval(
+                    clientID: "antigravity-client", principal: principal(),
+                    approve: { events.decide("allowed") }, deny: { events.decide("denied") }
+                )
+            }
+            await reconnect()
+            let first = try XCTUnwrap(events.generations.first)
+            await reconnect()
+            strict.close()
+            await controller.resolvePendingApproval(allow: false, generation: first)
+            clock.advance(59)
+            await reconnect()
+            XCTAssertEqual(events.decisions, ["denied", "denied", "denied"])
+            clock.advance(2)
+            await reconnect()
+            XCTAssertEqual(events.decisions.last, "allowed")
+            XCTAssertEqual(events.generations, [first])
+        }
+
+        func testRemovedAntigravityDefaultStaysRemovedAcrossRestart() async throws {
+            let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let client = "antigravity-client"
+            defaults.set([client, "my-client"], forKey: "mcp.alwaysAllowedClients")
+            let controller = ServerController(installNetworkCallbacks: false, approvalDefaults: defaults)
+            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient(client), "The dashboard needs to offer Remove")
+            await controller.setAlwaysAllowed(clientID: client, allowed: false)
+            let restarted = ServerController(
+                installNetworkCallbacks: false, approvalDefaults: defaults, strictConnectionApprovalEnabled: { false }
+            )
+            let names = await restarted.alwaysAllowedClientIDs()
+            XCTAssertFalse(names.contains(client))
+            XCTAssertTrue(names.contains("my-client"))
+            let events = AdmissionEvents()
+            await restarted.setApprovalCallback { _, generation, _ in events.prompt(generation) }
+            await restarted.test_requestApproval(clientID: client, approve: { events.decide("allowed") }, deny: {})
+            let generation = try XCTUnwrap(events.generations.first)
+            XCTAssertTrue(events.decisions.isEmpty)
+            await restarted.resolvePendingApproval(allow: true, generation: generation, alwaysAllow: true)
+            let restored = await restarted.alwaysAllowedClientIDs()
+            XCTAssertTrue(restored.contains(client))
+            XCTAssertEqual(events.decisions, ["allowed"])
+        }
+
         func testDenialCooldownDrainsQueuedRetriesAndDoesNotSlide() async {
             let clock = AdmissionClock()
             let controller = ServerController(
@@ -2303,23 +2362,29 @@ private final class ExecutionCounter: @unchecked Sendable {
             try await exerciseDecisionAfterSocketCloses(allow: true, strict: false, alwaysAllow: true)
         }
 
+        func testStrictDenialReleasesDefaultClientSlotAfterRelaxingApproval() async throws {
+            try await exerciseDecisionAfterSocketCloses(allow: false, relaxAfterDenial: true)
+        }
+
         private func exerciseDecisionAfterSocketCloses(
-            allow: Bool, strict: Bool = true, alwaysAllow: Bool = false
+            allow: Bool, strict: Bool = true, alwaysAllow: Bool = false, relaxAfterDenial: Bool = false
         ) async throws {
             let suite = "MCPConnectionApprovalTransportTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let network = ServerNetworkManager()
+            let clientName = relaxAfterDenial ? "antigravity-client" : "external-test-client"
+            let strictMode = AdmissionLiveness()
             let controller = ServerController(
                 networkManager: network, installNetworkCallbacks: false,
-                approvalDefaults: defaults, strictConnectionApprovalEnabled: { strict }
+                approvalDefaults: defaults, strictConnectionApprovalEnabled: { strict && strictMode.isLive }
             )
             let autoApprove = await controller.getAutoApproveAllClients()
             XCTAssertFalse(autoApprove, "This regression must exercise manual approval, not the global bypass")
             let prompted = expectation(description: "External initialize requests manual approval")
             let events = ApprovalEvents()
             await controller.setApprovalCallback { [weak controller] name, generation, path in
-                XCTAssertEqual(name, "external-test-client")
+                XCTAssertEqual(name, clientName)
                 XCTAssertEqual(path, MCPApprovalProcessIdentity.read(pid: getpid())?.executablePath)
                 events.prompt(generation)
                 if events.generations.count == 1 {
@@ -2329,7 +2394,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                     await controller?.resolvePendingApproval(allow: false, generation: generation)
                 }
             }
-            let first = try await makeConnection(network: network, controller: controller)
+            let first = try await makeConnection(network: network, controller: controller, clientName: clientName)
             let initialize = Task { try await first.client.connect(transport: first.transport) }
             await fulfillment(of: [prompted], timeout: 5)
             guard let generation = events.generations.first else {
@@ -2350,7 +2415,8 @@ private final class ExecutionCounter: @unchecked Sendable {
             let removed = await network.debugDirectAdmissionStateForTesting(connectionID: first.id)
             XCTAssertNil(removed.pendingClientID)
 
-            let second = try await makeConnection(network: network, controller: controller)
+            if relaxAfterDenial { strictMode.close() }
+            let second = try await makeConnection(network: network, controller: controller, clientName: clientName)
             do {
                 do {
                     _ = try await second.client.connect(transport: second.transport)
@@ -2363,6 +2429,8 @@ private final class ExecutionCounter: @unchecked Sendable {
                     let deniedIsLive = await network.isConnectionLiveForApproval(second.id)
                     let denied = await network.debugDirectAdmissionStateForTesting(connectionID: second.id)
                     XCTAssertFalse(deniedIsLive)
+                    XCTAssertNil(denied.indexedClientID)
+                    XCTAssertTrue(denied.activeClientIDs.isEmpty)
                     XCTAssertNil(denied.pendingClientID, "Cooldown rejection must release the reserved admission slot")
                 }
             } catch {
