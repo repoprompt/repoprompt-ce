@@ -66,12 +66,12 @@ import XCTest
                 waiter.cancel()
                 // The waiter owns the destructive reap; never race it from teardown.
                 _ = try? await waiter.value
-                Self.killAndReapIfStillOwned(pid)
+                ProcessTerminationCancellationTests.killAndReapIfStillOwned(pid)
             }
             // Hang backstop only, never the completion bound: a killed child always unblocks the reaper.
-            let watchdog = Task {
+            let watchdog = Task { @Sendable [pid] in
                 try await Task.sleep(nanoseconds: 15_000_000_000)
-                Self.signalIfStillOwned(pid, SIGKILL)
+                ProcessTerminationCancellationTests.signalIfStillOwned(pid, SIGKILL)
             }
             defer { watchdog.cancel() }
 
@@ -113,7 +113,7 @@ import XCTest
             addTeardownBlock {
                 // A readiness failure leaves the root unreaped; the orphaned descendant is not this
                 // process's child to reap, so the group kill is best effort.
-                Self.killAndReapIfStillOwned(rootPID)
+                ProcessTerminationCancellationTests.killAndReapIfStillOwned(rootPID)
                 _ = killpg(processGroupID, SIGKILL)
             }
             XCTAssertEqual(child.processGroupID, rootPID, "spawn must make the child its process-group leader")
@@ -142,7 +142,7 @@ import XCTest
                 }
             }
             cleanup.cancel()
-            let watchdog = Task {
+            let watchdog = Task { @Sendable [processGroupID] in
                 try await Task.sleep(nanoseconds: 15_000_000_000)
                 _ = killpg(processGroupID, SIGKILL)
             }
