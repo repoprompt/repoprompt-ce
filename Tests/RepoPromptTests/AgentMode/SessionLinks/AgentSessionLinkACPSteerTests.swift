@@ -1528,10 +1528,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         _ = try await authority.create(
-            workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+            workspaceA, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
         )
         _ = try await authority.create(
-            workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+            workspaceB, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
         )
         try await AsyncTestWait.waitUntil("project ACP workspaces A and B") {
             window.workspaceManager.workspace(withID: workspaceA.id) != nil

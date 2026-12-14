@@ -459,7 +459,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let createResult = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(createResult.disposition, .applied)
 

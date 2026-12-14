@@ -109,7 +109,7 @@ struct OracleConversationHistory {
             return session
         }
         let files = try await data.chatSessionFiles(for: workspace)
-        let stubs = await data.loadChatSessionStubs(from: files, maxConcurrent: 4).sessions
+        let stubs = await data.loadChatSessionStubs(from: files, for: workspace, maxConcurrent: 4).sessions
         let candidate: ChatSession
         if let id {
             let matches = stubs.filter { $0.id == UUID(uuidString: id) || $0.shortID == id }
@@ -125,9 +125,9 @@ struct OracleConversationHistory {
             candidate = match
         }
         try requireOwner(candidate)
-        guard let file = candidate.fileURL else { throw ChatToolError.internalError("Chat history file is unavailable") }
-        let full = try await data.loadChatSession(from: file)
-        guard full.id == candidate.id else { throw ChatToolError.invalidParams("Chat changed during lookup") }
+        guard let full = try await data.oracleSession(id: candidate.id, workspace: workspace),
+              full.composeTabID == candidate.composeTabID, id == nil || full.shortID == id || full.id == UUID(uuidString: id ?? "")
+        else { throw ChatToolError.invalidParams("Chat changed during lookup") }
         try requireOwner(full)
         return full
     }

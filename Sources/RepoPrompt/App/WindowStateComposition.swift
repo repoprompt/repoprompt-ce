@@ -202,7 +202,7 @@ enum WindowStateCompositionFactory {
         settings: GlobalSettingsStore, service: MCPService
     ) async throws {
         guard let activation = host.workspaceActivation, activation.workspaceLease === workspaceLease,
-              let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: workspaceLease.snapshot.document.documentBytes)
+              let workspace = try? WorkspaceModel.sessionWorkspace(from: workspaceLease.snapshot.document)
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let storage = AgentSessionStorageInputs(
             workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
@@ -212,7 +212,7 @@ enum WindowStateCompositionFactory {
         var persistence = storage.persistenceComposition(
             scope: host.scope, canonicalStorage: .init(workspaceID: workspace.id) { id in
                 guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
-                return try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
             }
         )
         persistence.canonicalDisplayName = { workspace, tabID in

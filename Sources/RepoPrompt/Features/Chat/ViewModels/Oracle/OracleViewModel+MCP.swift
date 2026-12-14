@@ -260,16 +260,12 @@ extension OracleViewModel {
         session.isListStub || (session.messages.isEmpty && session.effectiveMessageCount > 0)
     }
 
-    private func loadSessionForInspection(_ session: ChatSession) async throws -> ChatSession {
+    private func loadSessionForInspection(_ session: ChatSession, workspace: WorkspaceModel) async throws -> ChatSession {
+        guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw ChatToolError.invalidParams("Chat belongs to a different workspace") }
         guard sessionNeedsInspectionLoad(session) else { return session }
-        guard let fileURL = session.fileURL else {
-            throw ChatToolError.internalError("Chat session '\(session.shortID)' is missing its backing file")
-        }
-        do {
-            return try await chatData.loadChatSession(from: fileURL)
-        } catch {
-            throw ChatToolError.internalError("Failed to load chat session '\(session.shortID)'")
-        }
+        guard let current = try await chatData.oracleSession(id: session.id, workspace: workspace),
+              current.composeTabID == session.composeTabID else { throw ChatToolError.invalidParams("Chat changed during lookup") }
+        return current
     }
 
     @MainActor
@@ -285,7 +281,7 @@ extension OracleViewModel {
                 if let tabID, loaded.composeTabID != tabID {
                     throw ChatToolError.invalidParams("Chat with ID '\(rawID)' belongs to a different tab")
                 }
-                return try await loadSessionForInspection(loaded)
+                return try await loadSessionForInspection(loaded, workspace: workspace)
             }
         }
 
@@ -302,8 +298,8 @@ extension OracleViewModel {
         tabID: UUID?
     ) async throws -> ChatSession {
         if let tabID {
-            if let loaded = sessions(forTabID: tabID).sorted(by: { $0.savedAt > $1.savedAt }).first {
-                return try await loadSessionForInspection(loaded)
+            if let loaded = sessions(forTabID: tabID).filter({ $0.workspaceID == nil || $0.workspaceID == workspace.id }).sorted(by: { $0.savedAt > $1.savedAt }).first {
+                return try await loadSessionForInspection(loaded, workspace: workspace)
             }
             if let persisted = try await chatData.mostRecentSession(for: workspace, composeTabID: tabID) {
                 return persisted
@@ -311,8 +307,8 @@ extension OracleViewModel {
             throw ChatToolError.invalidParams("No chats found in the requested tab")
         }
 
-        if let loaded = sessions.sorted(by: { $0.savedAt > $1.savedAt }).first {
-            return try await loadSessionForInspection(loaded)
+        if let loaded = sessions.filter({ $0.workspaceID == nil || $0.workspaceID == workspace.id }).sorted(by: { $0.savedAt > $1.savedAt }).first {
+            return try await loadSessionForInspection(loaded, workspace: workspace)
         }
         if let persisted = try await chatData.mostRecentSession(for: workspace, composeTabID: nil) {
             return persisted

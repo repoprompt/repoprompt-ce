@@ -2678,7 +2678,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
 
@@ -2840,7 +2840,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
         try await AsyncTestWait.waitUntil("project codex workspace") {
@@ -2991,7 +2991,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
         try await AsyncTestWait.waitUntil("project codex row 1 workspace") {
@@ -3169,7 +3169,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         for workspace in [workspaceA, workspaceB] {
             _ = try await authority.create(
-                workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+                workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
             )
         }
         try await AsyncTestWait.waitUntil("project MCP effort workspaces") {
@@ -3324,10 +3324,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
 
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         _ = try await authority.create(
-            workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+            workspaceA, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
         )
         _ = try await authority.create(
-            workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+            workspaceB, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
         )
         try await AsyncTestWait.waitUntil("project waiting workspaces A and B") {
             window.workspaceManager.workspace(withID: workspaceA.id) != nil

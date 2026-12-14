@@ -4497,11 +4497,11 @@ import XCTest
             let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
             _ = try await authority.create(
                 workspaceA,
-                fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+                fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
             )
             _ = try await authority.create(
                 workspaceB,
-                fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+                fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
             )
             _ = try await AgentSessionDataService.shared.saveAgentSession(
                 AgentSession(

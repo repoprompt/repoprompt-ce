@@ -3,6 +3,7 @@ import OSLog
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -292,6 +293,30 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     var schemaVersion: Int
     var dateModified: Date
     var customStoragePath: URL?
+
+    /// Runtime-only witness supplied by the authority, never decoded from workspace bytes.
+    private(set) var registeredDocumentURL: URL?
+    private(set) var registeredStorageRoot: URL?
+
+    func registered(at document: URL) -> Self {
+        var copy = self
+        copy.registeredDocumentURL = document.standardizedFileURL
+        copy.registeredStorageRoot = nil
+        let root = document.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
+        if customStoragePath == nil, root.path != AppProfileLocations.current.workspaceRoot.standardizedFileURL.path,
+           let selected = WorkspaceStoragePreference.customStoragePath(),
+           root.path == AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: selected)).standardizedFileURL.path
+        {
+            copy.registeredStorageRoot = root
+        }
+        return copy
+    }
+
+    static func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> Self {
+        let workspace = try JSONDecoder().decode(Self.self, from: document.documentBytes)
+        guard workspace.id == document.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
+        return workspace.registered(at: document.fileURL)
+    }
 
     var isSystemWorkspace: Bool
     var isHiddenInMenus: Bool

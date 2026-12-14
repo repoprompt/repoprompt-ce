@@ -54,7 +54,10 @@ extension OracleViewModel {
             if target == nil, let id = session.workspaceID, let workspace = workspaceManager.workspace(withID: id) {
                 target = try await chatData.oracleSession(id: session.id, workspace: workspace)?.fileURL
             }
-            if let target, invalidateDeletedSnapshot.isCurrent() { try await chatData.deleteChatSessionFile(target) }
+            if let target, invalidateDeletedSnapshot.isCurrent() {
+                guard let workspace = workspaceForOracleAdmission(session.workspaceID) else { throw OracleGroupClaimError.conflict }
+                try await chatData.deleteChatSessionFile(target, id: session.id, for: workspace)
+            }
         } catch {
             setSessionOperationError(error.asFriendlyString())
             return
@@ -114,15 +117,20 @@ extension OracleViewModel {
 
         // 2) Delete chat JSON files only for this workspace
         do {
+            _ = try await chatData.chatSessionFiles(for: activeWS, requiringCompleteHistory: true)
+            guard invalidateDeletedSnapshot.isCurrent(), isActiveChatWorkspace(activeWS) else { return }
             let store = AppDomainRuntimeComposition.shared.oracleConversationStore
             try await store.deleteAllGroups(
                 ownerKind: "app-tab",
-                identifierPrefix: "workspace:\(activeWS.id.uuidString):tab:"
+                identifierPrefix: "workspace:\(activeWS.id.uuidString):tab:",
+                validateDeletion: chatData.groupDeletionGuard(for: activeWS, requiringCompleteHistory: true)
             )
-            let files = try await chatData.listChatSessions(for: activeWS)
+            let files = try await chatData.chatSessionFiles(for: activeWS, requiringCompleteHistory: true)
             for file in files {
-                try await chatData.deleteChatSessionFile(file)
+                try await chatData.deleteChatSessionFile(file, id: nil, for: activeWS, requiringCompleteHistory: true)
             }
+            guard try await chatData.chatSessionFiles(for: activeWS, requiringCompleteHistory: true).isEmpty
+            else { throw WorkspaceSessionLocation.Failure.conflictingHistory }
         } catch {
             setSessionOperationError(error.asFriendlyString())
             return
@@ -193,9 +201,13 @@ extension OracleViewModel {
         guard needsLoad else { return session }
 
         var resolved = session
-        if session.isListStub, let fileURL = session.fileURL {
+        if session.isListStub {
             do {
-                resolved = try await chatData.loadChatSession(from: fileURL)
+                guard let workspace = workspaceManager.activeWorkspace,
+                      session.workspaceID == nil || session.workspaceID == workspace.id,
+                      let full = try await chatData.oracleSession(id: session.id, workspace: workspace),
+                      full.composeTabID == session.composeTabID, isActiveChatWorkspace(workspace) else { return nil }
+                resolved = full
             } catch {
                 print("Warning: Failed to load full session for background use: \(error)")
                 return nil
@@ -317,7 +329,8 @@ extension OracleViewModel {
 
     func isActiveChatWorkspace(_ workspace: WorkspaceModel?) -> Bool {
         workspace?.id == workspaceManager.activeWorkspace?.id &&
-            workspace?.customStoragePath?.standardizedFileURL == workspaceManager.activeWorkspace?.customStoragePath?.standardizedFileURL
+            workspace?.customStoragePath?.standardizedFileURL == workspaceManager.activeWorkspace?.customStoragePath?.standardizedFileURL &&
+            workspace?.registeredDocumentURL?.standardizedFileURL == workspaceManager.activeWorkspace?.registeredDocumentURL?.standardizedFileURL
     }
 
     @MainActor
@@ -395,7 +408,7 @@ extension OracleViewModel {
             let listSessionsStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         do {
-            let files = try await chatData.listChatSessions(for: workspace)
+            let files = try await chatData.chatSessionFiles(for: workspace)
             #if DEBUG
                 listedFiles = files
             #endif
@@ -413,8 +426,8 @@ extension OracleViewModel {
             #if DEBUG
                 let loadStubsStartMS = restorePerfRecorder.timestampMSIfEnabled()
             #endif
-            let batch = await chatData.loadChatSessionStubs(
-                from: files,
+            let batch = try await chatData.listedChatSessionStubs(
+                from: files, for: workspace,
                 maxConcurrent: workspaceSwitchChatStubLoadConcurrency
             )
 
@@ -669,8 +682,10 @@ extension OracleViewModel {
             }
             let fullSession: ChatSession
             if sourceSession.isListStub {
-                guard let fileURL = sourceSession.fileURL, let loaded = try? await chatData.loadChatSession(from: fileURL),
-                      matchesSource(loaded) else { continue }
+                guard let workspace = workspaceManager.activeWorkspace,
+                      sourceSession.workspaceID == nil || sourceSession.workspaceID == workspace.id,
+                      let loaded = try? await chatData.oracleSession(id: sourceSession.id, workspace: workspace),
+                      isActiveChatWorkspace(workspace), matchesSource(loaded) else { continue }
                 fullSession = loaded
             } else {
                 fullSession = sourceSession
@@ -904,10 +919,10 @@ extension OracleViewModel {
             return
         }
 
-        dropMessagesSafely()
         if let fileURL = session.fileURL {
             await loadChatSession(from: fileURL)
         } else {
+            dropMessagesSafely()
             await reloadSessionFromMemory(session)
         }
     }
@@ -1031,7 +1046,14 @@ extension OracleViewModel {
     /// Loads the specified file (a ChatSession JSON) from disk, then updates in-memory.
     func loadChatSession(from fileURL: URL) async {
         do {
-            let session = try await chatData.loadChatSession(from: fileURL)
+            let name = fileURL.deletingPathExtension().lastPathComponent
+            guard let workspace = workspaceManager.activeWorkspace, name.hasPrefix("ChatSession-"),
+                  let id = UUID(uuidString: String(name.dropFirst("ChatSession-".count))),
+                  let session = try await chatData.oracleSession(id: id, workspace: workspace),
+                  session.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == fileURL.standardizedFileURL.resolvingSymlinksInPath().path,
+                  isActiveChatWorkspace(workspace)
+            else { throw ChatSessionError.invalidFilename("Cannot reload a chat outside the active workspace.") }
+            dropMessagesSafely()
             if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
                 sessions[idx] = session
             } else {
@@ -1146,9 +1168,10 @@ extension OracleViewModel {
 
         // Stub-safe: if the session is a stub (messages unloaded), we need to
         // load the full session from disk first to avoid wiping messages.
-        if session.isListStub, let fileURL = session.fileURL {
+        if session.isListStub {
             do {
-                let fullSession = try await chatData.loadChatSession(from: fileURL)
+                guard let fullSession = try await chatData.oracleSession(id: session.id, workspace: ws)
+                else { throw ChatSessionError.invalidFilename("Cannot locate the saved chat session.") }
                 // Merge any updated metadata from the stub into the full session
                 sessionToSave = fullSession
                 sessionToSave.name = session.name

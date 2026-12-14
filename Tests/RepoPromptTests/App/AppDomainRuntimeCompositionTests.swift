@@ -26,16 +26,18 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
     @MainActor
     func testVisibleCodexCompletesInvestigationThroughItsRegisteredRoute() async throws {
-        try await verifyVisibleInvestigation(.codexExec)
+        try await verifyVisibleInvestigation(.codexExec, renameTo: "Renamed")
     }
 
     @MainActor
-    private func verifyVisibleInvestigation(_ agent: AgentProviderKind) async throws {
+    private func verifyVisibleInvestigation(_ agent: AgentProviderKind, renameTo: String? = nil) async throws {
         let network = ServerNetworkManager.shared
         let wasRunning = await network.isRunning()
         addTeardownBlock { if !wasRunning { await network.stop() } }
         let sessionID = UUID()
-        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID, oracle: ControlledHostOracleTransport())
+        let fixture = try await makeVisibleHostPreparationFixture(
+            activeSessionID: sessionID, oracle: ControlledHostOracleTransport(), renameTo: renameTo
+        )
         let git = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
         try git.initializeRepository(at: fixture.root)
         try git.write("func savedHostNeedle() {}\n", to: "Witness.swift", at: fixture.root)
@@ -129,6 +131,21 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 let reply = try await call("context_builder", args)
                 XCTAssertEqual(reply.objectValue?["status"], .string("completed"))
                 if mode == "plan" {
+                    // Check the generated chat before any independent ask_oracle call can create history.
+                    let chatID = try XCTUnwrap(reply.objectValue?["plan"]?.objectValue?["chat_id"]?.stringValue)
+                    let chats = fixture.workspaceURL.deletingLastPathComponent().appendingPathComponent("Chats")
+                    if fixture.workspace.customStoragePath == nil {
+                        let sibling = fixture.runtime.configuration.workspaceStorageDirectory.appendingPathComponent(
+                            "Workspace-\(fixture.workspace.name)-\(fixture.workspace.id)/Chats"
+                        )
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: sibling.path))
+                    }
+                    let files = try FileManager.default.contentsOfDirectory(at: chats, includingPropertiesForKeys: nil)
+                    let generated = try files.filter { $0.lastPathComponent.hasPrefix("ChatSession-") && $0.pathExtension == "json" }
+                        .map { try JSONDecoder().decode(ChatSession.self, from: Data(contentsOf: $0)) }
+                    let saved = try XCTUnwrap(generated.first { $0.shortID == chatID })
+                    XCTAssertEqual(saved.workspaceID, fixture.workspace.id)
+                    XCTAssertEqual(saved.agentModeSessionID, sessionID)
                     let exported = try await call("read_file", ["path": XCTUnwrap(reply.objectValue?["oracle_export_path"])])
                     XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
                 }
@@ -330,7 +347,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let workspace = WorkspaceModel(name: "Original", repoPaths: [root.path], customStoragePath: directory.appendingPathComponent("saved"))
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
-            workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
         let activations = AgentWorkspaceSessionIndexStore()
@@ -1965,6 +1982,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     private func makeVisibleHostPreparationFixture(
         activeSessionID: UUID? = nil,
         oracle: ControlledHostOracleTransport? = nil,
+        renameTo: String? = nil,
         repoPaths: ((URL) -> [String])? = nil
     ) async throws -> VisibleHostPreparationFixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VisibleHost-\(UUID())")
@@ -1986,14 +2004,25 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         var workspace = WorkspaceModel(
             name: "Original",
             repoPaths: repoPaths?(root) ?? [root.path],
-            customStoragePath: directory.appendingPathComponent("saved", isDirectory: true)
+            customStoragePath: renameTo == nil ? directory.appendingPathComponent("saved", isDirectory: true) : nil
         )
         workspace.composeTabs = [ComposeTabState()]
         workspace.composeTabs[0].activeAgentSessionID = activeSessionID
-        let workspaceURL = runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        // Register the same document that owns this fixture's Agent and Chat sidecars.
+        let registered = workspace.customStoragePath ?? runtime.configuration.workspaceStorageDirectory
+            .appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id), isDirectory: true)
+        let workspaceURL = registered.appendingPathComponent("workspace.json")
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(workspace, fileURL: workspaceURL)
         XCTAssertEqual(created.disposition, .applied)
+        if let renameTo {
+            let renamed = await authority.updateMetadata(workspaceID: workspace.id, patch: .init(name: .set(renameTo)))
+            XCTAssertEqual(renamed.disposition, .applied)
+            let document = try XCTUnwrap(renamed.workspace).document
+            XCTAssertEqual(document.fileURL.standardizedFileURL, workspaceURL.standardizedFileURL)
+            workspace = try WorkspaceModel.sessionWorkspace(from: document)
+            XCTAssertEqual(workspace.name, renameTo)
+        }
 
         let (defaults, suiteName) = try makeIsolatedDefaults()
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }

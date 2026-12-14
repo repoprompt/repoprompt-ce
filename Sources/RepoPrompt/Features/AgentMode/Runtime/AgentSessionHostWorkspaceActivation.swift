@@ -183,7 +183,7 @@ final class AgentSessionHostWorkspaceActivation {
         if let savedTarget {
             guard savedTarget.entry.id == sessionID, savedTarget.tab.id == tabID,
                   !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
-                  let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
                   var tab = savedTarget.carrier(in: workspace) else { return nil }
             // A different session may be displayed on this carrier. Its title cannot
             // grant or veto automatic naming for the historical session.
@@ -313,7 +313,7 @@ final class AgentSessionHostWorkspaceActivation {
 
     private func admitsWorkspace(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
         guard let savedTarget else { return true }
-        guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes) else { return false }
+        guard let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document) else { return false }
         return savedTarget.carrier(in: workspace) != nil
     }
 
@@ -374,7 +374,7 @@ final class AgentSessionHostWorkspaceActivation {
         }
         let tabID = command.writer.session.tabID
         guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
-              var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+              var workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
               !workspace.composeTabsDecodeWasLossy,
               let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }

@@ -158,7 +158,7 @@ extension AgentRunHostAdmission {
             Self.allowsBoundStart(callerSessionID: creator, parentSessionID: parentSessionID)
         }
         func matchesCarrier(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
-            guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+            guard let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
                   workspace.id == workspaceID else { return false }
             let tabs = workspace.composeTabs.filter { $0.id == tabID }
             return tabs.count == 1 && tabs[0].activeAgentSessionID == sessionID
