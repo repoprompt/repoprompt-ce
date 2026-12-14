@@ -74,7 +74,7 @@ extension AgentSessionLinkRuntimeBridge {
         // must not turn an unchanged key into a second delivery.
         if let outcome = scopes.overseeInitialOutcome(requestID: request.id) { return outcome }
         scopes.beginOverseeInitialOutcome(requestID: request.id)
-        _ = scopes.installOverseeContinuation(requestID: request.id) { [weak self] scope in
+        let originalCaller = scopes.installOverseeContinuation(requestID: request.id) { [weak self] scope in
             guard let self else {
                 scopes.completeOverseeInitialOutcome(requestID: request.id, value: Self.overseeInitialResult(
                     result: "not_applied", code: "runtime_unavailable", subreason: "bridge_released",
@@ -97,8 +97,12 @@ extension AgentSessionLinkRuntimeBridge {
         if case .granted = state {
             // Join only preparation/link/initial delivery, never the ongoing status watch. A
             // standing grant is not a successful assignment until these effects actually settle.
-            let outcome = await scopes.waitForOverseeInitialOutcome(requestID: request.id)
-            guard await revalidateObserver(endpoint: observer) else {
+            let outcome = await scopes.waitForOverseeInitialOutcome(requestID: request.id, originalCaller: originalCaller)
+            let current = await revalidateObserver(endpoint: observer)
+            let canReturn = originalCaller
+                ? scopes.settleOverseeInitialResponse(requestID: request.id, callerIsCurrent: current)
+                : current && !Task.isCancelled
+            guard canReturn else {
                 return Self.overseeInitialResult(
                     result: "partial",
                     code: "caller_changed",
@@ -229,9 +233,20 @@ extension AgentSessionLinkRuntimeBridge {
                 receipt: acceptedReceipt,
                 retryable: retryable
             )
-            scopes.completeOverseeInitialOutcome(requestID: requestID, value: value)
-            // Only closed app codes/static detail enter this authority notice, never handler text.
-            notify("\(code); result=\(result); subreason=\(subreason); detail=\(detail); link_committed=\(linkCommitted); link_id=\(linkID?.uuidString ?? "unavailable"); next_call=session_admin {op:\"scope_status\"}; retryable=\(retryable)", continuing: continuing, deliveredNothing: result == "not_applied")
+            // Only closed app codes/static detail enter this notice, never handler text.
+            let detailText = "\(code); result=\(result); subreason=\(subreason); detail=\(detail); link_committed=\(linkCommitted); link_id=\(linkID?.uuidString ?? "unavailable"); next_call=session_admin {op:\"scope_status\"}; retryable=\(retryable)"
+            if code == "task_delivered" {
+                scopes.completeOverseeInitialOutcome(requestID: requestID, value: value) { [weak scopes] in
+                    scopes?.notifyOverseeContinuation(
+                        sessionID: observer.sessionID, tabID: observer.tabID, requestID: requestID,
+                        result: "oversee target=\(targetSessionID.uuidString); \(detailText)",
+                        continuing: continuing, outcome: code, targetSessionID: targetSessionID
+                    )
+                }
+            } else {
+                scopes.completeOverseeInitialOutcome(requestID: requestID, value: value)
+                notify(detailText, continuing: continuing, deliveredNothing: result == "not_applied")
+            }
         }
         func consentIsCurrent() -> Bool {
             scopes.reconcileGlobalAutoApprove()
@@ -364,19 +379,20 @@ extension AgentSessionLinkRuntimeBridge {
         }
         finish("task_delivered", subreason: receipt.deliveryState.rawValue, detail: "Delivery was accepted; automatically watching for a reply or pending interaction.", applied: true, continuing: true)
         #if DEBUG
+            var completedTimeouts = 0
             test_activeOverseeWatches += 1
             defer { test_activeOverseeWatches -= 1 }
         #endif
         var cursor = before?.waitCursor
-        var deadline = overseeWatchNow().addingTimeInterval(60)
         while consentIsCurrent() {
-            if overseeWatchNow() >= deadline {
-                notify("task_still_pending; automatic watch remains active; no user input is needed", continuing: true)
-                deadline = overseeWatchNow().addingTimeInterval(60)
-            }
+            #if DEBUG
+                let timeout = test_overseeWatchTimeout?(completedTimeouts) ?? 60
+            #else
+                let timeout: TimeInterval = 60
+            #endif
             let update = await wait(
                 requests: [.init(lease: watching.lease, cursor: cursor)], until: .change,
-                timeoutSeconds: max(0.01, deadline.timeIntervalSince(overseeWatchNow()))
+                timeoutSeconds: timeout
             )
             guard consentIsCurrent() else {
                 notify("watch_ended; result=partial; code=\(interruptionCode()); subreason=after_wait; detail=Delivery was already accepted; restore observation and read the target, do not resend; retryable=false; next_call=session_admin {op:\"scope_status\"}")
@@ -384,6 +400,16 @@ extension AgentSessionLinkRuntimeBridge {
             }
             if let state = update.targets.first {
                 cursor = state.waitCursor
+            }
+            // A timeout returns the unchanged snapshot, including any outstanding approval.
+            // Renew the wait without presenting that snapshot as a new decision.
+            if update.outcome == .timedOut {
+                #if DEBUG
+                    completedTimeouts += 1
+                #endif
+                continue
+            }
+            if let state = update.targets.first {
                 if state.snapshot.lastActivityAt > (before?.snapshot.lastActivityAt ?? .distantPast) {
                     switch state.snapshot.board.runOutcome {
                     case .failed:
@@ -407,12 +433,7 @@ extension AgentSessionLinkRuntimeBridge {
                     return
                 }
             }
-            if case .changed = update.outcome { continue }
-            if update.outcome == .timedOut {
-                // Sixty seconds bounds one wait, not ownership of the assigned task. Keep the
-                // app-owned continuation subscribed until a result/interaction or consent ends.
-                notify("task_still_pending; automatic watch remains active; no user input is needed", continuing: true)
-                deadline = overseeWatchNow().addingTimeInterval(60)
+            if case .changed = update.outcome {
                 continue
             }
             notify("watch_status=requires_poll; inspect agent_session_link poll/wait and continue the assigned work")

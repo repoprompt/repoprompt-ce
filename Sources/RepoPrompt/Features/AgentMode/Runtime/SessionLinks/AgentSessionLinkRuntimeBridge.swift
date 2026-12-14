@@ -395,8 +395,8 @@ final class AgentSessionLinkRuntimeBridge {
     private(set) var launchCoordinator: AgentSessionOversightLaunchCoordinator?
     var launchPreparedTargetIDs: Set<UUID> = []
     weak var launchPreparationWindowHost: (any PreparedAgentSessionRuntimeRegistry)?
-    var overseeWatchNow: @MainActor () -> Date = Date.init
     #if DEBUG
+        var test_overseeWatchTimeout: ((Int) -> TimeInterval)?
         var test_activeOverseeWatches = 0
     #endif
     /// The single process-wide durable-oversight level every window renders.
