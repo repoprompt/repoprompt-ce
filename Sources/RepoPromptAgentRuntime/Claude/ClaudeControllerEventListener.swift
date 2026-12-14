@@ -320,6 +320,15 @@ package final class ClaudeControllerEventListener {
         }
     }
 
+    package func cancelPendingApproval(_ id: String) {
+        subscription?.cancelPendingApproval(id)
+        for index in handoff.indices {
+            guard case let .approvalRequest(request) = handoff[index],
+                  request.requestID == .claudeControl(id) else { continue }
+            handoff[index] = .approvalCancelled(requestID: id)
+        }
+    }
+
     private func route(_ event: NativeAgentRuntimeEvent) {
         if let subscription {
             subscription.append(.native(event))

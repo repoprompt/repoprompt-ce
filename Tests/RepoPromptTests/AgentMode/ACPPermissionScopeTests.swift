@@ -237,6 +237,27 @@ final class ACPPermissionScopeTests: XCTestCase {
         }
     }
 
+    func testModeChangeNeedsBothCurrentRunAndCurrentProviderPermission() async throws {
+        for authorized in [false, true] {
+            for enabled in [false, true] {
+                let allow = authorized && enabled
+                let result = try await autoApprovalOutcome(
+                    toolCallJSON: #"{"toolCallId":"tool-1","title":"Test tool","kind":"execute"}"#,
+                    providerID: .cursor, pendingFullAccess: enabled, authorizeModeChange: authorized,
+                    expectedPendingAutoApproval: allow
+                )
+                XCTAssertTrue(result.approvalRequested)
+                XCTAssertEqual(result.outcome["optionId"], allow ? "allow_once" : "reject_once")
+            }
+        }
+        // This fixture never acknowledged a transition to OpenCode Full Access.
+        let standard = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-2","title":"Test tool","kind":"execute"}"#,
+            providerID: .openCode, pendingFullAccess: true, authorizeModeChange: true
+        )
+        XCTAssertEqual(standard.outcome["optionId"], "reject_once")
+    }
+
     func testPendingFullAccessRequiresCurrentFlagAndSupportedProvider() async throws {
         let supportedProviders: Set<ACPProviderID> = [.cursor, .antigravity]
         for providerID: ACPProviderID in [.openCode, .cursor, .antigravity, .grokBuild, .devin] {
@@ -345,6 +366,7 @@ final class ACPPermissionScopeTests: XCTestCase {
         ],
         fullAccess: Bool = false,
         pendingFullAccess: Bool? = nil,
+        authorizeModeChange: Bool? = nil,
         expectedPendingAutoApproval: Bool = false,
         manualDecision: AgentApprovalDecision = .decline,
         wireIDJSON: String = #""permission-1""#,
@@ -463,7 +485,18 @@ final class ACPPermissionScopeTests: XCTestCase {
                             }
                             let wrongIDSubmitted = await controller.respondToPendingPermissionRequestForFullAccess(id: "not-the-pending-request")
                             XCTAssertFalse(wrongIDSubmitted)
-                            let submitted = await controller.respondToPendingPermissionRequestForFullAccess(id: approval.requestID.displayValue)
+                            let submitted: Bool
+                            if let authorizeModeChange {
+                                let wrongRequest = await controller.respondToPendingPermissionAfterModeChange(
+                                    id: approval.requestID.displayValue, expectedID: UUID(), authorize: { true }
+                                )
+                                XCTAssertFalse(wrongRequest)
+                                submitted = await controller.respondToPendingPermissionAfterModeChange(
+                                    id: approval.requestID.displayValue, expectedID: approval.id, authorize: { authorizeModeChange }
+                                )
+                            } else {
+                                submitted = await controller.respondToPendingPermissionRequestForFullAccess(id: approval.requestID.displayValue)
+                            }
                             XCTAssertEqual(submitted, expectedPendingAutoApproval)
                             if submitted {
                                 let submittedAgain = await controller.respondToPendingPermissionRequestForFullAccess(id: approval.requestID.displayValue)

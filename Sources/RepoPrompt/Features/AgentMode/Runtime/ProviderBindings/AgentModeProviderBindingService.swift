@@ -226,52 +226,10 @@ final class AgentModeProviderBindingService {
             case .claude, .antigravity:
                 // The execution host observes live permission changes for these providers.
                 break
-            case .openCode:
-                let runtime = runtimePermission(for: session.selectedAgent, profile: session.permissionProfile)
-                guard let sessionModeID = runtime.acpSessionModeID,
-                      session.runState.isActive,
-                      let controller = session.acpController else { continue }
-                Task { @MainActor in
-                    let providerName = session.selectedAgent.displayName
-                    if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) applying \(providerName) session mode=\(sessionModeID)") }
-                    do {
-                        await controller.setAutoApproveAllToolPermissions(false)
-                        try await controller.setSessionMode(sessionModeID)
-                        await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                        if runtime.acceptsPendingACPApprovalWhenActivated {
-                            for pendingApproval in session.pendingApprovals {
-                                guard case .acp = pendingApproval.requestID,
-                                      session.removePendingApproval(id: pendingApproval.id) != nil
-                                else { continue }
-                                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
-                                await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
-                            }
-                        }
-                    } catch {
-                        if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) failed to apply \(providerName) session mode=\(sessionModeID) error=\(error.localizedDescription)") }
-                    }
-                    if session.tabID == currentTabID {
-                        updateActiveBindings(session)
-                    }
-                }
-            case .cursor:
-                let runtime = runtimePermission(for: session.selectedAgent, profile: session.permissionProfile)
-                guard session.runState.isActive, let controller = session.acpController else { continue }
-                Task { @MainActor in
-                    await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                    if runtime.autoApproveAllACPToolPermissions {
-                        for pendingApproval in session.pendingApprovals {
-                            guard case .acp = pendingApproval.requestID else { continue }
-                            let responded = await controller.respondToPendingPermissionRequestForFullAccess(id: pendingApproval.requestID.displayValue)
-                            if responded, session.removePendingApproval(id: pendingApproval.id) != nil {
-                                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
-                            }
-                        }
-                    }
-                    if session.tabID == currentTabID {
-                        updateActiveBindings(session)
-                    }
-                }
+            case .openCode, .cursor:
+                applyLiveACPPermissionPreferences(
+                    to: session, currentTabID: currentTabID, updateActiveBindings: updateActiveBindings
+                )
             case .grokBuild, .devin:
                 // These providers take their permission level as a launch-time CLI flag
                 // (`--always-approve` / `--permission-mode`); it applies to newly launched
@@ -285,6 +243,63 @@ final class AgentModeProviderBindingService {
             updateActiveBindings(active)
         } else if shouldRefreshGuidance {
             refreshGuidance()
+        }
+    }
+
+    private func applyLiveACPPermissionPreferences(
+        to session: AgentTabSession, currentTabID: UUID?,
+        updateActiveBindings: @escaping (AgentTabSession) -> Void
+    ) {
+        guard session.runState.isActive, let controller = session.acpController else { return }
+        let agent = session.selectedAgent
+        let profile = session.permissionProfile
+        let runtime = runtimePermission(for: agent, profile: profile)
+        let attempt = session.activeRunAttemptID
+        let binding = session.bindingTransitionGeneration
+        let runID = session.runID
+        let ownsRun: @MainActor @Sendable () -> Bool = { [weak session, weak controller] in
+            guard let session, let controller else { return false }
+            return session.runState.isActive && session.acpController === controller
+                && session.activeRunAttemptID == attempt && session.runID == runID
+                && session.bindingTransitionGeneration == binding && session.selectedAgent == agent
+        }
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak session] in
+            guard let self, let session, !Task.isCancelled, ownsRun() else { return false }
+            return session.permissionProfile == profile && runtimePermission(for: agent, profile: profile) == runtime
+        }
+        Task { @MainActor in
+            guard isCurrent() else { return }
+            do {
+                if agent == .openCode {
+                    guard let mode = runtime.acpSessionModeID else { return }
+                    await controller.setAutoApproveAllToolPermissions(false)
+                    guard isCurrent() else { return }
+                    try await controller.setSessionMode(mode)
+                } else {
+                    await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
+                }
+                guard isCurrent() else { return }
+                if runtime.acceptsPendingACPApprovalWhenActivated {
+                    for request in session.pendingApprovals {
+                        guard isCurrent() else { return }
+                        guard case .acp = request.requestID else { continue }
+                        let replied = await controller.respondToPendingPermissionAfterModeChange(
+                            id: request.requestID.displayValue, expectedID: request.id
+                        ) {
+                            await MainActor.run { isCurrent() && session.pendingApprovals.contains(request) }
+                        }
+                        guard ownsRun() else { return }
+                        if replied, session.pendingApprovals.contains(request), session.removePendingApproval(id: request.id) != nil {
+                            AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                        }
+                    }
+                }
+            } catch {
+                if AgentRuntimeProviderService.enableDebugLogging {
+                    print("[ACP-Runner] Failed to update \(agent.displayName) permissions: \(error.localizedDescription)")
+                }
+            }
+            if isCurrent(), session.tabID == currentTabID { updateActiveBindings(session) }
         }
     }
 
