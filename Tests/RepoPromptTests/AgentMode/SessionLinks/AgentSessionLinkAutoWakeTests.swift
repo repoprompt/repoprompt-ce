@@ -1,12 +1,14 @@
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+import RepoPromptCodexProvider
+@testable import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 @testable import RepoPromptMCPServer
 import RepoPromptRemoteProtocol
@@ -7625,6 +7627,73 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
+    func testAlternateRequestStyleCannotResendWithdrawnMessageOnlyWake() async throws {
+        for withdraw in [false, true] {
+            let fixture = try makeFixture(fenceProviderLaunch: true)
+            let session = fixture.session
+            session.selectedAgent = .codexExec
+            session.runState = .idle
+            try publishInventory(fixture, revision: 1, targetCount: 1)
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            let observer = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+            let source = Self.laneTargetEndpoint(0)
+            let ref = Self.laneReference(0)
+            let fence = DomainAgentSessionLinkRevocationFence()
+            let grant = DomainAgentSessionLinkGrant(id: ref.linkID, generation: ref.generation, observer: observer, target: source, createdAt: .distantPast, capabilities: [.poll])
+            runtime.test_agentSessionLinkOverseerMessageProof = { _ in
+                .init(grant: grant, fence: fence, consent: nil, now: { .distantPast })
+            }
+            let message = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+                occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: ref, messageSequence: 1),
+                sourceEndpoint: source, observerEndpoint: observer, queuedAt: .distantPast, body: "private wake"
+            )
+            runtime.agentSessionLinkPublishPassiveStatusNotices(Self.laneSnapshot(
+                observerEndpoint: observer, targetIndices: [], laneIndices: [0], overseerMessages: [message]
+            ), to: observer)
+            let claim = try reserveQuietWake(fixture)
+            XCTAssertEqual(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence, message.occurrence)
+            let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
+            XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
+            let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: claim.dispatchID, claim: claim, proof: proof)
+            XCTAssertFalse(released.mustAbortDispatch)
+            XCTAssertEqual(released.claim?.overseerMessage?.occurrence, message.occurrence)
+
+            let writes = OSAllocatedUnfairLock(initialState: [String]())
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: fixture.tabID, windowID: 1, workspacePaths: .uniform(nil),
+                options: .agentModeDefault(approvalPolicyProvider: { .onRequest }, sandboxModeProvider: { .readOnly }, approvalReviewerProvider: { .user }),
+                requestExecutor: { method, params, _ in
+                    XCTAssertEqual(method, "turn/start")
+                    let input = try XCTUnwrap(params?["input"] as? [[String: Any]])
+                    let text = try XCTUnwrap(input.first?["text"] as? String)
+                    let first = writes.withLock {
+                        $0.append(text)
+                        return $0.count == 1
+                    }
+                    if first {
+                        if withdraw { fence.revoke() }
+                        throw NSError(domain: "fixture", code: 1, userInfo: [NSLocalizedDescriptionKey: "unknown variant on-request"])
+                    }
+                    return ["turn": ["id": "accepted"]]
+                }
+            )
+            controller.test_installThreadState(threadID: "synthetic")
+            let receipt = try? await controller.startUserTurnWithPreparedPermissions(
+                text: released.text(""), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil
+            ) {
+                let retry = try runtime.agentSessionLinkRetryPendingBaseline(
+                    for: session, dispatchID: claim.dispatchID, claim: XCTUnwrap(released.claim), proof: proof
+                )
+                return AgentSessionLinkPromptComposer.decorated("", with: retry)
+            }
+            let attempts = writes.withLock { $0 }
+            XCTAssertEqual(attempts.first?.contains("private wake"), true)
+            XCTAssertEqual(attempts.count, withdraw ? 1 : 2)
+            XCTAssertEqual(receipt?.provisionalSubmissionID, withdraw ? nil : "accepted")
+            if !withdraw { XCTAssertEqual(attempts.last, attempts.first) }
+        }
+    }
+
     func testIdleWakeSwitchReservesOneLateMessageAtAntigravityCarrierLimit() async throws {
         let fixture = try makeFixture(fenceProviderLaunch: true)
         let runtime = fixture.viewModel.linkExecutionRuntime
@@ -11874,6 +11943,49 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertNotNil(successor.requiredAttentionOccurrence)
         XCTAssertFalse(fixture.session.oversight.autoWakeReevaluationOwed)
         XCTAssertEqual(fixture.session.runState, .running, "attention admission must not interrupt the active turn")
+    }
+
+    func testPeriodicRetryRetainsIndependentInputAfterOverseerMessageWithdrawal() async throws {
+        let (fixture, clock, observer) = try periodicFixture()
+        let session = fixture.session
+        defer { session.oversight.retirePeriodicScheduling() }
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let wakeID = try reservePeriodic(fixture, clock: clock, endpoint: observer)
+        let ref = Self.laneReference(0)
+        let source = Self.laneTargetEndpoint(0)
+        let fence = DomainAgentSessionLinkRevocationFence()
+        let grant = DomainAgentSessionLinkGrant(id: ref.linkID, generation: ref.generation, observer: observer, target: source, createdAt: .distantPast, capabilities: [.poll])
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in
+            .init(grant: grant, fence: fence, consent: nil, now: { .distantPast })
+        }
+        let message = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: ref, messageSequence: 1),
+            sourceEndpoint: source, observerEndpoint: observer, queuedAt: .distantPast, body: "Withdraw before retry"
+        )
+        runtime.agentSessionLinkPublishPassiveStatusNotices(Self.laneSnapshot(
+            observerEndpoint: observer, targetIndices: [], laneIndices: [0], overseerMessages: [message]
+        ), to: observer)
+        session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        let id = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+        let monitoring = runtime.agentSessionLinkDecoratedProviderText(
+            AgentSessionLinkExecutionRuntime.periodicWakeMessage, session: session, dispatchID: id
+        )
+        let claim = try XCTUnwrap(monitoring.claim)
+        XCTAssertEqual(claim.dispatchID.autoWakeID, wakeID)
+        let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: id))
+        let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: id, claim: claim, proof: proof)
+        let original = try XCTUnwrap(released.claim)
+        XCTAssertEqual(original.overseerMessage?.occurrence, message.occurrence)
+        fence.revoke()
+        XCTAssertThrowsError(try runtime.agentSessionLinkRetryPendingBaseline(
+            for: session, dispatchID: .codexNativeSend(UUID()), claim: original, proof: proof
+        ))
+        let retry = try runtime.agentSessionLinkRetryPendingBaseline(for: session, dispatchID: id, claim: original, proof: proof)
+        XCTAssertNil(retry?.overseerMessage)
+        XCTAssertNil(retry?.passive)
+        session.oversight.periodicIdleWakeEnabled = false
+        XCTAssertThrowsError(try runtime.agentSessionLinkRetryPendingBaseline(for: session, dispatchID: id, claim: original, proof: proof))
     }
 
     func testPeriodicEmptyQueueAcquiresAndAcceptsWithoutAClaimOrRoutineStamp() throws {

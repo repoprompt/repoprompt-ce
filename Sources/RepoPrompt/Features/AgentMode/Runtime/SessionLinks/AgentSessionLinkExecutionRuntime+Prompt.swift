@@ -1146,6 +1146,37 @@ extension AgentSessionLinkExecutionRuntime {
             && agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatchID)
     }
 
+    /// A rejected RPC did not pay its receipt. Retry the released baseline only, never a new
+    /// claim or optional Read decoration. The caller settles exactly the returned claim.
+    func agentSessionLinkRetryPendingBaseline(
+        for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        claim: AgentSessionLinkOutboundPromptClaim, proof: AgentSessionLinkProviderInputRelease.Proof?
+    ) throws -> AgentSessionLinkOutboundPromptClaim? {
+        if !claim.managedMetadataRequirements.isEmpty {
+            AgentSessionLinkRuntimeBridge.shared.reconcileManagedMetadataAuthority()
+        }
+        guard commands.isAvailable(), sessions[session.tabID] === session,
+              agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID) == claim.dispatchID
+        else { throw CancellationError() }
+        let context = agentSessionLinkPromptContext(for: session)
+        let current = context.map { agentSessionLinkPromptClaimStore.canRetryPendingClaim(claim, context: $0) } ?? false
+        // Only an already acquired periodic turn has independent input after losing its lane batch.
+        var requiresLaneBatch = claim.dispatchID.isAutoWakeFamily
+        if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic, attempt.wakeID == claim.dispatchID.autoWakeID {
+            guard attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID,
+                  attempt.observerEndpoint == claim.observerEndpoint,
+                  agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint)
+            else { throw CancellationError() }
+            requiresLaneBatch = false
+        }
+        let released = handoffLinkBaseline(
+            for: session, claim: claim.baselineOnly, proof: proof, isCurrent: current,
+            requiresLaneBatch: requiresLaneBatch, accepted: false
+        )
+        guard !released.mustAbortDispatch else { throw CancellationError() }
+        return released.claim
+    }
+
     /// Auth recovery has already paid its receipt. Preserve those immutable bytes rather than
     /// claiming a new batch, while still requiring current exact Manage at the final handoff.
     func agentSessionLinkHandoffAcceptedReplay(
@@ -1158,18 +1189,32 @@ extension AgentSessionLinkExecutionRuntime {
         let isCurrent = claim.map {
             agentSessionLinkCanReuseAcceptedPromptClaim($0, for: session, dispatchID: $0.dispatchID)
         } ?? false
+        return handoffLinkBaseline(
+            for: session, claim: claim, proof: proof, isCurrent: isCurrent,
+            requiresLaneBatch: requiresLaneBatch, accepted: true
+        )
+    }
+
+    private func handoffLinkBaseline(
+        for session: TabSession, claim: AgentSessionLinkOutboundPromptClaim?,
+        proof: AgentSessionLinkProviderInputRelease.Proof?, isCurrent: Bool,
+        requiresLaneBatch: Bool, accepted: Bool
+    ) -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
         let allowsOverseerMessages = sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
         return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
             claim, proof: proof, isCurrent: isCurrent, requiresLaneBatch: requiresLaneBatch,
             allowsOverseerMessages: allowsOverseerMessages,
             isOverseerMessageStillAuthorized: { message in
-                self.overseerMessageLinkStillAuthorized(message, for: session)
+                guard self.overseerMessageLinkStillAuthorized(message, for: session) else { return false }
+                // An accepted replay has already removed this occurrence from the queue.
+                return accepted || self.agentSessionLinkCurrentPassiveSnapshot(for: message.observerEndpoint)?
+                    .overseerMessages.contains { $0.occurrence == message.occurrence && $0.sourceEndpoint == message.sourceEndpoint } == true
             },
             wakeClaimSupportsAdmission: { candidate in
                 self.agentSessionLinkWakeClaimSupportsAdmission(
                     candidate,
                     for: session,
-                    isAcceptedReplay: true,
+                    isAcceptedReplay: accepted,
                     overseerMessageWasStripped: claim?.overseerMessage != nil && candidate.overseerMessage == nil
                 )
             }

@@ -8,7 +8,7 @@ import RepoPromptCodexProvider
 import RepoPromptSecureStorage
 import RepoPromptShared
 @_spi(TestSupport) @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import XCTest
 
 // MARK: - Shared support
@@ -1441,6 +1441,62 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 try input.assertConsumed()
             }
             vm.test_agentSessionLinkLocalInputReadProof = nil
+        }
+    }
+
+    func testExpectedTurnRetryRechecksOverseerMessageBeforeSecondSteer() async throws {
+        for withdraw in [false, true] {
+            let fixture = try makeFixture()
+            let session = fixture.session
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let owner = session.beginRunAttempt(source: "test.message.mismatch")
+            let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
+            XCTAssertEqual(prime, .sent)
+            fixture.controller.markActiveTurn(id: "turn-1")
+            await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
+
+            let observer = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            let source = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let fence = DomainAgentSessionLinkRevocationFence()
+            let grant = DomainAgentSessionLinkGrant(id: ref.linkID, generation: ref.generation, observer: observer, target: source, createdAt: .distantPast, capabilities: [.poll])
+            runtime.test_agentSessionLinkOverseerMessageProof = { _ in
+                .init(grant: grant, fence: fence, consent: nil, now: { .distantPast })
+            }
+            runtime.agentSessionLinkPublishPromptInventory(.init(
+                observerSessionID: observer.sessionID, linkSetRevision: 2,
+                items: [.init(targetSessionID: source.sessionID, displayName: "Worker", capabilityNames: ["poll"], reference: ref)]
+            ), to: observer)
+            var queue = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            queue.enable(samples: [.init(reference: ref, targetEndpoint: source, targetSessionID: source.sessionID, displayName: "Worker", status: .idle)], linkSetRevision: 2)
+            XCTAssertEqual(queue.enqueueOverseerMessage(reference: ref, sourceEndpoint: source, linkSetRevision: 2, body: "private update"), .accepted)
+            let occurrence = try XCTUnwrap(queue.snapshot.overseerMessages.first?.occurrence)
+            runtime.agentSessionLinkPublishPassiveStatusNotices(queue.snapshot, to: observer)
+
+            var writes: [String] = []
+            fixture.controller.steerHandler = { @MainActor text, expected in
+                writes.append(text)
+                if writes.count == 1 {
+                    if withdraw { fence.revoke() } // Keep the route and published inventory unchanged.
+                    throw CodexTurnSteerError.expectedTurnMismatch(
+                        expectedTurnID: expected, actualTurnID: "turn-2",
+                        failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                    )
+                }
+                XCTAssertEqual(expected, "turn-2")
+                return CodexTurnSteerReceipt(acceptedTurnID: expected)
+            }
+            defer { fixture.controller.steerHandler = nil }
+            let outcome = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "local steer", attachments: [])
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(writes.count, 2)
+            XCTAssertEqual(writes.first?.contains("private update"), true)
+            let accepted = try XCTUnwrap(writes.last)
+            XCTAssertEqual(accepted.components(separatedBy: "local steer").count, 2)
+            XCTAssertEqual(accepted.contains("private update"), !withdraw)
+            let receipt = session.codexPendingAuthRetryTurn?.monitoringClaim?.passive?.receipt
+            XCTAssertEqual(receipt?.deliveredOverseerMessageOccurrences ?? [], withdraw ? [] : [occurrence])
         }
     }
 

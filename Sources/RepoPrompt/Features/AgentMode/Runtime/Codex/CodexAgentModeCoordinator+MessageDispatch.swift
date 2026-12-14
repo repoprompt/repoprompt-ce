@@ -797,7 +797,16 @@ extension CodexAgentModeCoordinator {
                                 model: physicalSelection.model,
                                 reasoningEffort: physicalSelection.reasoningEffort,
                                 serviceTier: physicalSelection.serviceTier
-                            )
+                            ) {
+                                guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                                guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }
+                                releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                                    for: session, dispatchID: promptDispatchID, claim: claim, proof: proof
+                                )
+                                let baseline = AgentSessionLinkPromptComposer.decorated(text, with: releasedMonitoringClaim)
+                                let retry = parkedNote.map { $0.frame + "\n\n" + baseline } ?? baseline
+                                return oracleAwareness?.decorating(retry) ?? retry
+                            }
                             session.oracleBackgroundAwareness.accept(oracleAwareness)
                         } catch {
                             if let noteDispatchID {
@@ -848,6 +857,7 @@ extension CodexAgentModeCoordinator {
                     session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexSteerAccepted() }
                     persistenceRuntime?.scheduleSave(for: session)
                 }
+                var steerProof: AgentSessionLinkProviderInputRelease.Proof?
                 do {
                     preparedSteerAuthRetryTurn = session.codexPendingAuthRetryTurn
                     guard await providerLaunchInput?.validate(for: session) ?? true,
@@ -855,6 +865,7 @@ extension CodexAgentModeCoordinator {
                           await validateInputResources?() ?? true,
                           ownsPhysicalSendAfterProof(allowSelfNote: false) else { throw CancellationError() }
                     let proof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
+                    steerProof = proof
                     guard ownsPhysicalSendAfterProof(allowSelfNote: false)
                     else { throw CancellationError() }
                     guard acquireFinalizedAgentSessionLinkDispatch() else { throw CancellationError() }
@@ -930,6 +941,25 @@ extension CodexAgentModeCoordinator {
                     else {
                         throw mismatch
                     }
+                    guard await computerUsePhysicalDispatchIsCurrent() else {
+                        return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
+                    }
+                    if let claim = releasedMonitoringClaim, claim.requiresProviderInputProof {
+                        do {
+                            guard ownsPhysicalSendAfterProof(allowSelfNote: false), session.activeRunOwnership == ownership,
+                                  session.codexAuthoritativeActiveTurn == identity, authoritativeCodexTurnIsCurrent(identity, session: session),
+                                  let linkExecutionRuntime else { throw CancellationError() }
+                            releasedMonitoringClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                                for: session, dispatchID: promptDispatchID, claim: claim, proof: steerProof
+                            )
+                        } catch {
+                            // The first steer was definitively refused; a veto is not a failed second write.
+                            if writerReceipt.disposition(for: session) == .current, session.activeRunOwnership == ownership {
+                                attemptedPhysicalSend = false
+                            }
+                            throw error
+                        }
+                    }
                     logCodex(
                         "[AgentModeVM] sendCodexNativeMessage: retrying turn/steer once expected=\(expectedTurnID) actual=\(actualTurnID)"
                     )
@@ -939,9 +969,6 @@ extension CodexAgentModeCoordinator {
                     )
                     session.codexPendingSteerLifecycleReconciliation = reconciliation
                     do {
-                        guard await computerUsePhysicalDispatchIsCurrent() else {
-                            return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
-                        }
                         // This logical input already crossed handoff. A bounded transport retry
                         // reuses only its exact baseline; optional inputs never replay.
                         let retryText = releasedMonitoringClaim.map { AgentSessionLinkPromptComposer.decorated(text, with: $0) } ?? text
