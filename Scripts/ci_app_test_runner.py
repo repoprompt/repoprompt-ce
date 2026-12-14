@@ -1169,11 +1169,23 @@ def execute_logged(
         timed_out = False
         session_stopped = False
 
+        def cancellation_guard():
+            return (process_session.defer_cancellation_during_cleanup()
+                    if install_sigterm else contextlib.nullcontext())
+
+        def leader_running():
+            # After pipe EOF a live child still needs polling. A signal exception
+            # inside Popen.poll() can strand the waitpid lock needed by cleanup.
+            with cancellation_guard():
+                return process.poll() is None
+
         def stop_session():
             nonlocal session_stopped
             if not session_stopped:
-                process_session.terminate_session(process, escalation=((signal.SIGKILL, 1),))
-                session_stopped = True
+                with cancellation_guard():
+                    process_session.terminate_session(process, escalation=((signal.SIGKILL, 1),))
+                    process.wait(timeout=5)
+                    session_stopped = True
 
         decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
 
@@ -1188,7 +1200,7 @@ def execute_logged(
             with process.stdout, selectors.DefaultSelector() as selector:
                 os.set_blocking(process.stdout.fileno(), False)
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while selector.get_map() or process.poll() is None:
+                while selector.get_map() or leader_running():
                     if cancel_event is not None and cancel_event.is_set():
                         stop_session()
                         break
@@ -1226,14 +1238,7 @@ def execute_logged(
             return (124 if timed_out else status), ''.join(chunks)
         finally:
             try:
-                cleanup_guard = (
-                    process_session.defer_cancellation_during_cleanup()
-                    if install_sigterm
-                    else contextlib.nullcontext()
-                )
-                with cleanup_guard:
-                    stop_session()
-                    process.wait(timeout=5)
+                stop_session()
             finally:
                 if active_processes is not None and active_lock is not None:
                     with active_lock:
@@ -1355,13 +1360,18 @@ def run_selected_suites(
         in_main_thread = threading.current_thread() is threading.main_thread()
         previous_sigterm = signal.getsignal(signal.SIGTERM) if in_main_thread else None
 
-        def handle_sigterm(signum, _frame):
+        def stop_active_suites():
             cancel_event.set()
             with active_lock:
                 procs = list(active_processes)
             for proc in procs:
                 process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
-            raise SystemExit(128 + signum)
+
+        def handle_sigterm(signum, _frame):
+            # Keep repeated signals out of both the active set and child wait locks.
+            with process_session.defer_cancellation_during_cleanup():
+                stop_active_suites()
+                raise SystemExit(128 + signum)
 
         def run_one(suite: str) -> tuple[str, str, int, str | None, Path | None]:
             command = command_for_suite(
@@ -1415,14 +1425,14 @@ def run_selected_suites(
                             out_log.write(per_suite_log.read_text(encoding='utf-8', errors='replace'))
                     record_suite_result(suite, sandbox_dir, return_code, transcript)
         finally:
-            cancel_event.set()
-            with active_lock:
-                procs = list(active_processes)
-            for proc in procs:
-                with process_session.defer_cancellation_during_cleanup():
-                    process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
-            if in_main_thread and previous_sigterm is not None:
-                signal.signal(signal.SIGTERM, previous_sigterm)
+            try:
+                guard = (process_session.defer_cancellation_during_cleanup()
+                         if in_main_thread else contextlib.nullcontext())
+                with guard:
+                    stop_active_suites()
+            finally:
+                if in_main_thread and previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
     if failures:
         print(f'::error::Shard {shard_index}/{shard_count}: {len(failures)} of {len(suites)} suites failed; '
               'all assigned suites were attempted once, no success receipt was published',

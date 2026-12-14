@@ -222,6 +222,18 @@ while True: signal.pause()
 import ci_app_test_runner as runner, os, socket
 from pathlib import Path
 barrier = socket.socket(fileno={barrier.fileno()})
+if {already_cancelling!r}:
+    # The leader closes both pipes before parking. Interrupt the first poll
+    # while the wrapper would otherwise be vulnerable to a stranded wait lock.
+    poll = runner.subprocess.Popen.poll
+    def gated_poll(process):
+        runner.subprocess.Popen.poll = poll
+        barrier.sendall(b'P')
+        barrier.recv(1)
+        status = poll(process)
+        barrier.sendall(b'D')
+        return status
+    runner.subprocess.Popen.poll = gated_poll
 inventory = runner.process_session.session_process_groups
 def gated_inventory(session_id):
     runner.process_session.session_process_groups = inventory
@@ -249,7 +261,10 @@ runner.execute_logged({[sys.executable, '-u', '-c', source]!r}, None,
                                 observed += os.read(key.fd, 65536)
                     child_pid = int(observed.split(b'leader=')[1].splitlines()[0])
                     if already_cancelling:
+                        self.assertEqual(control.recv(1), b'P')
                         process.terminate()
+                        control.sendall(b'G')
+                        self.assertEqual(control.recv(1), b'D', 'cancellation interrupted the leader poll')
                     self.assertEqual(control.recv(1), b'R')
                     os.kill(process.pid, repeated_signal)
                     control.sendall(b'G')
@@ -266,6 +281,49 @@ runner.execute_logged({[sys.executable, '-u', '-c', source]!r}, None,
                             os.kill(child_pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
+
+    def test_parallel_cancellation_cannot_reenter_child_cleanup(self):
+        suites = {'Core.Alpha': ('Core.Alpha/testOne',), 'Core.Beta': ('Core.Beta/testOne',)}
+        stopping = []
+        active = None
+
+        def register(*args, active_processes, active_lock, **kwargs):
+            nonlocal active
+            with active_lock:
+                active = active_processes
+                active.add(object())
+            return 0, ''
+
+        def cancel(futures):
+            for future in futures:
+                future.result(timeout=5)
+            self.assertEqual(len(active), 2)
+            signal.raise_signal(signal.SIGTERM)
+
+        def terminate(process, **kwargs):
+            stopping.append(process)
+            if len(stopping) == 1:
+                # A second signal must not try to reacquire the first child's wait lock.
+                signal.raise_signal(signal.SIGTERM)
+            active.remove(process)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(runner, 'compile_userdefaults_sandbox_dylib', return_value=None), \
+                mock.patch.object(runner, 'execute_logged', register), \
+                mock.patch.object(runner, 'as_completed', cancel), \
+                mock.patch.object(runner.process_session, 'terminate_session', terminate):
+            root = Path(directory)
+            receipt = root / 'shard.json'
+            with self.assertRaises(SystemExit) as cancelled:
+                runner.run_selected_suites(
+                    tuple(suites), swift_binary='swift', cwd=root, sandbox_root=root / 'sandbox',
+                    bundle_selection=runner.BundleSelection(root / 'Tests.xctest', {}, ('xctest',)),
+                    suite_methods=suites, receipt_path=receipt, jobs=2,
+                )
+            self.assertEqual(cancelled.exception.code, 143)
+            self.assertEqual(len(stopping), 2)
+            self.assertFalse(active)
+            self.assertFalse(receipt.exists())
 
     def test_timed_out_suite_removes_stale_success_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
