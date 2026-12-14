@@ -462,7 +462,9 @@ final class AppGlobalMCPServiceComposition {
         status = .registering
         let attempt = registrationAttempt.start {
             @MainActor [runtime, networkManager, appSettingsService, windowRoutingService] in
+            MCPCanonicalToolSchemaCache.startPreparing()
             try await runtime.start()
+            await MCPCanonicalToolSchemaCache.prepareForUse()
             await windowRoutingService.prepareDomainTools()
             let appSettingsTools = await appSettingsService.tools
             let windowRoutingTools = await windowRoutingService.tools

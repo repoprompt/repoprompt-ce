@@ -20,6 +20,12 @@ package enum MCPDomainCanonicalToolDefinitions {
         definitionsByName[name]
     }
 
+    /// Decode the catalog and build its name index on the calling executor.
+    /// Run off the main actor. Returns the number of indexed tools.
+    package static func warmUp() -> Int {
+        definitionsByName.count
+    }
+
     /// Deterministic, human-readable review projection. Runtime composition never loads this
     /// representation; the checked-in generated artifact is guarded byte-for-byte by tests.
     package static func reviewSnapshotData() throws -> Data {

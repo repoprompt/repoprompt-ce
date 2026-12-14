@@ -34,7 +34,9 @@ extension MCPServerViewModel {
     /// -----------------------------------------------------------------
     var windowMCPTools: [Tool] {
         get async {
-            await windowToolCatalogService.tools
+            // Remote Context Builder can request these tools before the window enables MCP.
+            await MCPCanonicalToolSchemaCache.prepareForUse()
+            return await windowToolCatalogService.tools
         }
     }
 
