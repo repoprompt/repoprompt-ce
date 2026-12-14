@@ -12,6 +12,7 @@ extension ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
@@ -131,8 +132,12 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return .cancelled
             }
+            // Managed rollover authority can change while provider startup or proof suspends.
+            let currentInput = startOutcome?.acpInitialProvenance?.allSatisfy { intent in
+                intent.managed.map { session.admitsManagedACPSteering($0) } != false && intent.runtimeInputAdmission?.isCurrent() != false
+            }
             guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false,
-                  antigravityPermissionIsCurrent()
+                  currentInput != false, antigravityPermissionIsCurrent()
             else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
@@ -168,7 +173,7 @@ extension ACPIntegratedAgentModeRunner {
         }
 
         if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
-           !antigravityHostIsDrained(runID) || toolTrackingState.controllerByTabID[session.tabID]?.isTracking(runID: runID, attemptID: owner.attemptID) != true
+           !antigravityHostIsDrained(runID) || toolTrackingState.tracker(for: session.tabID, ownership: owner, runID: runID)?.isTracking(runID: runID, attemptID: owner.attemptID) != true
         {
             session.noteAcceptedTaskInput()
         }
@@ -199,7 +204,36 @@ extension ACPIntegratedAgentModeRunner {
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
             let dispatchObservation = providerLaunchInput?.dispatchObservation
-            let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
+            let activeLedger = session.acpSteeringAttemptLedger?.ownership.attemptID == runAttemptID
+                ? session.acpSteeringAttemptLedger : nil
+            activeLedger?.markConsumerReady()
+            let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
+                || session.oversight.pendingAutoWakeOwnsTransportBoundary
+            let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
+                if let explicit = startOutcome?.acpInitialProvenance {
+                    explicit
+                } else if !trimmedInitialUserMessage.isEmpty {
+                    [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                        sourceID: UUID(),
+                        providerText: initialUserMessage
+                    )]
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+            let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
+                Task { @MainActor in
+                    delivery?.finish()
+                    guard let session, let activeLedger,
+                          session.acpSteeringAttemptLedger === activeLedger
+                    else { return }
+                    activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
+                }
+            }
+            startOutcome?.acpInitialDelivery?.receipt = writeReceipt
             dispatchObservation?.beginAttempt()
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             do {
@@ -213,10 +247,15 @@ extension ACPIntegratedAgentModeRunner {
                 acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
             } catch {
-                if error is ACPAgentSessionController.PromptTextBudgetExceeded || writeReceipt?.mayHaveBeenWritten == false {
+                if error is ACPAgentSessionController.PromptTextBudgetExceeded || !writeReceipt.mayHaveBeenWritten {
+                    // No terminal event follows a cancellation or local refusal before
+                    // the write. Release this prompt's consumer so its receipt can settle.
+                    consumeTask.cancel()
                     dispatchObservation?.confirmNotAttempted()
+                    recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
                 } else {
                     dispatchObservation?.finish()
+                    await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
                 }
                 throw error
             }
@@ -229,7 +268,6 @@ extension ACPIntegratedAgentModeRunner {
             applyProviderSessionIdentity(identity, session: session)
             log("controller.prompt returned; awaiting event consumer", runID: runID)
         } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
-            consumeTask.cancel()
             // An empty session loaded on retry would omit Antigravity's inline first-turn instructions.
             // Clear only the identity installed by this exact fresh attempt, before saving ready.
             if let freshSessionID, session.providerSessionID == freshSessionID,
@@ -243,7 +281,6 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.persistence.scheduleSave(session)
                 hooks.bindingObservation.updateBindings(session)
             }
-            recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
             if carriesSwitchHandover {
                 let recover = startOutcome?.recoverUnwrittenProviderSwitch
                 startOutcome?.recoverUnwrittenProviderSwitch = nil
@@ -256,7 +293,6 @@ extension ACPIntegratedAgentModeRunner {
             }
             return .failed(errorText: "Prompt is too long for Antigravity's \(AgentProviderHandover.antigravityMaximumPromptBytes)-byte limit.")
         } catch {
-            await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalizedError = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalizedError)
             log("controller.prompt failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
@@ -815,14 +851,6 @@ extension ACPIntegratedAgentModeRunner {
                     hooks.bindingObservation.updateBindings(session)
                 }
             case let .terminal(state, errorText):
-                if session.pendingSupersedingTurnCompletions > 0 {
-                    session.pendingSupersedingTurnCompletions -= 1
-                    if session.runState.isActive {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    }
-                    continue
-                }
                 switch state {
                 case .completed:
                     return .completed
@@ -859,6 +887,7 @@ extension ACPIntegratedAgentModeRunner {
         ), let ownership = session.activeRunOwnership,
         ownership.attemptID == runAttemptID else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        onACPSteeringTerminalCut?(session, ownership, controller, .failed)
         await hooks.commitAcquireFailure(
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
@@ -927,12 +956,26 @@ extension ACPIntegratedAgentModeRunner {
             log("finalize ignored; session no longer owns run", runID: runID)
             return
         }
+        // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
+        // current so retiring the tracker at terminal commit does not drop final tool results.
+        if terminalState == .completed,
+           let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
+        {
+            await tracker.waitForPendingEventDeliveries()
+            guard session.activeRunOwnership == ownership else {
+                log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
+                return
+            }
+        }
+        // Synchronously close the ACP steering attempt owner and settle unwritten same-attempt
+        // steering BEFORE terminalCommitBarrier.commit reserves any completed follow-up.
+        onACPSteeringTerminalCut?(session, ownership, controller, terminalState)
         let supportsSessionResume = terminalState == .completed && controller != nil
         var binding = hooks.bindTerminalSession(session)
         let classifiesQuiet = supportsSessionResume && errorText == nil && session.quietLedger.quietMode(owner: ownership) == .exactZeroToolToken
             && session.quietLedger.candidateStartKey(owner: ownership) != nil
         if classifiesQuiet {
-            let tracker = toolTrackingState.controllerByTabID[session.tabID]
+            let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
             binding.hooks.flushQuietToolObservations = { [weak session] in
                 guard let session, let tracker, session.activeRunOwnership == ownership,
                       tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
@@ -941,7 +984,7 @@ extension ACPIntegratedAgentModeRunner {
             }
             binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
                 guard let self, let session, let tracker, antigravityHostIsDrained(runID),
-                      session.activeRunOwnership == ownership, toolTrackingState.controllerByTabID[session.tabID] === tracker,
+                      session.activeRunOwnership == ownership, toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID) === tracker,
                       tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
                 return tracker.eventDeliveriesAreDrained
             }
@@ -960,7 +1003,6 @@ extension ACPIntegratedAgentModeRunner {
             notifyTurnComplete: notifyTurnComplete,
             classifiesQuietCheckIn: classifiesQuiet,
             prepareProviderState: {
-                session.pendingSupersedingTurnCompletions = 0
                 if retainsController {
                     // Nothing reached the provider, or the provider kept its session open after
                     // failing the turn; the session's controller and run identity stand.

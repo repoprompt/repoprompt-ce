@@ -87,17 +87,21 @@ package struct AgentSessionLinkManagedTurn {
     /// Attribution persisted on the transcript row, identical to a `send` row's badge.
     package let attribution: AgentCrossSessionAttribution
     package let sink: AgentSessionLinkManagedSteerSink
+    /// Narrow read-only liveness witness captured at admission (never re-invokes `commitAuthorization`).
+    package let liveness: AgentSessionLinkSendLivenessProbe?
 
     package init(
         candidate: AgentSessionLinkEndpointCandidate,
         providerText: String,
         attribution: AgentCrossSessionAttribution,
-        sink: AgentSessionLinkManagedSteerSink
+        sink: AgentSessionLinkManagedSteerSink,
+        liveness: AgentSessionLinkSendLivenessProbe? = nil
     ) {
         self.candidate = candidate
         self.providerText = providerText
         self.attribution = attribution
         self.sink = sink
+        self.liveness = liveness
     }
 }
 
@@ -177,19 +181,22 @@ package struct AgentNoncomposerTurn {
     package let attribution: AgentCrossSessionAttribution?
     package let externalInputMetadata: AgentExternalInputMetadata?
     package let sink: AgentSessionLinkManagedSteerSink
+    package let liveness: AgentSessionLinkSendLivenessProbe?
 
     package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         providerText: String,
         attribution: AgentCrossSessionAttribution? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
-        sink: AgentSessionLinkManagedSteerSink
+        sink: AgentSessionLinkManagedSteerSink,
+        liveness: AgentSessionLinkSendLivenessProbe? = nil
     ) {
         self.endpoint = endpoint
         self.providerText = providerText
         self.attribution = attribution
         self.externalInputMetadata = externalInputMetadata
         self.sink = sink
+        self.liveness = liveness
     }
 
     package init(managed turn: AgentSessionLinkManagedTurn) {
@@ -198,5 +205,6 @@ package struct AgentNoncomposerTurn {
         attribution = turn.attribution
         externalInputMetadata = nil
         sink = turn.sink
+        liveness = turn.liveness
     }
 }

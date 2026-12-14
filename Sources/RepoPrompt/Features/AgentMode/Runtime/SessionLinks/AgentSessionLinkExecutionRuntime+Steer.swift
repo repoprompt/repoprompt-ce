@@ -213,7 +213,8 @@ extension AgentSessionLinkExecutionRuntime {
             candidate: candidate,
             providerText: envelope,
             attribution: managedRequest.attribution,
-            sink: sink
+            sink: sink,
+            liveness: liveness
         )
         let acceptedAt = Date()
         guard submitNoncomposerSteer(

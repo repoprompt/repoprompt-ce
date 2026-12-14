@@ -499,7 +499,7 @@ package struct AgentRunCoreHooks {
                 guard !session.pendingInstructions.isEmpty else { return nil }
                 return session.pendingInstructions.removeFirst()
             },
-            preservesStaleQueuedInput: { session.pendingInstructions.first?.queuedTurn != nil },
+            preservesStaleQueuedInput: { session.pendingInstructions.first?.canDeliverThroughInstructionWait == false },
             appendError: { errorText in
                 session.appendItem(
                     AgentChatItem.error(

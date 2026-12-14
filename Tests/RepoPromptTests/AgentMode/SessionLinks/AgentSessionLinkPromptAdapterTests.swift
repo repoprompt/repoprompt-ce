@@ -2810,7 +2810,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID()),
             .headlessRun(runID: UUID()),
             .acpPromptTurn(runAttemptID: UUID()),
-            .acpActiveSteering(runAttemptID: UUID()),
+            .acpActiveSteering(batchID: UUID()),
             .waitingContinuation(waitID: UUID())
         ] {
             XCTAssertFalse(dispatchID.isAutoWakeFamily, dispatchID.rawValue)

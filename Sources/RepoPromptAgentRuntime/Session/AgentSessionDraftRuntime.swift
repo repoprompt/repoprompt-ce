@@ -52,21 +52,24 @@ package final class AgentSessionDraftRuntime {
             $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
         }
         let turns = pending.compactMap(\.queuedTurn)
-        if !turns.isEmpty {
-            var paths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
-            let tags = turns.flatMap(\.tags).filter { paths.insert($0.relativePath).inserted }
-            if !tags.isEmpty { session.pendingTaggedFileAttachments = tags + session.pendingTaggedFileAttachments }
+        let segments = pending.flatMap(\.localACPSegments)
+        let tagged = pending.flatMap { instruction in
+            instruction.queuedTurn?.tags ?? instruction.localACPSegments.flatMap(\.taggedFileAttachments)
+        }
+        if restoreAttachments(
+            session: session, attachments: segments.flatMap(\.attachments), taggedFiles: tagged
+        ) || !turns.isEmpty {
             session.isDirty = true
         }
-        let local = pending.filter { $0.localDraftText != nil }
+        let local = pending.filter { $0.restorableDraftText != nil }
         if local.count == 1, let turn = turns.first,
            session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
         {
             session.selectedWorkflow = turn.workflow
-            return local.compactMap(\.localDraftText)
+            return local.compactMap(\.restorableDraftText)
         }
         return local.compactMap { instruction in
-            AgentQueuedDraft(instruction)?.reviewText(selecting: nil) ?? instruction.localDraftText
+            AgentQueuedDraft(instruction)?.reviewText(selecting: nil) ?? instruction.restorableDraftText
         }
     }
 

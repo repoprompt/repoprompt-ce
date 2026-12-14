@@ -506,7 +506,23 @@ extension ACPAgentSessionController {
         _ = eventsContinuation?.yield(event)
     }
 
-    func emitTerminal(state: AgentSessionRunState, errorText: String?) {
+    func emitTerminal(
+        state: AgentSessionRunState,
+        errorText: String?,
+        promptTurnID: UUID? = nil
+    ) {
+        if let promptTurnID,
+           var held = heldSteeringReplacement,
+           held.token.predecessorPromptTurnID == promptTurnID,
+           state != .failed
+        {
+            held.heldTerminal = (state, errorText)
+            heldSteeringReplacement = held
+            recentDevinToolCalls.removeAll()
+            recentDevinToolCallIDs.removeAll()
+            return
+        }
+        heldSteeringReplacement = nil
         guard !didEmitTerminal else { return }
         didEmitTerminal = true
         recentDevinToolCalls.removeAll()
