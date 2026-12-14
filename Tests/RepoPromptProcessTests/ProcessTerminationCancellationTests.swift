@@ -62,16 +62,16 @@ import XCTest
                     try await ProcessTermination.waitForTermination(pid: pid, processGroupID: processGroupID, timeout: nil)
                 }
             }
-            addTeardownBlock {
+            addTeardownBlock { [waiter, pid] in
                 waiter.cancel()
                 // The waiter owns the destructive reap; never race it from teardown.
                 _ = try? await waiter.value
-                Self.killAndReapIfStillOwned(pid)
+                killAndReapIfStillOwned(pid)
             }
             // Hang backstop only, never the completion bound: a killed child always unblocks the reaper.
-            let watchdog = Task {
+            let watchdog = Task.detached { [pid] in
                 try await Task.sleep(nanoseconds: 15_000_000_000)
-                Self.signalIfStillOwned(pid, SIGKILL)
+                signalIfStillOwned(pid, SIGKILL)
             }
             defer { watchdog.cancel() }
 
@@ -110,10 +110,10 @@ import XCTest
             let rootPID = child.pid
             let processGroupID = child.processGroupID ?? child.pid
             Self.closeHandles(child)
-            addTeardownBlock {
+            addTeardownBlock { [rootPID, processGroupID] in
                 // A readiness failure leaves the root unreaped; the orphaned descendant is not this
                 // process's child to reap, so the group kill is best effort.
-                Self.killAndReapIfStillOwned(rootPID)
+                killAndReapIfStillOwned(rootPID)
                 _ = killpg(processGroupID, SIGKILL)
             }
             XCTAssertEqual(child.processGroupID, rootPID, "spawn must make the child its process-group leader")
@@ -142,7 +142,7 @@ import XCTest
                 }
             }
             cleanup.cancel()
-            let watchdog = Task {
+            let watchdog = Task.detached { [processGroupID] in
                 try await Task.sleep(nanoseconds: 15_000_000_000)
                 _ = killpg(processGroupID, SIGKILL)
             }
@@ -207,28 +207,29 @@ import XCTest
             XCTAssertEqual(signalErrno, ESRCH, file: file, line: line)
         }
 
-        /// Non-destructive ownership probe: `true` while `pid` is this process's unreaped child.
-        /// `ECHILD` after the reaper consumed the status means a recycled PID must not be signalled.
-        private static func isOwnedChild(_ pid: pid_t) -> Bool {
-            while true {
-                var info = siginfo_t()
-                let result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
-                if result == 0 { return true }
-                if errno == EINTR { continue }
-                return false
-            }
-        }
+    }
 
-        private static func signalIfStillOwned(_ pid: pid_t, _ signal: Int32) {
-            guard isOwnedChild(pid) else { return }
-            _ = kill(pid, signal)
+    /// Non-destructive ownership probe: `true` while `pid` is this process's unreaped child.
+    /// `ECHILD` after the reaper consumed the status means a recycled PID must not be signalled.
+    private func isOwnedChild(_ pid: pid_t) -> Bool {
+        while true {
+            var info = siginfo_t()
+            let result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+            if result == 0 { return true }
+            if errno == EINTR { continue }
+            return false
         }
+    }
 
-        private static func killAndReapIfStillOwned(_ pid: pid_t) {
-            guard isOwnedChild(pid) else { return }
-            _ = kill(pid, SIGKILL)
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) == -1, errno == EINTR {}
-        }
+    private func signalIfStillOwned(_ pid: pid_t, _ signal: Int32) {
+        guard isOwnedChild(pid) else { return }
+        _ = kill(pid, signal)
+    }
+
+    private func killAndReapIfStillOwned(_ pid: pid_t) {
+        guard isOwnedChild(pid) else { return }
+        _ = kill(pid, SIGKILL)
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) == -1, errno == EINTR {}
     }
 #endif
