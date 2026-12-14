@@ -1,11 +1,11 @@
 # Swift 6.2 Concurrency Migration Ledger
 
-Updated: 2026-08-08
+Updated 2026-12-14
 
 ## Toolchain and policy
 
 - Active compiler: Apple Swift 6.3.3 (`swift-driver` 1.148.6), arm64-apple-macosx26.0.
-- Root package tools version: 6.2; the package default remains Swift 5. Target-local Swift 6 boundaries are listed below; each newly promoted boundary is first evidenced with Swift 5 complete checking before its separate language-mode promotion.
+- Root package tools version: 6.2; the package default remains Swift 5. The table below records the evidence available for each target-local Swift 6 promotion.
 - Migration policy: target-scoped complete strict-concurrency checking first, followed by independently evidenced target-local `.swiftLanguageMode(.v6)`. No default MainActor or Swift 6.2 execution/isolation feature is adopted by this tranche.
 
 ## Completed boundaries
@@ -155,6 +155,8 @@ Validation: all 26 focused generator contracts passed. A clean `make xcode-clean
 - The C# fixture/golden completes the 14-language CodeMapCore output matrix. All 13 pre-existing fixture and golden files are byte-identical to `49f8aff3`; CodeMap query bytes, grammar revisions, artifact identity, synchronous invocation-local parser/query execution, and target-local Swift 6 settings are unchanged.
 
 ## Wave 2 Swift 6 language-mode evidence
+
+The original Wave 2 validation ran the owner suites in Swift 6. Its receipts cover the mixed-mode Swift 5 consumers separately. They do not establish a Swift 5 complete-checking baseline for the eight promoted targets.
 
 - Target-local `.swiftLanguageMode(.v6)` enabled on `RepoPromptSecureStorage`, `RepoPromptProcess`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput`, and their four owner test targets (`RepoPromptSecureStorageTests`, `RepoPromptProcessTests`, `RepoPromptMCPServerTests`, `RepoPromptMCPToolOutputTests`). Redundant `.enableUpcomingFeature("BareSlashRegexLiterals")` was removed from `RepoPromptMCPToolOutput` (built into Swift 6).
 - Concurrency fixes landed without adding `@unchecked Sendable` or `nonisolated(unsafe)` escape hatches:

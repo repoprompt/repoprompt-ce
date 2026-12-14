@@ -352,7 +352,15 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
         let readers = DispatchSemaphore(value: 0)
         // The child exits with both readers parked. Release only at the finalizer's
         // drain boundary, so close-before-drain loses bytes deterministically.
-        let runner = makeRunner(statusObserver: { pid, beforeReap, completion in
+        let collector = CLIProcessLogCollector()
+        let stdoutSuffix = "out-before-exit"
+        let stderrSuffix = "derr-before-exit"
+        let config = CLIProcessConfiguration(
+            command: "/bin/sh", processPurpose: .tool, logCollector: collector,
+            captureStdoutTailBytes: stdoutSuffix.utf8.count + 1,
+            captureStderrTailBytes: stderrSuffix.utf8.count + 1
+        )
+        let runner = makeRunner(config: config, statusObserver: { pid, beforeReap, completion in
             reaper.observe(pid: pid, beforeReap: beforeReap, completion: completion)
         }, beforeOutputRead: {
             readers.wait()
@@ -413,6 +421,16 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
         XCTAssertEqual(terminalStatus, 0)
         XCTAssertEqual(terminalTimedOut, false)
         XCTAssertFalse(sawOutputAfterTerminal)
+        let log = try collector.makeMarkdown(title: "Bounded stream tails")
+        XCTAssertTrue(log.contains("STDOUT\n```\n\(stdoutSuffix)\n```"))
+        XCTAssertTrue(log.contains("STDERR\n```\n\(stderrSuffix)\n```"))
+        collector.reset()
+        XCTAssertTrue(collector.isEmpty)
+        XCTAssertThrowsError(try collector.makeMarkdown(title: "After reset")) { error in
+            guard case CLIProcessLogCollectorError.noEntries = error else {
+                return XCTFail("Unexpected collector failure: \(error)")
+            }
+        }
         let terminationCount = await lifecycle.terminationCount
         XCTAssertEqual(terminationCount, 1)
     }
@@ -692,13 +710,14 @@ final class CLIProcessRunnerCancellationTests: XCTestCase {
     }
 
     private func makeRunner(
+        config: CLIProcessConfiguration = .init(command: "/bin/sh", processPurpose: .tool),
         statusObserver: @escaping ChildProcessExitObserver.StatusObserver,
         beforeOutputRead: (@Sendable () -> Void)? = nil,
         beforeOutputDrain: (@Sendable () -> Void)? = nil,
         outputDrainTimeout: TimeInterval = 5
     ) -> CLIProcessRunner {
         CLIProcessRunner(
-            config: CLIProcessConfiguration(command: "/bin/sh", processPurpose: .tool, enableDebugLogging: false),
+            config: config,
             processExitObserverFactory: { pid in
                 ChildProcessExitObserver(pid: pid, statusObserver: statusObserver)
             },
