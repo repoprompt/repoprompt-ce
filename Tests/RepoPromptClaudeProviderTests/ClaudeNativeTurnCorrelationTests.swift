@@ -1645,6 +1645,600 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             if case .completed = answers[1].1 {} else { XCTFail("B must not inherit A's interrupt") }
         }
     }
+
+    // MARK: - PR 2: Cooperative Mid-Turn Steering (priority: "next")
+
+    private var cooperativeInitFrame: [String: Any] {
+        [
+            "type": "system",
+            "subtype": "init",
+            "session_id": "coop-session",
+            "claude_code_version": "2.1.322",
+            "capabilities": ["msg_lifecycle_v1"]
+        ]
+    }
+
+    private func hookBlockedFrame(reason: String = "Hook policy rejected prompt", content: String? = nil) -> [String: Any] {
+        var frame: [String: Any] = [
+            "type": "system",
+            "subtype": "informational",
+            "level": "warning",
+            "prevent_continuation": true,
+            "prompt_submit_outcome": [
+                "kind": "blocked_by_hook",
+                "prompt_kept": false,
+                "reason": reason
+            ] as [String: Any]
+        ]
+        if let content {
+            frame["content"] = content
+        }
+        return frame
+    }
+
+    func testCooperativeSteeringCapabilityMatrixAndReset() async throws {
+        // Keyed correlation threshold stays >= 2.1.292; cooperative threshold is >= 2.1.322 + msg_lifecycle_v1.
+        let cases: [(version: Any?, caps: Any?, keyed: Bool, cooperative: Bool)] = [
+            ("2.1.291", ["msg_lifecycle_v1"], false, false),
+            ("2.1.292", ["msg_lifecycle_v1"], true, false),
+            ("2.1.321", ["msg_lifecycle_v1"], true, false),
+            ("2.1.322", ["msg_lifecycle_v1"], true, true),
+            ("2.2.0", ["msg_lifecycle_v1"], true, true),
+            ("3.0.0", ["msg_lifecycle_v1"], true, true),
+            ("2.1.322", ["other_cap"], false, false),
+            ("2.1.322", nil, false, false),
+            (nil, ["msg_lifecycle_v1"], false, false),
+            ("2.1", ["msg_lifecycle_v1"], false, false),
+            ("2.1.322-beta", ["msg_lifecycle_v1"], false, false),
+            ("2.1.-1", ["msg_lifecycle_v1"], false, false)
+        ]
+        for (index, entry) in cases.enumerated() {
+            var state = ClaudeNativeTurnCorrelation()
+            var payload: [String: Any] = ["type": "system", "subtype": "init"]
+            if let version = entry.version { payload["claude_code_version"] = version }
+            if let caps = entry.caps { payload["capabilities"] = caps }
+            state.observeInit(payload)
+            XCTAssertEqual(state.enabled, entry.keyed, "case \(index) keyed")
+            XCTAssertEqual(state.supportsCooperativeSteering, entry.cooperative, "case \(index) cooperative")
+        }
+
+        // Controller-scoped eligibility: 2.1.321 refuses cooperative write with zero writes.
+        let writes = OwnerWrittenLines()
+        let controller = await controller()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed([
+            "type": "system",
+            "subtype": "init",
+            "claude_code_version": "2.1.321",
+            "capabilities": ["msg_lifecycle_v1"]
+        ], to: controller)
+        let supportedOld = await controller.supportsCooperativeSteering
+        XCTAssertFalse(supportedOld)
+        do {
+            _ = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+            XCTFail("Expected cooperativeSteeringUnsupported refusal on CLI < 2.1.322")
+        } catch NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported {
+            // Expected zero-write refusal.
+        }
+        XCTAssertEqual(writes.count, 0, "Refused cooperative send must perform zero writes")
+
+        // Resetting transport invalidates earlier capability observation.
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        try await feed(cooperativeInitFrame, to: controller)
+        let supportedNew = await controller.supportsCooperativeSteering
+        XCTAssertTrue(supportedNew)
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        let supportedAfterReset = await controller.supportsCooperativeSteering
+        XCTAssertFalse(supportedAfterReset, "Transport replacement must invalidate earlier capability observation")
+    }
+
+    func testCooperativeNormalCaptured21322TraceSettlesOnceWithoutInterrupt() async throws {
+        let writes = OwnerWrittenLines()
+        let controller = await controller()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("Turn A", configuration: proof, delivery: .standard)
+        try await feed([
+            "type": "assistant",
+            "user_message_uuid": a.uuidString,
+            "message": [
+                "id": "msg-a-tool",
+                "role": "assistant",
+                "content": [
+                    ["type": "tool_use", "id": "toolu_1", "name": "read_file", "input": ["path": "README.md"]]
+                ]
+            ]
+        ], to: controller)
+
+        let b = try await controller.sendUserMessage("Cooperative steer B", configuration: proof, delivery: .cooperativeNext)
+        XCTAssertEqual(writes.count, 2)
+        let lineA = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let lineB = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+        XCTAssertNil(lineA["priority"])
+        XCTAssertEqual(lineB["priority"] as? String, "next")
+        XCTAssertEqual(lineB["uuid"] as? String, b.uuidString)
+
+        // Exact 2.1.322 sequence: queued -> tool finishes -> started -> completed -> plural result([A, B]).
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "queued"], to: controller)
+        try await feed([
+            "type": "user",
+            "message": [
+                "role": "user",
+                "content": [
+                    ["type": "tool_result", "tool_use_id": "toolu_1", "content": "file contents"]
+                ]
+            ]
+        ], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"], to: controller)
+        try await feed(assistant(b, text: "Combined reply after steer"), to: controller)
+        try await feed(result([a, b], text: "Combined reply after steer"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.count, 1, "A and B must settle once via plural keyed completion")
+        XCTAssertEqual(answers.first?.0, [a, b])
+        if case .completed = answers.first?.1 {} else { XCTFail("Expected .completed status") }
+        XCTAssertTrue(events.contains {
+            if case let .stream(item) = $0 { return item.type == "tool_result" }
+            return false
+        }, "Active tool result must flow through uninterrupted")
+    }
+
+    func testCooperativeHookBlockedCaptured21322TraceWarnsBeforeFailureAndRetainsHealthyController() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+        // Enable authoritative session_state_changed mode to verify hook rejection is NOT deferred.
+        try await feed(["type": "system", "subtype": "session_state_changed", "state": "running"], to: controller)
+
+        let a = try await controller.sendUserMessage("Turn A", configuration: proof, delivery: .standard)
+        try await feed(assistant(a, text: "Working on A"), to: controller)
+        let b = try await controller.sendUserMessage("Blocked steer B", configuration: proof, delivery: .cooperativeNext)
+
+        // Hook-blocked sequence: started(B) -> completed(B) -> immediately adjacent system/informational.
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"], to: controller)
+        try await feed(hookBlockedFrame(reason: "Blocked by lint hook", content: "UserPromptSubmit hook blocked prompt"), to: controller)
+
+        // Turn A completes normally; controller remains healthy for Turn C.
+        try await feed(result([a], text: "Turn A finished"), to: controller)
+        try await feed(["type": "system", "subtype": "session_state_changed", "state": "idle"], to: controller)
+
+        let c = try await controller.sendUserMessage("Turn C", configuration: proof, delivery: .standard)
+        try await feed(assistant(c, text: "Turn C reply"), to: controller)
+        try await feed(result([c], text: "Turn C reply"), to: controller)
+        try await feed(["type": "system", "subtype": "session_state_changed", "state": "idle"], to: controller)
+
+        let events = await finish(controller)
+        let warningIndex = events.firstIndex {
+            if case let .stream(item) = $0 {
+                return item.type == "system" && item.text == "UserPromptSubmit hook blocked prompt"
+            }
+            return false
+        }
+        let bFailureIndex = events.firstIndex {
+            if case let .turnsCompleted(ids, status) = $0 {
+                return ids == [b] && status == .failed
+            }
+            return false
+        }
+        XCTAssertNotNil(warningIndex, "Actionable hook warning must be published")
+        XCTAssertNotNil(bFailureIndex, "Hook-rejected B must emit keyed failed completion immediately")
+        if let warningIndex, let bFailureIndex {
+            XCTAssertLessThan(warningIndex, bFailureIndex, "Warning must precede B's failed completion")
+        }
+        let warningCount = events.count {
+            if case let .stream(item) = $0 { return item.text == "UserPromptSubmit hook blocked prompt" }
+            return false
+        }
+        XCTAssertEqual(warningCount, 1, "Hook warning must be published exactly once")
+
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[b], [a], [c]])
+        if case .failed = answers[0].1 {} else { XCTFail("B must fail") }
+        if case .completed = answers[1].1 {} else { XCTFail("A must complete") }
+        if case .completed = answers[2].1 {} else { XCTFail("C must succeed on the retained controller") }
+    }
+
+    func testHookRejectedAfterAFinishesRetiresEmptyHostExecutionAndKeepsControllerClean() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("Turn A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("Blocked B", configuration: proof, delivery: .cooperativeNext)
+        try await feed(assistant(a, text: "A reply"), to: controller)
+        try await feed(result([a], text: "A reply"), to: controller)
+
+        // B starts alone in a fresh host execution, then is blocked by hook.
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"], to: controller)
+        try await feed(hookBlockedFrame(reason: "Rejected alone"), to: controller)
+
+        let inFlightAfterReject = await controller.hasTurnInFlight
+        XCTAssertFalse(inFlightAfterReject, "Empty host execution must retire cleanly")
+
+        let c = try await controller.sendUserMessage("Turn C", configuration: proof, delivery: .standard)
+        try await feed(assistant(c, text: "C reply"), to: controller)
+        try await feed(result([c], text: "C reply"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[a], [b], [c]])
+        if case .completed = answers[0].1 {} else { XCTFail("A must complete") }
+        if case .failed = answers[1].1 {} else { XCTFail("B must fail") }
+        if case .completed = answers[2].1 {} else { XCTFail("C must succeed cleanly") }
+    }
+
+    func testRejectOutstandingPreservesProviderExecutionInterruptsAndPreventsDuplicateRetirement() throws {
+        var state = ClaudeNativeTurnCorrelation()
+        state.observeInit(cooperativeInitFrame)
+        let b = UUID()
+        state.register(b)
+        // Start a provider-initiated execution, then associate B with it.
+        XCTAssertTrue(try state.observeActivity(assistant(text: "Provider work")))
+        let providerID = try XCTUnwrap(state.providerTurnID)
+        let interruptToken = state.beginInterrupt()
+        XCTAssertTrue(state.observeCommandLifecycleStarted(b))
+
+        try state.rejectOutstanding(b)
+        XCTAssertFalse(state.hasOutstanding)
+        XCTAssertEqual(state.providerTurnID, providerID, "Provider-initiated execution must be preserved when host membership becomes empty")
+        XCTAssertTrue(state.ownsProviderOutput)
+        XCTAssertTrue(state.isInterruptPending(interruptToken), "Interrupt bound to preserved provider execution must remain intact")
+        XCTAssertThrowsError(try state.rejectOutstanding(b), "Duplicate rejection must fail")
+    }
+
+    func testMultipleCooperativeInputsRejectsOnlyLifecycleIdentifiedInput() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        try await feed(assistant(a, text: "A working"), to: controller)
+        let b1 = try await controller.sendUserMessage("B1", configuration: proof, delivery: .cooperativeNext)
+        let b2 = try await controller.sendUserMessage("B2", configuration: proof, delivery: .cooperativeNext)
+
+        // Only B2 is rejected by hook; A and B1 remain outstanding and settle together.
+        try await feed(["type": "command_lifecycle", "command_uuid": b2.uuidString, "state": "started"], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": b2.uuidString, "state": "completed"], to: controller)
+        try await feed(hookBlockedFrame(reason: "Only B2 blocked"), to: controller)
+
+        try await feed(["type": "command_lifecycle", "command_uuid": b1.uuidString, "state": "started"], to: controller)
+        try await feed(result([a, b1], text: "A+B1 done"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[b2], [a, b1]])
+        if case .failed = answers[0].1 {} else { XCTFail("Only B2 must fail") }
+        if case .completed = answers[1].1 {} else { XCTFail("A and B1 must settle together") }
+    }
+
+    func testDuplicateAndForeignCommandLifecycleNeverClearOwnershipOrCreateSpuriousProviderTurn() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        try await feed(assistant(a, text: "Part 1"), to: controller)
+        // Foreign and duplicate started/completed while A is active must NOT clear A's output ownership.
+        try await feed(["type": "command_lifecycle", "command_uuid": UUID().uuidString, "state": "started"], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": UUID().uuidString, "state": "completed"], to: controller)
+        try await feed(["type": "command_lifecycle", "command_uuid": a.uuidString, "state": "started"], to: controller)
+        try await feed([
+            "type": "stream_event",
+            "event": ["type": "content_block_delta", "delta": ["type": "text_delta", "text": " still-owned-by-A"]]
+        ], to: controller)
+        try await feed(result([a], text: "Done A"), to: controller)
+
+        // Duplicate started(A) after A already settled must NOT synthesize a spurious provider turn.
+        try await feed(["type": "command_lifecycle", "command_uuid": a.uuidString, "state": "started"], to: controller)
+        let inFlightAfterDuplicate = await controller.hasTurnInFlight
+        XCTAssertFalse(inFlightAfterDuplicate, "Duplicate command_lifecycle started for settled host input must not synthesize a provider turn")
+
+        let events = await finish(controller)
+        XCTAssertFalse(events.contains {
+            if case .providerTurnStarted = $0 { return true }
+            return false
+        }, "Foreign/duplicate command_lifecycle must never emit providerTurnStarted")
+        let streamedText = events.compactMap { event -> String? in
+            if case let .stream(item) = event, item.type == "content" { return item.text }
+            return nil
+        }.joined()
+        XCTAssertTrue(streamedText.contains("still-owned-by-A"), "A's output ownership must remain intact")
+    }
+
+    func testInterveningFrameOrDecodeGapInvalidatesHookRejectionWitnessAndRetiresProtocol() async throws {
+        enum InterveningKind {
+            case keepAlive
+            case nonMatchingStream
+            case malformedLine
+        }
+        for kind in [InterveningKind.keepAlive, .nonMatchingStream, .malformedLine] {
+            let controller = await controller()
+            addTeardownBlock { await controller.shutdown() }
+            let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+            guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+            try await feed(cooperativeInitFrame, to: controller)
+
+            let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+            let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+            try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"], to: controller)
+            try await feed(["type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"], to: controller)
+
+            switch kind {
+            case .keepAlive:
+                try await feed(["type": "keep_alive"], to: controller)
+            case .nonMatchingStream:
+                try await feed(["type": "system", "subtype": "status", "status": "working"], to: controller)
+            case .malformedLine:
+                await controller.test_receiveConfigurationResponseLine(Data("{not valid json".utf8))
+            }
+
+            try await feed(hookBlockedFrame(reason: "Ambiguous after gap"), to: controller)
+            let events = await failureEvents(controller)
+            let failedIDs = Set(completions(events).flatMap(\.0))
+            XCTAssertEqual(failedIDs, [a, b], "Ambiguous hook rejection must retire protocol rather than guessing FIFO (\(kind))")
+        }
+    }
+
+    func testCooperativeEOFFailsCleanlyWithoutInterruptFallback() async throws {
+        let writes = OwnerWrittenLines()
+        let controller = await controller()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+        await controller.test_handleStdoutEOF()
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[a], [b]])
+        for answer in answers {
+            if case .failed = answer.1 {} else { XCTFail("Expected EOF failure") }
+        }
+        XCTAssertEqual(writes.count, 2, "No interrupt control request may be written")
+    }
+
+    func testStandardInputHookBlockedFrameDoesNotTriggerCooperativeProtocolShutdown() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        // Standard (non-cooperative) input A is outstanding; no cooperative input exists.
+        let a = try await controller.sendUserMessage("Standard A", configuration: proof, delivery: .standard)
+        try await feed(hookBlockedFrame(reason: "Standard hook warning", content: "Standard prompt blocked by hook"), to: controller)
+
+        // Controller must remain healthy (not shut down) and settle A normally, then accept Turn C.
+        let stillActive = await controller.hasActiveSession
+        XCTAssertTrue(stillActive, "Hook warning with only standard inputs outstanding must not trigger protocol shutdown")
+        try await feed(result([a], text: "Standard A result"), to: controller)
+        let c = try await controller.sendUserMessage("Standard C", configuration: proof, delivery: .standard)
+        try await feed(result([c], text: "Standard C result"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[a], [c]])
+        if case .completed = answers.first?.1 {} else { XCTFail("A must settle normally") }
+        if case .completed = answers.last?.1 {} else { XCTFail("C must succeed on the retained controller") }
+        XCTAssertTrue(events.contains {
+            if case let .stream(item) = $0 { return item.type == "system" && item.text == "Standard prompt blocked by hook" }
+            return false
+        })
+    }
+
+    func testConcatenatedRecoveryDecodeGapInvalidatesHookRejectionWitness() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Single concatenated line: started(B) + completed(B) + undecodable control_request segment + hookBlockedFrame.
+        // The skipped malformed segment inside concatenated recovery must invalidate the witness.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let badControlSegment = Data(#"{"type":"control_request","request_id":123}"#.utf8)
+        let hookBlockedData = try JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "Across decode gap"))
+        var concatenated = Data()
+        concatenated.append(startedData)
+        concatenated.append(completedData)
+        concatenated.append(badControlSegment)
+        concatenated.append(hookBlockedData)
+
+        await controller.test_receiveConfigurationResponseLine(concatenated)
+        let events = await failureEvents(controller)
+        let failedIDs = Set(completions(events).flatMap(\.0))
+        XCTAssertEqual(failedIDs, [a, b], "A skipped segment in concatenated recovery must invalidate the witness and retire protocol")
+    }
+
+    func testConcatenatedRecoveryInterveningGarbageInvalidatesHookRejectionWitness() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Intervening non-object bytes between recovered lifecycle frames and recovered hook-block frame.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let hookBlockedData = try JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "Across intervening garbage"))
+        var concatenated = Data()
+        concatenated.append(startedData)
+        concatenated.append(completedData)
+        concatenated.append(Data("GARBAGE".utf8))
+        concatenated.append(hookBlockedData)
+
+        await controller.test_receiveConfigurationResponseLine(concatenated)
+        let events = await failureEvents(controller)
+        let answers = completions(events)
+        let completedIDs = answers.flatMap(\.0)
+        XCTAssertEqual(completedIDs.count, 2, "Each outstanding turn must complete exactly once")
+        XCTAssertEqual(Set(completedIDs), [a, b], "Intervening non-object bytes in concatenated recovery must invalidate the witness and retire protocol")
+        for answer in answers {
+            if case .failed = answer.1 {} else { XCTFail("Protocol retirement must fail every outstanding turn") }
+        }
+    }
+
+    func testConcatenatedRecoveryTrailingGarbageOrUnclosedObjectInvalidatesHookRejectionWitness() async throws {
+        let trailingCases: [(label: String, bytes: Data)] = [
+            ("trailing-garbage", Data("GARBAGE".utf8)),
+            ("unclosed-object", Data("{\"broken".utf8))
+        ]
+        for entry in trailingCases {
+            let controller = await controller()
+            addTeardownBlock { await controller.shutdown() }
+            let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+            guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+            try await feed(cooperativeInitFrame, to: controller)
+
+            let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+            let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+            let startedData = try JSONSerialization.data(withJSONObject: [
+                "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+            ])
+            let completedData = try JSONSerialization.data(withJSONObject: [
+                "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+            ])
+            var concatenated = Data()
+            concatenated.append(startedData)
+            concatenated.append(completedData)
+            concatenated.append(entry.bytes)
+
+            await controller.test_receiveConfigurationResponseLine(concatenated)
+            try await feed(hookBlockedFrame(reason: "After \(entry.label)"), to: controller)
+            let events = await failureEvents(controller)
+            let answers = completions(events)
+            let completedIDs = answers.flatMap(\.0)
+            XCTAssertEqual(completedIDs.count, 2, "Each outstanding turn must complete exactly once (\(entry.label))")
+            XCTAssertEqual(Set(completedIDs), [a, b], "Trailing \(entry.label) after recovered lifecycle frames must invalidate the witness before the next hook-block frame")
+            for answer in answers {
+                if case .failed = answer.1 {} else { XCTFail("Protocol retirement must fail every outstanding turn (\(entry.label))") }
+            }
+        }
+    }
+
+    func testConcatenatedRecoveryWithoutGapRoutesValidFramesAndPreservesHookWitness() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Healthy concatenated frames with no gap preserve the hook witness and keep the controller healthy.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let hookBlockedData = try JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "Clean concatenated hook block", content: "Clean hook warning"))
+        var concatenated = Data()
+        concatenated.append(startedData)
+        concatenated.append(completedData)
+        concatenated.append(hookBlockedData)
+
+        await controller.test_receiveConfigurationResponseLine(concatenated)
+        try await feed(result([a], text: "A still succeeds"), to: controller)
+
+        let events = await finish(controller)
+        let answers = completions(events)
+        XCTAssertEqual(answers.map(\.0), [[b], [a]])
+        if case .failed = answers.first?.1 {} else { XCTFail("Hook-blocked B must fail") }
+        if case .completed = answers.last?.1 {} else { XCTFail("A must complete cleanly on the healthy controller") }
+        XCTAssertTrue(events.contains {
+            if case let .stream(item) = $0 { return item.type == "system" && item.text == "Clean hook warning" }
+            return false
+        })
+    }
+
+    func testSameChunkFramerOverflowInvalidatesHookRejectionWitnessInStreamOrder() async throws {
+        let controller = await controller()
+        addTeardownBlock { await controller.shutdown() }
+        let application = try await controller.applyModelAndEffortWithProof(model: nil, effortLevel: nil)
+        guard case let .applied(proof) = application else { return XCTFail("Expected configuration proof") }
+        try await feed(cooperativeInitFrame, to: controller)
+
+        let a = try await controller.sendUserMessage("A", configuration: proof, delivery: .standard)
+        let b = try await controller.sendUserMessage("B", configuration: proof, delivery: .cooperativeNext)
+
+        // Single stdout chunk containing started(B)\ncompleted(B)\n followed by an >8 MB unterminated
+        // overflow whose 128 KB retained tail is pure ASCII spaces. The overflow diagnostic must run
+        // AFTER started(B) and completed(B) in true stream order so the witness is invalidated before
+        // the next chunk's hook-block frame arrives.
+        let startedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "started"
+        ])
+        let completedData = try JSONSerialization.data(withJSONObject: [
+            "type": "command_lifecycle", "command_uuid": b.uuidString, "state": "completed"
+        ])
+        let overflowPrefix = Data(repeating: 0x78, count: LineFramer.Limits.default.maxLineBytes + 1)
+        let retainedWhitespaceTail = Data(repeating: 0x20, count: LineFramer.Limits.default.tailRetainBytes)
+
+        var firstChunk = Data()
+        firstChunk.append(startedData)
+        firstChunk.append(0x0A)
+        firstChunk.append(completedData)
+        firstChunk.append(0x0A)
+        firstChunk.append(overflowPrefix)
+        firstChunk.append(retainedWhitespaceTail)
+
+        var secondChunk = Data([0x0A])
+        try secondChunk.append(JSONSerialization.data(withJSONObject: hookBlockedFrame(reason: "After same-chunk overflow")))
+        secondChunk.append(0x0A)
+
+        await controller.test_handleConfigurationStdoutChunk(firstChunk)
+        await controller.test_handleConfigurationStdoutChunk(secondChunk)
+
+        let events = await failureEvents(controller)
+        let answers = completions(events)
+        let completedIDs = answers.flatMap(\.0)
+        XCTAssertEqual(completedIDs.count, 2, "Each outstanding turn must complete exactly once")
+        XCTAssertEqual(Set(completedIDs), [a, b], "Same-chunk framer overflow must invalidate the witness in stream order and retire protocol")
+        for answer in answers {
+            if case .failed = answer.1 {} else { XCTFail("Protocol retirement must fail every outstanding turn") }
+        }
+    }
 }
 
 private final class OwnerWrittenLines: @unchecked Sendable {

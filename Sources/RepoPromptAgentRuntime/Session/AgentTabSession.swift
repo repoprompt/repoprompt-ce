@@ -336,9 +336,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Host inputs accepted by Claude for this attempt, regardless of later steer protection.
     package var claudeAcceptedHostTurnIDs: Set<UUID> = []
 
-    package func acceptClaudeHostTurn(_ turnID: UUID) {
+    /// Non-cooperative host inputs accepted by Claude for this attempt.
+    /// Only legacy superseding inputs reset accumulated predecessor outcomes and live provider successors.
+    package var claudeLegacyHostTurnIDs: Set<UUID> = []
+    package func acceptClaudeHostTurn(_ turnID: UUID, isCooperative: Bool = false) {
         claudeExpectedTurnIDs.insert(turnID)
         claudeAcceptedHostTurnIDs.insert(turnID)
+        guard !isCooperative else { return }
+        claudeLegacyHostTurnIDs.insert(turnID)
         let supersededProviderIDs = claudeLiveSuccessorTurnIDs
         for index in pendingClaudeSteeringInstructions.indices
             where pendingClaudeSteeringInstructions[index].targetRunAttemptID == activeRunAttemptID
@@ -794,6 +799,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package let codexSteerAckTracker = CodexSteerAckTracker()
 
+    package enum ClaudeSteeringDeliveryMode: Equatable {
+        case legacyInterrupt
+        case cooperativeNext(controllerID: ObjectIdentifier)
+    }
+
     /// Claude-only steering queue — carries draft text for restoration on cancel/failure
     package struct ClaudeSteeringInstruction: Equatable, Identifiable {
         package let id: UUID
@@ -801,6 +811,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package let targetRunID: UUID?
         /// The Claude runner attempt this steering message was queued against.
         package let targetRunAttemptID: UUID?
+        package let deliveryMode: ClaudeSteeringDeliveryMode
         /// The text we actually send to the provider (may include workflow wrapping, etc.)
         package let providerText: String
         package let attachments: [AgentFileAttachment]
@@ -822,6 +833,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             id: UUID,
             targetRunID: UUID?,
             targetRunAttemptID: UUID?,
+            deliveryMode: ClaudeSteeringDeliveryMode = .legacyInterrupt,
             providerText: String,
             attachments: [AgentFileAttachment],
             taggedFileAttachments: [AgentTaggedFileAttachment],
@@ -836,6 +848,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             self.id = id
             self.targetRunID = targetRunID
             self.targetRunAttemptID = targetRunAttemptID
+            self.deliveryMode = deliveryMode
             self.providerText = providerText
             self.attachments = attachments
             self.taggedFileAttachments = taggedFileAttachments
@@ -847,6 +860,61 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             self.providerTaggedFileAttachments = providerTaggedFileAttachments
             self.runtimeInputAdmission = runtimeInputAdmission
         }
+
+        package var isCooperative: Bool {
+            if case .cooperativeNext = deliveryMode { return true }
+            return false
+        }
+    }
+
+    /// Attempt-owned cooperative steering settlement holds, keyed by steering instruction ID.
+    /// Held from queue acceptance across preparation/dequeue/write until either the cooperative
+    /// turn UUID is registered in `claudeExpectedTurnIDs` (inside inbox input handoff) or the
+    /// instruction/attempt is retired.
+    package private(set) var claudeCooperativeSettlementHolds: (attemptID: UUID, holdIDs: Set<UUID>)?
+
+    package func acquireClaudeCooperativeSettlementHold(id: UUID, attemptID: UUID) {
+        guard activeRunAttemptID == attemptID else { return }
+        if var current = claudeCooperativeSettlementHolds, current.attemptID == attemptID {
+            current.holdIDs.insert(id)
+            claudeCooperativeSettlementHolds = current
+        } else {
+            claudeCooperativeSettlementHolds = (attemptID, [id])
+        }
+    }
+
+    @discardableResult
+    package func releaseClaudeCooperativeSettlementHold(id: UUID, attemptID: UUID) -> Bool {
+        guard var current = claudeCooperativeSettlementHolds, current.attemptID == attemptID else {
+            return false
+        }
+        let removed = current.holdIDs.remove(id) != nil
+        if current.holdIDs.isEmpty {
+            claudeCooperativeSettlementHolds = nil
+        } else {
+            claudeCooperativeSettlementHolds = current
+        }
+        return removed
+    }
+
+    package func clearClaudeCooperativeSettlementHolds(for attemptID: UUID? = nil) {
+        if let attemptID {
+            if claudeCooperativeSettlementHolds?.attemptID == attemptID {
+                claudeCooperativeSettlementHolds = nil
+            }
+        } else {
+            claudeCooperativeSettlementHolds = nil
+        }
+    }
+
+    package func hasActiveClaudeCooperativeSettlementHolds(for attemptID: UUID? = nil) -> Bool {
+        guard let targetAttemptID = attemptID ?? activeRunAttemptID,
+              let current = claudeCooperativeSettlementHolds,
+              current.attemptID == targetAttemptID
+        else {
+            return false
+        }
+        return !current.holdIDs.isEmpty
     }
 
     package var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = [] {
@@ -1528,9 +1596,18 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         pendingCodexComputerUseActivation != nil
     }
 
+    /// Exact controller instance that negotiated cooperative mid-turn steering (`msg_lifecycle_v1` + CLI >= 2.1.322).
+    package var claudeCooperativeSteeringControllerID: ObjectIdentifier?
+
+    package var supportsClaudeCooperativeSteeringForCurrentController: Bool {
+        guard let controller = claudeController else { return false }
+        return claudeCooperativeSteeringControllerID == ObjectIdentifier(controller as AnyObject)
+    }
+
     package var claudeController: (any NativeAgentRuntimeControlling)? {
         didSet {
             if oldValue.map({ ObjectIdentifier($0 as AnyObject) }) != claudeController.map({ ObjectIdentifier($0 as AnyObject) }) {
+                claudeCooperativeSteeringControllerID = nil
                 invalidateClaudeWakeUsage(includingWindow: true)
             }
         }

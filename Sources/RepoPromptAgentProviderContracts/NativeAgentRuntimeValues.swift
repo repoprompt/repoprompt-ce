@@ -113,19 +113,23 @@ package struct NativeAgentRuntimeRuntimeInitStatus: Equatable {
     package let initializeResponse: InitializeResponseSnapshot?
     /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from the running process's final launch environment.
     package var autoCompactWindowTokens: Int?
+    /// True only when this exact controller lifetime negotiated cooperative steering (`msg_lifecycle_v1` + CLI >= 2.1.322).
+    package let supportsCooperativeSteering: Bool
 
     package init(
         sessionID: String?,
         tools: [String],
         mcpServerStatuses: [String: String],
         initializeResponse: InitializeResponseSnapshot?,
-        autoCompactWindowTokens: Int? = nil
+        autoCompactWindowTokens: Int? = nil,
+        supportsCooperativeSteering: Bool = false
     ) {
         self.sessionID = sessionID
         self.tools = tools
         self.mcpServerStatuses = mcpServerStatuses
         self.initializeResponse = initializeResponse
         self.autoCompactWindowTokens = autoCompactWindowTokens
+        self.supportsCooperativeSteering = supportsCooperativeSteering
     }
 }
 
@@ -163,6 +167,11 @@ package enum NativeAgentRuntimeInterruptOutcome: Equatable {
     case failed
 }
 
+package enum NativeAgentRuntimeUserMessageDelivery: Equatable {
+    case standard
+    case cooperativeNext
+}
+
 package enum NativeAgentRuntimeControllerError: Error, LocalizedError {
     case processNotRunning
     case initializationFailed(String)
@@ -173,6 +182,8 @@ package enum NativeAgentRuntimeControllerError: Error, LocalizedError {
     case configurationNotCurrent
     /// Cancellation observed at the proof-bearing send entry, before any user-message write.
     case cancelledBeforeWrite
+    /// Cooperative mid-turn steering was requested on a runtime that has not negotiated support.
+    case cooperativeSteeringUnsupported
 
     package var errorDescription: String? {
         switch self {
@@ -190,6 +201,8 @@ package enum NativeAgentRuntimeControllerError: Error, LocalizedError {
             "Claude dispatch was cancelled before writing. No message was sent."
         case .configurationNotCurrent:
             "Claude model configuration is not current. No message was sent; retry the turn."
+        case .cooperativeSteeringUnsupported:
+            "Claude cooperative steering is not supported by the current runtime. No message was sent; retry the turn."
         case .liveModelSwitchRequiresRestart:
             "Changing to the selected model requires restarting Claude because its launch environment changes."
         }

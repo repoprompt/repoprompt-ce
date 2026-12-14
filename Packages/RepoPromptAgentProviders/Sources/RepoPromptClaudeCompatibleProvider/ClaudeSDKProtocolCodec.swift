@@ -186,7 +186,17 @@ public enum ClaudeSDKProtocolCodec {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    public static func encodeUserMessage(text: String, sessionID: String?, uuid: UUID? = nil) throws -> Data {
+    public enum UserMessageDelivery: Sendable, Equatable {
+        case standard
+        case cooperativeNext
+    }
+
+    public static func encodeUserMessage(
+        text: String,
+        sessionID: String?,
+        uuid: UUID? = nil,
+        delivery: UserMessageDelivery = .standard
+    ) throws -> Data {
         var payload: [String: Any] = [
             "type": "user",
             "message": [
@@ -205,6 +215,9 @@ public enum ClaudeSDKProtocolCodec {
         }
         if let sessionID, !sessionID.isEmpty {
             payload["session_id"] = sessionID
+        }
+        if delivery == .cooperativeNext {
+            payload["priority"] = "next"
         }
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }

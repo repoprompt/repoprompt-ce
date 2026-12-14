@@ -19,7 +19,9 @@ package struct ClaudeNativeTurnCorrelation {
     private var order: [UUID] = []
     private var head = 0
     private var outstanding: Set<UUID> = []
-    private(set) var enabled = false
+    private var retiredHostInputIDs: Set<UUID> = []
+    package private(set) var enabled = false
+    package private(set) var supportsCooperativeSteering = false
     private var execution: Execution?
     /// Unstamped deltas follow the last observed main-thread message, not just an active host execution.
     private var messageHasHostOwner = false
@@ -33,6 +35,10 @@ package struct ClaudeNativeTurnCorrelation {
 
     package var hasOutstanding: Bool {
         !outstanding.isEmpty
+    }
+
+    package func containsOutstanding(_ id: UUID) -> Bool {
+        outstanding.contains(id)
     }
 
     /// A bare native command has no assistant-message owner on some CLI versions.
@@ -62,8 +68,9 @@ package struct ClaudeNativeTurnCorrelation {
         else { return }
         let components = version.split(separator: ".", omittingEmptySubsequences: false)
         let parts = components.compactMap { Int($0) }
-        guard components.count == 3, parts.count == 3 else { return }
+        guard components.count == 3, parts.count == 3, parts.allSatisfy({ $0 >= 0 }) else { return }
         enabled = !parts.lexicographicallyPrecedes([2, 1, 292])
+        supportsCooperativeSteering = !parts.lexicographicallyPrecedes([2, 1, 322])
     }
 
     package mutating func register(_ id: UUID) {
@@ -97,6 +104,66 @@ package struct ClaudeNativeTurnCorrelation {
         }
         bindInterruptToObservedExecution()
         return ownsOutput || ownsProviderOutput
+    }
+
+    /// Associates a known outstanding host input with the active execution when
+    /// `command_lifecycle` reports `state == "started"`. Duplicate host UUIDs and
+    /// foreign UUIDs during an active host execution never clear active host output
+    /// ownership or synthesize a spurious provider-initiated turn.
+    @discardableResult
+    package mutating func observeCommandLifecycleStarted(_ id: UUID) -> Bool {
+        guard enabled else { return true }
+        if outstanding.contains(id) {
+            messageHasHostOwner = true
+            if execution == nil {
+                execution = Execution(id: UUID(), providerInitiated: false, inputIDs: [id])
+            } else {
+                execution?.inputIDs.insert(id)
+            }
+            bindInterruptToObservedExecution()
+            return ownsOutput || ownsProviderOutput
+        }
+        guard !retiredHostInputIDs.contains(id) else {
+            return ownsOutput || ownsProviderOutput
+        }
+        if let active = execution, !active.providerInitiated {
+            return ownsOutput || ownsProviderOutput
+        }
+        if execution == nil {
+            execution = Execution(id: UUID(), providerInitiated: true, inputIDs: [])
+        }
+        if execution?.providerInitiated == true, execution?.inputIDs.isEmpty == true {
+            execution?.observedForeignInputIDs.insert(id)
+            bindInterruptToObservedExecution()
+        }
+        return ownsOutput || ownsProviderOutput
+    }
+
+    /// Retires a single outstanding host input that was definitively rejected before
+    /// producing a `result` (for example, blocked by a `UserPromptSubmit` hook).
+    /// Preserves other execution members, provider-initiated executions, and unrelated
+    /// interrupt bindings, while retiring an empty host-initiated execution.
+    package mutating func rejectOutstanding(_ id: UUID) throws {
+        guard enabled, outstanding.remove(id) != nil else {
+            throw CorrelationError.missingAnswerIdentity
+        }
+        retiredHostInputIDs.insert(id)
+        if var active = execution {
+            active.inputIDs.remove(id)
+            if !active.providerInitiated, active.inputIDs.isEmpty {
+                if interrupt?.executionID == active.id {
+                    interrupt = nil
+                }
+                execution = nil
+                messageHasHostOwner = false
+            } else {
+                execution = active
+                if active.inputIDs.isDisjoint(with: outstanding) {
+                    messageHasHostOwner = false
+                }
+            }
+        }
+        compact()
     }
 
     /// Accepted inputs are not execution evidence. A pre-reply interrupt stays unresolved
@@ -166,6 +233,7 @@ package struct ClaudeNativeTurnCorrelation {
         }
         for id in matched {
             outstanding.remove(id)
+            retiredHostInputIDs.insert(id)
         }
         compact()
         return (executionID, matched, providerID, interrupted)
