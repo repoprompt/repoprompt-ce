@@ -86,6 +86,10 @@ final class AttachmentAwareTextView: NSTextView {
     var commandReturnHandler: (() -> Bool)?
     /// Which key press triggers `commandReturnHandler`; `nil` keeps the fixed Command-Return.
     var commandReturnMatcher: ((NSEvent) -> Bool)?
+    var queueReturnHandler: (() -> Bool)?
+    /// Which key press triggers `queueReturnHandler`.
+    var queueReturnMatcher: ((NSEvent) -> Bool)?
+    var hasActiveOverlayProvider: (() -> Bool)?
     var readOnlyReturnHandler: (() -> Void)?
     var beginUserEditingHandler: (() -> Void)?
     private(set) var currentKeyDownEvent: NSEvent?
@@ -100,6 +104,15 @@ final class AttachmentAwareTextView: NSTextView {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 
+    private var consumedQueueReturnShortcutOnInitialKeyDown = false
+
+    override func keyUp(with event: NSEvent) {
+        if isQueueReturnTrigger(event) {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
+        }
+        super.keyUp(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         let previousEvent = currentKeyDownEvent
         currentKeyDownEvent = event
@@ -109,13 +122,32 @@ final class AttachmentAwareTextView: NSTextView {
         if commandReturnMatcher != nil, isEditable, !hasMarkedText(), let commandReturnHandler,
            isCommandReturnTrigger(event), event.isARepeat || commandReturnHandler()
         {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
             return
+        }
+        let hasActiveOverlay = hasActiveOverlayProvider?() == true
+        if !hasActiveOverlay, isEditable, !hasMarkedText(), let queueReturnHandler,
+           isQueueReturnTrigger(event)
+        {
+            if event.isARepeat {
+                if consumedQueueReturnShortcutOnInitialKeyDown { return }
+            } else {
+                let consumed = queueReturnHandler()
+                consumedQueueReturnShortcutOnInitialKeyDown = consumed
+                if consumed { return }
+            }
+        } else if !event.isARepeat {
+            consumedQueueReturnShortcutOnInitialKeyDown = false
         }
         super.keyDown(with: event)
     }
 
     func isCommandReturnTrigger(_ event: NSEvent) -> Bool {
         commandReturnMatcher?(event) ?? Self.isCommandReturn(event)
+    }
+
+    func isQueueReturnTrigger(_ event: NSEvent) -> Bool {
+        queueReturnMatcher?(event) ?? false
     }
 
     /// Non-editable NSTextView does not reliably forward insertion commands to its delegate.
@@ -138,7 +170,22 @@ final class AttachmentAwareTextView: NSTextView {
         if isCommandReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
            let commandReturnHandler
         {
-            if event.isARepeat || commandReturnHandler() { return true }
+            if event.isARepeat || commandReturnHandler() {
+                consumedQueueReturnShortcutOnInitialKeyDown = false
+                return true
+            }
+        }
+        let hasActiveOverlay = hasActiveOverlayProvider?() == true
+        if !hasActiveOverlay, isQueueReturnTrigger(event), window?.firstResponder === self, isEditable, !hasMarkedText(),
+           let queueReturnHandler
+        {
+            if event.isARepeat {
+                if consumedQueueReturnShortcutOnInitialKeyDown { return true }
+            } else {
+                let consumed = queueReturnHandler()
+                consumedQueueReturnShortcutOnInitialKeyDown = consumed
+                if consumed { return true }
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -366,6 +413,8 @@ struct ResizableTextField: View {
     var onCommandReturn: (() -> Bool)?
     /// Optional configurable trigger for `onCommandReturn`; `nil` keeps Command-Return.
     var commandReturnMatcher: ((NSEvent) -> Bool)?
+    var onQueueReturn: (() -> Bool)?
+    var queueReturnMatcher: ((NSEvent) -> Bool)?
     var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
@@ -440,6 +489,8 @@ struct ResizableTextField: View {
             onEscape: onEscape,
             onCommandReturn: onCommandReturn,
             commandReturnMatcher: commandReturnMatcher,
+            onQueueReturn: onQueueReturn,
+            queueReturnMatcher: queueReturnMatcher,
             onReadOnlyReturn: onReadOnlyReturn,
             focusRestoreRequest: focusRestoreRequest,
             focusActivationRequest: focusActivationRequest,
@@ -490,6 +541,8 @@ struct CustomTextField: NSViewRepresentable {
     var onCommandReturn: (() -> Bool)?
     /// Optional configurable trigger for `onCommandReturn`; `nil` keeps Command-Return.
     var commandReturnMatcher: ((NSEvent) -> Bool)?
+    var onQueueReturn: (() -> Bool)?
+    var queueReturnMatcher: ((NSEvent) -> Bool)?
     var onReadOnlyReturn: (() -> Void)?
     /// Explicit, scoped handoff after a transient composer interaction finishes.
     var focusRestoreRequest: UUID?
@@ -570,6 +623,11 @@ struct CustomTextField: NSViewRepresentable {
         }
         textView.commandReturnHandler = isReadOnly ? nil : onCommandReturn
         textView.commandReturnMatcher = commandReturnMatcher
+        textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
+        textView.queueReturnMatcher = queueReturnMatcher
+        textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
+            coordinator?.hasActiveOverlay ?? false
+        }
         textView.readOnlyReturnHandler = onReadOnlyReturn
         textView.attachmentPasteHandler = isReadOnly ? nil : onAttachmentPaste
         textView.attachmentDropHandler = isReadOnly ? nil : onAttachmentDrop
@@ -614,6 +672,11 @@ struct CustomTextField: NSViewRepresentable {
         context.coordinator.beginExternalEditIfNeeded()
         textView.commandReturnHandler = isReadOnly ? nil : onCommandReturn
         textView.commandReturnMatcher = commandReturnMatcher
+        textView.queueReturnHandler = isReadOnly ? nil : onQueueReturn
+        textView.queueReturnMatcher = queueReturnMatcher
+        textView.hasActiveOverlayProvider = { [weak coordinator = context.coordinator] in
+            coordinator?.hasActiveOverlay ?? false
+        }
         textView.readOnlyReturnHandler = onReadOnlyReturn
         textView.attachmentPasteHandler = isReadOnly ? nil : onAttachmentPaste
         textView.attachmentDropHandler = isReadOnly ? nil : onAttachmentDrop
@@ -711,6 +774,9 @@ struct CustomTextField: NSViewRepresentable {
         textView.attachmentDragHoverHandler = nil
         textView.commandReturnHandler = nil
         textView.commandReturnMatcher = nil
+        textView.queueReturnHandler = nil
+        textView.queueReturnMatcher = nil
+        textView.hasActiveOverlayProvider = nil
         textView.readOnlyReturnHandler = nil
         textView.beginUserEditingHandler = nil
         coordinator.connectedNativeEditor?.detach(textView)
@@ -851,6 +917,11 @@ struct CustomTextField: NSViewRepresentable {
         private var yieldedExternalUpdateThroughTick: Int?
         private let fileTagHelper = FileTagMentionHelper()
         private let slashSkillHelper = SlashSkillMentionHelper()
+
+        var hasActiveOverlay: Bool {
+            fileTagHelper.hasActiveOverlay || slashSkillHelper.hasActiveOverlay
+        }
+
         // NEW: mark inactive after dismantle
         var isActive: Bool = true
 

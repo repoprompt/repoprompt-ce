@@ -47,6 +47,8 @@ extension KeyboardShortcuts.Name {
     static let repromptDraft = Self("repromptDraft", default: .init(.return, modifiers: [.command]))
     /// Send the original text while a Re-prompt is shown (formerly fixed ⇧⌘O).
     static let repromptSendOriginal = Self("repromptSendOriginal", default: .init(.o, modifiers: [.command, .shift]))
+    /// Queue the composer draft while a run is active instead of interrupting (default ⌥↩).
+    static let queueMessage = sessionAction("queueMessage", default: .init(.return, modifiers: [.option]))
 
     /// New defaults yield to upgrade-time custom assignments; explicitly cleared new actions stay cleared.
     /// The pinned library has no public name/existence enumeration API. Its documented-in-source

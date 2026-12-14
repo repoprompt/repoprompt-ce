@@ -42,7 +42,7 @@ package final class AgentSessionRunContinuationRuntime {
     package func makeRunHooks(prepareSessionLaunch: @escaping (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
         .init(
             startFollowUpRun: { [self] session, instruction in
-                if session.selectedAgent.acpProviderID != nil {
+                if instruction.queuedTurn == nil, session.selectedAgent.acpProviderID != nil {
                     scheduleTypedACPFollowUp(session: session, instruction: instruction, launch: prepareSessionLaunch(session))
                 } else {
                     let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
@@ -203,6 +203,10 @@ package final class AgentSessionRunContinuationRuntime {
             return
         }
         let fence = instruction.stopFence ?? AgentRunStartStopFence(session: session)
+        if let turn = instruction.queuedTurn {
+            await dispatchQueuedTurn(turn, instruction: instruction, fence: fence, session: session, owner: owner, launch: launch)
+            return
+        }
         let outcome = AgentRunStartOutcomeRecorder()
         let admitted = !owner.isRetiring && fence.permitsStart(of: session) && launch != nil
         if admitted {
@@ -225,6 +229,54 @@ package final class AgentSessionRunContinuationRuntime {
             owner.presentation.bindingChanged(session)
             owner.persistence.scheduleSave(for: session)
         }
+    }
+
+    /// The prior turn has published its terminal state. Only now should the queued input
+    /// start a transcript row and a fresh elapsed-time anchor.
+    private func dispatchQueuedTurn(
+        _ turn: AgentQueuedComposerTurn, instruction: AgentRunPendingInstruction, fence: AgentRunStartStopFence,
+        session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope, launch: Launch?
+    ) async {
+        func isCurrent() -> Bool {
+            owner.sessions[session.tabID] === session && !owner.hasReleasedWriterClaims
+                && session.persistentSessionBindingIdentity == fence.binding
+        }
+        func recover() {
+            guard isCurrent() else { return }
+            session.mcpFollowUpRunPending = false
+            owner.drafts.restoreRejectedSubmission(
+                session: session, draftText: instruction.localDraftText ?? "", attachments: [], taggedFiles: turn.tags,
+                workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration,
+                message: "Restored a queued message that could not start"
+            )
+            owner.appHooks.onObservedMCPStateChange(session)
+        }
+        guard let launch, !owner.isRetiring, isCurrent(), fence.permitsStart(of: session),
+              !session.runState.isActive, !session.isComposerSubmissionInFlight else {
+            recover()
+            return
+        }
+        let row = AgentChatItem(
+            id: turn.id, kind: .user, text: turn.displayText, taggedFileAttachments: turn.tags,
+            sequenceIndex: session.nextSequenceIndex, workflow: turn.workflow
+        )
+        let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let outcome = AgentRunStartOutcomeRecorder()
+        await launch.start(session, instruction, outcome)
+        guard isCurrent() else { return }
+        session.settleLocalComposerOrigin(candidate, disposition: outcome.outcome.didStart ? .retained : .rolledBack)
+        if !outcome.outcome.didStart {
+            if let index = session.items.firstIndex(where: { $0.id == row.id }) {
+                _ = session.removeItem(at: index)
+            }
+            owner.turnTiming.rollbackAgentTurnUserAnchor(rollback, session: session)
+            recover()
+        }
+        session.isDirty = true
+        owner.presentation.bindingChanged(session)
+        owner.persistence.scheduleSave(for: session)
     }
 
     private func restore(_ draft: String, session: AgentTabSession, owner: AgentSessionRuntimeStore.Scope, reason: String) {

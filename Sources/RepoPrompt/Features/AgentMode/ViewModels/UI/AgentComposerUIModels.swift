@@ -221,6 +221,16 @@ struct AgentImageAttachmentNoticeProps: Equatable {
     let message: String
 }
 
+/// Compact display model for one user-queued composer message shown above the editor.
+struct AgentQueuedComposerMessageProps: Equatable, Identifiable {
+    let id: UUID
+    let displayText: String
+    let taggedFileCount: Int
+    let workflowName: String?
+    let isReserved: Bool
+    let canPromoteNow: Bool
+}
+
 struct AgentComposerProps: Equatable {
     enum ManualEffortControl: Equatable {
         case codex
@@ -272,6 +282,9 @@ struct AgentComposerProps: Equatable {
     let draftRestorationEvent: AgentDraftRestorationProps?
     let fileTagLookupContextIdentity: AgentWorkspaceLookupContextIdentity
     var draftText: String?
+    var canQueueWhileRunning: Bool = false
+    var hasSelectedWorkflow: Bool = false
+    var queuedMessages: [AgentQueuedComposerMessageProps] = []
 
     func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {
         guard cancelTarget == nil, !isRoutingFreshTask,

@@ -87,6 +87,12 @@ enum KeyboardShortcutCatalog {
                     title: "Send original (during Re-prompt)",
                     detail: "Sends your original text instead of the rewrite.",
                     name: .repromptSendOriginal
+                ),
+                .init(
+                    id: "composer-queue-message",
+                    title: "Queue message while running",
+                    detail: "Send after the current turn finishes instead of interrupting.",
+                    name: .queueMessage
                 )
             ]
         ),

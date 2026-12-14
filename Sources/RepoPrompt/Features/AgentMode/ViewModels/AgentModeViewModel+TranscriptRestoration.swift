@@ -1485,6 +1485,7 @@ extension AgentModeViewModel {
         session.queuedUserInputRequests.removeAll()
         session.queuedMCPElicitationRequests.removeAll()
         session.pendingInstructions.removeAll()
+        session.composerState.recoveredQueue.removeAll()
         session.pendingFileAttachments.removeAll()
         session.pendingTaggedFileAttachments.removeAll()
         session.pendingTurnRuntimeAnchors.removeAll()

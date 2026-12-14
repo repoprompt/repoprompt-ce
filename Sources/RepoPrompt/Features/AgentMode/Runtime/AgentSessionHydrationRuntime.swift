@@ -194,6 +194,22 @@ enum AgentSessionHydrationRuntime {
         guard attempt.ownsBinding else { return false }
         scope.attachments.repairRetainedAttachmentPathsAfterHydration(session, sessionID: payload.sessionID)
         guard attempt.ownsBinding else { return false }
+        // A saved queue is editable recovery only. Reopening a session never schedules a send.
+        if let entries = payload.persistedSession.pendingComposerQueueRecovery, !entries.isEmpty,
+           session.pendingInstructions.isEmpty, session.composerState.recoveredQueue.isEmpty
+        {
+            let workflow = entries.count == 1 ? entries.first?.workflowID.flatMap { id in
+                AgentWorkflowStore.shared.allWorkflows.first { $0.id == id }
+            } : nil
+            scope.drafts.restoreRejectedSubmission(
+                session: session, draftText: entries.map(\.text).joined(separator: "\n"), attachments: [],
+                taggedFiles: entries.flatMap(\.tags), workflow: workflow,
+                workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
+                message: "Recovered queued messages for review"
+            )
+            guard attempt.ownsBinding else { return false }
+            session.composerState.recoveredQueue = entries
+        }
         scope.presentation.hydrationProjected(session, event: .sortDate(payload.lastUserMessageAt))
         guard attempt.ownsBinding else { return false }
         if session.selectedAgent == .codexExec {

@@ -11,7 +11,7 @@ import SwiftUI
 /// These names live in the Settings catalog like every other binding, but the coordinator keeps them
 /// unregistered and the owning view matches the current assignment itself.
 enum LocalKeyboardShortcut {
-    static let names: [KeyboardShortcuts.Name] = [.repromptDraft, .repromptSendOriginal]
+    static let names: [KeyboardShortcuts.Name] = [.repromptDraft, .repromptSendOriginal, .queueMessage]
 
     /// Local bindings honor the Settings master switch like every other catalog row.
     @MainActor

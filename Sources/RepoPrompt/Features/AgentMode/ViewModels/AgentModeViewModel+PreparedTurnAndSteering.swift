@@ -283,6 +283,7 @@ extension AgentModeViewModel {
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil,
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
+        consumesComposerState: Bool = true,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
@@ -501,7 +502,7 @@ extension AgentModeViewModel {
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
-                        preparedTaggedInput: preparedInput
+                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -520,7 +521,7 @@ extension AgentModeViewModel {
                 return .blocked(message: AgentSessionLinkSendFailure.providerHandoverNeedsReview.message)
             }
         }
-        if !canonicalLocalDispatch, providerSwitchPreparation != nil || preparedTaggedInput != nil {
+        if consumesComposerState, !canonicalLocalDispatch, providerSwitchPreparation != nil || preparedTaggedInput != nil {
             if isLocalComposerInput {
                 if session.userWorkflowSelectionMutationGeneration == restorationSelectedWorkflowMutationGeneration {
                     session.selectedWorkflow = nil
@@ -585,7 +586,7 @@ extension AgentModeViewModel {
                     autoEffortSelection: autoEffortSelection, routerAudit: routerAudit, autoEffortAudit: autoEffortAudit,
                     repromptAudit: repromptAudit, steeringMessage: steeringMessage, skipsSlashExpansion: providerSkipsSlashExpansion,
                     registersLocalComposerOrigin: registersLocalComposerOrigin,
-                    consumesPreparedAttachments: true,
+                    consumesPreparedAttachments: consumesComposerState,
                     stopFence: stopFence, providerSwitchPreparation: providerSwitchPreparation
                 ),
                 claim: claim, host: originalHost,

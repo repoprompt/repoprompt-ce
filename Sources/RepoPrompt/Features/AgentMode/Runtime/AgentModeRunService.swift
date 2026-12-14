@@ -1635,6 +1635,14 @@ final class AgentModeRunService {
                 )
             }
         }
+        for instruction in session.pendingInstructions where instruction.stopFence?.binding == session.persistentSessionBindingIdentity {
+            guard let turn = instruction.queuedTurn else { continue }
+            let existing = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
+            session.pendingTaggedFileAttachments.append(contentsOf: turn.tags.filter { !existing.contains($0.relativePath) })
+            if session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration {
+                session.selectedWorkflow = turn.workflow
+            }
+        }
         let localPending = session.pendingInstructions
             .filter { $0.stopFence?.binding == session.persistentSessionBindingIdentity || $0.stopFence == nil }
             .compactMap(\.localDraftText)

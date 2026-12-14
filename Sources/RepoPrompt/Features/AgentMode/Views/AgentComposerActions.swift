@@ -55,6 +55,19 @@ extension AgentComposerActions {
                 if !active { return false }
                 return agentModeVM.prepareRepromptForComposerSend(target: target, text: text)
             },
+            queueMessage: { tabID, rawDraftSnapshot in
+                guard isCurrent(), cursorSession === agentModeVM.sessions[tabID],
+                      !composerUI.hasPendingSubmission(tabID: tabID) else { return .notEligible }
+                return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot)
+            },
+            cancelQueuedMessage: { tabID, id in
+                guard isCurrent() else { return false }
+                return agentModeVM.cancelQueuedComposerMessage(tabID: tabID, id: id)
+            },
+            promoteQueuedMessage: { tabID, id in
+                guard isCurrent() else { return .blocked(message: AgentModeViewModel.staleComposerSubmitTargetMessage) }
+                return agentModeVM.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id)
+            },
             toggleComputerUse: { tabID, identity in guard isCurrent() else { return }
                 if !active, agentModeVM.currentTabID != tabID { openInWorkspace()
                     return

@@ -8,6 +8,76 @@ import XCTest
 
 @MainActor
 final class AgentRepromptSubmissionTests: XCTestCase {
+    func testComposerQueueSeparatesIdenticalDraftsFromOrdinaryFollowUps() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let vm = fixture.viewModel
+        let tabID = session.tabID
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "idle"), .notEligible)
+        session.runState = .running
+        session.pendingInstructions = [.providerOnly("other")]
+        let original = session.items
+        for _ in 0 ..< 2 {
+            XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "same"), .queued)
+        }
+        let rows = session.userQueuedComposerMessages(canPromoteUnreserved: true)
+        XCTAssertEqual(rows.map(\.displayText), ["same", "same"])
+        XCTAssertEqual(Set(rows.map(\.id)).count, 2)
+        XCTAssertEqual(session.items, original)
+        let id = try XCTUnwrap(rows.last?.id)
+        session.mcpFollowUpRunPending = true
+        XCTAssertFalse(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+        guard case .blocked = vm.promoteQueuedComposerMessageToSteer(tabID: tabID, id: id) else {
+            return XCTFail("Send now must not race a reserved follow-up")
+        }
+        session.mcpFollowUpRunPending = false
+        vm.storeDraftText(for: tabID, "new draft")
+        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+        XCTAssertFalse(vm.cancelQueuedComposerMessage(tabID: tabID, id: id))
+        XCTAssertTrue(session.draftText.hasPrefix("same"))
+        XCTAssertTrue(session.draftText.hasSuffix("new draft"))
+        XCTAssertEqual(session.pendingInstructions.first, .providerOnly("other"))
+        XCTAssertEqual(session.pendingInstructions.last?.queuedTurn?.id, rows.first?.id)
+    }
+
+    func testComposerQueueCreatesRowOnlyAtLaunchAndRollsBackRefusal() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let vm = fixture.viewModel
+        session.runState = .running
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "  later  "), .queued)
+        let instruction = try XCTUnwrap(session.pendingInstructions.first)
+        let turn = try XCTUnwrap(instruction.queuedTurn)
+        let data = try JSONEncoder().encode(XCTUnwrap(AgentQueuedDraft(instruction)))
+        XCTAssertEqual(try JSONDecoder().decode(AgentQueuedDraft.self, from: data).text, "  later  ")
+        session.pendingInstructions.removeFirst()
+        session.runState = .completed
+        session.mcpFollowUpRunPending = true
+        var launched = false
+        await vm.runtimeSessionStore.continuation.startFollowUp(
+            session: session, instruction: instruction,
+            launch: .init { target, input, outcome in
+                launched = true
+                XCTAssertEqual(target.items.last?.id, turn.id)
+                XCTAssertEqual(target.items.last?.text, "later")
+                XCTAssertEqual(input.followUpOptions.initialUserItemID, turn.id)
+                outcome.recordStartFailure(message: "refused")
+            }
+        )
+        XCTAssertTrue(launched)
+        XCTAssertFalse(session.items.contains { $0.id == turn.id })
+        XCTAssertFalse(session.mcpFollowUpRunPending)
+        XCTAssertTrue(session.draftText.contains("later"))
+    }
+
     func testNextReturnUsesPreparedDraftWithoutATimingWindowAndOnlyInItsTab() {
         let store = AgentRepromptUIStore()
         let tabID = UUID(), otherTabID = UUID()

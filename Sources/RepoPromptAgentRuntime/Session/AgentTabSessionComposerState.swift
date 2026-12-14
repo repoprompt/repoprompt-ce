@@ -6,9 +6,11 @@ import RepoPromptDomainRuntime
 /// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
 @MainActor
 package struct AgentTabSessionComposerState {
+    package var recoveredQueue: [AgentQueuedDraft] = []
     package var draftText: String = "" {
         didSet {
             guard draftText != oldValue else { return }
+            recoveredQueue.removeAll()
             draftMutationGeneration &+= 1
         }
     }

@@ -940,7 +940,8 @@ extension CodexAgentModeCoordinator {
                 : nil,
             attachmentDisposition: attachmentDisposition,
             finalizeNonCodexUsage: false,
-            supportsFollowUp: false,
+            // A provider retry owns this boundary. The explicit queue waits for its completion.
+            supportsFollowUp: providerSuccessor == nil,
             providerSuccessor: providerSuccessor,
             notifyTurnComplete: turnStatus == .completed && notifyOnCompleted,
             classifiesQuietCheckIn: classifiesQuietCheckIn,
