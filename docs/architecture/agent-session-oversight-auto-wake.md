@@ -86,8 +86,10 @@ than instructions for the agent to select a target.
 The target provider starts only for an actually requested message. Each event-driven watch wait is
 bounded to 60 seconds, but the app-owned continuation rearms while the assigned task is unfinished.
 It delivers one terminal result and stops on completed, failed or cancelled status, revocation,
-deletion or shutdown. Pending status and genuine approvals resume the requester without abandoning
-the final result. Cancellation releases the pending wait; no polling timer survives teardown. No target text is embedded in an app-authored
+deletion or shutdown. Timeouts renew the watch silently. A pending interaction resumes the requester
+without abandoning the final result. The original tool call receives delivery confirmation directly
+when it waits for dispatch. After a pending approval response or cancelled wait, the app sends that
+confirmation asynchronously. Cancellation releases the pending wait; no polling timer survives teardown. No target text is embedded in an app-authored
 authority notice, and pending security approvals are never inferred from a managed task.
 
 Exact-target links persist their source scope ID with their ordinary intent. The scope owner

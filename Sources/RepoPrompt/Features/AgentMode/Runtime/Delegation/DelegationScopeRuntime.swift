@@ -841,21 +841,27 @@ final class DelegationScopeRuntime: ObservableObject {
         overseeInitialOutcomes[requestID]
     }
 
-    func completeOverseeInitialOutcome(requestID: UUID, value: Value) {
-        guard overseeInitialOutcomes[requestID] == nil else { return }
+    /// Returns whether the original tool call received the outcome directly. A retry joining
+    /// after card approval must not consume the original requester's asynchronous notice.
+    @discardableResult
+    func completeOverseeInitialOutcome(requestID: UUID, value: Value) -> Bool {
+        guard overseeInitialOutcomes[requestID] == nil else { return false }
         overseeInitialOutcomes[requestID] = value
         overseeInitialRequests.remove(requestID)
         let waiters = overseeInitialWaiters.removeValue(forKey: requestID) ?? [:]
         for waiter in waiters.values {
             waiter.resume(returning: value)
         }
+        return waiters[requestID] != nil
     }
 
     /// Waiting on the first committed outcome never joins the ongoing target-status watch.
     /// Cancelling this tool's wait does not cancel the app-owned approved assignment.
-    func waitForOverseeInitialOutcome(requestID: UUID) async -> Value {
-        if let value = overseeInitialOutcomes[requestID] { return value }
-        let waiterID = UUID()
+    func waitForOverseeInitialOutcome(requestID: UUID, originalCaller: Bool = false) async -> Value {
+        if let value = overseeInitialOutcomes[requestID] {
+            return value
+        }
+        let waiterID = originalCaller ? requestID : UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if let value = overseeInitialOutcomes[requestID] { continuation.resume(returning: value) }

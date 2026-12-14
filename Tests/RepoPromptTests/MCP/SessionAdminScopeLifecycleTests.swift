@@ -249,14 +249,14 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             idempotencyKey: "wait"
         ).get()
         runtime.beginOverseeInitialOutcome(requestID: request.id)
-        let waiter = Task { @MainActor in await runtime.waitForOverseeInitialOutcome(requestID: request.id) }
+        let waiter = Task { @MainActor in await runtime.waitForOverseeInitialOutcome(requestID: request.id, originalCaller: true) }
         await Task.yield()
         waiter.cancel()
         let interrupted = await waiter.value
         XCTAssertEqual(interrupted.objectValue?["code"], .string("continuation_pending"))
         XCTAssertNil(runtime.overseeInitialOutcome(requestID: request.id))
         let committed: Value = .object(["result": .string("applied"), "code": .string("task_delivered")])
-        runtime.completeOverseeInitialOutcome(requestID: request.id, value: committed)
+        XCTAssertFalse(runtime.completeOverseeInitialOutcome(requestID: request.id, value: committed), "A cancelled caller still needs asynchronous delivery")
         let outcome = await runtime.waitForOverseeInitialOutcome(requestID: request.id)
         XCTAssertEqual(outcome, committed)
         runtime.freezeForTermination()
@@ -10187,17 +10187,16 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             )
             bridge.installIntentStore(intentStore)
             defer { bridge.installIntentStore(previousIntentStore) }
-            let previousWatchClock = bridge.overseeWatchNow
-            var watchClockReads = 0
+            let previousTimeout = bridge.test_overseeWatchTimeout
+            var completedTimeouts = 0
             if longWatch {
-                let start = Date()
-                bridge.overseeWatchNow = {
-                    defer { watchClockReads += 1 }
-                    // Advance past the first full 60-second deadline with the provider held.
-                    return start.addingTimeInterval(watchClockReads == 0 ? 0 : 61)
+                bridge.test_overseeWatchTimeout = { count in
+                    completedTimeouts = count
+                    // Exercise the authority's immediate timeout twice, then park on a real wait.
+                    return count < 2 ? 0 : 60
                 }
             }
-            addTeardownBlock { @MainActor in bridge.overseeWatchNow = previousWatchClock }
+            defer { bridge.test_overseeWatchTimeout = previousTimeout }
             var decisions: [String] = []
             bridge.delegationScopes.test_scopeDecision = { _, text in decisions.append(text) }
             let wasSuppressed = bridge.delegationScopes.test_suppressDecisionDelivery
@@ -10405,11 +10404,24 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(targetSession.permitsBoundOperationAndSave)
             XCTAssertFalse(decisions.contains { $0.contains("target_idle_with_new_activity") }, "Dispatch alone is not a reply")
             if longWatch {
-                try await AsyncTestWait.waitUntil("the first 60-second watch expires while the task stays running") {
-                    decisions.contains { $0.contains("task_still_pending") }
-                }
+                try await AsyncTestWait.waitUntil("watch rearms after two quiet timeouts") { completedTimeouts >= 2 }
                 XCTAssertTrue(targetSession.runState.isActive)
-                XCTAssertGreaterThan(watchClockReads, 1)
+                XCTAssertEqual(bridge.test_activeOverseeWatches, 1)
+                let notices = decisions.filter { $0.contains("oversee target=\(targetID.uuidString)") }
+                XCTAssertEqual(notices.count, 1, "Only the asynchronous delivery receipt should resume the requester")
+                XCTAssertTrue(notices.first?.contains("task_delivered") == true)
+                if duringRun == nil, terminalStatus == .completed {
+                    targetSession.pendingApproval = AgentApprovalRequest(
+                        requestID: .codex(.fixture(.int(7))), method: "item/commandExecution/requestApproval",
+                        kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "pending"
+                    )
+                    bridge.publishTargetSnapshot(forTargetSession: targetID)
+                    try await AsyncTestWait.waitUntil("approval resumes the requester after quiet timeouts") {
+                        decisions.contains { $0.contains("target_waiting_for_approval") }
+                    }
+                    targetSession.pendingApproval = nil
+                    bridge.publishTargetSnapshot(forTargetSession: targetID)
+                }
             }
             if let duringRun, duringRun.hasSuffix("-active") {
                 XCTAssertEqual(bridge.test_activeOverseeWatches, 1)
@@ -10533,6 +10545,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let stops = await controller.shutdownCount
                 XCTAssertGreaterThan(stops, 0)
                 XCTAssertFalse(decisions.contains { $0.contains("target_idle_with_new_activity") })
+                if duringRun == "revoke-active" {
+                    XCTAssertEqual(decisions.count { $0.contains("watch_ended") }, 1)
+                }
                 return
             }
             if let duringRun {
@@ -10646,6 +10661,16 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let resumed = await observerController.sentMessages
             XCTAssertEqual(resumed.count(where: { $0.contains(terminalNotice) }), 1, "One final result across all watch re-arms")
             XCTAssertTrue(resumed.contains { $0.contains("RepoPrompt delegation decision") })
+            if longWatch, terminalStatus == .completed {
+                let followUp = try await executeOversee(["session_id": .string(targetID.uuidString), "message": .string("say hi again"), "idempotency_key": .string("T30-follow-up")])
+                XCTAssertEqual(followUp.objectValue?["code"], .string("task_delivered"))
+                XCTAssertEqual(decisions.count { $0.contains("task_delivered") }, 1, "Existing consent returns delivery directly without a second wake")
+                try await AsyncTestWait.waitUntil("follow-up reaches provider") { await controller.sentCount == 2 }
+                await controller.completeLastTurn(text: "Hi again!")
+                try await AsyncTestWait.waitUntil("direct delivery still watches for completion") {
+                    decisions.count { $0.contains(terminalNotice) } == 2
+                }
+            }
             if checksConnectionChanges {
                 let disconnected = AgentRunStartOutcomeRecorder()
                 targetSettings.isClaudeCodeConnected = false
