@@ -166,10 +166,10 @@ extension WorkspaceManagerViewModel {
     func recoverProvisionalAgentSessionBinding(
         _ identity: AgentProvisionalAdmissionIdentity
     ) async -> AgentAdmissionRecoveryOutcome {
-        await recoverProvisionalAgentAdmission(identity, mutation: .clearBinding)
+        await recoverProvisionalAgentAdmission(identity, mutation: .clearBinding(.init()))
     }
 
-    private func recoverProvisionalAgentAdmission(
+    func recoverProvisionalAgentAdmission(
         _ identity: AgentProvisionalAdmissionIdentity,
         mutation: AgentAdmissionRecoveryMutation
     ) async -> AgentAdmissionRecoveryOutcome {

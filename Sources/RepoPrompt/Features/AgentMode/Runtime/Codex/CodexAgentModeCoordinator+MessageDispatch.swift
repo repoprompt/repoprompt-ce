@@ -94,6 +94,7 @@ extension CodexAgentModeCoordinator {
     ) async -> NativeSendOutcome {
         let inputResourcesAreCurrent: @MainActor () -> Bool = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
+                && fallbackContext?.externalInputFence?.isCurrent() != false
         }
         guard inputResourcesAreCurrent() else { return .preDispatchRejected(message: "The input resource generation changed before Codex dispatch.") }
         if let refusal = codexEarlySendRefusal(
@@ -141,7 +142,10 @@ extension CodexAgentModeCoordinator {
             ?? session.pendingTurnRuntimeAnchors.first?.userItemID
         let wasRunAlreadyActive = session.runState.isActive
         var attemptedPhysicalSend = false {
-            didSet { inputAttemptChanged?(attemptedPhysicalSend) }
+            didSet {
+                inputAttemptChanged?(attemptedPhysicalSend)
+                if attemptedPhysicalSend { providerLaunchInput?.dispatchObservation?.beginAttempt() }
+            }
         }
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?
@@ -278,7 +282,8 @@ extension CodexAgentModeCoordinator {
                 ? session.codexAuthoritativeActiveTurn?.turnID
                 : nil,
             auditTurnID: auditTurnID,
-            autoEffortApplied: initialSelection.isAuto
+            autoEffortApplied: initialSelection.isAuto,
+            externalInputFence: fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         ) }
 
         await ensureCodexNativeSession(
@@ -431,7 +436,8 @@ extension CodexAgentModeCoordinator {
                 attachmentReservationID: attachmentReservationID,
                 reason: decision,
                 controller: controller,
-                stopFence: effectiveStopFence
+                stopFence: effectiveStopFence,
+                launchFence: providerLaunchInput?.dispatchFence
             )
         }
 
@@ -542,6 +548,7 @@ extension CodexAgentModeCoordinator {
         var oracleAwareness: OracleBackgroundAwareness.Reservation?
         defer { session.oracleBackgroundAwareness.release(oracleAwareness) }
         var acquiredAgentSessionLinkPhysicalDispatch = false
+        var failedStartOwner: UUID?
         let prepareAgentSessionLinkPhysicalDispatch: () async -> NativeSendOutcome? = {
             if isSelfNote {
                 guard let active = session.selfCompactState.active,
@@ -697,6 +704,9 @@ extension CodexAgentModeCoordinator {
                 do {
                     defer {
                         if let hookGateDispatchOwnerToken {
+                            if !dispatched, attemptedPhysicalSend, session.codexHookGateDispatchOwnerToken == hookGateDispatchOwnerToken {
+                                failedStartOwner = hookGateDispatchOwnerToken
+                            }
                             session.finishCodexHookGateOwnerDispatch(
                                 token: hookGateDispatchOwnerToken,
                                 succeeded: dispatched
@@ -1089,7 +1099,8 @@ extension CodexAgentModeCoordinator {
                 attachmentReservationID: attachmentReservationID,
                 reason: decision,
                 controller: controller,
-                stopFence: effectiveStopFence
+                stopFence: effectiveStopFence,
+                launchFence: providerLaunchInput?.dispatchFence
             )
         } catch {
             // A final input proof can suspend after this send's preparation. The same object,
@@ -1105,6 +1116,18 @@ extension CodexAgentModeCoordinator {
                     for: session,
                     dispatchID: promptDispatchID
                 )
+            }
+            if let failedStartOwner, let completion = earlyCompletionsByDispatchOwner[failedStartOwner],
+               !(error is CancellationError), !Task.isCancelled, effectiveStopFence.permitsStart(of: session),
+               writerReceipt.disposition(for: session) == .current, session.activeRunOwnership == ownership,
+               session.codexAuthoritativeActiveTurn == nil, session.codexAnonymousActiveTurn == nil,
+               authoritativeCodexTurnIsCurrent(completion.turn, session: session),
+               session.codexFallbackQueue.first == completion.head
+            {
+                // Keep the receipt ambiguous. Let the correlated event publish before the
+                // runner can release this attempt, without retrying the original write.
+                await withCheckedContinuation { completion.sender = $0 }
+                return .failed(message: "Codex native send failed: \(error.localizedDescription)")
             }
             if error is CancellationError {
                 guard Self.capturedSendIsCurrent(

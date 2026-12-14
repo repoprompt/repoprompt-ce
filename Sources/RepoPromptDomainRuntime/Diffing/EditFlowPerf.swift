@@ -606,7 +606,6 @@ package enum EditFlowPerf {
             package static let providerLookupContextResolution: StaticString = "EditFlow.ReadFile.ProviderLookupContextResolution"
             package static let providerPathTranslation: StaticString = "EditFlow.ReadFile.ProviderPathTranslation"
             package static let providerReadEnvelope: StaticString = "EditFlow.ReadFile.ProviderReadEnvelope"
-            package static let providerReplyProjection: StaticString = "EditFlow.ReadFile.ProviderReplyProjection"
             package static let providerAutoSelect: StaticString = "EditFlow.ReadFile.ProviderAutoSelect"
             package static let providerValueEncoding: StaticString = "EditFlow.ReadFile.ProviderValueEncoding"
             package static let explicitIngressFreshnessWait: StaticString = "EditFlow.ReadFile.ExplicitIngressFreshnessWait"

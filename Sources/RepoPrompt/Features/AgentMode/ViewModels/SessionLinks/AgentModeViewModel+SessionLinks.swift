@@ -621,6 +621,7 @@ extension AgentModeViewModel {
             idleForSend: blockers.isEmpty,
             waitingOn: session.oversight.waitingOn,
             pendingInteractionKind: projection.pendingInteractionKind,
+            pendingApprovalID: session.pendingApproval?.id,
             latestVisibleAssistantPreview: latestVisibleAssistantPreview(for: session),
             visibleRowCount: session.transcriptCanonicalVisibleRowCount,
             lastActivityAt: session.lastActivityAt,

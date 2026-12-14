@@ -572,7 +572,8 @@ extension MCPServerViewModel {
         startLine1Based: Int?,
         lineCount: Int?,
         metadata: RequestMetadata,
-        lookupContext: WorkspaceLookupContext
+        lookupContext: WorkspaceLookupContext,
+        worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) async throws -> ToolResultDTOs.ReadFileReply? {
         guard Self.shouldAttemptSelectedGitArtifactRead(
             requestedPath: requestedPath,
@@ -638,11 +639,12 @@ extension MCPServerViewModel {
 
         let preparedContent = await WorkspaceInteractiveReadProcessor.prepareOffActor(content)
         do {
-            let preparedReply = try await MCPReadFileToolProjection.makeBaseReply(
+            let preparedReply = try await MCPReadFileToolProjection.makeReply(
                 preparedContent: preparedContent,
                 startLine1Based: startLine1Based,
                 lineCount: lineCount,
-                displayPath: displayPath
+                displayPath: displayPath,
+                worktreeScope: worktreeScope
             )
             return preparedReply.reply
         } catch WorkspaceInteractiveReadRangeError.limitWithNegativeStart {
@@ -704,11 +706,13 @@ extension MCPServerViewModel {
         input: WorkspaceExactFileInput,
         startLine1Based: Int? = nil,
         lineCount: Int? = nil,
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
+        lookupContext: WorkspaceLookupContext = .visibleWorkspace,
+        worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) async throws -> MCPAppFileReadResult {
         try await MCPWorkspaceFileRead.readStoreFile(
             input: input, startLine1Based: startLine1Based, lineCount: lineCount,
             lookupContext: lookupContext, store: promptVM.workspaceFileContextStore,
+            worktreeScope: worktreeScope,
             workspaceMessage: { [weak self] path in
                 await self?.workspaceContextMessage(forOperation: "read file", path: path) ?? "Workspace authority unavailable."
             }

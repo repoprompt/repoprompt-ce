@@ -96,7 +96,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
               candidate.fence.binding == persistentSessionBindingIdentity else { return false }
         if let position = candidate.position {
             guard items.indices.contains(position), items[position].id == candidate.itemID,
-                  items[position].kind == .user, items[position].crossSessionAttribution == nil,
+                  items[position].kind == .user, !items[position].hasNonLocalProvenance,
                   !items[position].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
             // Provenance changes neither activity timestamps nor lifecycle observations.
             suppressSourceItemsChanged = true
@@ -111,7 +111,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             guard !localInputCanonicalCommitPending,
                   let turnIndex = transcript.turns.firstIndex(where: { $0.request?.id == candidate.itemID }),
                   var request = transcript.turns[turnIndex].request,
-                  request.crossSessionAttribution == nil,
+                  !request.hasNonLocalProvenance,
                   !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
             request.userInputOrigin = .localComposer
             transcript.turns[turnIndex].request = request
@@ -168,7 +168,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         for record in localInputIndex.records where !record.isDeleted {
             guard let position = record.sourcePosition, let item = newItemsByID[record.itemID] else { continue }
             // Unchanged rows skip re-projection: relies on `AgentChatItem.==` covering every
-            // field `Content.project` reads (kind, userInputOrigin, crossSessionAttribution, text).
+            // field `Content.project` reads (kind, userInputOrigin, nonlocal provenance, text).
             if previousItemsByID[record.itemID] == item { continue }
             localInputIndex.replace(item, at: position)
         }
@@ -490,8 +490,90 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet { noteMonitorObservationInputsChanged() }
     }
 
-    @Published package var pendingApproval: AgentApprovalRequest? = nil {
+    package private(set) var pendingApprovals: [AgentApprovalRequest] = []
+
+    @Published package private(set) var pendingApproval: AgentApprovalRequest? = nil {
         didSet { noteMonitorObservationInputsChanged() }
+    }
+
+    package func enqueuePendingApproval(_ request: AgentApprovalRequest) {
+        var didReplace = false
+        var deduplicated: [AgentApprovalRequest] = []
+        deduplicated.reserveCapacity(pendingApprovals.count + 1)
+        for queued in pendingApprovals {
+            guard queued.id == request.id || Self.pendingApprovalQueueRequestMatch(queued.requestID, request.requestID) else {
+                deduplicated.append(queued)
+                continue
+            }
+            guard !didReplace else { continue }
+            deduplicated.append(request)
+            didReplace = true
+        }
+        if !didReplace {
+            deduplicated.append(request)
+        }
+        pendingApprovals = deduplicated
+        syncPendingApproval()
+    }
+
+    private static func pendingApprovalQueueRequestMatch(
+        _ lhs: AgentApprovalRequestID,
+        _ rhs: AgentApprovalRequestID
+    ) -> Bool {
+        switch (lhs, rhs) {
+        case let (.codex(left), .codex(right)):
+            left.requestID == right.requestID
+        default:
+            lhs == rhs
+        }
+    }
+
+    package func pendingApproval(matching id: UUID) -> AgentApprovalRequest? {
+        pendingApprovals.first { $0.id == id }
+    }
+
+    package func pendingApproval(matching requestID: AgentApprovalRequestID) -> AgentApprovalRequest? {
+        pendingApprovals.first { $0.requestID == requestID }
+    }
+
+    @discardableResult
+    package func removePendingApproval(id: UUID) -> AgentApprovalRequest? {
+        guard let index = pendingApprovals.firstIndex(where: { $0.id == id }) else { return nil }
+        let removed = pendingApprovals.remove(at: index)
+        syncPendingApproval()
+        return removed
+    }
+
+    @discardableResult
+    package func removePendingApproval(requestID: AgentApprovalRequestID) -> AgentApprovalRequest? {
+        guard let index = pendingApprovals.firstIndex(where: { $0.requestID == requestID }) else { return nil }
+        let removed = pendingApprovals.remove(at: index)
+        syncPendingApproval()
+        return removed
+    }
+
+    @discardableResult
+    package func removePendingApprovals(where predicate: (AgentApprovalRequest) -> Bool) -> [AgentApprovalRequest] {
+        var removed: [AgentApprovalRequest] = []
+        pendingApprovals = pendingApprovals.filter { request in
+            guard predicate(request) else { return true }
+            removed.append(request)
+            return false
+        }
+        if !removed.isEmpty { syncPendingApproval() }
+        return removed
+    }
+
+    package func clearPendingApprovals() {
+        guard !pendingApprovals.isEmpty else { return }
+        pendingApprovals.removeAll()
+        syncPendingApproval()
+    }
+
+    private func syncPendingApproval() {
+        let head = pendingApprovals.first
+        guard pendingApproval != head else { return }
+        pendingApproval = head
     }
 
     @Published package var pendingCodexHookReview: AgentCodexHookReviewRequest? = nil {

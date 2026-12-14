@@ -3938,11 +3938,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.installRunID(UUID())
                 session.beginRunAttempt(source: "test.forceSwitchInteraction")
                 session.waitingPrompt = "answer?"
-                session.pendingApproval = AgentApprovalRequest(
+                session.enqueuePendingApproval(AgentApprovalRequest(
                     requestID: .codex(.fixture(.int(1))),
                     method: "item/commandExecution/requestApproval",
                     kind: .commandExecution, threadID: "t", turnID: "t", itemID: "i"
-                )
+                ))
                 AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
                 var saves = 0
                 vm.test_setAgentSessionSaver { _, _, _ in
@@ -4264,11 +4264,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let provider = session.selectedAgent
                     session.pendingHandoff = .init(payload: "foreign-slot", createdAt: Date())
                     if awaitingApproval {
-                        session.pendingApproval = AgentApprovalRequest(
+                        session.enqueuePendingApproval(AgentApprovalRequest(
                             requestID: .codex(.fixture(.int(1))),
                             method: "item/commandExecution/requestApproval",
                             kind: .commandExecution, threadID: "t", turnID: "t", itemID: "i"
-                        )
+                        ))
                     } else {
                         session.mcpFollowUpRunPending = true
                     }

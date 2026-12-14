@@ -174,6 +174,7 @@ extension ClaudeAgentModeCoordinator {
             } else {
                 await interruptClaudeTurnIfNeeded(
                     session: session,
+                    intent: intent,
                     controller: controller,
                     handler: handler
                 )
@@ -772,8 +773,10 @@ extension ClaudeAgentModeCoordinator {
                 let turnID: UUID
                 do {
                     defer { withdrawnVouchRevision = invalidateWakeUsageAfterSend(controller, previousVouch: previousVouch) }
+                    providerLaunchInput?.dispatchObservation?.beginAttempt()
                     turnID = try await controller.sendUserMessage(providerBoundText, configuration: configurationProof)
                 }
+                providerLaunchInput?.dispatchObservation?.confirmDispatch()
                 session.oracleBackgroundAwareness.accept(oracle)
                 recordOrdinaryDispatchAttempt()
                 if let parked {
@@ -819,6 +822,7 @@ extension ClaudeAgentModeCoordinator {
                 NativeAgentRuntimeControllerError.cancelledBeforeWrite
             {
                 inputAttemptChanged?(false)
+                providerLaunchInput?.dispatchObservation?.confirmNotAttempted()
                 // The controller guarantees zero writes for these typed refusals. Undo only this
                 // note's attempt marker, never a replacement's state or a transport failure.
                 if let attemptedParkedNoteID {
@@ -925,12 +929,60 @@ extension ClaudeAgentModeCoordinator {
         return .failed(message: message)
     }
 
+    /// Drain one request at a time. Superseding a steer while one reply is in
+    /// flight must leave all later requests visible and answerable.
+    static func cancelApprovalsForInterrupt(
+        session: AgentTabSession,
+        listener: ClaudeControllerEventListener?,
+        isCurrent: () -> Bool,
+        changed: () -> Void,
+        cancel: (String) async -> Void
+    ) async -> Bool {
+        guard isCurrent() else { return false }
+        var ids = listener?.pendingApprovalIDs ?? []
+        let visible = session.pendingApprovals
+        for request in visible {
+            if case let .claudeControl(id) = request.requestID, !ids.contains(id) { ids.append(id) }
+        }
+        var handled: Set<String> = []
+        for id in ids where handled.insert(id).inserted {
+            guard isCurrent() else { return false }
+            if let original = visible.first(where: { $0.requestID == .claudeControl(id) }) {
+                guard session.pendingApprovals.contains(original) else { continue }
+            }
+            // A queued listener event may now be on screen.
+            listener?.cancelPendingApproval(id)
+            let removed = session.removePendingApprovals { $0.requestID == .claudeControl(id) }
+            if !removed.isEmpty {
+                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                if session.runState == .running {
+                    session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
+                    session.setRunningStatus("Thinking…", source: .transport)
+                }
+                changed()
+            }
+            await cancel(id)
+        }
+        return isCurrent()
+    }
+
     private func interruptClaudeTurnIfNeeded(
         session: AgentTabSession,
+        intent: ClaudeNativeSessionIntent,
         controller: any NativeAgentRuntimeControlling,
         handler: ClaudeAgentToolTrackingHandler
     ) async -> Bool {
+        let listener = controllerListeners[session.tabID]
+        let installation = listener?.installationWitness
+        let run = session.runID
+        let attempt = session.activeRunAttemptID
+        func ownsInterrupt() -> Bool {
+            !Task.isCancelled && session.runID == run && session.activeRunAttemptID == attempt
+                && intentIsCurrent(intent, for: session) && sessionOwnsClaudeController(controller, for: session)
+                && controllerListeners[session.tabID] === listener && listener?.installationWitness == installation
+        }
         let hadTurnInFlight = await controller.hasTurnInFlight
+        guard ownsInterrupt() else { return false }
         guard hadTurnInFlight else { return true }
 
         if let runID = session.runID {
@@ -950,22 +1002,13 @@ extension ClaudeAgentModeCoordinator {
             }
         }
 
-        var permissionIDs = controllerListeners[session.tabID]?.pendingApprovalIDs ?? []
-        if let approval = session.pendingApproval, case let .claudeControl(id) = approval.requestID {
-            session.pendingApproval = nil
-            if session.runState == .waitingForApproval {
-                session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-                session.setRunningStatus("Thinking…", source: .transport)
-                session.runState = .running
-                hostCapabilities.requestUIRefresh(session, true)
-            }
-            if !permissionIDs.contains(id) { permissionIDs.append(id) }
-        }
-        for id in permissionIDs {
-            controllerListeners[session.tabID]?.subscription?.cancelPendingApproval(id)
-            await controller.respondToPermissionRequest(id: id, decision: .cancel)
-            guard sessionOwnsClaudeController(controller, for: session) else { return false }
-        }
+        guard await Self.cancelApprovalsForInterrupt(
+            session: session,
+            listener: listener,
+            isCurrent: ownsInterrupt,
+            changed: { hostCapabilities.requestUIRefresh(session, true) },
+            cancel: { await controller.respondToPermissionRequest(id: $0, decision: .cancel) }
+        ) else { return false }
         let interruptOutcome = await controller.interruptTurn(reason: "interrupt")
         switch interruptOutcome {
         case .acknowledged, .noTurnInFlight:

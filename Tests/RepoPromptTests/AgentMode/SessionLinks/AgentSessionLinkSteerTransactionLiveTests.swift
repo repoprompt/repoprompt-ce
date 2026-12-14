@@ -438,14 +438,14 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
         let fixture = try makeFixture()
         makeRunning(fixture)
         fixture.session.runState = .waitingForApproval
-        fixture.session.pendingApproval = AgentApprovalRequest(
+        fixture.session.enqueuePendingApproval(AgentApprovalRequest(
             requestID: .codex(.fixture(.int(7))),
             method: "item/commandExecution/requestApproval",
             kind: .commandExecution,
             threadID: "thread",
             turnID: "turn",
             itemID: "pending"
-        )
+        ))
         var commitCalls = 0
 
         let outcome = await steer(fixture) {

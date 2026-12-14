@@ -21,16 +21,20 @@ extension AgentSessionInteractionRuntime {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
         }
 
-        // Infer the interaction kind from the live pending interaction
-        guard let currentInteraction = scope.mcp.mcpPendingInteraction(for: session) else {
-            throw MCPError.invalidParams("No pending interaction found for the active run.")
+        let kind: AgentRunMCPSnapshot.Interaction.Kind
+        if session.pendingApproval(matching: interactionID) != nil {
+            kind = .approval
+        } else {
+            guard let currentInteraction = scope.mcp.mcpPendingInteraction(for: session) else {
+                throw MCPError.invalidParams("No pending interaction found for the active run.")
+            }
+            guard currentInteraction.id == interactionID else {
+                throw MCPError.invalidParams(
+                    "interaction_id \"\(interactionID.uuidString)\" does not match the current pending \(currentInteraction.kind.rawValue) interaction_id \"\(currentInteraction.id.uuidString)\". No response was applied. Call agent_run with op=\"poll\" or op=\"wait\" and session_id=\"\(sessionID.uuidString)\" to fetch the latest snapshot before responding."
+                )
+            }
+            kind = currentInteraction.kind
         }
-        guard currentInteraction.id == interactionID else {
-            throw MCPError.invalidParams(
-                "interaction_id \"\(interactionID.uuidString)\" does not match the current pending \(currentInteraction.kind.rawValue) interaction_id \"\(currentInteraction.id.uuidString)\". No response was applied. Call agent_run with op=\"poll\" or op=\"wait\" and session_id=\"\(sessionID.uuidString)\" to fetch the latest snapshot before responding."
-            )
-        }
-        let kind = currentInteraction.kind
         switch kind {
         case .instruction:
             let expectedID = session.instructionWaitID ?? session.mcpControlContext?.sessionID

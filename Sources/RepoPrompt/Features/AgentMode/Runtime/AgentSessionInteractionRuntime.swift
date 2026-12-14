@@ -15,6 +15,7 @@ enum AgentRunInteractionStateChangeReason: String, Equatable {
     case userInputResponseSubmitted
     case pendingQuestionCancelled
     case pendingApprovalCancelled
+    case pendingApprovalChanged
     case approvalResponseSubmitted
     case permissionsResponseSubmitted
     case mcpElicitationResponseSubmitted
@@ -128,6 +129,7 @@ final class AgentSessionInteractionRuntime {
             cancelPendingApproval: { [self] in cancelPendingApproval(for: $0) },
             cancelPendingApplyEditsReview: { [self] in cancelPendingApplyEditsReview(for: $0, reason: $1) },
             cancelPendingWorktreeMergeReview: { [self] in cancelPendingWorktreeMergeReview(for: $0, reason: $1) },
+            publishPendingApprovalChange: { [self] in publishRunInteractionStateChange(for: $0, reason: .pendingApprovalChanged) },
             drainPendingEffects: { [self] in await drainPendingEffects(for: $0) }
         )
     }
@@ -459,7 +461,7 @@ final class AgentSessionInteractionRuntime {
     }
 
     func cancelPendingApproval(for session: AgentTabSession) {
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         if session.hasActiveCodexHookGateOperation {
             session.resetCodexHookGateBinding()
         }

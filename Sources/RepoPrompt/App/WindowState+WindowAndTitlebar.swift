@@ -59,7 +59,6 @@ extension WindowState {
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
             let oldWindow = nsWindow
-            dismissStickerPickerBeforeLosingAnchor()
             detachTitlebarAccessoryControllers(from: oldWindow)
             nsWindow = nil
             removeFocusObservers()
@@ -85,7 +84,6 @@ extension WindowState {
         }
 
         if let oldWindow = nsWindow, oldWindow !== window {
-            dismissStickerPickerBeforeLosingAnchor()
             detachTitlebarAccessoryControllers(from: oldWindow)
         }
         nsWindow = window
@@ -111,13 +109,6 @@ extension WindowState {
             Task { @MainActor [weak self] in self?.finishNavigationCleanup() }
         }
         StartupPhaseLog.mark(.windowAttached, window: windowID)
-    }
-
-    /// A live detach or window replacement removes the sticker's anchors, and the next window's
-    /// hosts must not inherit an open picker. A true close publishes nothing.
-    func dismissStickerPickerBeforeLosingAnchor() {
-        guard !shouldSuppressObservationSideEffects else { return }
-        workspaceSticker.dismissPicker()
     }
 
     func configureWindowChrome(for window: NSWindow) {
@@ -696,34 +687,27 @@ extension WindowState {
             title: displayedWindowTitle,
             showsChatOptions: currentAgentTitlebarChatOptionsTarget() != nil
         )
-        let stickerVisibilityChanged = workspaceSticker.update(
-            workspaceID: titleColorableWorkspace()?.id,
-            color: coherentTitlePresentation.workspaceColor
+        let workspaceID = titleColorableWorkspace()?.id
+        workspaceAccent.update(
+            workspaceID: workspaceID,
+            color: coherentTitlePresentation.workspaceColor,
+            activation: workspaceManager.workspaceColorMenuGeneration,
+            menuAction: workspaceID.flatMap { titleWorkspaceColorAction(for: $0) }
         )
-        // The collapsed accessory's width depends on whether it shows the sticker.
-        if stickerVisibilityChanged, isAgentSidebarCollapsed {
-            applyAgentTitlebarAccessoryIfPossible()
-        }
     }
 
     /// The workspace the installed title shows, when it can be coloured.
     func titleColorableWorkspace() -> WorkspaceModel? {
-        guard let workspaceID = coherentTitlePresentation.workspaceID,
-              let workspace = workspaceManager.workspace(withID: workspaceID)
-        else { return nil }
-        return workspace
+        workspaceManager.colorableWorkspace(withID: coherentTitlePresentation.workspaceID)
     }
 
-    /// Sticker picker action: colours the workspace whose name the title shows, only while it is
-    /// still the workspace the picker was opened for. Once the title shows another workspace the
-    /// click writes nothing; while a switch is still pending the title still shows the original
-    /// workspace, so the click colours that one.
-    func setTitleWorkspaceColor(_ color: WorkspaceColor?, expectedWorkspaceID: UUID) {
-        guard !isClosing,
-              let workspace = titleColorableWorkspace(),
-              workspace.id == expectedWorkspaceID
-        else { return }
-        workspaceManager.setWorkspaceColor(workspace, color: color)
+    /// Apply a menu choice only while the title still represents the same workspace.
+    private func titleWorkspaceColorAction(for workspaceID: UUID) -> ((WorkspaceColor?) -> Void)? {
+        guard let select = workspaceManager.activeWorkspaceColorAction(for: workspaceID) else { return nil }
+        return { [weak self] color in
+            guard let self, !isClosing, coherentTitlePresentation.workspaceID == workspaceID else { return }
+            select(color)
+        }
     }
 
     func toggleAgentChatPinFromTitlebar(target: AgentChatOptionsMenuTarget) {
@@ -897,8 +881,6 @@ extension WindowState {
         } else {
             wantsAgentTitlebarAccessory = false
             agentNewSessionAction = nil
-            // Leaving Agent mode hides both sticker hosts; an open picker must not survive the return.
-            workspaceSticker.dismissPicker()
             removeAgentTitlebarAccessory()
             refreshAgentChatTitleCluster()
         }
@@ -908,8 +890,6 @@ extension WindowState {
     func setAgentSidebarCollapsed(_ collapsed: Bool) {
         guard isAgentSidebarCollapsed != collapsed else { return }
         isAgentSidebarCollapsed = collapsed
-        // The sticker moves to the other host, so an open picker would lose its anchor.
-        workspaceSticker.dismissPicker()
         applyAgentTitlebarAccessoryIfPossible()
     }
 
@@ -934,7 +914,6 @@ extension WindowState {
         if let existing = agentTitlebarAccessory {
             existing.update(
                 isSidebarCollapsed: isAgentSidebarCollapsed,
-                workspaceSticker: workspaceSticker,
                 onToggleSidebar: toggleSidebar,
                 onNewSession: action
             )
@@ -944,7 +923,6 @@ extension WindowState {
         } else {
             let accessory = AgentModeTitlebarAccessoryViewController(
                 isSidebarCollapsed: isAgentSidebarCollapsed,
-                workspaceSticker: workspaceSticker,
                 onToggleSidebar: toggleSidebar,
                 onNewSession: action
             )

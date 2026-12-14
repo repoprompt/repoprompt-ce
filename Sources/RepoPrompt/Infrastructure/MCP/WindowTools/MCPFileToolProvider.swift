@@ -581,16 +581,17 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         await MCPToolExecutionHandlerPhaseContext.report(.readFileRequestResolution, transition: .completed)
         try Task.checkCancellation()
         await MCPToolExecutionHandlerPhaseContext.report(.readFileContentRead)
-        let unprojectedReadResult: MCPAppFileReadResult
+        let readResult: MCPAppFileReadResult
         do {
-            unprojectedReadResult = try await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.providerReadEnvelope) {
+            readResult = try await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.providerReadEnvelope) {
                 if let artifactReply = try await authority.readArtifact(
                     path,
                     translatedArtifactPath,
                     startLine1Based,
                     limit,
                     metadata,
-                    lookupContext
+                    lookupContext,
+                    worktreeScope
                 ) {
                     return .nonSelecting(reply: artifactReply)
                 }
@@ -598,7 +599,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     exactInput,
                     startLine1Based,
                     limit,
-                    lookupContext
+                    lookupContext,
+                    worktreeScope
                 )
             }
         } catch WorkspaceAppliedIngressWaitError.timedOut {
@@ -609,25 +611,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             ))
         }
         await MCPToolExecutionHandlerPhaseContext.report(.readFileContentRead, transition: .completed)
-        try Task.checkCancellation()
-        let unprojectedReply = switch unprojectedReadResult {
-        case let .workspace(reply, _), let .nonSelecting(reply): reply
-        }
-        let readResult: MCPAppFileReadResult = try await EditFlowPerf.measure(
-            EditFlowPerf.Stage.ReadFile.providerReplyProjection
-        ) {
-            let reply = try await MCPReadFileToolProjection.projectReply(
-                unprojectedReply,
-                displayPath: unprojectedReply.displayPath,
-                worktreeScope: worktreeScope
-            )
-            return switch unprojectedReadResult {
-            case let .workspace(_, absolutePhysicalPath):
-                .workspace(reply: reply, absolutePhysicalPath: absolutePhysicalPath)
-            case .nonSelecting:
-                .nonSelecting(reply: reply)
-            }
-        }
         try Task.checkCancellation()
         let autoSelectOutcome = switch readResult {
         case .workspace where !authority.isRunlessOneShotHint: "attempted"

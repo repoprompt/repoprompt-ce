@@ -199,7 +199,7 @@ package struct ClaudeNativeTurnCorrelation {
         }
     }
 
-    /// Singular is the last input, not a substitute for a malformed plural group.
+    /// Singular identifies a member of the plural group, not necessarily its last input.
     package static func inputIDs(_ payload: [String: Any]) throws -> [UUID]? {
         let singular: UUID?
         if let raw = payload["user_message_uuid"], !(raw is NSNull) {
@@ -222,7 +222,7 @@ package struct ClaudeNativeTurnCorrelation {
                 guard let id = UUID(uuidString: value) else { throw CorrelationError.invalidInputIdentity }
                 if seen.insert(id).inserted { ids.append(id) }
             }
-            if let singular, singular != ids.last { throw CorrelationError.invalidInputIdentity }
+            if let singular, !seen.contains(singular) { throw CorrelationError.invalidInputIdentity }
             return ids
         }
         return singular.map { [$0] }

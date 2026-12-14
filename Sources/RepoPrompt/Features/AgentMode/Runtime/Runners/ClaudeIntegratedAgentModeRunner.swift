@@ -296,6 +296,8 @@ final class ClaudeIntegratedAgentModeRunner {
             ? initialUserItemID
             : nil
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
+            let dispatchObservation = providerLaunchInput?.dispatchObservation
+            defer { dispatchObservation?.finish() }
             guard let session else { return }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
@@ -414,7 +416,11 @@ final class ClaudeIntegratedAgentModeRunner {
                         routingLease: lease,
                         overflowEvidence: (receipt, { overflowInput = $0 })
                     )
-                    if sendOutcome == .sent { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
+                    if sendOutcome == .sent {
+                        session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
+                    } else {
+                        dispatchObservation?.finish()
+                    }
                     if let dedicatedNoteID, sendOutcome != .sent {
                         AgentSelfCompactParkedPrefix.reparkUnattemptedDedicatedNote(dedicatedNoteID, session: session) {
                             self.hooks.persistence.scheduleSave(session)
@@ -807,18 +813,26 @@ final class ClaudeIntegratedAgentModeRunner {
                 if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: ownership, kind: .interaction, stage: .waitingForInteraction)
                 }
-                session.pendingApproval = request
+                let previousHead = session.pendingApproval
+                session.enqueuePendingApproval(request)
                 session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                 session.setRunningStatus(nil, source: nil)
                 session.runState = .waitingForApproval
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
                 hooks.bindingObservation.updateBindings(session)
             case let .approvalCancelled(requestID):
-                if session.pendingApproval?.requestID == .claudeControl(requestID) {
-                    session.pendingApproval = nil
-                    if session.runState == .waitingForApproval {
+                let previousHead = session.pendingApproval
+                if session.removePendingApproval(requestID: .claudeControl(requestID)) != nil {
+                    let wasWaitingForApproval = session.runState == .waitingForApproval
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                    if session.pendingApproval != previousHead {
+                        hooks.interactions.publishPendingApprovalChange(session)
+                    }
+                    if wasWaitingForApproval, session.runState == .running {
                         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                         session.setRunningStatus("Thinking…", source: .transport)
-                        session.runState = .running
                     }
                     hooks.bindingObservation.updateBindings(session)
                 }

@@ -38,6 +38,21 @@ package enum AgentSessionLinkTranscriptCrossSessionOrigin: String, CaseIterable,
     case otherSession = "other_session"
 }
 
+/// Identity-free provenance for unverified external input; never a caller-supplied label.
+package enum AgentSessionLinkTranscriptExternalSource: String, Equatable {
+    case localClient = "local_client"
+    case mcpClient = "mcp_client"
+    case externalClient = "external_client"
+
+    package init(origin: AgentExternalInputMetadata.Origin) {
+        switch origin {
+        case .externalClient, .agentsMap: self = .localClient
+        case .mcpResident: self = .mcpClient
+        case .unknownExternal: self = .externalClient
+        }
+    }
+}
+
 /// Terminal/status word for a tool row. No arguments, results, payloads, or interaction IDs.
 package enum AgentSessionLinkToolStatusWord: String, CaseIterable, Equatable {
     case called
@@ -60,6 +75,8 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
     package let timestamp: Date
     /// Set only on user rows delivered across an oversight link.
     package let crossSessionOrigin: AgentSessionLinkTranscriptCrossSessionOrigin?
+    package let externalSource: AgentSessionLinkTranscriptExternalSource?
+    package let externalContext: String?
 
     package init(
         itemID: String,
@@ -70,7 +87,9 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
         toolStatus: AgentSessionLinkToolStatusWord?,
         attachmentNote: String?,
         timestamp: Date,
-        crossSessionOrigin: AgentSessionLinkTranscriptCrossSessionOrigin? = nil
+        crossSessionOrigin: AgentSessionLinkTranscriptCrossSessionOrigin? = nil,
+        externalSource: AgentSessionLinkTranscriptExternalSource? = nil,
+        externalContext: String? = nil
     ) {
         self.itemID = itemID
         self.sequenceIndex = sequenceIndex
@@ -81,6 +100,8 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
         self.attachmentNote = attachmentNote
         self.timestamp = timestamp
         self.crossSessionOrigin = crossSessionOrigin
+        self.externalSource = externalSource
+        self.externalContext = externalSource == nil ? nil : externalContext
     }
 
     /// Approximate whole-item byte cost, including the response envelope and separators this row
@@ -104,10 +125,21 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
         cost += toolStatus?.rawValue.utf8.count ?? 0
         cost += attachmentNote?.utf8.count ?? 0
         cost += crossSessionOrigin?.rawValue.utf8.count ?? 0
+        if let externalSource {
+            cost += #", "external_source":"", "external_verified":false"#.utf8.count + externalSource.rawValue.utf8.count
+        }
+        cost += externalContextUTF8Cost
         return cost
     }
 
-    /// Everything in `utf8Cost` except the row text: envelope, identifiers, and enumerated metadata.
+    private static let externalContextEnvelopeBytes = #", "external_context":"""#.utf8.count
+
+    private var externalContextUTF8Cost: Int {
+        guard let externalContext else { return 0 }
+        return Self.externalContextEnvelopeBytes + externalContext.utf8.count
+    }
+
+    /// Everything in `utf8Cost` except the row text: envelope, identifiers, and metadata.
     package var nonTextUTF8Cost: Int {
         utf8Cost - (text?.utf8.count ?? 0)
     }
@@ -125,15 +157,22 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
         maxOutputBytes: Int,
         wasByteCapped: Bool = false
     ) -> Self {
-        guard let text else { return self }
-        let allowance = max(minimumTextBytes, remainingBudget - nonTextUTF8Cost)
-        guard wasByteCapped || text.utf8.count > allowance else { return self }
-        let marker = maxOutputBytes >= AgentSessionLinkTranscriptBudget.maximumMaxOutputBytes
-            ? AgentSessionLinkTranscriptBudget.maximumBudgetClippedRowMarker
-            : AgentSessionLinkTranscriptBudget.clippedRowMarker
-        let clipped = AgentSessionLinkTranscriptBudget.truncatedRowText(
-            text, maxBytes: allowance - marker.utf8.count
-        ) + marker
+        let fixedCost = nonTextUTF8Cost - externalContextUTF8Cost
+        let allowance = max(minimumTextBytes, remainingBudget - fixedCost)
+        var clipped = text
+        if let text, wasByteCapped || text.utf8.count > allowance {
+            let marker = maxOutputBytes >= AgentSessionLinkTranscriptBudget.maximumMaxOutputBytes
+                ? AgentSessionLinkTranscriptBudget.maximumBudgetClippedRowMarker
+                : AgentSessionLinkTranscriptBudget.clippedRowMarker
+            clipped = AgentSessionLinkTranscriptBudget.truncatedRowText(
+                text, maxBytes: allowance - marker.utf8.count
+            ) + marker
+        }
+        // The optional reference context must never displace the message or extend its minimum allowance.
+        let contextAllowance = remainingBudget - fixedCost - (clipped?.utf8.count ?? 0) - Self.externalContextEnvelopeBytes
+        let clippedContext = externalContext.map {
+            AgentSessionLinkTranscriptBudget.truncatedUTF8($0, maxBytes: contextAllowance)
+        }
         return AgentSessionLinkTranscriptItem(
             itemID: itemID,
             sequenceIndex: sequenceIndex,
@@ -143,7 +182,9 @@ package struct AgentSessionLinkTranscriptItem: Equatable {
             toolStatus: toolStatus,
             attachmentNote: attachmentNote,
             timestamp: timestamp,
-            crossSessionOrigin: crossSessionOrigin
+            crossSessionOrigin: crossSessionOrigin,
+            externalSource: externalSource,
+            externalContext: clippedContext?.isEmpty == false ? clippedContext : nil
         )
     }
 }
@@ -243,6 +284,7 @@ package enum AgentSessionLinkTranscriptBudget {
     package static let narrativeItemMaxBytes = 4000
     /// Per-item cap for system/error rows.
     package static let diagnosticItemMaxBytes = 500
+    package static let externalContextMaxBytes = 2048
     /// Fixed per-row envelope/separator allowance included in every item's cost.
     package static let perItemEnvelopeBytes = 96
     /// Fixed page-level envelope allowance.
@@ -496,6 +538,13 @@ package enum AgentSessionLinkTranscriptSanitizer {
             }
             let narrative = sanitizedNarrative(row.text, maxBytes: cap, homeDirectory: homeDirectory)
             let text = narrative.readText
+            let external = row.kind == .user ? row.externalInputMetadata : nil
+            let externalContext = external?.context.map {
+                AgentSessionLinkTranscriptBudget.truncatedUTF8(
+                    AgentSessionLinkTextRedactor.redact($0, homeDirectory: homeDirectory),
+                    maxBytes: AgentSessionLinkTranscriptBudget.externalContextMaxBytes
+                )
+            }
             return (AgentSessionLinkTranscriptItem(
                 itemID: row.id.uuidString,
                 sequenceIndex: row.sequenceIndex,
@@ -506,7 +555,9 @@ package enum AgentSessionLinkTranscriptSanitizer {
                 toolStatus: nil,
                 attachmentNote: attachmentNote(for: row),
                 timestamp: row.timestamp,
-                crossSessionOrigin: crossSessionOrigin(for: row, readerSessionID: readerSessionID)
+                crossSessionOrigin: crossSessionOrigin(for: row, readerSessionID: readerSessionID),
+                externalSource: external.map { .init(origin: $0.origin) },
+                externalContext: externalContext?.isEmpty == false ? externalContext : nil
             ), role != .system && role != .error && narrative.wasByteCapped)
         }
     }
