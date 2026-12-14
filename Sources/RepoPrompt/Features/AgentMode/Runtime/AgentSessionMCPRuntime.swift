@@ -921,6 +921,41 @@ final class AgentSessionMCPRuntime {
         )
     }
 
+    func mcpApprovalInteraction(
+        for approval: AgentApprovalRequest,
+        session: AgentTabSession
+    ) -> AgentRunMCPSnapshot.Interaction {
+        var details: [AgentRunMCPSnapshot.Interaction.Detail] = []
+        details.append(.init(label: "Approval Type", value: approval.kind.rawValue, isCode: false))
+        if let command = approval.command, !command.isEmpty {
+            details.append(.init(label: "Command", value: command, isCode: true))
+        }
+        if let cwd = approval.cwd, !cwd.isEmpty {
+            details.append(.init(label: "Working Directory", value: cwd, isCode: false))
+        }
+        if let grantRoot = approval.grantRoot, !grantRoot.isEmpty {
+            details.append(.init(label: "Requested Scope", value: grantRoot, isCode: false))
+        }
+        if let amendment = approval.presentedExecpolicyAmendmentJSON, !amendment.isEmpty {
+            details.append(.init(label: "Suggested Amendment", value: amendment, isCode: true))
+        }
+        for detail in approval.details {
+            details.append(.init(label: detail.label, value: detail.value, isCode: detail.isCode))
+        }
+        return .init(
+            id: approval.id,
+            kind: .approval,
+            responseType: .decision,
+            title: approval.title,
+            prompt: approval.reason,
+            context: nil,
+            allowsMultiple: nil,
+            options: mcpApprovalDecisionOptions(for: approval, session: session),
+            fields: [],
+            details: details
+        )
+    }
+
     func mcpPendingInteraction(for session: AgentTabSession) -> AgentRunMCPSnapshot.Interaction? {
         if let request = session.pendingCodexHookReview {
             return mcpCodexHookInteraction(
@@ -964,35 +999,7 @@ final class AgentSessionMCPRuntime {
         // Note: pendingApplyEditsReview is not surfaced here because MCP-controlled sessions
         // always have autoEditEnabled=true, so apply_edits reviews never appear on this path.
         if let approval = session.pendingApproval {
-            var details: [AgentRunMCPSnapshot.Interaction.Detail] = []
-            details.append(.init(label: "Approval Type", value: approval.kind.rawValue, isCode: false))
-            if let command = approval.command, !command.isEmpty {
-                details.append(.init(label: "Command", value: command, isCode: true))
-            }
-            if let cwd = approval.cwd, !cwd.isEmpty {
-                details.append(.init(label: "Working Directory", value: cwd, isCode: false))
-            }
-            if let grantRoot = approval.grantRoot, !grantRoot.isEmpty {
-                details.append(.init(label: "Requested Scope", value: grantRoot, isCode: false))
-            }
-            if let amendment = approval.presentedExecpolicyAmendmentJSON, !amendment.isEmpty {
-                details.append(.init(label: "Suggested Amendment", value: amendment, isCode: true))
-            }
-            for detail in approval.details {
-                details.append(.init(label: detail.label, value: detail.value, isCode: detail.isCode))
-            }
-            return .init(
-                id: approval.id,
-                kind: .approval,
-                responseType: .decision,
-                title: approval.title,
-                prompt: approval.reason,
-                context: nil,
-                allowsMultiple: nil,
-                options: mcpApprovalDecisionOptions(for: approval, session: session),
-                fields: [],
-                details: details
-            )
+            return mcpApprovalInteraction(for: approval, session: session)
         }
         if let request = session.pendingPermissionsRequest {
             var details: [AgentRunMCPSnapshot.Interaction.Detail] = [

@@ -341,13 +341,7 @@ final class RecommendationWizardViewModel: ObservableObject {
         // invalidate actions until the debounced recomputation installs fresh state.
         NotificationCenter.default.publisher(for: .agentModelsSettingsDidChange)
             .filter { [weak self] notification in
-                // Match the source even when it currently inherits global settings. Other
-                // workspaces must neither trigger a refresh nor restart this window's debounce.
-                let scope = notification.userInfo?[AgentModelsSettingsNotification.scopeKey] as? String
-                guard scope == AgentModelsSettingsNotification.Scope.workspace.rawValue,
-                      let workspaceID = notification.userInfo?[AgentModelsSettingsNotification.workspaceIDKey] as? UUID
-                else { return true }
-                return self?.workspaceManager?.activeWorkspaceID == workspaceID
+                self?.acceptsRecommendationEvent(notification) == true
             }
             .handleEvents(receiveOutput: { [weak self] notification in
                 guard let self else { return }
@@ -367,6 +361,7 @@ final class RecommendationWizardViewModel: ObservableObject {
                 guard let self else { return false }
                 // Ignore notifications emitted by this view model
                 return (notification.object as? RecommendationWizardViewModel) !== self
+                    && acceptsRecommendationEvent(notification)
             }
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] _ in
@@ -377,6 +372,9 @@ final class RecommendationWizardViewModel: ObservableObject {
         // Subscribe to "inputs changed" invalidation (e.g., Context Builder agent kind changed)
         // This is separate from recommendationsDidApply to avoid triggering PromptVM sync/discard
         NotificationCenter.default.publisher(for: .recommendationsShouldRefresh)
+            .filter { [weak self] notification in
+                self?.acceptsRecommendationEvent(notification) == true
+            }
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] _ in
                 self?.refresh(navigation: .preserveCurrentStep)
@@ -391,6 +389,20 @@ final class RecommendationWizardViewModel: ObservableObject {
                 autoApplyForNewWorkspace(workspaceID: workspaceID)
             }
             .store(in: &cancellables)
+    }
+
+    /// Filter before debounce so a different window cannot restart a pending refresh.
+    /// Prompt and Context Builder also send legacy workspace-only refreshes without a scope.
+    private func acceptsRecommendationEvent(_ notification: Notification) -> Bool {
+        guard let info = notification.userInfo,
+              let workspaceID = info[AgentModelsSettingsNotification.workspaceIDKey] as? UUID
+        else { return true }
+        let scope = info[AgentModelsSettingsNotification.scopeKey]
+        let legacyRefresh = scope == nil && notification.name == .recommendationsShouldRefresh
+        guard legacyRefresh || (scope as? String) == AgentModelsSettingsNotification.Scope.workspace.rawValue
+        else { return true }
+        // Inheritance can change even when the active target still points to the global profile.
+        return workspaceManager?.activeWorkspaceID == workspaceID
     }
 
     // MARK: - Refresh

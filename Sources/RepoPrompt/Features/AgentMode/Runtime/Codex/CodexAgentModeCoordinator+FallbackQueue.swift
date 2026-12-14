@@ -153,6 +153,7 @@ extension CodexAgentModeCoordinator {
             let observedHookGateGeneration = session.codexHookGateGeneration
             do {
                 let snapshot = try await controller.readThreadSnapshot(includeTurns: true, timeout: 2)
+                guard !Task.isCancelled else { return }
                 // Reading the snapshot suspends, so the answer only describes a queue that is
                 // still exactly as it was when the read was issued. A blocker installed or
                 // rebound in that window refers to a turn the read never saw, and an owner
@@ -1088,10 +1089,27 @@ extension CodexAgentModeCoordinator {
         )
     }
 
+    /// A completed turn can be waiting for its own start receipt. Only that event may
+    /// settle the run if the receipt is lost. Other hook waiters still fail closed.
+    @MainActor
+    final class EarlyCompletion {
+        let owner: UUID
+        let turn: AgentTabSession.CodexAuthoritativeTurnIdentity
+        let head: AgentTabSession.CodexFallbackQueueEntry
+        var sender: CheckedContinuation<Void, Never>?
+
+        init(owner: UUID, turn: AgentTabSession.CodexAuthoritativeTurnIdentity, head: AgentTabSession.CodexFallbackQueueEntry) {
+            self.owner = owner
+            self.turn = turn
+            self.head = head
+        }
+    }
+
     func codexFallbackSuccessorForCompletion(
         turnID: String?,
         status: CodexNativeSessionController.TurnStatus,
         completedIdentity: AgentTabSession.CodexAuthoritativeTurnIdentity?,
+        earlyCompletion: inout EarlyCompletion?,
         session: AgentTabSession
     ) async -> AgentRunTerminalCommitBarrier.ProviderSuccessor? {
         guard status == .completed,
@@ -1103,12 +1121,34 @@ extension CodexAgentModeCoordinator {
         let blocker = codexFallbackBlockingTurn(for: completedIdentity)
         guard let queuedHead = firstUsableCodexFallback(session: session, blockedBy: blocker),
               ObjectIdentifier(controller) == queuedHead.originControllerInstanceID else { return nil }
+        let origin = session.codexHookGateOrigin
+        let generation = session.codexHookGateGeneration
+        let binding = session.codexHookGateActiveBinding
+        if let owner = session.codexHookGateDispatchOwnerToken, earlyCompletionsByDispatchOwner[owner] == nil,
+           completedIdentity.turnKind == .user, queuedHead.origin.isMCP,
+           let binding, session.codexHookGateBindingMemo == binding
+        {
+            // The exact lifecycle event owns this blocker even if an older idle read returns first.
+            session.codexFallbackPumpTask?.cancel()
+            earlyCompletion = EarlyCompletion(owner: owner, turn: completedIdentity, head: queuedHead)
+            earlyCompletionsByDispatchOwner[owner] = earlyCompletion
+        }
         let hookGateDispatchOwnerToken: UUID?
         do {
             hookGateDispatchOwnerToken = try await gateFirstTurnForProjectHooks(
                 session: session,
                 controller: controller
             )
+        } catch is CancellationError {
+            guard earlyCompletion?.sender != nil, !Task.isCancelled, !session.hasActiveCodexHookGateOperation,
+                  session.codexHookGateGeneration == generation, session.codexHookGateBindingMemo == binding,
+                  session.codexAuthoritativeActiveTurn == nil, session.codexAnonymousActiveTurn == nil,
+                  let origin, let command = try? interactions?.codexHookCommand(for: session), command.identity == origin.writer,
+                  authoritativeCodexTurnIsCurrent(completedIdentity, session: session),
+                  session.codexFallbackQueue.first == queuedHead,
+                  queuedHead.stopFence?.permitsStart(of: session) != false
+            else { return nil }
+            hookGateDispatchOwnerToken = nil
         } catch {
             return nil
         }

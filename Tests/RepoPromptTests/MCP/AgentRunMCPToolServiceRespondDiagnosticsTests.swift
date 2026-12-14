@@ -108,12 +108,13 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             (.acp("acp"), false, nil, ["decline", "cancel"])
         ]
         for (requestID, plainApprove, scope, labels) in cases {
+            fixture.session.clearPendingApprovals()
             let request = AgentApprovalRequest(
                 requestID: requestID, method: "permission", kind: .commandExecution,
                 threadID: "thread", turnID: "turn", itemID: "item",
                 plainApproveAvailable: plainApprove, sessionApprovalScope: scope
             )
-            fixture.session.pendingApproval = request
+            fixture.session.enqueuePendingApproval(request)
             let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: fixture.session))
             XCTAssertEqual(interaction.options.map(\.label), labels)
             await assertInvalidParams(
@@ -139,7 +140,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             requestID: .claudeControl("claude"), method: "control/can_use_tool", kind: .commandExecution,
             threadID: "thread", turnID: "turn", itemID: "item", sessionApprovalScope: .toolSession
         )
-        fixture.session.pendingApproval = request
+        fixture.session.enqueuePendingApproval(request)
         let interaction = try XCTUnwrap(fixture.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: fixture.session))
         XCTAssertEqual(interaction.options.map(\.label), ["accept", "decline", "cancel"])
         XCTAssertTrue(AgentSessionInteractionRuntime.allowsApprovalDecision(
@@ -295,13 +296,13 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             session.pendingCodexHookReview = nil
             session.pendingWorktreeMergeReview = nil
             session.pendingPermissionsRequest = nil
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
         }
 
         @discardableResult
         func installProviderApproval(kind: AgentApprovalKind, privacySentinels: Bool = false) -> UUID {
             let id = UUID()
-            session.pendingApproval = AgentApprovalRequest(
+            session.enqueuePendingApproval(AgentApprovalRequest(
                 id: id,
                 requestID: .codex(.fixture(.int(1))),
                 method: "item/requestApproval",
@@ -315,7 +316,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 grantRoot: privacySentinels ? "SCOPE_SENTINEL" : nil,
                 proposedExecpolicyAmendmentJSON: privacySentinels ? "AMENDMENT_SENTINEL" : nil,
                 details: privacySentinels ? [.init(label: "OPTION_SENTINEL", value: "RESPONSE_SENTINEL")] : []
-            )
+            ))
             return id
         }
 

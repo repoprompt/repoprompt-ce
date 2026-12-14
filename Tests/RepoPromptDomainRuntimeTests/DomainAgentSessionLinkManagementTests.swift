@@ -65,6 +65,31 @@ final class DomainAgentSessionLinkManagementTests: XCTestCase {
         return activated.grant
     }
 
+    func testPendingApprovalIdentityParticipatesInPublishedObservationState() {
+        let sessionID = UUID()
+        func snapshot(approvalID: UUID?) -> DomainAgentSessionObservationSnapshot {
+            DomainAgentSessionObservationSnapshot(
+                sessionID: sessionID,
+                displayName: "Target",
+                providerDisplayName: "ACP",
+                status: .awaitingUser,
+                board: .empty,
+                idleForSend: false,
+                pendingInteractionKind: .approval,
+                pendingApprovalID: approvalID,
+                latestVisibleAssistantPreview: nil,
+                visibleRowCount: 1,
+                lastActivityAt: Date(timeIntervalSince1970: 500)
+            )
+        }
+        let first = snapshot(approvalID: UUID())
+        XCTAssertTrue(first.hasSamePublishedState(as: snapshot(approvalID: first.pendingApprovalID)))
+        XCTAssertFalse(
+            first.hasSamePublishedState(as: snapshot(approvalID: UUID())),
+            "A FIFO approval promotion must invalidate observer/wait state even though the coarse kind stays approval"
+        )
+    }
+
     func testSetModelOriginalManageLeaseCannotSurviveRevokeRelinkOrAuthorizeWatchOnly() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint(windowID: 1)

@@ -435,9 +435,8 @@ extension WorkspaceManagerViewModel {
         _ = await pollAndSaveStateWithOutcomeAsync(source: source)
     }
 
-    /// The new Agent writer needs its carrier in canonical storage before its first
-    /// payload write. Join the regular workspace save owner, then read back the
-    /// binding that matters even if a pin or selection edit superseded the document.
+    /// Join the regular workspace save owner, then verify the exact binding even
+    /// if a pin or selection edit superseded the document.
     func persistAgentCarrier(_ binding: AgentPersistentSessionBindingIdentity) async -> Bool {
         guard let workspaceID = binding.workspaceID, activeWorkspaceID == workspaceID,
               activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID
@@ -446,6 +445,7 @@ extension WorkspaceManagerViewModel {
             workspaceID: workspaceID, source: .agentSessionLifecycleAdmission, publishWorkingCapture: false
         )
         guard let stored = await durableWorkspaceForMutationReadback(workspaceID: workspaceID),
+              !stored.composeTabsDecodeWasLossy, stored.consolidatedIntoWorkspaceID == nil,
               activeWorkspaceID == workspaceID,
               activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID
         else { return false }
