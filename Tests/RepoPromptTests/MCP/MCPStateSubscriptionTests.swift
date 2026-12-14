@@ -2426,6 +2426,10 @@ private final class ExecutionCounter: @unchecked Sendable {
                 }
                 XCTAssertEqual(events.generations.count, 1, "Replacement sockets from the same process must not prompt again")
                 if !allow {
+                    let rejectedID = second.id
+                    try await AsyncTestWait.waitUntil("denied socket released its lifecycle") {
+                        await network.debugDirectAdmissionStateForTesting(connectionID: rejectedID).connectionLifecycleGeneration == nil
+                    }
                     let deniedIsLive = await network.isConnectionLiveForApproval(second.id)
                     let denied = await network.debugDirectAdmissionStateForTesting(connectionID: second.id)
                     XCTAssertFalse(deniedIsLive)
