@@ -1135,6 +1135,36 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         }
     }
 
+    func testUnscopedSelfRenameUsesRealWorkspaceCarrierAndSelectionIsUnchanged() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let fixture = try await Fixture.make()
+            do {
+                let reply = try await fixture.call("rename", [
+                    "session_id": .string("self"), "name": .string("Inherent caller name")
+                ])
+                XCTAssertEqual(reply["result"], .string("applied"))
+                XCTAssertEqual(reply["changed_count"], .int(1))
+                XCTAssertNil(reply["undo_token"], "inherent self-rename has no scope generation for undo")
+                let workspace = try fixture.workspace()
+                let callerCarrier = try XCTUnwrap(workspace.composeTabs.first { $0.id == fixture.callerTab.id })
+                XCTAssertEqual(callerCarrier.name, "Inherent caller name")
+                XCTAssertEqual(
+                    fixture.window.agentModeViewModel.ownerValidatedSessionIndex[fixture.callerTab.activeAgentSessionID!]?.name,
+                    "Inherent caller name"
+                )
+                XCTAssertEqual(windowSelection(fixture.window), fixture.callerTab.id)
+                await fixture.cleanup()
+            } catch {
+                await fixture.cleanup()
+                throw error
+            }
+        }
+    }
+
+    private func windowSelection(_ window: WindowState) -> UUID? {
+        window.promptManager.activeComposeTabID
+    }
+
     func testRenameUndoPreservesLaterSidebarEditInsteadOfClobberingIt() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let fixture = try await Fixture.make()
@@ -2182,7 +2212,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         func call(_ op: String, _ fields: [String: Value]) async throws -> [String: Value] {
             var arguments = fields
             arguments["op"] = .string(op)
-            if op != "undo", op != "inventory", op != "reorder_groups" {
+            if op != "undo", op != "inventory", op != "reorder_groups", arguments["session_id"] == nil {
                 arguments["session_id"] = .string(targetTab.activeAgentSessionID!.uuidString)
             }
             if let ingress { return try await ingress.call("session_admin", arguments) }
