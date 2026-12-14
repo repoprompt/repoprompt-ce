@@ -112,7 +112,7 @@ struct OptimizedWorkspaceRow: View {
         .workspaceColorContextMenu(selection: workspace.workspaceColor, onSelect: onSetColor)
     }
 
-    /// The workspace sticker at row size; a click opens the same swatch picker as the titlebar.
+    /// The workspace sticker at row size; a click opens the swatch picker.
     private func colorSticker(onSetColor: @escaping (WorkspaceColor?) -> Void) -> some View {
         Button {
             showingColorPicker.toggle()

@@ -16,6 +16,19 @@ struct AgentProvisionalAdmissionIdentity: Equatable, Hashable {
 }
 
 final class AgentProvisionalAdmissionClaim: Equatable {
+    enum RecoveryMutation: Hashable {
+        case removeTab
+        case clearBinding
+        case clearBindingRestoringName(appliedName: String, originalName: String)
+
+        var isClearBinding: Bool {
+            switch self {
+            case .removeTab: false
+            case .clearBinding, .clearBindingRestoringName: true
+            }
+        }
+    }
+
     enum State: Equatable {
         case provisional
         case recoveringWorkspace
@@ -31,7 +44,7 @@ final class AgentProvisionalAdmissionClaim: Equatable {
 
     /// A reused tab survives discard. Retain its exact compensation across retries.
     @MainActor
-    private(set) var recoveryMutation: WorkspaceAgentAdmissionDocument.RecoveryMutation = .removeTab
+    private(set) var recoveryMutation: RecoveryMutation = .removeTab
 
     @MainActor
     func retainExistingTabBinding(restoring name: (applied: String, original: String)? = nil) {

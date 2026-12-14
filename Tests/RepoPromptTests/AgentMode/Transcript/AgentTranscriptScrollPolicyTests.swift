@@ -950,6 +950,27 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(doc.frame.height - scroll.documentVisibleRect.maxY, 16, accuracy: 2)
     }
 
+    func testRestoreWaitsForRevealPassAndDoesNotReuseAnEstimatedRowAcrossRevisionsOrTargets() {
+        var layout = Reveal.RestoreLayout()
+        let id = UUID()
+        let frame = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: CGRect(x: 0, y: 1, width: 20, height: 20))
+        let row = Reveal.Event.row(frame, viewport: CGSize(width: 100, height: 100))
+        XCTAssertEqual(layout.resolve(.finish, for: row, revision: 4), .ignore)
+        XCTAssertEqual(layout.resolve(.cancel, for: row, revision: 4), .cancel)
+        XCTAssertEqual(layout.resolve(.finish, for: .deadline(UUID()), revision: 4), .finish)
+        var moved = layout
+        let offscreen = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: CGRect(x: 0, y: 120, width: 20, height: 20))
+        XCTAssertEqual(moved.resolve(.ignore, for: .row(offscreen, viewport: CGSize(width: 100, height: 100)), revision: 4), .ignore)
+        XCTAssertEqual(moved.resolve(.reveal, for: .reveal(id), revision: 4), .reveal)
+        var changed = layout
+        XCTAssertEqual(changed.resolve(.reveal, for: .reveal(UUID()), revision: 4), .reveal)
+        XCTAssertEqual(changed.resolve(.reveal, for: .reveal(id), revision: 5), .reveal)
+        XCTAssertEqual(layout.resolve(.reveal, for: .reveal(id), revision: 4), .finish)
+        var late = Reveal.RestoreLayout()
+        XCTAssertEqual(late.resolve(.reveal, for: .reveal(id), revision: 4), .reveal)
+        XCTAssertEqual(late.resolve(.finish, for: row, revision: 4), .finish)
+    }
+
     func testRevealPolicyRejectsStaleScopeAndRetargetsWithoutRestartingDeadline() {
         var reveal = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
         let oldWitness = reveal.witnessID

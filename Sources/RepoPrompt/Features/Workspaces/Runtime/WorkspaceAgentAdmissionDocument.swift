@@ -4,19 +4,6 @@ import RepoPromptDomainRuntime
 /// The same identity checks and revision-fenced writes apply to recovery started by
 /// a workspace presenter and by a canonical execution host.
 enum WorkspaceAgentAdmissionDocument {
-    enum RecoveryMutation: Hashable {
-        case removeTab
-        case clearBinding
-        case clearBindingRestoringName(appliedName: String, originalName: String)
-
-        var isClearBinding: Bool {
-            switch self {
-            case .removeTab: false
-            case .clearBinding, .clearBindingRestoringName: true
-            }
-        }
-    }
-
     enum RecoveryProjection {
         case absent(WorkspaceModel)
         case removed(WorkspaceModel)
@@ -33,7 +20,7 @@ enum WorkspaceAgentAdmissionDocument {
     static func recoveryProjection(
         in workspace: WorkspaceModel,
         identity: AgentProvisionalAdmissionIdentity,
-        mutation: RecoveryMutation = .removeTab,
+        mutation: AgentProvisionalAdmissionClaim.RecoveryMutation = .removeTab,
         modificationDate: Date = Date()
     ) -> RecoveryProjection {
         guard workspace.id == identity.workspaceID else { return .conflict }

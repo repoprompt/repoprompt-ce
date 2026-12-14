@@ -88,7 +88,7 @@ final class IgnoreRulesRecoveryTests: XCTestCase {
         XCTAssertTrue(gitRoot.isIgnored(relativePath: ".git", isDirectory: true))
         XCTAssertFalse(gitRoot.isIgnored(relativePath: ".jj", isDirectory: true))
 
-        let unmodifiedGitRoot = try IgnoreRules(
+        let unmodifiedGitRoot = IgnoreRules(
             policy: .gitRoot(repositoryRelativeRootPrefix: IgnoreRootPrefix(value: ""))
         )
         XCTAssertFalse(unmodifiedGitRoot.isIgnored(relativePath: ".jj", isDirectory: true))

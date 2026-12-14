@@ -916,12 +916,21 @@ extension AgentModeViewModel {
             }
             return existingSessionID
         }
-        guard let workspaceManager,
-              let owningWorkspaceID = workspaceManager.workspaces.first(where: {
-                  $0.composeTabs.contains(where: { $0.id == session.tabID })
-              })?.id,
-              owningWorkspaceID == expectedWorkspaceID
-        else {
+        guard let workspaceManager else {
+            throw MCPError.invalidParams("Workspace unavailable during Agent session admission.")
+        }
+        /// The canonical refresh and save can each replace the carrier set. Match the
+        /// physical row, including conflicting stash and same-ID copies, on both sides.
+        func ownsTarget(boundTo sessionID: UUID?) -> Bool {
+            let claims = workspaceManager.sessionCarriers(sessionIDs: [intendedSessionID], tabIDs: [session.tabID])
+            guard claims.count == 1, let owner = claims.first,
+                  owner.workspaceID == expectedWorkspaceID, owner.stashedTabID == nil,
+                  owner.tab.id == session.tabID, owner.tab.activeAgentSessionID == sessionID,
+                  workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: session.tabID) != nil
+            else { return false }
+            return sessions[session.tabID] === session && session.activeAgentSessionID == sessionID
+        }
+        guard ownsTarget(boundTo: nil) else {
             throw MCPError.invalidParams(
                 "The target tab is not owned by the expected workspace."
             )
@@ -929,22 +938,14 @@ extension AgentModeViewModel {
 
         let timing = workspaceManager.makeAgentAdmissionTiming()
         return try await workspaceManager.withAgentSessionAdmission(
-            workspaceID: owningWorkspaceID,
+            workspaceID: expectedWorkspaceID,
             admissionID: UUID(),
             refreshCanonicalState: true,
             kind: .existingTab,
             classifyError: { $0 is MCPError ? .rejected : .threw },
             timing: timing
         ) {
-            let admissionWorkspace = workspaceManager.workspaces.first { $0.id == expectedWorkspaceID }
-            let hasUnboundTargetTab: Bool = admissionWorkspace?.composeTabs.contains {
-                $0.id == session.tabID && $0.activeAgentSessionID == nil
-            } ?? false
-            guard workspaceManager.activeWorkspaceID == expectedWorkspaceID,
-                  hasUnboundTargetTab,
-                  sessions[session.tabID] === session,
-                  session.activeAgentSessionID == nil
-            else {
+            guard ownsTarget(boundTo: nil) else {
                 throw MCPError.invalidParams(
                     "The target tab changed before Agent session admission completed."
                 )
@@ -992,16 +993,10 @@ extension AgentModeViewModel {
                 await test_afterProvisionalExistingTabBindingInstalled?()
             #endif
             try Task.checkCancellation()
-            let bindingStillCurrent = sessions[session.tabID] === session
-                && workspaceManager.activeWorkspaceID == expectedWorkspaceID
+            let bindingStillCurrent = ownsTarget(boundTo: installedBinding.sessionID)
                 && session.persistentSessionBindingIdentity == installedBinding
                 && session.bindingTransitionGeneration == installedTransitionGeneration
                 && freshCreation.creationHandle.map { session.creationHandleIsCurrent($0) } == true
-                && workspaceManager.workspaces.first(where: {
-                    $0.id == expectedWorkspaceID
-                })?.composeTabs.contains(where: {
-                    $0.id == session.tabID && $0.activeAgentSessionID == installedBinding.sessionID
-                }) == true
             let admissionDecision = sessionLifecycleAuthority.decideAdmission(
                 persistence: persistence,
                 targetWorkspaceID: expectedWorkspaceID,
@@ -1044,10 +1039,9 @@ extension AgentModeViewModel {
         guard sessions[session.tabID] === session,
               session.persistentSessionBindingIdentity == installedBinding,
               session.bindingTransitionGeneration == transitionGeneration,
-              workspaceManager.activeAgentSessionID(
-                  forTabID: session.tabID,
-                  inWorkspaceID: workspaceID
-              ) == installedBinding.sessionID,
+              workspaceManager.composeTabCarrierWorkspace(workspaceID: workspaceID) != nil,
+              let owner = workspaceManager.uniqueSessionCarrier(tabID: session.tabID, workspaceID: workspaceID),
+              owner.tab.activeAgentSessionID == installedBinding.sessionID,
               workspaceManager.compareAndSetActiveAgentSessionID(
                   expected: installedBinding.sessionID,
                   replacement: nil,

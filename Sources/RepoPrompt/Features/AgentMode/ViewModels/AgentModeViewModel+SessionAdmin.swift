@@ -395,29 +395,19 @@ extension AgentModeViewModel {
         var clearedComposeTabIDs = Set<UUID>()
         var clearedStashedTabIDs = Set<UUID>()
         if let workspaceManager {
-            for workspace in workspaceManager.workspaces where workspaceID == nil || workspace.id == workspaceID {
-                for tab in workspace.composeTabs where tab.activeAgentSessionID == sessionID {
-                    if workspaceManager.compareAndSetActiveAgentSessionID(
-                        expected: sessionID,
-                        replacement: nil,
-                        forTabID: tab.id,
-                        inWorkspaceID: workspace.id
-                    ) {
-                        clearedComposeTabIDs.insert(tab.id)
-                        affectedTabIDs.insert(tab.id)
-                    }
+            for carrier in workspaceManager.sessionCarriers(sessionIDs: [sessionID])
+                where workspaceID == nil || carrier.workspaceID == workspaceID
+            {
+                let tabID = carrier.tab.id
+                guard workspaceManager.compareAndSetActiveAgentSessionID(
+                    expected: sessionID, replacement: nil, forTabID: tabID, inWorkspaceID: carrier.workspaceID
+                ) else { continue }
+                if carrier.stashedTabID == nil {
+                    clearedComposeTabIDs.insert(tabID)
+                } else {
+                    clearedStashedTabIDs.insert(tabID)
                 }
-                for stashed in workspace.stashedTabs where stashed.tab.activeAgentSessionID == sessionID {
-                    if workspaceManager.compareAndSetActiveAgentSessionID(
-                        expected: sessionID,
-                        replacement: nil,
-                        forTabID: stashed.tab.id,
-                        inWorkspaceID: workspace.id
-                    ) {
-                        clearedStashedTabIDs.insert(stashed.tab.id)
-                        affectedTabIDs.insert(stashed.tab.id)
-                    }
-                }
+                affectedTabIDs.insert(tabID)
             }
         }
         if var snapshot = lastKnownWorkspaceSnapshot,

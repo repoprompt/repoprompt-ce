@@ -1147,12 +1147,17 @@ extension PromptViewModel {
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
+        notifyComposeTabRenamed(id, to: trimmed)
+        return true
+    }
+
+    @MainActor
+    func notifyComposeTabRenamed(_ id: UUID, to name: String) {
         NotificationCenter.default.post(
             name: .composeTabNameChanged,
             object: nil,
-            userInfo: ["tabID": id, "windowID": windowID, "name": trimmed]
+            userInfo: ["tabID": id, "windowID": windowID, "name": name]
         )
-        return true
     }
 
     @MainActor

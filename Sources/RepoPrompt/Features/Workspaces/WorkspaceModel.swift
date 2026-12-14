@@ -307,6 +307,10 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         WorkspaceColor.resolve(color)
     }
 
+    var acceptsWorkspaceColor: Bool {
+        !isSystemWorkspace && consolidatedIntoWorkspaceID == nil
+    }
+
     var presets: [WorkspacePreset]
     var activePresetID: UUID?
     var lastUsed: Date

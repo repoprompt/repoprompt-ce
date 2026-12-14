@@ -24,7 +24,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
     private let bindingEmptyTabID: UUID?
     private let bindingEmptyTabName: String?
     private var bindingEmptyTabNameRestore: (appliedName: String, originalName: String)?
-    private var recoveryMutation: WorkspaceAgentAdmissionDocument.RecoveryMutation {
+    private var recoveryMutation: AgentProvisionalAdmissionClaim.RecoveryMutation {
         guard bindingEmptyTabID != nil else { return .removeTab }
         if let restore = bindingEmptyTabNameRestore {
             return .clearBindingRestoringName(appliedName: restore.appliedName, originalName: restore.originalName)

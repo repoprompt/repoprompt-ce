@@ -210,6 +210,10 @@ class RatchetCommandTests(unittest.TestCase):
              "let value = 0\n" * 4999, "let value = 0\n" * 5001),
             ("app_files_over_2000_lines", "Sources/RepoPrompt/Features/Chat/Large.swift",
              "let value = 0\n" * 1999, "let value = 0\n" * 2001),
+            ("app_type_families_over_10000_lines", "Sources/RepoPrompt/Features/Chat/Huge+Part6.swift",
+             "let value = 0\n" * 1000, "let value = 0\n" * 1002),
+            ("app_type_families_over_5000_lines", "Sources/RepoPrompt/Features/Chat/Split+Part4.swift",
+             "let value = 0\n" * 500, "let value = 0\n" * 502),
             ("tests_testable_import_app_files", "Tests/RepoPromptTests/MoreTests.swift",
              "", "@testable import RepoPromptApp\n"),
             ("app_static_shared_declarations", "Sources/RepoPrompt/Features/Chat/More.swift",
@@ -219,6 +223,12 @@ class RatchetCommandTests(unittest.TestCase):
             with self.subTest(metric=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 make_fixture(root)
+                if name == "app_type_families_over_10000_lines":
+                    for part in range(1, 6):
+                        write(root, f"Sources/RepoPrompt/Features/Chat/Huge+Part{part}.swift", "let value = 0\n" * 1800)
+                elif name == "app_type_families_over_5000_lines":
+                    for part in range(1, 4):
+                        write(root, f"Sources/RepoPrompt/Features/Chat/Split+Part{part}.swift", "let value = 0\n" * 1500)
                 write(root, path, before_text)
                 baseline = root / "ratchets.json"
                 self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
@@ -231,11 +241,11 @@ class RatchetCommandTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("modularization advisory: app_target_swift_lines:", result.stdout)
                 self.assertIn("not gated", result.stdout)
-                self.assertEqual(
-                    result.stderr,
-                    f"modularization ratchets regressed:\n  - {name}: "
-                    f"{recorded[name] + 1} > baseline {recorded[name]}\n",
-                )
+                expected_line = f"  - {name}: {recorded[name] + 1} > baseline {recorded[name]}"
+                if name == "app_files_over_5000_lines":
+                    family = "app_type_families_over_5000_lines"
+                    expected_line += f"\n  - {family}: {recorded[family] + 1} > baseline {recorded[family]}"
+                self.assertEqual(result.stderr, f"modularization ratchets regressed:\n{expected_line}\n")
                 self.assertEqual(baseline.read_bytes(), original)
 
     def test_check_missing_baseline_keys_remain_cli_failures(self) -> None:
@@ -325,6 +335,20 @@ class RatchetCommandTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             make_fixture(Path(tmp))
             self.assertEqual(self.run_main("check", "--root", tmp, "--baseline", str(Path(tmp) / "none.json")), 1)
+
+    def test_type_family_metrics_group_extension_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, "Sources/RepoPrompt/Features/Chat/GodClass.swift", "let a = 1\n" * 1800)
+            write(root, "Sources/RepoPrompt/Features/Chat/GodClass+One.swift", "let b = 1\n" * 1800)
+            write(root, "Sources/RepoPrompt/Features/Chat/GodClass+Two.swift", "let c = 1\n" * 1800)
+            metrics, details = mm.collect(root)
+        self.assertEqual(metrics["app_files_over_2000_lines"], 0)
+        self.assertEqual(metrics["app_type_families_over_5000_lines"], 1)
+        self.assertEqual(metrics["app_type_families_over_10000_lines"], 0)
+        self.assertEqual(metrics["app_largest_type_family_lines"], 5400)
+        self.assertEqual(details["largest_type_families"][0], {"family": "GodClass", "files": 3, "lines": 5400})
 
     def test_regressions_reports_missing_metric(self) -> None:
         problems = mm.regressions({name: 0 for name in mm.RATCHETED_METRICS}, {})
