@@ -214,7 +214,13 @@ struct AgentComputerUseComposerProps: Equatable {
     static let hidden = Self(isVisible: false, isOn: false, isBusy: false)
 }
 
-/// A one-shot composer notice explaining why an image paste or drop was not attached.
+extension AgentTabSession {
+    var imageAttachmentNotice: AgentImageAttachmentNoticeProps? {
+        attachmentNotice.map { .init(id: $0.id, tabID: tabID, message: $0.message) }
+    }
+}
+
+/// A one-shot composer notice explaining why files could not be attached.
 struct AgentImageAttachmentNoticeProps: Equatable {
     let id: UUID
     let tabID: UUID

@@ -24,44 +24,6 @@ extension AgentSessionRuntimeStore.Scope {
 
 @MainActor
 final class AgentModeRunService {
-    struct Dependencies {
-        let windowID: Int
-        let connectionPolicyInstaller: AgentRunExecutionContracts.ConnectionPolicyInstaller
-        let expectedPIDPolicyArmer: (MCPBootstrapLeaseSpec) async -> Bool
-        let mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler
-        let codexCoordinator: CodexAgentModeCoordinator
-        let claudeCoordinator: ClaudeAgentModeCoordinator
-        let shouldManageCodexTooling: Bool
-        let providerRuntimePermissionResolver: (_ agent: AgentProviderKind, _ profile: AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding
-        /// Promotes an immutable launch review snapshot to the exact process run before its MCP
-        /// bootstrap lease can expose nested tools.
-        let bindPendingOracleReviewContext: (_ tabID: UUID, _ runID: UUID) -> Void
-        let cancelMCPToolsForRun: (_ runID: UUID, _ reason: String) -> Void
-        /// Waits until the given runID has zero active MCP tool executions.
-        /// Throws `CancellationError` if the calling Task is cancelled.
-        let awaitNoActiveMCPTools: (_ runID: UUID) async throws -> Void
-        /// Returns whether the parent run is currently blocked in child `agent_run.wait` scopes.
-        let activeAgentRunWaitQuery: (_ runID: UUID) -> Bool
-        /// Bounded wait for child `agent_run.wait` scopes to drain before Claude native interrupt.
-        let childAgentRunWaitDrainTimeoutSeconds: TimeInterval
-        /// Pinned by executable-host composition, never resolved from the selected window.
-        var routingOwner: MCPHostRouteResources?
-        var originatingContextSource: (() -> MCPHostRouteResources.ProviderContextSource?)?
-    }
-
-    /// Neutral command/cancellation contracts shared with the direct/headless
-    /// composition. See `DomainAgentRunExecutionContracts`.
-    typealias CancellationIntent = DomainAgentRunCancellationIntent
-    typealias CancellationCompletion = DomainAgentRunCancellationCompletion
-
-    /// Who asked for a cancellation. Only an explicit user or managed Stop withdraws queued
-    /// cross-session work, retracts auto-wake, or invalidates queued inbound sends; internal
-    /// lifecycle cancellations (instruction timeout, attachment restart, teardown) do not.
-    typealias CancellationOrigin = AgentRunCancellationOrigin
-
-    /// Strategy for restoring draft text back to the composer.
-    typealias DraftRestorationStrategy = AgentDraftRestorationStrategy
-
     private let dependencies: Dependencies
     private let hooks: Hooks
     private let headlessRunner: HeadlessAgentModeRunner
@@ -184,13 +146,6 @@ final class AgentModeRunService {
         )
     }
 
-    enum ClaudeProviderTurnAdoption {
-        case accepted
-        case refused(AgentSessionRuntimeStore.Writer)
-        /// A late result is not permission to run refusal cleanup against a successor.
-        case superseded
-    }
-
     func adoptClaudeProviderTurn(
         command: AgentSessionRuntimeStore.Command,
         listener: ClaudeControllerEventListener,
@@ -281,11 +236,6 @@ final class AgentModeRunService {
         }
         return AgentProviderControlCommand.acpRuntimeAdvertisesNativeCommands(session.selectedAgent)
             && session.selfCompactState.active?.admittedSupport == .acpAdvertisedCommand
-    }
-
-    enum StartPreparation {
-        case completed(CodexAgentModeCoordinator.NativeSendOutcome?)
-        case resources(AgentRunResourceRequest)
     }
 
     func prepareRun(
@@ -1079,8 +1029,12 @@ final class AgentModeRunService {
         _ instructions: [AgentTabSession.ACPSteeringInstruction],
         session: AgentTabSession
     ) -> [AgentTabSession.ACPSteeringInstruction] {
-        instructions.filter { instruction in
-            guard let managed = instruction.managed else { return true }
+        let invalidLocal = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.isCurrent() == false }
+        if !invalidLocal.isEmpty {
+            restoreLocalACPSteeringDrafts(invalidLocal, tabID: session.tabID, session: session)
+        }
+        return instructions.filter { instruction in
+            guard let managed = instruction.managed else { return instruction.runtimeInputAdmission?.isCurrent() != false }
             guard managedACPSteeringIsCurrent(managed, session: session), instruction.runtimeInputAdmission?.isCurrent() != false else {
                 withdrawManagedACPSteering([instruction], session: session)
                 return false
@@ -1120,6 +1074,7 @@ final class AgentModeRunService {
         let instruction = session.pendingACPSteeringInstructions.remove(at: index)
         if index < session.pendingNonCodexUserInputTokenQueue.count { session.pendingNonCodexUserInputTokenQueue.remove(at: index) }
         withdrawManagedACPSteering([instruction], session: session, stopFence: stopFence)
+        restoreLocalACPSteeringDrafts([instruction], tabID: session.tabID, session: session, stopFence: stopFence)
     }
 
     /// Submission can lose the flush race to a terminal/attempt transition. The run service owns
@@ -1153,7 +1108,16 @@ final class AgentModeRunService {
         // Withdraw these producers instead of replaying their text on an unfenced successor.
         let external = qualified.filter { $0.runtimeInputAdmission?.externalInputFence != nil }
         withdrawManagedACPSteering(external, session: session, stopFence: stopFence)
-        let current = qualified.filter { $0.runtimeInputAdmission?.externalInputFence == nil }
+        // A text-only follow-up cannot own local files. Return the entire
+        // unsent row to its original composer before combining any siblings.
+        let localFiles = qualified.filter {
+            $0.managed == nil && (!$0.attachments.isEmpty || !$0.taggedFileAttachments.isEmpty)
+        }
+        if !localFiles.isEmpty {
+            restoreLocalACPSteeringDrafts(localFiles, tabID: tabID, session: session, stopFence: stopFence)
+        }
+        let restoredIDs = Set(localFiles.map(\.id))
+        let current = qualified.filter { $0.runtimeInputAdmission?.externalInputFence == nil && !restoredIDs.contains($0.id) }
         guard !current.isEmpty else { return }
         if let first = current.first, current.contains(where: { $0.skipsSlashExpansion != first.skipsSlashExpansion }) {
             var groups: [[AgentTabSession.ACPSteeringInstruction]] = []
@@ -1458,6 +1422,9 @@ final class AgentModeRunService {
                     )
                     return
                 }
+                // Once dequeued, Stop cannot see this input. Recover it only when
+                // the original writer survives and Claude never received the input.
+                let sendFence = AgentRunStartStopFence(session: session)
                 session.pendingClaudeSteeringInstructions.removeFirst()
                 let dequeuedUserInputTokens: Int? = {
                     guard !session.pendingNonCodexUserInputTokenQueue.isEmpty else { return nil }
@@ -1480,6 +1447,13 @@ final class AgentModeRunService {
                     }, validateInputResources: augmentedSteeringText.validateResources
                 )
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
+                @MainActor func recoverDetachedInput() {
+                    guard !inputWasAttempted,
+                          steering.runtimeInputAdmission?.ownsCleanup() != false,
+                          self.hooks.queuedWorkRecovery.isCurrentSessionBinding(session, sendFence)
+                    else { return }
+                    self.restoreClaudeSteeringDrafts([steering], session: session, strategy: .prependAlways)
+                }
                 switch sendOutcome {
                 case .sent:
                     hooks.providerInput.recordTaggedFileFailures(augmentedSteeringText.failures, session)
@@ -1490,7 +1464,10 @@ final class AgentModeRunService {
                         hooks.providerInput.recordTaggedFileFailures(augmentedSteeringText.failures, session)
                         dependencies.claudeCoordinator.notifySteeringSettlement(session: session, protectedIDs: steering.supersedingProtectedTurnIDs, inputWasAttempted: true)
                     }
-                    guard ownsFlush() else { return }
+                    guard ownsFlush() else {
+                        recoverDetachedInput()
+                        return
+                    }
                     hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
                     // Re-insert the failed instruction so it's included in the restore.
                     // The coordinator deliberately leaves the live run state and
@@ -1512,9 +1489,13 @@ final class AgentModeRunService {
                         if dequeuedUserInputTokens != nil, !session.pendingNonCodexUserInputTokenQueue.isEmpty { session.pendingNonCodexUserInputTokenQueue.removeFirst() }
                         continue
                     }
-                    restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
+                    restoreQueuedClaudeSteeringDrafts(
+                        tabID: tabID, session: session, strategy: .prependAlways,
+                        attemptedID: inputWasAttempted ? steering.id : nil, matching: { _ in true }
+                    )
                     return
                 case .superseded:
+                    recoverDetachedInput()
                     return
                 }
             }
@@ -1535,21 +1516,17 @@ final class AgentModeRunService {
             && session.activeRunAttemptID == runAttemptID
     }
 
-    /// Concatenates queued Claude steering draft texts and restores them to the composer.
+    /// Withdraw before publishing recovery so reentrant Stop cannot restore the same instruction twice.
     private func restoreQueuedClaudeSteeringDrafts(
         tabID: UUID,
         session: AgentTabSession,
         strategy: DraftRestorationStrategy,
+        attemptedID: UUID? = nil,
         matching shouldRestore: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
     ) {
         let instructions = session.pendingClaudeSteeringInstructions.filter(shouldRestore)
-        let drafts = instructions
-            .map(\.draftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
         session.pendingClaudeSteeringInstructions.removeAll(where: shouldRestore)
-        restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
+        restoreClaudeSteeringDrafts(instructions, session: session, strategy: strategy, attemptedID: attemptedID)
     }
 
     /// Restores only the leading stale instructions so newer queued work remains eligible for a new flush task.
@@ -1562,22 +1539,40 @@ final class AgentModeRunService {
         let instructions = Array(session.pendingClaudeSteeringInstructions.prefix(while: shouldRestore))
         guard !instructions.isEmpty else { return }
         session.pendingClaudeSteeringInstructions.removeFirst(instructions.count)
-        let drafts = instructions
-            .map(\.draftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
-        restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
+        restoreClaudeSteeringDrafts(instructions, session: session, strategy: strategy)
     }
 
     private func restoreClaudeSteeringDrafts(
-        _ drafts: [String],
+        _ instructions: [AgentTabSession.ClaudeSteeringInstruction],
         session: AgentTabSession,
-        strategy: DraftRestorationStrategy
+        strategy: DraftRestorationStrategy,
+        attemptedID: UUID? = nil
     ) {
+        guard !instructions.isEmpty else { return }
+        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
+        // A failed write can still have reached Claude. Restore files only for instructions
+        // that never crossed that boundary and whose original writer still owns cleanup.
+        let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
+        let drafts = unsent
+            .map(\.draftText)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         guard !drafts.isEmpty else { return }
         let combined = drafts.joined(separator: "\n")
         hooks.queuedWorkRecovery.restoreDraftText(session, combined, "Restored queued steering messages", strategy)
+    }
+
+    private func restoreQueuedFiles(
+        session: AgentTabSession, attachments: [AgentFileAttachment], tags: [AgentTaggedFileAttachment]
+    ) {
+        if AgentSessionDraftRuntime.restoreAttachments(
+            session: session, attachments: attachments, taggedFiles: tags
+        ) {
+            session.isDirty = true
+            hooks.presentation.requestUIRefresh(session, true)
+            hooks.persistence.scheduleSave(session)
+        }
     }
 
     private func restoreAllQueuedDraftsForExecutionLocationChange(
@@ -1585,9 +1580,14 @@ final class AgentModeRunService {
         session: AgentTabSession,
         strategy: DraftRestorationStrategy
     ) {
+        let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
+        let acp = session.pendingACPSteeringInstructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        restoreQueuedFiles(
+            session: session, attachments: claude.flatMap(\.attachments) + acp.flatMap(\.attachments),
+            tags: claude.flatMap(\.taggedFileAttachments) + acp.flatMap(\.taggedFileAttachments)
+        )
         let drafts = (
-            session.pendingClaudeSteeringInstructions.map(\.draftText)
-                + session.pendingACPSteeringInstructions.filter { $0.managed == nil }.map(\.draftText)
+            claude.map(\.draftText) + acp.map(\.draftText)
                 + session.pendingInstructions.compactMap(\.localDraftText)
         )
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1621,12 +1621,13 @@ final class AgentModeRunService {
         {
             return
         }
-        let drafts = instructions.filter { $0.managed == nil }
-            .map(\.draftText)
+        let local = instructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        restoreQueuedFiles(session: session, attachments: local.flatMap(\.attachments), tags: local.flatMap(\.taggedFileAttachments))
+        let drafts = local.map(\.draftText)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !drafts.isEmpty else { return }
         hooks.queuedWorkRecovery.restoreDraftText(
-            session, drafts.joined(separator: "\n"), "Restored local ACP steering after Stop", .prependAlways
+            session, drafts.joined(separator: "\n"), "Restored unsent local ACP steering", .prependAlways
         )
     }
 
@@ -1958,9 +1959,4 @@ final class AgentModeRunService {
             )
         }
     #endif
-}
-
-struct OracleToolSettlementCallbacks {
-    let prepared: @MainActor @Sendable (_ groupID: OracleGroupID, _ turnID: OracleTurnID) async -> Void
-    let settled: @MainActor @Sendable (_ result: OracleGroupResult, _ turnID: OracleTurnID, _ reconciliationGuidance: String?) -> Void
 }

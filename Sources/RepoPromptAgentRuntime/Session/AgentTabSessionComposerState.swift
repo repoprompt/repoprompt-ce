@@ -21,6 +21,7 @@ package struct AgentTabSessionComposerState {
 
     /// Pending image and tagged-file attachments for the next user turn.
     package var pendingFileAttachments: [AgentFileAttachment] = []
+    package var attachmentNotice: (id: UUID, message: String, generation: UInt64)?
     package var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
     package var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
     package var attachmentTurnState: AgentAttachmentTurnState = .idle
@@ -54,6 +55,18 @@ package extension AgentTabSession {
     var userWorkflowSelectionMutationGeneration: UInt64 {
         get { composerState.userWorkflowSelectionMutationGeneration }
         set { composerState.userWorkflowSelectionMutationGeneration = newValue }
+    }
+
+    /// Transient import failures belong to the draft's binding, including when its tab is offscreen.
+    var attachmentNotice: (id: UUID, message: String)? {
+        get {
+            guard let notice = composerState.attachmentNotice, notice.generation == bindingTransitionGeneration else { return nil }
+            return (notice.id, notice.message)
+        }
+        set {
+            objectWillChange.send()
+            composerState.attachmentNotice = newValue.map { ($0.id, $0.message, bindingTransitionGeneration) }
+        }
     }
 
     /// Pending image attachments for the next user turn.

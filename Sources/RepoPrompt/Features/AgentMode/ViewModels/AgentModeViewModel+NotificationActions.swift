@@ -73,6 +73,7 @@ extension AgentModeViewModel: AgentNotificationActionTarget {
 
     /// Sends `text` through the composer submission path, including the waiting-instruction resume.
     func notificationSubmitInstruction(tabID: UUID, text: String) -> Bool {
-        submitUserTurn(text: text, tabID: tabID) == .submitted
+        // A notification reply is local user input but supplies only its own text.
+        submitUserTurn(text: text, tabID: tabID, remoteAttachments: []) == .submitted
     }
 }

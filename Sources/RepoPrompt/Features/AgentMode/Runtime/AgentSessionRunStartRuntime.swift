@@ -155,15 +155,17 @@ final class AgentSessionRunStartRuntime {
                 preparedClaudeEvents.listener.terminalPublished(for: preparedClaudeEvents.subscription)
             }
         }
-        func recordClaudeStartRefusal() {
-            let message = ClaudeCoordinatorPolicy.inputNotSentMessage
+        func refuseClaudeStart() -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            let message = attachments.isEmpty ? ClaudeCoordinatorPolicy.inputNotSentMessage : AgentSessionAttachmentRuntime.activeSendRefusalMessage
             startOutcome?.recordStartFailure(message: message)
+            if !attachments.isEmpty { return .preDispatchRejected(message: message) }
             if directStartOptions.localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
                 session.isDirty = true
                 owner.persistence.scheduleSave(for: session)
                 owner.presentation.requestUIRefresh(for: session, urgent: true)
             }
+            return nil
         }
         if session.selectedAgent.usesClaudeNativeRuntime, session.claudeController != nil {
             // Reserve before host preparation suspends. If adoption already won preparation,
@@ -180,11 +182,11 @@ final class AgentSessionRunStartRuntime {
             // The resource authority hop can admit a new provider adoption. Do not reserve
             // events or steer through that operation's preparation ownership.
             guard claudeCoordinator.pendingProviderAdoption(for: session) == nil else {
-                recordClaudeStartRefusal()
-                return nil
+                return refuseClaudeStart()
             }
             if session.runState.isActive {
-                guard let writer, case .success = writer.admitCommand(), let execution = owner.execution,
+                guard attachments.isEmpty || (!session.terminalCommitInProgress && (session.runState == .running || session.runState == .waitingForApproval)),
+                      let writer, case .success = writer.admitCommand(), let execution = owner.execution,
                       session.activeRunOwnership.map({ session.claudeTerminalAnchor?.0 == $0 }) == true,
                       directStartOptions.localComposerCandidate != nil,
                       directStartOptions.periodicWakeID == nil, directStartOptions.laneUpdateWakeID == nil,
@@ -192,8 +194,7 @@ final class AgentSessionRunStartRuntime {
                       !directStartOptions.skipsUserAugmentation, !directStartOptions.ignoresPendingHandoff,
                       codexFallbackContext == nil
                 else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 let existingItem = directStartOptions.initialUserItemID.flatMap { id in session.items.first { $0.id == id } }
                 let userItem = existingItem ?? AgentChatItem.user(initialMessage, sequenceIndex: session.nextSequenceIndex)
@@ -211,8 +212,7 @@ final class AgentSessionRunStartRuntime {
                         owner.usage.enqueueUserTurnEstimate(message: initialMessage, attachments: attachments, for: session)
                     }
                 ) else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 candidateTransferred = true
                 startOutcome?.recordAccepted()
@@ -223,8 +223,7 @@ final class AgentSessionRunStartRuntime {
             }
             if session.claudeController != nil {
                 guard let reservation = claudeCoordinator.reserveEventsForHostPreparation(for: session) else {
-                    recordClaudeStartRefusal()
-                    return nil
+                    return refuseClaudeStart()
                 }
                 preparedClaudeEvents = reservation
             }
@@ -441,9 +440,17 @@ final class AgentSessionRunStartRuntime {
                 guard await source.validate(), runInputIsCurrent() else { return nil }
             }
         }
+        // Preparation suspends after the only Claude handoff above. A new owner must
+        // not turn a fresh file-bearing start into an unrelated follow-up.
+        if !attachments.isEmpty, session.selectedAgent != .codexExec,
+           session.runState.isActive || session.activeRunOwnership != nil || session.terminalCommitInProgress
+        {
+            let message = AgentSessionAttachmentRuntime.activeSendRefusalMessage
+            startOutcome?.recordStartFailure(message: message)
+            return .preDispatchRejected(message: message)
+        }
         guard preparedClaudeEvents?.listener.isCurrent() != false else {
-            recordClaudeStartRefusal()
-            return nil
+            return refuseClaudeStart()
         }
         AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: owner)
         candidateTransferred = true

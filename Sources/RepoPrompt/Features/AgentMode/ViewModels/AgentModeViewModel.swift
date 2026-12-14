@@ -913,8 +913,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet { runtimeSessionStore.attachments.limits = sessionAttachmentLimits }
     }
 
-    /// Latest blocked-attach notice surfaced in the composer instead of a mid-run transcript row.
-    var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
     /// Attachment roots already swept this process (`AgentModeViewModel+DraftsAttachments`).
     static var sweptSessionAttachmentRoots: Set<String> = []
     /// Delay before the startup sweep runs, so it never competes with workspace restore.

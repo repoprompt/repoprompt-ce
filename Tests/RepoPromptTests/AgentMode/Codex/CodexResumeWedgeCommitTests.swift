@@ -603,7 +603,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 refusedSave = true
                 throw CocoaError(.fileWriteUnknown)
             }
-            let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+            let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: AgentSessionWorkspaceDescriptor(workspace))
             if saved.pendingHandoffProviderSwitchDelivery == .sending, inputID == nil {
                 inputID = saved.transcript?.turns.last(where: { $0.request?.text == text })?.request?.id
             } else if saved.pendingHandoffProviderSwitchDelivery == .ready, inputID != nil {

@@ -7,6 +7,20 @@ import RepoPromptDomainRuntime
 /// and fences their in-memory publication to the exact incarnation that requested them.
 @MainActor
 final class AgentSessionAttachmentRuntime {
+    static let activeSendRefusalMessage = "Files are still attached to your draft. Send them after this turn finishes."
+
+    /// The follow-up payload carries text only. Waiting replies, native steering and
+    /// serial Codex submissions already have attachment-aware delivery owners.
+    static func refusesFiles(_ files: [AgentFileAttachment], for session: AgentTabSession, links: AgentSessionLinkExecutionRuntime) -> Bool {
+        guard !files.isEmpty else { return false }
+        if session.terminalCommitInProgress { return true }
+        switch links.inputRouting(for: session, hasImages: true).composer {
+        case .followUp: return true
+        case .start: return session.activeRunOwnership != nil
+        case .waitingInstruction, .restartClaudeForImages, .steer, .codex: return false
+        }
+    }
+
     struct Configuration {
         let location: (AgentTabSession) -> AgentSessionAttachmentLocation?
         let locationIsCurrent: (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
@@ -244,12 +258,12 @@ final class AgentSessionAttachmentRuntime {
     }
 
     @discardableResult
-    func reserveAttachmentsForTurn(_ attachments: [AgentFileAttachment], session: AgentTabSession) -> UUID? {
+    func reserveAttachmentsForTurn(_ attachments: [AgentFileAttachment], session: AgentTabSession, reservationID: UUID? = nil) -> UUID? {
         guard !attachments.isEmpty else {
             session.attachmentTurnState = .idle
             return nil
         }
-        let reservationID = UUID()
+        let reservationID = reservationID ?? UUID()
         session.attachmentTurnState = .reserved(reservationID: reservationID, attachments: attachments)
         session.attachmentRetentionPlacement = configuration.flatMap { configuration in
             configuration.location(session).map { location in

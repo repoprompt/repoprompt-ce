@@ -203,11 +203,15 @@ extension CodexAgentModeCoordinator {
     ) -> Bool {
         guard !entry.attachments.isEmpty else { return true }
         guard let reservationID = entry.attachmentReservationID else { return false }
-        guard case .idle = session.attachmentTurnState else { return false }
-        session.attachmentTurnState = .reserved(
-            reservationID: reservationID,
-            attachments: entry.attachments
-        )
+        // The idle pump can prove the old turn ended before its terminal event arrives.
+        // Finish only consumed files. A live, unwritten reservation still blocks activation.
+        if case let .consumed(previousID, _) = session.attachmentTurnState,
+           case .noActiveTurn = entry.fallbackReason, session.codexAuthoritativeActiveTurn == nil
+        {
+            attachmentRuntime?.finalizeAttachmentsForTurn(for: session, reservationID: previousID, disposition: .deleteFiles)
+        }
+        guard case .idle = session.attachmentTurnState, let attachmentRuntime else { return false }
+        attachmentRuntime.reserveAttachmentsForTurn(entry.attachments, session: session, reservationID: reservationID)
         return true
     }
 
@@ -689,18 +693,16 @@ extension CodexAgentModeCoordinator {
         }
         session.mcpFollowUpRunPending = false
         session.codexPendingTurnKind = nil
-        attachmentRuntime?.finalizeAttachmentsForTurn(
-            for: session,
-            reservationID: entry.attachmentReservationID,
-            disposition: .restoreToPending
-        )
-        // After a transport error, Codex may already have received the turn.
+        // A transport error can arrive after the provider read this exact upload.
+        if let reservationID = entry.attachmentReservationID {
+            attachmentRuntime?.finalizeAttachmentsForTurn(
+                for: session,
+                reservationID: reservationID,
+                disposition: restoreUnsentInput ? .restoreToPending : .keepFiles
+            )
+        }
         if restoreUnsentInput {
-            if let optimisticUserItemID = entry.optimisticUserItemID,
-               let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
-            {
-                _ = session.removeItem(at: index)
-            }
+            withdrawQueuedInput(entry, from: session, failedBeforeWrite: true)
             let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
             session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
                 !pendingTaggedIDs.contains($0.id)
@@ -749,19 +751,22 @@ extension CodexAgentModeCoordinator {
         case discardInput
     }
 
-    private func withdrawQueuedInput(_ entry: AgentTabSession.CodexFallbackQueueEntry, from session: AgentTabSession) {
+    private func withdrawQueuedInput(
+        _ entry: AgentTabSession.CodexFallbackQueueEntry,
+        from session: AgentTabSession,
+        failedBeforeWrite: Bool = false
+    ) {
         guard let id = entry.optimisticUserItemID,
               let index = session.items.firstIndex(where: { $0.id == id }) else { return }
-        guard entry.origin.isMCP else {
-            _ = session.removeItem(at: index)
-            return
-        }
         // Handoff context can augment the queued payload after the optimistic row was published.
         let item = session.items[index]
         guard item.kind == .user, item.userInputOrigin == nil,
               !session.items.dropFirst(index + 1).contains(where: { $0.id == id }),
               item.crossSessionAttribution == nil || item.externalInputMetadata == nil,
-              !session.automationTurnAudit.contains(where: { $0.turnID == id && ($0.providerTurnAccepted || $0.codexDelivery == .fallbackStart) })
+              !session.automationTurnAudit.contains(where: {
+                  // Route validation can still reject the turn after recording fallbackStart.
+                  $0.turnID == id && ($0.providerTurnAccepted || (!failedBeforeWrite && $0.codexDelivery == .fallbackStart))
+              })
         else { return }
 
         // Retire the exact request before removal can trigger a refresh. Otherwise the

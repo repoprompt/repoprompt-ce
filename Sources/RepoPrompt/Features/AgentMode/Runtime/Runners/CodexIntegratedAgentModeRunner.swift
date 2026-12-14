@@ -34,6 +34,11 @@ final class CodexIntegratedAgentModeRunner {
               providerLaunchInput?.isCurrent(for: session) != false,
               let receipt = AgentSessionRuntimeStore.WriterReceipt(origin)
         else { return .stale(reason: "The originating Codex startup writer or attempt changed.") }
+        let hasSerialFiles = fallbackContext?.dispatchTicket != nil
+            && (!attachments.isEmpty || fallbackContext?.taggedFileAttachments.isEmpty == false)
+        let cancelledBeforeWrite: CodexAgentModeCoordinator.NativeSendOutcome = hasSerialFiles
+            ? .preDispatchRejected(message: "The file submission stopped before provider dispatch.")
+            : .cancelled
         let dedicatedNoteID = selfCompactDispatchID.flatMap { $0.stage == .note ? $0 : nil }
         var handedToRunTask = false
         defer {
@@ -43,22 +48,37 @@ final class CodexIntegratedAgentModeRunner {
                 }
             }
         }
-        guard stopFence?.permitsStart(of: session) ?? true else { return .cancelled }
+        guard stopFence?.permitsStart(of: session) ?? true else { return cancelledBeforeWrite }
+        // A delayed fresh start cannot borrow a running turn's attachment reservation.
+        // Composer steers carry their own serial ticket and immutable fallback payload.
+        if !attachments.isEmpty, session.runState.isActive || session.activeRunOwnership != nil || session.attachmentTurnState != .idle,
+           fallbackContext?.dispatchTicket == nil
+        {
+            return .preDispatchRejected(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        }
         let ownership: AgentRunOwnership
         let createdOwnership: Bool
         if let activeOwnership = session.activeRunOwnership {
             ownership = activeOwnership
             createdOwnership = false
         } else {
-            guard stopFence?.permitsStart(of: session) ?? true else { return .cancelled }
+            guard stopFence?.permitsStart(of: session) ?? true else { return cancelledBeforeWrite }
             ownership = session.beginRunAttempt(source: "codex")
             startOutcome?.recordNewAttempt(ownership)
             createdOwnership = true
             session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
         }
-        let attachmentReservationID = hooks.attachments.reserveAttachmentsForTurn(attachments, session)
+        // Keep the current turn's files reserved until its own cleanup. An accepted steer
+        // stages its files for deferred cleanup, or activates its own ID on fallback.
+        let attachmentReservationID: UUID? = if !createdOwnership, session.attachmentTurnState != .idle {
+            fallbackContext?.queueID ?? UUID()
+        } else {
+            hooks.attachments.reserveAttachmentsForTurn(attachments, session)
+        }
         let isPeriodic = session.oversight.pendingAutoWake?.isPeriodic == true
 
+        var coordinatorEntered = false
+        var attemptedPhysicalSend = false
         let sendTask = Task<CodexAgentModeCoordinator.NativeSendOutcome, Never> { [weak self, weak session, hooks] in
             guard let session else { return .cancelled }
             defer {
@@ -92,7 +112,6 @@ final class CodexIntegratedAgentModeRunner {
             // An actual Stop owns terminal settlement. Do not end its still-active attempt while
             // its barrier may be suspended. Retiring admission alone is a local startup refusal.
             guard !Task.isCancelled, stopFence?.permitsStart(of: session) ?? true else { return .cancelled }
-            var coordinatorEntered = false
             let execution = await CodexIntegratedRunExecutionAdapter.execute {
                 // The adapter preserves MainActor isolation. Recheck at the actual coordinator entry;
                 // a terminal receipt is cleanup authority, never permission to start another send.
@@ -101,7 +120,13 @@ final class CodexIntegratedAgentModeRunner {
                 guard receipt.disposition(for: session) == .current,
                       providerLaunchInput?.isCurrent(for: session) != false else { return .cancelled }
                 guard mcpServerReady else {
-                    return .failed(message: "MCP catalog registration failed before Agent launch.")
+                    let message = "MCP catalog registration failed before Agent launch."
+                    // A serial file submission may have no reservation of its own to unwind.
+                    // The coordinator has not run, so its composer can recover the whole input.
+                    if hasSerialFiles {
+                        return .preDispatchRejected(message: message)
+                    }
+                    return .failed(message: message)
                 }
                 coordinatorEntered = true
                 let outcome = await self.codexCoordinator.sendCodexNativeMessage(
@@ -117,7 +142,8 @@ final class CodexIntegratedAgentModeRunner {
                     autoEffortSelection: autoEffortSelection,
                     selfCompactDispatchID: selfCompactDispatchID,
                     providerLaunchInput: providerLaunchInput,
-                    recoverRejectedCodexStart: createdOwnership ? startOutcome?.recoverRejectedCodexStart : nil
+                    recoverRejectedCodexStart: createdOwnership ? startOutcome?.recoverRejectedCodexStart : nil,
+                    inputAttemptChanged: { if $0 { attemptedPhysicalSend = true } }
                 )
                 // Explicit cancellation can terminalize the original run before its
                 // suspended send observes CancellationError. Preserve the caller-level
@@ -182,6 +208,26 @@ final class CodexIntegratedAgentModeRunner {
         // MCP preparation or the coordinator was suspended; the task retains only a weak receipt.
         if session.agentTask == wrapper, receipt.disposition(for: session) != .claimLost {
             session.agentTask = nil
+        }
+        // Catalog setup and waiting for a previous observer both precede the
+        // first provider write. Never restore a submission after a write attempt.
+        if !attemptedPhysicalSend, hasSerialFiles, outcome == .cancelled,
+           receipt.disposition(for: session) != .claimLost,
+           Self.ownsActiveOrTerminalAttempt(session, ownership: ownership)
+        {
+            if let attachmentReservationID,
+               case let .reserved(id, _) = session.attachmentTurnState, id == attachmentReservationID
+            {
+                hooks.attachments.finalizeAttachmentsForTurn(session, id, .restoreToPending)
+            }
+            if createdOwnership, session.activeRunOwnership == ownership,
+               receipt.disposition(for: session) == .current,
+               stopFence?.permitsStart(of: session) ?? true
+            {
+                // A self-cancelled bootstrap has no Stop owner to settle it.
+                session.endRunAttempt(ifCurrent: ownership, source: "codex.bootstrapCancelled")
+            }
+            return cancelledBeforeWrite
         }
         return outcome
     }

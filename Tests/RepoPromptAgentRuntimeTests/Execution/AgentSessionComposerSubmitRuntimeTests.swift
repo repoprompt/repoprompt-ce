@@ -101,6 +101,13 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         guard case let .claimed(claim) = scope.submissions.claim(submission, command: command) else { return XCTFail("Expected claim") }
         claim.cancellation.oweDraftRestoration("original")
         session.draftText = "newer typing"
+        let original = AgentFileAttachment(source: .url("https://example.invalid/original.png"))
+        let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        let tagged = AgentTaggedFileAttachment(relativePath: "Note.swift", displayName: "Note.swift")
+        let row = AgentChatItem.user("original", attachments: [original], taggedFileAttachments: [tagged], sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        claim.cancellation.recordOptimisticInput(row.id, on: session)
+        session.pendingFileAttachments = [newer]
         let gate = AgentSessionLinkStopSignal<Void>()
         let fence = try XCTUnwrap(claim.cancellation.pendingStartFence(for: session))
         var reachedPrologue = false
@@ -115,6 +122,11 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertFalse(claim.cancellation.withdraw(on: session))
         claim.cancellation.restoreOwedDraftIfNeeded()
         XCTAssertEqual(session.draftText, "original\nnewer typing")
+        XCTAssertEqual(session.pendingFileAttachments, [original, newer])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tagged])
+        XCTAssertFalse(session.items.contains { $0.id == row.id })
+        session.pendingFileAttachments = [newer]
+        session.draftText += " after Stop"
         XCTAssertNil(session.activeComposerSubmitAttempt)
         XCTAssertFalse(claim.cancellation.isFinalized)
         XCTAssertTrue(session.isComposerSubmissionInFlight, "Hiding a claim is not a producer-drain receipt")
@@ -123,6 +135,9 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         await producer.value
         await claim.cancellation.finalized.value()
         XCTAssertFalse(reachedPrologue)
+        XCTAssertEqual(session.draftText, "original\nnewer typing after Stop")
+        XCTAssertEqual(session.pendingFileAttachments, [newer])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tagged])
         XCTAssertTrue(claim.cancellation.isFinalized)
         XCTAssertFalse(session.isComposerSubmissionInFlight)
         XCTAssertNil(session.activeRunAttemptID)
@@ -259,11 +274,18 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertTrue(scope.submissions.dispatchCommand(for: claim, on: destination)?.isCurrent == true)
         claim.cancellation.oweDraftRestoration("source draft")
         destination.draftText = "destination draft"
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/source.png"))
+        let row = AgentChatItem.user("source draft", attachments: [attachment], sequenceIndex: destination.nextSequenceIndex)
+        destination.appendItem(row)
+        claim.cancellation.recordOptimisticInput(row.id, on: destination)
         let fence = try XCTUnwrap(claim.cancellation.pendingStartFence(for: destination))
         XCTAssertTrue(claim.cancellation.withdraw(on: destination))
         XCTAssertFalse(fence.permitsStart(of: destination))
         XCTAssertEqual(source.draftText, "source draft")
         XCTAssertEqual(destination.draftText, "destination draft")
+        XCTAssertEqual(source.pendingFileAttachments, [attachment])
+        XCTAssertTrue(destination.pendingFileAttachments.isEmpty)
+        XCTAssertFalse(destination.items.contains { $0.id == row.id })
         XCTAssertFalse(scope.submissions.isCurrent(claim))
         XCTAssertTrue(scope.submissions.release(claim))
         XCTAssertNil(destination.composerStartCancellation)

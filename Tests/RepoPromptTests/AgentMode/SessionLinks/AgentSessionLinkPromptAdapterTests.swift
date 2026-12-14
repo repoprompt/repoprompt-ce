@@ -441,6 +441,85 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.agentTask)
     }
 
+    func testCodexCancelledBeforeEntryRetiresOnlyTheAttemptItCreated() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        XCTAssertNil(session.activeRunOwnership)
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            attachmentHooks: command.writer.scope.attachments.makeRunHooks()
+        )
+        var entered = false
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: {
+                entered = true
+                withUnsafeCurrentTask { $0?.cancel() }
+                return true
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        let file = AgentFileAttachment(source: .url("https://example.invalid/unwritten.png"))
+        let ticket = session.codexDispatchSerialGate.issueTicket()
+        defer { session.codexDispatchSerialGate.finish(ticket) }
+        let fence = AgentRunStartStopFence(session: session)
+        let outcome = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command, initialMessageForRun: "file",
+            attachments: [file], fallbackContext: .init(
+                queueID: UUID(), providerText: "file", attachments: [file], taggedFileAttachments: [],
+                draftText: "file", optimisticUserItemID: nil, origin: .manual, dispatchTicket: ticket,
+                stopFence: fence, isLocalUserInput: true
+            ), stopFence: fence
+        )
+        guard case .preDispatchRejected = outcome else { return XCTFail("No coordinator send was attempted") }
+        XCTAssertTrue(entered)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertNil(session.agentTask)
+        XCTAssertEqual(session.attachmentTurnState, .idle)
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+    }
+
+    func testCodexRunnerRejectsFilesBeforeReplacingTheNewlyActiveTurnReservation() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let original = AgentFileAttachment(source: .localFile(path: "/tmp/active-image.png"))
+        let later = AgentFileAttachment(source: .localFile(path: "/tmp/waiting-image.png"))
+        let owner = session.beginRunAttempt(source: "test.codex.earlierProducer")
+        let preparing = Task<Void, Never> {}
+        session.agentTask = preparing
+        defer { session.agentTask = nil }
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, attachmentHooks: command.writer.scope.attachments.makeRunHooks())
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { XCTFail("Refusal must happen before provider preparation")
+                return false
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        // The first producer owns startup before publishing a run state or reserving any files.
+        XCTAssertFalse(session.runState.isActive)
+        let early = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "during startup", attachments: [later], fallbackContext: nil
+        )
+        guard case .preDispatchRejected = early else { return XCTFail("An existing startup already owns the attempt") }
+        XCTAssertEqual(session.attachmentTurnState, .idle)
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertEqual(session.agentTask, preparing)
+
+        session.runState = .running
+        let reservation = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let result = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "look at this too", attachments: [later], fallbackContext: nil
+        )
+        guard case let .preDispatchRejected(message) = result,
+              case let .reserved(heldID, heldFiles) = session.attachmentTurnState
+        else { return XCTFail("The delayed file send must be refused without taking the current reservation") }
+        XCTAssertFalse(message.isEmpty)
+        XCTAssertEqual(heldID, reservation)
+        XCTAssertEqual(heldFiles, [original])
+        XCTAssertEqual(session.activeRunOwnership, owner)
+    }
+
     func testCodexEarlyWaitsCannotPublishThroughAReplacementWriterOrAttempt() async throws {
         for boundary in ["observer", "drain"] {
             for drift in ["none", "reacquire", "retire", "successor", "cancelReacquired", "stop"] {
@@ -1913,6 +1992,60 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
     // MARK: Queued fallback
 
+    func testCodexIdleFallbackActivatesManagedFileAfterPriorReservation() async throws {
+        try await checkManagedIdleFallback(loseReceipt: false)
+    }
+
+    func testUnconfirmedFallbackKeepsManagedCopyWithoutReattachingIt() async throws {
+        try await checkManagedIdleFallback(loseReceipt: true)
+    }
+
+    private func checkManagedIdleFallback(loseReceipt: Bool) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.fallback.files")
+        let original = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+        let id = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let start = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "first", attachments: [original], attachmentReservationID: id
+        )
+        XCTAssertEqual(start, .sent)
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller
+        )
+        fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        fixture.controller.steerFailure = .noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+        try png.write(to: image)
+        defer { try? FileManager.default.removeItem(at: image) }
+        await fixture.viewModel.attachFiles(tabID: session.tabID, urls: [image]).value
+        let file = try XCTUnwrap(session.pendingFileAttachments.first)
+        guard case let .localFile(path) = file.source else { return XCTFail("Expected managed image") }
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertNotEqual(path, image.path)
+        XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "second", tabID: session.tabID), .submitted)
+        try await AsyncTestWait.waitUntil("file enters fallback") { !session.codexFallbackQueue.isEmpty }
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(entry.attachments, [file])
+        XCTAssertEqual(session.attachmentTurnState, .consumed(reservationID: id, attachments: [original]))
+        let pump = try XCTUnwrap(session.codexFallbackPumpTask)
+        if loseReceipt { fixture.controller.setStartFailure(true) {} }
+        fixture.controller.threadRuntimeStatus = .idle
+        await pump.value
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        if loseReceipt {
+            XCTAssertEqual(session.attachmentTurnState, .idle)
+            XCTAssertFalse(session.draftText.contains("second"))
+        } else {
+            XCTAssertEqual(session.attachmentTurnState, try .consumed(reservationID: XCTUnwrap(entry.attachmentReservationID), attachments: [file]))
+        }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), png)
+    }
+
     func testQueuedResetWithdrawsControlledRequest() async throws {
         try await checkQueuedReset(.controlled)
     }
@@ -1929,7 +2062,11 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await checkQueuedReset(.leading)
     }
 
-    private enum QueuedResetCase { case controlled, linked, linkedWithHandoff, leading }
+    func testQueuedResetRestoresManualInputOnceAndRetiresItsSavedRequest() async throws {
+        try await checkQueuedReset(.manual)
+    }
+
+    private enum QueuedResetCase { case controlled, linked, linkedWithHandoff, leading, manual }
 
     private func checkQueuedReset(_ scenario: QueuedResetCase) async throws {
         let fixture = try makeFixture()
@@ -2010,6 +2147,15 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 XCTAssertEqual(session.codexFallbackQueue.first?.providerText, "prior context\n\n" + wrapped)
             }
             b = row.id
+        } else if scenario == .manual {
+            let file = AgentFileAttachment(source: .url("https://example.invalid/queued.png"))
+            session.pendingFileAttachments = [file]
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued B", tabID: session.tabID, rawDraftText: "queued B"), .submitted)
+            try await AsyncTestWait.waitUntil("manual input enters fallback") { !session.codexFallbackQueue.isEmpty }
+            let pending = try XCTUnwrap(session.codexFallbackQueue.first)
+            XCTAssertEqual(pending.attachments, [file])
+            XCTAssertEqual(pending.origin, .manual)
+            b = try XCTUnwrap(pending.optimisticUserItemID)
         } else {
             let (id, queued) = try await submit("queued B")
             let entry = try XCTUnwrap(session.codexFallbackQueue.first)
@@ -2032,6 +2178,10 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(before.turns.compactMap { $0.request?.id }, [prior.id] + earlier + [b, c])
         await fixture.viewModel.teardownMCPControl(for: session, cleanupSessionStore: false)
         XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        if scenario == .manual {
+            XCTAssertEqual(session.draftText, "queued B")
+            XCTAssertEqual(session.pendingFileAttachments, entry.attachments)
+        }
         XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), earlier + [c])
 
         let decoded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(snapshot()))
