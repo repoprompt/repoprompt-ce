@@ -54,7 +54,7 @@ actor TestMCPServerConnection: MCPServerConnection {
         controls
     }
 
-    func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
+    func start(approvalHandler _: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws {}
 
     func stop() async {
         stopCount += 1

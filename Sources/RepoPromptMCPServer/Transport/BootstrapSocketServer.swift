@@ -17,7 +17,7 @@ import Logging
 import RepoPromptShared
 
 #if DEBUG
-    private var bootstrapSocketServerDebugLoggingEnabled = ProcessInfo.processInfo.environment["REPOPROMPT_MCP_DEBUG"] == "1"
+    private let bootstrapSocketServerDebugLoggingEnabled = ProcessInfo.processInfo.environment["REPOPROMPT_MCP_DEBUG"] == "1"
     private func bootstrapSocketServerLog(_ message: @autoclosure () -> String) {
         guard bootstrapSocketServerDebugLoggingEnabled else { return }
         print("[BootstrapSocketServer] \(message())")
@@ -961,8 +961,10 @@ package actor BootstrapSocketServer {
     ) async -> MCPBootstrapRequest? {
         #if DEBUG
             let observer = debugHandshakeReadObserver
-            let beforePoll: (@Sendable () -> Void)? = debugBeforeHandshakePoll.map { hook in
-                { hook(handshakeID) }
+            let beforePoll: (@Sendable () -> Void)? = if let hook = debugBeforeHandshakePoll {
+                { @Sendable in hook(handshakeID) }
+            } else {
+                nil
             }
         #else
             let beforePoll: (@Sendable () -> Void)? = nil

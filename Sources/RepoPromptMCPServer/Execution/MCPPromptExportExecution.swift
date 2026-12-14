@@ -71,10 +71,11 @@ package final class PromptExportProviderEntryBridge: @unchecked Sendable {
         }
 
         func sleep(_ duration: Duration) async throws {
-            lock.lock()
-            let deadlineNotAfter = deadlineNotAfterForInitialSleep
-            deadlineNotAfterForInitialSleep = nil
-            lock.unlock()
+            let deadlineNotAfter: Duration? = lock.withLock {
+                let value = deadlineNotAfterForInitialSleep
+                deadlineNotAfterForInitialSleep = nil
+                return value
+            }
 
             guard let deadlineNotAfter else {
                 try await baseSleep(duration)

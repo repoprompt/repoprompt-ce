@@ -564,7 +564,7 @@ extension ServerNetworkManager {
                 return
             }
             do {
-                guard let approvalHandler = self.connectionApprovalHandler else {
+                guard self.connectionApprovalHandler != nil else {
                     log.error("No connection approval handler set, rejecting bootstrap connection")
                     await removeConnection(
                         connectionID,
@@ -579,116 +579,13 @@ extension ServerNetworkManager {
                 connectionLog("Starting MCP server for bootstrap connection \(connectionID)")
                 mcpACPLog("[MCP-ACP] starting MCP server connection=\(connectionID)")
                 try await manager.start { clientInfo in
-                    guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
-                    connectionLog("MCP handshake callback for \(connectionID): clientName='\(clientInfo.name)'")
-                    mcpACPLog("[MCP-ACP] handshake connection=\(connectionID) clientName=\(clientInfo.name)")
-
-                    // Update identity context
-                    if var ctx = self.identityContextByConnection[connectionID] {
-                        ctx.clientName = clientInfo.name
-                        ctx.hasHandshake = true
-                        ctx.source = .handshake
-                        ctx.lastUpdated = Date()
-                        self.identityContextByConnection[connectionID] = ctx
-                    }
-
-                    let bootstrapClientName = self.pendingConnections[connectionID]
-                    guard Self.directSendIdentityMatches(bootstrap: bootstrapClientName, initialized: clientInfo.name) else {
-                        self.pendingConnections.removeValue(forKey: connectionID)
-                        return false
-                    }
-                    self.pendingConnections[connectionID] = clientInfo.name
-                    self.emitDashboardUpdate()
-
-                    // Validate client name
-                    let trimmedName = clientInfo.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmedName.isEmpty {
-                        await self.recordIdentityFailure(for: connectionID, source: .filesystem, reason: "Bootstrap handshake provided empty client name")
-                        return false
-                    }
-
-                    // Check cooldown
-                    if self.isSessionBlocked(sessionToken) {
-                        log.warning("Rejecting bootstrap connection \(connectionID) - session in cooldown")
-                        return false
-                    }
-
-                    connectionLog("Calling approval handler for \(connectionID) client='\(clientInfo.name)'")
-                    let approved = await approvalHandler(connectionID, clientInfo)
-                    guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
-                    connectionLog("Approval handler returned \(approved) for \(connectionID)")
-                    if clientInfo.name == AgentsMapDirectSend.clientName || clientInfo.name == ExternalClientSend.clientName {
-                        // This one-shot connection does not bind a window or warm the tool catalog.
-                        self.pendingConnections.removeValue(forKey: connectionID)
-                        return approved && bootstrapClientName == clientInfo.name
-                            && self.agentsMapApprovedPeers[connectionID]?.clientName == clientInfo.name
-                    }
-                    if approved {
-                        #if DEBUG
-                            let diagnosticPolicy = self.oldestPendingPolicyEntry(for: clientInfo.name) { policy in
-                                self.canConsumePendingPolicy(
-                                    policy,
-                                    clientName: clientInfo.name,
-                                    clientPid: clientPid
-                                )
-                            }
-                            if let diagnosticPolicy, let runID = diagnosticPolicy.policy.runID {
-                                let expectedPIDs = self.expectedAgentPIDs(for: clientInfo.name, runID: runID)
-                                    .map(String.init)
-                                    .sorted()
-                                    .joined(separator: ",")
-                                self.debugRecordRunRoutingEvent(
-                                    runID: runID,
-                                    event: "client_identity_observed",
-                                    connectionID: connectionID,
-                                    fields: [
-                                        "bootstrap_client_name": bootstrapClientName ?? "nil",
-                                        "authoritative_client_name": clientInfo.name,
-                                        "helper_peer_pid": String(clientPid),
-                                        "ancestor_chain": self.pidAncestorChainDescription(from: pid_t(clientPid)),
-                                        "expected_pids": expectedPIDs,
-                                        "pending_policy_key": diagnosticPolicy.key,
-                                        "policy_consumable": String(self.canConsumePendingPolicy(
-                                            diagnosticPolicy.policy,
-                                            clientName: clientInfo.name,
-                                            clientPid: clientPid
-                                        ))
-                                    ]
-                                )
-                            }
-                        #endif
-                        guard await self.completeApprovedAgentInitialization(
-                            clientName: clientInfo.name,
-                            bootstrapClientName: bootstrapClientName,
-                            connectionID: connectionID,
-                            sessionToken: sessionToken,
-                            clientPid: clientPid,
-                            expectedLifecycleGeneration: expectedLifecycleGeneration
-                        ) else { return false }
-
-                        // Do not block MCP initialize on window binding/readiness/cache warming.
-                        // Policy admission and waiter notification are complete; finish catalog prep opportunistically.
-                        Task {
-                            guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
-                            let windowID = await self.ensureWindowBindingIfUnambiguous(connectionID: connectionID, reason: "handshake")
-                            guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
-                            let ready = await MCPToolCatalogReadiness.shared.awaitReady(
-                                windowID: windowID,
-                                timeout: MCPToolCatalogReadiness.defaultTimeout
-                            )
-                            guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
-                            if !ready {
-                                connectionLog(
-                                    "Tool catalog not ready after handshake for connection \(connectionID) "
-                                        + "window=\(windowID.map(String.init) ?? "nil"); tools/list remains fail-closed"
-                                )
-                                return
-                            }
-                        }
-                    } else {
-                        self.pendingConnections.removeValue(forKey: connectionID)
-                    }
-                    return approved
+                    await self.handleBootstrapHandshakeApproval(
+                        clientInfo: clientInfo,
+                        connectionID: connectionID,
+                        sessionToken: sessionToken,
+                        clientPid: clientPid,
+                        expectedLifecycleGeneration: expectedLifecycleGeneration
+                    )
                 }
 
                 guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
@@ -715,6 +612,127 @@ extension ServerNetworkManager {
                 )
             }
         }
+    }
+
+    private func handleBootstrapHandshakeApproval(
+        clientInfo: MCP.Client.Info,
+        connectionID: UUID,
+        sessionToken: String,
+        clientPid: Int,
+        expectedLifecycleGeneration: UInt64
+    ) async -> Bool {
+        guard isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration),
+              let approvalHandler = connectionApprovalHandler
+        else { return false }
+        connectionLog("MCP handshake callback for \(connectionID): clientName='\(clientInfo.name)'")
+        mcpACPLog("[MCP-ACP] handshake connection=\(connectionID) clientName=\(clientInfo.name)")
+
+        // Update identity context
+        if var ctx = identityContextByConnection[connectionID] {
+            ctx.clientName = clientInfo.name
+            ctx.hasHandshake = true
+            ctx.source = .handshake
+            ctx.lastUpdated = Date()
+            identityContextByConnection[connectionID] = ctx
+        }
+
+        let bootstrapClientName = pendingConnections[connectionID]
+        guard Self.directSendIdentityMatches(bootstrap: bootstrapClientName, initialized: clientInfo.name) else {
+            pendingConnections.removeValue(forKey: connectionID)
+            return false
+        }
+        pendingConnections[connectionID] = clientInfo.name
+        emitDashboardUpdate()
+
+        // Validate client name
+        let trimmedName = clientInfo.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedName.isEmpty {
+            await recordIdentityFailure(for: connectionID, source: .filesystem, reason: "Bootstrap handshake provided empty client name")
+            return false
+        }
+
+        // Check cooldown
+        if isSessionBlocked(sessionToken) {
+            log.warning("Rejecting bootstrap connection \(connectionID) - session in cooldown")
+            return false
+        }
+
+        connectionLog("Calling approval handler for \(connectionID) client='\(clientInfo.name)'")
+        let approved = await approvalHandler(connectionID, clientInfo)
+        guard isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
+        connectionLog("Approval handler returned \(approved) for \(connectionID)")
+        if clientInfo.name == AgentsMapDirectSend.clientName || clientInfo.name == ExternalClientSend.clientName {
+            // This one-shot connection does not bind a window or warm the tool catalog.
+            pendingConnections.removeValue(forKey: connectionID)
+            return approved && bootstrapClientName == clientInfo.name
+                && agentsMapApprovedPeers[connectionID]?.clientName == clientInfo.name
+        }
+        if approved {
+            #if DEBUG
+                let diagnosticPolicy = oldestPendingPolicyEntry(for: clientInfo.name) { policy in
+                    self.canConsumePendingPolicy(
+                        policy,
+                        clientName: clientInfo.name,
+                        clientPid: clientPid
+                    )
+                }
+                if let diagnosticPolicy, let runID = diagnosticPolicy.policy.runID {
+                    let expectedPIDs = expectedAgentPIDs(for: clientInfo.name, runID: runID)
+                        .map(String.init)
+                        .sorted()
+                        .joined(separator: ",")
+                    debugRecordRunRoutingEvent(
+                        runID: runID,
+                        event: "client_identity_observed",
+                        connectionID: connectionID,
+                        fields: [
+                            "bootstrap_client_name": bootstrapClientName ?? "nil",
+                            "authoritative_client_name": clientInfo.name,
+                            "helper_peer_pid": String(clientPid),
+                            "ancestor_chain": pidAncestorChainDescription(from: pid_t(clientPid)),
+                            "expected_pids": expectedPIDs,
+                            "pending_policy_key": diagnosticPolicy.key,
+                            "policy_consumable": String(canConsumePendingPolicy(
+                                diagnosticPolicy.policy,
+                                clientName: clientInfo.name,
+                                clientPid: clientPid
+                            ))
+                        ]
+                    )
+                }
+            #endif
+            guard await completeApprovedAgentInitialization(
+                clientName: clientInfo.name,
+                bootstrapClientName: bootstrapClientName,
+                connectionID: connectionID,
+                sessionToken: sessionToken,
+                clientPid: clientPid,
+                expectedLifecycleGeneration: expectedLifecycleGeneration
+            ) else { return false }
+
+            // Do not block MCP initialize on window binding/readiness/cache warming.
+            // Policy admission and waiter notification are complete; finish catalog prep opportunistically.
+            Task {
+                guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
+                let windowID = await self.ensureWindowBindingIfUnambiguous(connectionID: connectionID, reason: "handshake")
+                guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
+                let ready = await MCPToolCatalogReadiness.shared.awaitReady(
+                    windowID: windowID,
+                    timeout: MCPToolCatalogReadiness.defaultTimeout
+                )
+                guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return }
+                if !ready {
+                    connectionLog(
+                        "Tool catalog not ready after handshake for connection \(connectionID) "
+                            + "window=\(windowID.map(String.init) ?? "nil"); tools/list remains fail-closed"
+                    )
+                    return
+                }
+            }
+        } else {
+            pendingConnections.removeValue(forKey: connectionID)
+        }
+        return approved
     }
 
     /// Stops one published bootstrap listener. Actor reentrancy means a replacement
