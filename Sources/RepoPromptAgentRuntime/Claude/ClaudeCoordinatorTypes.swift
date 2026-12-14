@@ -83,7 +83,7 @@ package enum ClaudeCoordinatorPolicy {
              .invalidControlResponse,
              .controlRequestTimedOut:
             return true
-        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .cancelledBeforeWrite:
+        case .liveModelSwitchRequiresRestart, .configurationNotCurrent, .cancelledBeforeWrite, .cooperativeSteeringUnsupported:
             // Configuration/pre-write refusals are not evidence of a missing conversation.
             return false
         }

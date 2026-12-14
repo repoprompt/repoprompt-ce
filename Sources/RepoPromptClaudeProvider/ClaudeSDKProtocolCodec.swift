@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 
 /// Core compatibility facade for the Claude SDK protocol codec.
 ///
@@ -62,8 +63,22 @@ package enum ClaudeSDKProtocolCodec {
         try ClaudeCompatiblePluginProtocolCodec.encodeControlResponseError(requestID: requestID, error: error)
     }
 
-    package static func encodeUserMessage(text: String, sessionID: String?, uuid: UUID? = nil) throws -> Data {
-        try ClaudeCompatiblePluginProtocolCodec.encodeUserMessage(text: text, sessionID: sessionID, uuid: uuid)
+    package static func encodeUserMessage(
+        text: String,
+        sessionID: String?,
+        uuid: UUID? = nil,
+        delivery: NativeAgentRuntimeUserMessageDelivery = .standard
+    ) throws -> Data {
+        let pluginDelivery: ClaudeCompatiblePluginProtocolCodec.UserMessageDelivery = switch delivery {
+        case .standard: .standard
+        case .cooperativeNext: .cooperativeNext
+        }
+        return try ClaudeCompatiblePluginProtocolCodec.encodeUserMessage(
+            text: text,
+            sessionID: sessionID,
+            uuid: uuid,
+            delivery: pluginDelivery
+        )
     }
 
     private static func mapInboundMessage(_ inbound: ClaudeCompatiblePluginProtocolCodec.InboundMessage) -> InboundMessage {

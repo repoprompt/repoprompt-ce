@@ -77,4 +77,42 @@ final class ClaudeSDKProtocolCodecTests: XCTestCase {
         XCTAssertEqual(stampedObject.removeValue(forKey: "uuid") as? String, id.uuidString)
         XCTAssertEqual(NSDictionary(dictionary: stampedObject), NSDictionary(dictionary: object))
     }
+
+    func testCooperativeUserMessageEncodingEmitsPriorityNextWhileStandardRemainsUnchanged() throws {
+        let id = UUID()
+        let defaultEncoded = try ClaudeSDKProtocolCodec.encodeUserMessage(text: "Hello", sessionID: "session-1", uuid: id)
+        let standardEncoded = try ClaudeSDKProtocolCodec.encodeUserMessage(
+            text: "Hello",
+            sessionID: "session-1",
+            uuid: id,
+            delivery: .standard
+        )
+        let defaultObject = try XCTUnwrap(JSONSerialization.jsonObject(with: defaultEncoded) as? [String: Any])
+        let standardObject = try XCTUnwrap(JSONSerialization.jsonObject(with: standardEncoded) as? [String: Any])
+        XCTAssertNil(defaultObject["priority"], "Default encoding must not include a priority key")
+        XCTAssertNil(standardObject["priority"], "Standard encoding must not include a priority key")
+        XCTAssertEqual(NSDictionary(dictionary: defaultObject), NSDictionary(dictionary: standardObject))
+
+        let cooperativeEncoded = try ClaudeSDKProtocolCodec.encodeUserMessage(
+            text: "Steer mid-turn",
+            sessionID: "session-1",
+            uuid: id,
+            delivery: .cooperativeNext
+        )
+        let cooperativeObject = try XCTUnwrap(JSONSerialization.jsonObject(with: cooperativeEncoded) as? [String: Any])
+        XCTAssertEqual(cooperativeObject["type"] as? String, "user")
+        XCTAssertEqual(cooperativeObject["session_id"] as? String, "session-1")
+        XCTAssertEqual(cooperativeObject["uuid"] as? String, id.uuidString)
+        XCTAssertEqual(cooperativeObject["priority"] as? String, "next")
+        XCTAssertTrue(cooperativeObject["parent_tool_use_id"] is NSNull)
+    }
+
+    func testInformationalSystemFrameTranslatesContentToSystemResult() {
+        var translator = ClaudeSDKNDJSONTranslator()
+        let line = Data(#"{"type":"system","subtype":"informational","level":"warning","content":"Blocked by UserPromptSubmit hook"}"#.utf8)
+        let results = translator.parseNDJSONLine(line)
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(results.first?.type, "system")
+        XCTAssertEqual(results.first?.text, "Blocked by UserPromptSubmit hook")
+    }
 }
