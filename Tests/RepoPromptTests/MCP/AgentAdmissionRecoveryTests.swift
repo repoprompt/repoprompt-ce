@@ -3451,6 +3451,53 @@ import XCTest
             XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.workspaceA.activeComposeTabID)
         }
 
+        func testDiscardedExplicitTabBindingRestoresDefaultName() async throws {
+            try await checkDiscardedExplicitTabName(manualName: nil)
+        }
+
+        func testDiscardedExplicitTabBindingPreservesManualRename() async throws {
+            try await checkDiscardedExplicitTabName(manualName: "Keep this title")
+        }
+
+        private func checkDiscardedExplicitTabName(manualName: String?) async throws {
+            let fixture = try await makeFixture(leftName: "T7")
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+            let agent = makeAgentModeViewModel(for: fixture)
+            let tabID = fixture.leftTab.id
+            do {
+                let target = try await agent.mcpResolveOrCreateSessionTarget(
+                    tabID: tabID,
+                    sessionID: nil,
+                    createIfNeeded: true,
+                    sessionName: "Provisional task",
+                    expectedWorkspaceID: fixture.workspaceA.id
+                )
+                XCTAssertEqual(fixture.manager.composeTab(with: tabID)?.name, "Provisional task")
+                if let manualName {
+                    fixture.prompt.renameComposeTab(tabID, to: manualName)
+                }
+                await fixture.manager.debugDrainScheduledSaves()
+                let result = await agent.mcpDiscardSessionTarget(target)
+                XCTAssertEqual(result, .complete)
+                let expected = manualName ?? fixture.leftTab.name
+                let canonical = try await canonicalModel(fixture)
+                let disk = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                    at: fixture.workspaceAURL, scheduleNormalizationWriteback: false
+                )
+                for tabs in [canonical.composeTabs, disk.composeTabs, fixture.prompt.currentComposeTabs] {
+                    let tab = try XCTUnwrap(tabs.first { $0.id == tabID })
+                    XCTAssertNil(tab.activeAgentSessionID)
+                    XCTAssertEqual(tab.name, expected)
+                    XCTAssertEqual(tab.promptText, fixture.leftTab.promptText)
+                }
+            } catch {
+                await agent.test_retireAndCancelFixture()
+                throw error
+            }
+            await agent.test_retireAndCancelFixture()
+        }
+
         func testCancelledExplicitTabBindingRecoversExactlyAndPreservesAcceptedSuccessor() async throws {
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceA
@@ -4795,7 +4842,8 @@ import XCTest
         }
 
         private func makeFixture(
-            coordinator: WorkspaceAgentAdmissionCoordinator = .shared
+            coordinator: WorkspaceAgentAdmissionCoordinator = .shared,
+            leftName: String = "Left"
         ) async throws -> Fixture {
             let sessionID = UUID()
             let provisional = ComposeTabState(
@@ -4805,7 +4853,7 @@ import XCTest
                 promptText: "remove only me"
             )
             let left = ComposeTabState(
-                name: "Left",
+                name: leftName,
                 selection: StoredSelection(selectedPaths: ["/tmp/left"]),
                 promptText: "left prompt"
             )
