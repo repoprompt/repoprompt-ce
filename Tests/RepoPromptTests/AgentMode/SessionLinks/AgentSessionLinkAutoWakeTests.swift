@@ -1497,20 +1497,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             )
         }
         session.isDirty = false
-        let save = host.scope.persistence.saver
-        var saved: [AgentQueuedDraft]?
-        host.scope.persistence.saver = { payload, workspace, count in
-            let url = try await save(payload, workspace, count)
-            saved = payload.pendingComposerQueueRecovery
-            return url
-        }
+        let target = await host.scope.persistence.composition?.readWorkspace(withID: f.endpoint.workspaceID)
+        let storage = try XCTUnwrap(target)
+        let workspace = AgentSessionWorkspaceDescriptor(storage)
         let drain = host.beginFinalShutdown()
         XCTAssertTrue(session.pendingInstructions.isEmpty)
         XCTAssertTrue(host.beginFinalShutdown() === drain)
         session.draftText = "unrelated editor update"
         let result = await AgentSessionHostDrainRuntime.shutdown([drain])
         XCTAssertEqual(result, [.released])
-        XCTAssertEqual(saved, expected)
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: f.endpoint.sessionID, for: workspace)
+        XCTAssertEqual(saved?.pendingComposerQueueRecovery, expected)
         XCTAssertTrue(host.scope.hasReleasedWriterClaims)
         XCTAssertTrue(provider.promptedMessages.isEmpty)
     }
@@ -4594,12 +4591,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var unrelated = ComposeTabState()
         unrelated.promptText = "Unrelated tab prompt"
         workspace.composeTabs = [unrelated, tab]
-        let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: directory.appendingPathComponent("workspace.json"))
+        let documentURL = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         var authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
         if canonicalWorkspace {
-            let created = try await authority.create(workspace, fileURL: document.fileURL)
+            let created = try await authority.create(workspace, fileURL: documentURL)
             XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
         } else {
+            // A read registration supplies routing only. Session saves also check the document owner on disk.
+            let bytes = try JSONEncoder().encode(workspace)
+            try FileManager.default.createDirectory(at: documentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: documentURL, options: .atomic)
+            let document = try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: documentURL)
             _ = await domain.workspaceStore.registerReadDocument(document)
         }
         let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
@@ -4684,13 +4686,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         return (host, f, resources, provider, activations, {
             var replacement = workspace
             replacement.composeTabs[1].promptText = "Changed after resource capture"
-            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(replacement), fileURL: directory.appendingPathComponent("workspace.json"))
             if canonicalWorkspace {
                 let updated = try await canonicalAuthority.replaceWorking(
-                    replacement, fileURL: document.fileURL, expectedWorkspaceRevision: nil
+                    replacement, fileURL: documentURL, expectedWorkspaceRevision: nil
                 )
                 XCTAssertEqual(updated.disposition, .applied)
             } else {
+                let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(replacement), fileURL: documentURL)
                 _ = await domain.workspaceStore.registerReadDocument(document)
             }
         }, authority)
