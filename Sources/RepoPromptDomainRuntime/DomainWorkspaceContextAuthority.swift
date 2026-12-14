@@ -22,6 +22,10 @@ package struct DomainWorkspaceStore: Sendable {
         self.authority = authority
     }
 
+    package func legacyWorkspaceCandidates(_ ids: Set<UUID>) async -> Set<UUID> {
+        await authority.legacyWorkspaceCandidates(ids)
+    }
+
     package func snapshot() async -> DomainWorkspaceCatalogSnapshot {
         await authority.readySnapshot()
     }
@@ -519,6 +523,17 @@ actor DomainWorkspaceContextAuthority {
             revisions: nil,
             diagnostic: health.acceptsMutations ? nil : "runtime_bootstrap_degraded"
         )
+    }
+
+    /// Only pre-catalog folders may supply historical sidecars. A missing
+    /// canonical snapshot also describes deleted or temporarily unavailable records.
+    func legacyWorkspaceCandidates(_ ids: Set<UUID>) async -> Set<UUID> {
+        await bootstrap()
+        guard didBootstrap, health.acceptsMutations, !catalogMutationInProgress else { return [] }
+        return ids.filter {
+            records[$0] == nil && unavailableWorkspaces[$0] == nil && readRegistrations[$0] == nil
+                && !deletedWorkspaceIDs.contains($0) && !unreadableLocationIDs.contains($0)
+        }
     }
 
     func snapshot() -> DomainWorkspaceCatalogSnapshot {
