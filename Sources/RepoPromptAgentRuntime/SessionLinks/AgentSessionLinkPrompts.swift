@@ -26,6 +26,18 @@ package enum AgentSessionLinkPrompts {
         provider.quietMode != nil
     }
 
+    /// A periodic wake can carry an already-rendered lane update. Its optional
+    /// hint must fit in the remaining envelope without displacing any receipts.
+    package static func periodicQuietSuffix(
+        for provider: AgentSessionLinkPromptProviderContext, after fragment: String?
+    ) -> String? {
+        let hint = routineQuietWakeInstruction(for: provider)
+        guard !hint.isEmpty else { return nil }
+        let suffix = "\n\n" + hint
+        guard (fragment?.utf8.count ?? 0) <= maximumRenderedBytes - suffix.utf8.count else { return nil }
+        return suffix
+    }
+
     package static func routineQuietWakeInstruction(for provider: AgentSessionLinkPromptProviderContext) -> String {
         switch provider {
         case .antigravity:

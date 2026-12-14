@@ -3141,6 +3141,49 @@ extension AgentSessionLinkPromptClaimStoreTests {
         }
     }
 
+    func testFullPeriodicEnvelopePreservesReleasedStatusAndReceiptWithoutQuietMode() async throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let live = inventory(revision: 1, targetCount: 1)
+        let batch = passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)])
+        let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .antigravity)
+        let base = try XCTUnwrap(store.claim(
+            dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: live, passiveNotices: batch, render: render
+        ))
+        let passive = try XCTUnwrap(base.passive)
+        XCTAssertTrue(passive.receipt.deliveredAttentionOccurrences.isEmpty)
+        let space = AgentSessionLinkPrompts.maximumRenderedBytes - base.fragment.utf8.count
+        let full = AgentSessionLinkOutboundPromptClaim(
+            observerSessionID: base.observerSessionID, dispatchID: base.dispatchID, epochToken: base.epochToken,
+            membership: base.membership, passiveQueue: base.passiveQueue, passive: passive,
+            laneGuidanceMode: base.laneGuidanceMode, inventoryGuidanceRevision: base.inventoryGuidanceRevision,
+            fragment: base.fragment + String(repeating: "x", count: max(0, space)), observerEndpoint: base.observerEndpoint
+        )
+        let proof = await AgentSessionLinkProviderInputRelease.prove(full) { _ in false }
+        let released = AgentSessionLinkProviderInputRelease.handoff(
+            original: full, proof: proof, current: { .requiredLaneBatchUnavailable },
+            isPending: { $0 == full }, consume: { _ in false }
+        )
+        XCTAssertNil(released.appendingPeriodicQuietInstruction(for: .antigravity))
+        XCTAssertFalse(released.mustAbortDispatch)
+        XCTAssertNil(released.routineQuietMode)
+        XCTAssertEqual(released.claim?.passive?.receipt, passive.receipt)
+        XCTAssertEqual(released.text("wake"), AgentSessionLinkPromptComposer.decorated("wake", with: full))
+    }
+
+    func testPeriodicQuietSuffixFitsOnlyInSpareUTF8BytesIncludingSeparator() throws {
+        let limit = AgentSessionLinkPrompts.maximumRenderedBytes
+        for provider in [AgentSessionLinkPromptProviderContext.antigravity, .codexExec, .claudeCode] {
+            let suffix = try XCTUnwrap(AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: nil))
+            XCTAssertEqual(suffix, "\n\n" + AgentSessionLinkPrompts.routineQuietWakeInstruction(for: provider))
+            let space = limit - suffix.utf8.count
+            let fragment = String(repeating: "界", count: space / 3) + String(repeating: "x", count: space % 3)
+            XCTAssertEqual((fragment + suffix).utf8.count, limit)
+            XCTAssertEqual(AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: fragment), suffix)
+            XCTAssertNil(AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: fragment + "x"))
+        }
+        XCTAssertNil(AgentSessionLinkPrompts.periodicQuietSuffix(for: .unselected, after: nil))
+    }
+
     func testQuietModeMismatchAndProviderEpochRebaseNeverReuseTokenCopy() throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let live = inventory(revision: 1, targetCount: 1)

@@ -1123,7 +1123,8 @@ extension AgentSessionLinkExecutionRuntime {
     ) async -> AgentSessionLinkProviderInputRelease.PeriodicQuietProof? {
         guard let producer = attempt.periodicProducerDispatchID,
               claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
-              let provider = session.quietLedger.provider(owner: owner), let mode = provider.quietMode
+              let provider = session.quietLedger.provider(owner: owner), let mode = provider.quietMode,
+              AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: claim?.fragment) != nil
         else { return nil }
         let projection = mode == .selfNoopTool ? agentSessionLinkRunCatalogProjectionByEndpoint[attempt.observerEndpoint] : nil
         let proof = AgentSessionLinkProviderInputRelease.PeriodicQuietProof(
@@ -1197,9 +1198,9 @@ extension AgentSessionLinkExecutionRuntime {
         if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID
         {
-            if let periodicProof = proof.periodicQuiet, !released.mustAbortDispatch,
-               released.claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
-               periodicQuietProofIsCurrent(periodicProof, for: session, attempt: attempt)
+            if let periodicProof = proof.periodicQuiet,
+               periodicQuietProofIsCurrent(periodicProof, for: session, attempt: attempt),
+               let decorated = released.appendingPeriodicQuietInstruction(for: periodicProof.provider)
             {
                 session.quietLedger.recordPhysicalDispatch(
                     owner: periodicProof.owner, wakeID: attempt.wakeID, routineQuietMode: periodicProof.provider.quietMode,
@@ -1207,7 +1208,7 @@ extension AgentSessionLinkExecutionRuntime {
                 )
                 // Periodic acceptance never emits the lane-update provenance marker.
                 session.quietLedger.retireUnmaterializedWake(attempt.wakeID)
-                return released.appendingPeriodicQuietInstruction(for: periodicProof.provider)
+                return decorated
             }
             session.noteAcceptedTaskInput()
         }

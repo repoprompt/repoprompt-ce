@@ -38,8 +38,14 @@ package enum AgentSessionLinkProviderInputRelease {
         }
 
         package func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
-            Proof(
-                periodicQuiet: replacement?.passive?.receipt.deliveredAttentionOccurrences.isEmpty == false ? nil : periodicQuiet,
+            let retainedProof = periodicQuiet.flatMap { proof -> PeriodicQuietProof? in
+                guard replacement?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+                      AgentSessionLinkPrompts.periodicQuietSuffix(for: proof.provider, after: replacement?.fragment) != nil
+                else { return nil }
+                return proof
+            }
+            return Proof(
+                periodicQuiet: retainedProof,
                 claim: replacement, authorized: authorized && replacement?.localInput == claim?.localInput,
                 managedAuthorizations: managedAuthorizations
             )
@@ -83,13 +89,19 @@ package enum AgentSessionLinkProviderInputRelease {
             self.periodicQuietInstruction = periodicQuietInstruction
         }
 
-        package func appendingPeriodicQuietInstruction(for provider: AgentSessionLinkPromptProviderContext) -> Self {
-            Self(claim: claim, fragment: fragment, mustAbortDispatch: mustAbortDispatch, disclosedLocalInputs: disclosedLocalInputs, routineQuietMode: provider.quietMode, periodicQuietInstruction: AgentSessionLinkPrompts.routineQuietWakeInstruction(for: provider))
+        package func appendingPeriodicQuietInstruction(for provider: AgentSessionLinkPromptProviderContext) -> Self? {
+            guard !mustAbortDispatch, claim?.passive?.receipt.deliveredAttentionOccurrences.isEmpty != false,
+                  let suffix = AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: fragment)
+            else { return nil }
+            return Self(
+                claim: claim, fragment: fragment, mustAbortDispatch: false, disclosedLocalInputs: disclosedLocalInputs,
+                routineQuietMode: provider.quietMode, periodicQuietInstruction: suffix
+            )
         }
 
         package func text(_ undecorated: String) -> String {
             let composed = fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
-            return periodicQuietInstruction.map { composed + "\n\n" + $0 } ?? composed
+            return composed + (periodicQuietInstruction ?? "")
         }
 
         package func message(_ undecorated: AgentMessage) -> AgentMessage {
