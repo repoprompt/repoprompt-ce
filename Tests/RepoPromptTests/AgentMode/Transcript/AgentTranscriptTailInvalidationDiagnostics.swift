@@ -3,6 +3,7 @@
     import Combine
     import Darwin
     @testable import RepoPromptApp
+    import RepoPromptCodexProvider
     @testable import RepoPromptDesignSystem
     import RepoPromptSettingsCore
     import SwiftUI
@@ -210,6 +211,37 @@
             let renderEvents: Int
         }
 
+        private func revealSnapshot(
+            from initial: AgentTranscriptUISnapshot,
+            source: [AgentChatItem]
+        ) -> AgentTranscriptUISnapshot {
+            var snapshot = initial
+            // Supply an intentionally uncompressed presentation. The production retention policy
+            // can otherwise reduce 300 source messages to 64 rows before the host sees them.
+            let blocks = source.map { item in
+                AgentTranscriptRenderBlock(
+                    id: item.id.uuidString, kind: item.kind == .user ? .request : .standaloneAssistant,
+                    turnID: item.id, retentionTier: .full, rows: [item], isArchived: false
+                )
+            }
+            let presentation = snapshot.presentation
+            snapshot.presentationRevision += 1
+            snapshot.presentation = .init(
+                tabID: presentation.tabID, revision: presentation.revision + 1,
+                visibleBlocks: blocks, workingBlocks: blocks,
+                visibleRows: source, workingRows: source,
+                isTranscriptWindowExpanded: true, bindingsHydrated: presentation.bindingsHydrated,
+                hydratedPersistentBinding: presentation.hydratedPersistentBinding,
+                hydratedBindingTransitionGeneration: presentation.hydratedBindingTransitionGeneration,
+                metadata: presentation.metadata
+            )
+            snapshot.renderEntries = .init(
+                blocks: blocks,
+                recentAssistantItemIDs: presentation.metadata.recentAssistantItemIDs
+            )
+            return snapshot
+        }
+
         private func countRevealWork(
             turns: Int, source: [AgentChatItem]
         ) async throws -> (rows: Int, built: Int, measured: Int, viewport: NSSize) {
@@ -223,36 +255,13 @@
             }
             let last = try XCTUnwrap(fixture.source.last?.id)
             XCTAssertNil(recorder.bodies[last])
-            // Supply an intentionally uncompressed presentation. The production retention policy
-            // can otherwise reduce 300 source messages to 64 rows before the host sees them.
-            let blocks = fixture.source.map { item in
-                AgentTranscriptRenderBlock(
-                    id: item.id.uuidString, kind: item.kind == .user ? .request : .standaloneAssistant,
-                    turnID: item.id, retentionTier: .full, rows: [item], isArchived: false
-                )
-            }
-            var snapshot = fixture.store.snapshot
-            let presentation = snapshot.presentation
-            snapshot.presentationRevision += 1
-            snapshot.presentation = .init(
-                tabID: fixture.tabID, revision: presentation.revision + 1,
-                visibleBlocks: blocks, workingBlocks: blocks,
-                visibleRows: fixture.source, workingRows: fixture.source,
-                isTranscriptWindowExpanded: true, bindingsHydrated: presentation.bindingsHydrated,
-                hydratedPersistentBinding: presentation.hydratedPersistentBinding,
-                hydratedBindingTransitionGeneration: presentation.hydratedBindingTransitionGeneration,
-                metadata: presentation.metadata
-            )
-            fixture.store.update(snapshot)
+            XCTAssertEqual(fixture.store.snapshot.presentation.visibleRows.map(\.id), source.map(\.id))
             let hiddenBodies = recorder.bodies.count
             let hiddenMeasurements = recorder.measuredRowCount
             recorder.bodies = [:]
             recorder.counts = [:]
             // Measure both histories at the window's final size from the first layout.
             // Intrinsic sizing can change the lazy stack's estimates after the tail appears.
-            fixture.host.sizingOptions = []
-            fixture.host.frame = fixture.window.contentLayoutRect
-            fixture.host.autoresizingMask = [.width, .height]
             fixture.window.contentView = fixture.host
             // Let AppKit commit the mount before the readiness probes drive layout.
             await withCheckedContinuation { continuation in
@@ -489,7 +498,17 @@
             }
             let recorder = Recorder()
             AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
-            let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600)
+            // Seed the live session itself. Otherwise an asynchronous publication can replace
+            // the synthetic errors and Bash row with the original history during the probe.
+            var source = Self.items(turns: 10)
+            source[46].kind = .error
+            source[46].text = "Ordinary settled error"
+            source[47].kind = .error
+            source[47].text = CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage
+            source[48].toolName = "bash"
+            source[48].toolArgsJSON = "{}"
+            source[48].toolResultJSON = "{\"output\":\"initial\",\"isRunning\":true}"
+            let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600, sourceItems: source)
             defer { fixture.window.contentView = nil
                 fixture.window.close()
             }
@@ -499,19 +518,6 @@
             let loginID = fixture.source[47].id
             let bashID = fixture.source[48].id
             try await wait(fixture, seconds: 60, gate: "rich native witness") { self.hasRichWitness(userID, in: fixture) }
-            var next = fixture.store.snapshot
-            for (id, message) in [(ordinaryID, "Ordinary settled error"), (loginID, CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)] {
-                var item = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == id })
-                item.kind = .error
-                item.text = message
-                next = replacing(item, in: next)
-            }
-            var bash = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == bashID })
-            bash.toolName = "bash"
-            bash.toolArgsJSON = "{}"
-            bash.toolResultJSON = "{\"output\":\"initial\",\"isRunning\":true}"
-            next = replacing(bash, in: next)
-            fixture.store.update(next)
             try await wait(fixture, seconds: 5, gate: "settled error and bash bodies") {
                 recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage && recorder.bodies[bashID, default: 0] > 0
             }
@@ -537,6 +543,10 @@
                 }
                 return ProcessInfo.processInfo.systemUptime - quietSince >= 0.22
             }
+            var next = fixture.store.snapshot
+            let bash = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == bashID })
+            XCTAssertEqual(next.presentation.visibleRows.first { $0.id == ordinaryID }?.text, source[46].text)
+            XCTAssertEqual(next.presentation.visibleRows.first { $0.id == loginID }?.text, source[47].text)
             var tail = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == tailID })
             tail.text += " BASH_AND_ERROR_TAIL"
             next = replacing(tail, in: next)
@@ -768,8 +778,15 @@
             let store = deferMount ? AgentTranscriptUIStore() : vm.ui.transcript
             let parent: AnyView
             if deferMount {
-                // The realization diagnostic owns its input so mount-time VM sync cannot reapply retention.
-                store.update(vm.ui.transcript.snapshot)
+                // Publish once, before constructing the view. A retained-history snapshot followed
+                // by a full replacement gives the lazy stack two different initial scroll targets.
+                let initial = vm.ui.transcript.snapshot
+                guard initial.isHydrated, initial.currentTabID == tab.id,
+                      initial.presentation.tabID == tab.id, initial.panePresentation == .transcript
+                else {
+                    throw GateFailure(description: "reveal requires a hydrated transcript for the selected tab")
+                }
+                store.update(revealSnapshot(from: initial, source: source))
                 parent = AnyView(AgentModeChatDetailView(
                     agentModeVM: vm, transcriptUI: store, runInteractionUI: vm.ui.runInteraction,
                     statusPillsUI: vm.ui.statusPills, openContextDrawerFiles: {},
@@ -791,6 +808,9 @@
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: viewportHeight), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             let host = CountingHost(rootView: AnyView(parent.environment(\.agentWindowIsFocused, false)))
+            host.sizingOptions = []
+            host.frame = window.contentLayoutRect
+            host.autoresizingMask = [.width, .height]
             if !deferMount {
                 window.contentView = host
                 // Never order the window, activate the app, reassign rootView, or force drawing.

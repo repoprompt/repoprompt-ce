@@ -701,16 +701,22 @@ final class ClaudeAgentModeCoordinator {
             lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
             lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
 
+            let approvalReceipts = session.pendingApprovals.compactMap { approval -> String? in
+                guard case let .claudeControl(receipt) = approval.requestID else { return nil }
+                return receipt
+            }
             guard allowPrivilegeIncrease, ClaudeAgentToolPreferences.PermissionLevel.from(permissionMode: mode) == .fullAccess,
-                  let approval = session.pendingApproval, case let .claudeControl(receipt) = approval.requestID,
+                  !approvalReceipts.isEmpty,
                   let runID = session.runID, let owner = session.activeRunOwnership
             else { return }
-            _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
-                guard self.sessionOwnsClaudeController(controller, for: session),
-                      session.pendingApproval?.requestID == .claudeControl(receipt),
-                      session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
-                else { return .stale }
-                return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+            for receipt in approvalReceipts {
+                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
+                    guard self.sessionOwnsClaudeController(controller, for: session),
+                          session.pendingApproval(matching: .claudeControl(receipt)) != nil,
+                          session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                    else { return .stale }
+                    return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                }
             }
         }
         permissionUpdatesByTabID[tabID] = (updateID, task)

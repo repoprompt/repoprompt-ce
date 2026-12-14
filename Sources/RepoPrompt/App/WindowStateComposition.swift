@@ -228,7 +228,15 @@ enum WindowStateCompositionFactory {
         let perf = AppAgentModePerfRecorder()
         host.scope.persistence.perfRecorder = perf
         try host.installHostRunExecution(
-            sessionTitle: { persistence.displayName(for: $0.tabID, in: workspace) }, settings: settings,
+            sessionTitle: { [weak activation, weak host] session in
+                if let activation,
+                   let endpoint = host?.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+                   let title = activation.executionSessionTitle(for: endpoint)
+                {
+                    return title
+                }
+                return persistence.displayName(for: session.tabID, in: workspace)
+            }, settings: settings,
             perf: perf, diagnostics: AppAgentSessionLinkCatalogEventSink()
         )
         host.scope.mcp.codexCoordinator = host.codexCoordinator

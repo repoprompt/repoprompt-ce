@@ -132,7 +132,11 @@ extension MCPServerViewModel {
             rawTabID: explicitRaw,
             availableTabIDs: availableTabIDs
         ) {
-            let expectedSessionID = workspaceManager?.composeTab(with: explicitUUID)?.activeAgentSessionID
+            let expectedSessionID = if intent == .setStatus {
+                workspaceManager?.activeWorkspace?.composeTabs.first(where: { $0.id == explicitUUID })?.activeAgentSessionID
+            } else {
+                workspaceManager?.composeTab(with: explicitUUID)?.activeAgentSessionID
+            }
             return try requireTargetWindow().agentModeViewModel
                 .resolveAgentSessionLifecycleMutationTarget(
                     tabID: explicitUUID,
@@ -168,12 +172,18 @@ extension MCPServerViewModel {
                     "The Agent session's bound tab no longer exists; the operation was not retargeted. Bind the current context again."
                 )
             }
-            return try requireTargetWindow().agentModeViewModel
+            let target = try requireTargetWindow().agentModeViewModel
                 .resolveAgentSessionLifecycleMutationTarget(
                     tabID: boundContext.tabID,
                     expectedSessionID: boundContext.activeAgentSessionID,
                     intent: intent
                 )
+            if intent == .setStatus {
+                guard let workspaceID = boundContext.workspaceID, target.workspaceID == workspaceID,
+                      target.identity?.sessionID == boundContext.activeAgentSessionID
+                else { throw MCPError.invalidParams("The bound session changed before its title could be updated.") }
+            }
+            return target
         }
         if let resolvedConnectionID,
            let boundContext = routeResources.runRouteBindings.tabContextByConnectionID[resolvedConnectionID],

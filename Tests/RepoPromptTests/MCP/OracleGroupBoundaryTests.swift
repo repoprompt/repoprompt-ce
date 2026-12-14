@@ -1083,6 +1083,41 @@ final class OracleAttachmentContractTests: XCTestCase {
         }
     }
 
+    func testSchemaMetadataPreservesCodecSemanticsForNoncanonicalBindings() throws {
+        let inputs: [Value] = [
+            .object(["unknown": .string("ignored")]),
+            .object(["description": .string("untyped")]),
+            .object(["type": .string("string"), "default": .null, "const": .null]),
+            .object(["type": .string("array"), "examples": .array([
+                .array([.null, .double(1), .double(2.5), .data(mimeType: "image/png", Data([1, 2, 3]))])
+            ])])
+        ]
+        for input in inputs {
+            let direct = try MCPCanonicalToolSchemaCache.schema(from: input)
+            let decoded = try JSONDecoder().decode(type(of: direct), from: JSONEncoder().encode(input))
+            XCTAssertEqual(direct, decoded)
+        }
+        for key in ["minimum", "default"] {
+            XCTAssertThrowsError(try MCPCanonicalToolSchemaCache.schema(from: .object(["type": .string("number"), key: .double(.infinity)])))
+        }
+    }
+
+    func testCanonicalToolSchemaDirectConversionMatchesJSONRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        for definition in MCPDomainCanonicalToolDefinitions.definitions {
+            let direct = try MCPCanonicalToolSchemaCache.schema(from: definition.inputSchema)
+            let roundTripped = try decoder.decode(
+                type(of: direct),
+                from: encoder.encode(definition.inputSchema)
+            )
+            let directValue = try decoder.decode(Value.self, from: encoder.encode(direct))
+            let roundTrippedValue = try decoder.decode(Value.self, from: encoder.encode(roundTripped))
+            XCTAssertEqual(directValue, roundTrippedValue, "Schema mismatch for \(definition.name)")
+        }
+    }
+
     func testAdvertisedLimitsFollowTheLimitsPassedToTheContract() throws {
         let limits = OracleAttachmentLimits(
             maxCount: 3,

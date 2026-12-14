@@ -3153,6 +3153,53 @@ import XCTest
             XCTAssertNil(viewModel.session(for: target.tabID, createIfNeeded: false))
         }
 
+        func testExistingTabAdmissionRejectsCompetingClaimsDuringRefreshAndAfterSave() async throws {
+            for afterSave in [false, true] {
+                let fixture = try await establishCleanActiveWorkspaceBaseline()
+                let manager = fixture.manager
+                let vm = makeAgentModeViewModel(for: fixture)
+                let workspaceID = fixture.workspaceA.id
+                let tabID = fixture.leftTab.id
+                var competitor: WorkspaceModel?
+                var observedInstall = false
+                func publishConflict(_ tab: ComposeTabState) {
+                    let copy = WorkspaceModel(name: "Competing owner", repoPaths: [], ephemeralFlag: true, composeTabs: [tab])
+                    competitor = copy
+                    manager.workspaces.append(copy)
+                }
+                manager.setAgentAdmissionCanonicalSnapshotHandlerForTesting { id in
+                    let snapshot = await fixture.client.canonicalWorkspaceSnapshot(id)
+                    if !afterSave, competitor == nil { publishConflict(fixture.leftTab) }
+                    return snapshot
+                }
+                vm.test_setAfterProvisionalExistingTabBindingInstalled {
+                    observedInstall = true
+                    guard afterSave, let sessionID = manager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID) else { return }
+                    publishConflict(ComposeTabState(name: "Other tab", activeAgentSessionID: sessionID))
+                }
+                defer {
+                    manager.setAgentAdmissionCanonicalSnapshotHandlerForTesting(nil)
+                    vm.test_setAfterProvisionalExistingTabBindingInstalled(nil)
+                }
+                do {
+                    _ = try await vm.mcpResolveOrCreateSessionTarget(
+                        tabID: tabID, sessionID: nil, createIfNeeded: true, sessionName: nil, expectedWorkspaceID: workspaceID
+                    )
+                    XCTFail("A competing physical claim must block existing-tab admission")
+                } catch let error as MCPError {
+                    let reason = afterSave ? "rejected by workspace persistence" : "target tab changed before Agent session admission"
+                    XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription)
+                }
+                XCTAssertEqual(observedInstall, afterSave)
+                let copy = try XCTUnwrap(competitor)
+                XCTAssertEqual(manager.workspace(withID: copy.id), copy)
+                XCTAssertNil(manager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID))
+                let canonical = try await canonicalModel(fixture)
+                let original = try XCTUnwrap(canonical.composeTabs.first { $0.id == tabID })
+                XCTAssertNil(original.activeAgentSessionID)
+            }
+        }
+
         func testPostInstallCancellationRecoversCanonicalBindingWithoutLifecycleIdentity() async throws {
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceA
@@ -3402,6 +3449,53 @@ import XCTest
             XCTAssertNil(promptTab.activeAgentSessionID)
             XCTAssertEqual(promptTab.promptText, originalTab.promptText)
             XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.workspaceA.activeComposeTabID)
+        }
+
+        func testDiscardedExplicitTabBindingRestoresDefaultName() async throws {
+            try await checkDiscardedExplicitTabName(manualName: nil)
+        }
+
+        func testDiscardedExplicitTabBindingPreservesManualRename() async throws {
+            try await checkDiscardedExplicitTabName(manualName: "Keep this title")
+        }
+
+        private func checkDiscardedExplicitTabName(manualName: String?) async throws {
+            let fixture = try await makeFixture(leftName: "T7")
+            fixture.manager.activeWorkspace = fixture.workspaceA
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+            let agent = makeAgentModeViewModel(for: fixture)
+            let tabID = fixture.leftTab.id
+            do {
+                let target = try await agent.mcpResolveOrCreateSessionTarget(
+                    tabID: tabID,
+                    sessionID: nil,
+                    createIfNeeded: true,
+                    sessionName: "Provisional task",
+                    expectedWorkspaceID: fixture.workspaceA.id
+                )
+                XCTAssertEqual(fixture.manager.composeTab(with: tabID)?.name, "Provisional task")
+                if let manualName {
+                    fixture.prompt.renameComposeTab(tabID, to: manualName)
+                }
+                await fixture.manager.debugDrainScheduledSaves()
+                let result = await agent.mcpDiscardSessionTarget(target)
+                XCTAssertEqual(result, .complete)
+                let expected = manualName ?? fixture.leftTab.name
+                let canonical = try await canonicalModel(fixture)
+                let disk = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                    at: fixture.workspaceAURL, scheduleNormalizationWriteback: false
+                )
+                for tabs in [canonical.composeTabs, disk.composeTabs, fixture.prompt.currentComposeTabs] {
+                    let tab = try XCTUnwrap(tabs.first { $0.id == tabID })
+                    XCTAssertNil(tab.activeAgentSessionID)
+                    XCTAssertEqual(tab.name, expected)
+                    XCTAssertEqual(tab.promptText, fixture.leftTab.promptText)
+                }
+            } catch {
+                await agent.test_retireAndCancelFixture()
+                throw error
+            }
+            await agent.test_retireAndCancelFixture()
         }
 
         func testCancelledExplicitTabBindingRecoversExactlyAndPreservesAcceptedSuccessor() async throws {
@@ -4748,7 +4842,8 @@ import XCTest
         }
 
         private func makeFixture(
-            coordinator: WorkspaceAgentAdmissionCoordinator = .shared
+            coordinator: WorkspaceAgentAdmissionCoordinator = .shared,
+            leftName: String = "Left"
         ) async throws -> Fixture {
             let sessionID = UUID()
             let provisional = ComposeTabState(
@@ -4758,7 +4853,7 @@ import XCTest
                 promptText: "remove only me"
             )
             let left = ComposeTabState(
-                name: "Left",
+                name: leftName,
                 selection: StoredSelection(selectedPaths: ["/tmp/left"]),
                 promptText: "left prompt"
             )

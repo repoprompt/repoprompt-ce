@@ -511,6 +511,90 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         }
     }
 
+    func testSavedTranscriptExportsNormalizeInterruptedTurnsWithoutRepairingStorage() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let id = UUID()
+        let saved = AgentSession(
+            id: id, workspaceID: workspace.id, name: "Interrupted",
+            transcript: AgentTranscriptIO.buildTranscript(
+                from: [.user("Saved-only transcript", sequenceIndex: 0), .assistant("Incomplete", sequenceIndex: 1)],
+                terminalState: .running
+            ),
+            lastRunState: AgentSessionRunState.running.rawValue
+        )
+        let service = AgentSessionDataService.shared
+        let file = try await service.saveAgentSession(saved, for: workspace)
+        let bytes = try Data(contentsOf: file)
+        let raw = try JSONDecoder().decode(AgentSession.self, from: bytes)
+        XCTAssertEqual(raw.transcript?.turns.last?.terminalState, .running)
+        let folder = file.deletingLastPathComponent()
+        let writes = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
+        let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        let info = try await admin.resolveTranscript(
+            reference: id.uuidString, workspace: workspace, targetWindow: window, agentModeVM: window.agentModeViewModel
+        )
+        XCTAssertFalse(info.isLive)
+        XCTAssertEqual(info.transcript.turns.last?.terminalState, .cancelled)
+        for (op, field) in [("extract_handoff", "handoff_xml"), ("get_log", "transcript_xml")] {
+            let reply = try await admin.execute(args: ["op": .string(op), "session_id": .string(id.uuidString)])
+            XCTAssertTrue(reply.objectValue?[field]?.stringValue?.contains("Saved-only transcript") == true)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        let writesAfter = await service.test_metadataIndexWriteCount(forAgentSessionsFolder: folder)
+        XCTAssertEqual(writesAfter, writes)
+        guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id) else {
+            return XCTFail("A saved transcript read must not materialize a writer")
+        }
+    }
+
+    func testTranscriptReadRejectsDuplicatePhysicalClaimAppearingDuringHydration() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let manager = window.workspaceManager
+        let workspace = try XCTUnwrap(manager.activeWorkspace)
+        let vm = window.agentModeViewModel
+        vm.test_setSuppressesAgentSessionPersistence(false)
+        let id = UUID()
+        let tab = ComposeTabState(name: "Original", activeAgentSessionID: id)
+        let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspace.id })
+        manager.workspaces[index].composeTabs.append(tab)
+        let saved = AgentSession(
+            id: id, workspaceID: workspace.id, composeTabID: tab.id,
+            items: [AgentChatItemPersist(from: .user("Original transcript", sequenceIndex: 0))]
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+        let gate = TestReleaseFence(name: "transcript prepared before duplicate claim")
+        await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { preparedID in
+            if preparedID == id { await gate.enterAndWait() }
+        }
+        addTeardownBlock { await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil) }
+        defer { gate.release() }
+        let original = vm.session(for: tab.id)
+        let admin = makeManageService(window: window, callerSessionID: nil, runPurpose: nil)
+        let export = Task { @MainActor in
+            try await admin.execute(args: ["op": .string("get_log"), "session_id": .string(id.uuidString)])
+        }
+        guard await gate.waitUntilEntered() else {
+            export.cancel()
+            gate.release()
+            _ = await export.result
+            return
+        }
+        // The logical UUID census still resolves to the original object.
+        manager.workspaces.append(WorkspaceModel(name: "Conflict", repoPaths: [], ephemeralFlag: true, composeTabs: [tab]))
+        XCTAssertTrue(try vm.authoritativeLiveSession(for: id) === original)
+        gate.release()
+        do {
+            _ = try await export.value
+            XCTFail("A second physical claim must invalidate an in-flight export")
+        } catch let MCPError.invalidParams(message) {
+            let detail = try XCTUnwrap(message)
+            XCTAssertTrue(detail.contains("ambiguous_agent_session"), detail)
+        }
+    }
+
     func testCleanupSessionsAuthorizesEveryTargetBeforeAnyMutation() async throws {
         let window = try await makeWindow()
         defer { WindowStatesManager.shared.unregisterWindowState(window) }

@@ -317,7 +317,24 @@ public actor BootstrapSocketMCPTransport: Transport {
         }
     }
 
+    /// The dedicated CLI applies a per-phase absolute deadline without changing the relay's
+    /// existing no-progress policy. Disconnect can run once a blocked write reaches this bound.
+    private var writeDeadline: ContinuousClock.Instant?
+
+    func setWriteDeadline(_ deadline: ContinuousClock.Instant?) {
+        writeDeadline = deadline
+    }
+
     private func writeAll(_ data: Data) throws {
+        if let writeDeadline {
+            do {
+                try NonBlockingFDWriter.writeAll(data, to: socketFD, absoluteDeadline: writeDeadline)
+            } catch {
+                closeAfterSendFailure(error)
+                throw error
+            }
+            return
+        }
         do {
             try Self.ensureNonBlocking(fd: socketFD)
         } catch {

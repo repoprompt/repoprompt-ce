@@ -217,10 +217,8 @@ package extension AgentSessionDataService {
         return stored
     }
 
-    func normalizeLoadedSession(
-        _ session: AgentSession,
-        fileURL: URL
-    ) -> NormalizedLoadedSession {
+    /// Pure cold-restore projection shared by read-only exports and runtime hydration.
+    func normalizedRuntimeSession(_ session: AgentSession, fileURL: URL) -> AgentSession {
         let policy = AgentTranscriptImportPolicy.canonical
         let persistedLastRunState = session.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))
         let restoredLastRunStateRaw = AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(session.lastRunState)
@@ -300,6 +298,14 @@ package extension AgentSessionDataService {
             )
             runtimeSession.lastUserMessageAt = computeLastUserMessageAt(in: runtimeSession.items)
         }
+        return runtimeSession
+    }
+
+    func normalizeLoadedSession(
+        _ session: AgentSession,
+        fileURL: URL
+    ) -> NormalizedLoadedSession {
+        let runtimeSession = normalizedRuntimeSession(session, fileURL: fileURL)
         let persistedSession = sessionPreparedForStorage(
             runtimeSession,
             fileURL: fileURL,
@@ -396,18 +402,14 @@ package extension AgentSessionDataService {
             }
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
-        let receipt = if durability == .createIfAbsent {
-            try await diskWriter.createIfAbsent(data: encodedData, url: fileURL)
-        } else {
-            try await writeDataAtomically(encodedData, to: fileURL)
-        }
+        let receipt = try await writeDataAtomically(encodedData, to: fileURL)
         #if DEBUG
             if let testAfterSessionWriteHook {
                 await testAfterSessionWriteHook(fileURL)
             }
         #endif
         try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
-        if durability != .allowCoalescing, receipt == nil { throw StrictSaveError.superseded }
+        if durability == .requireOwnCommit, receipt == nil { throw StrictSaveError.superseded }
         if let receipt {
             let record = AgentSessionMetadataRecord.record(
                 from: session, fileURL: fileURL,

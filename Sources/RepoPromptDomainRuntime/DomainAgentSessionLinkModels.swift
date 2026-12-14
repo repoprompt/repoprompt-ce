@@ -316,6 +316,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
     package let idleSince: Date?
     package let waitingOn: DomainAgentSessionWaitingOn?
     package let pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?
+    package let pendingApprovalID: UUID?
     package let latestVisibleAssistantPreview: String?
     package let visibleRowCount: Int
     package let lastActivityAt: Date
@@ -334,6 +335,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
             && board.hasSamePublishedState(as: other.board) && idleForSend == other.idleForSend
             && idleSince == other.idleSince && waitingOn == other.waitingOn
             && pendingInteractionKind == other.pendingInteractionKind
+            && pendingApprovalID == other.pendingApprovalID
             && latestVisibleAssistantPreview == other.latestVisibleAssistantPreview
             && visibleRowCount == other.visibleRowCount && lastActivityAt == other.lastActivityAt
             && context == other.context
@@ -351,6 +353,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
         idleSince: Date? = nil,
         waitingOn: DomainAgentSessionWaitingOn? = nil,
         pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?,
+        pendingApprovalID: UUID? = nil,
         latestVisibleAssistantPreview: String?,
         visibleRowCount: Int,
         lastActivityAt: Date,
@@ -372,6 +375,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
         self.idleSince = status == .idle && pendingInteractionKind == nil ? idleSince : nil
         self.waitingOn = waitingOn
         self.pendingInteractionKind = pendingInteractionKind
+        self.pendingApprovalID = pendingApprovalID
         self.latestVisibleAssistantPreview = DomainAgentSessionLinkTextBudget.normalized(
             latestVisibleAssistantPreview,
             maxBytes: DomainAgentSessionLinkTextBudget.assistantPreviewMaxBytes

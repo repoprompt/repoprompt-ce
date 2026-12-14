@@ -252,7 +252,7 @@ import XCTest
                     writer.session.installRunID(runID)
                     writer.session.runState = .running
                     defer {
-                        writer.session.pendingApproval = nil
+                        writer.session.clearPendingApprovals()
                         _ = writer.session.clearRunID(ifCurrent: runID)
                         writer.session.runState = .completed
                     }
@@ -291,14 +291,14 @@ import XCTest
                         }
                     }
                     flushAssistantText(suffix)
-                    writer.session.pendingApproval = AgentApprovalRequest(
+                    writer.session.enqueuePendingApproval(AgentApprovalRequest(
                         requestID: .acp("transcript-approval"),
                         method: "session/request_permission",
                         kind: .commandExecution,
                         threadID: "transcript-thread",
                         turnID: "transcript-turn",
                         itemID: "transcript-tool"
-                    )
+                    ))
                     AgentSessionInteractionRuntime.reconcileInteractiveRunState(writer.session)
                     try await AsyncTestWait.waitUntil("the completed chunk and waiting state reach both readers") {
                         readers.allSatisfy {
@@ -320,7 +320,7 @@ import XCTest
                     defer { barrierObservation.cancel() }
                     writer.scope.stream.endActiveAssistantSegment(writer.session)
                     XCTAssertEqual(writer.session.items.last?.isStreaming, false)
-                    writer.session.pendingApproval = nil
+                    writer.session.clearPendingApprovals()
                     writer.session.runState = .completed
                     writer.session.runLifecycle.completeTerminalCommit()
                     XCTAssertTrue(publishedAfterBarrier, "The reader must get a fresh event when the terminal barrier releases")
@@ -1447,16 +1447,16 @@ import XCTest
                     try await f.wait(completion)
                     try await f.acknowledgeWindowObservers(window)
                     let resolved = Signal("coherent workspace color for window \(window.windowID)")
-                    if window.workspaceSticker.state.workspaceID != target.id {
+                    if window.workspaceAccent.state.workspaceID != target.id {
                         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
-                            if window.workspaceSticker.state.workspaceID == target.id { resolved.fire() }
+                            if window.workspaceAccent.state.workspaceID == target.id { resolved.fire() }
                         }
                         defer { window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil) }
                         try await f.wait(resolved)
                     }
                     XCTAssertEqual(window.workspaceManager.activeWorkspaceID, target.id)
                     XCTAssertEqual(window.workspaceManager.activeWorkspace?.color, target.color)
-                    XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: target.workspaceColor))
+                    XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: target.workspaceColor))
                     XCTAssertTrue(window.displayedWindowTitle.contains(target.name))
                 }
                 let (writer, _, edited) = try XCTUnwrap(restores.first)
@@ -1471,14 +1471,14 @@ import XCTest
                     try await f.awaitCaughtUpWithCatalogBaseline(window)
                     let expected = target.id == edited.id ? WorkspaceColor.blue : target.workspaceColor
                     let resolved = Signal("workspace color after peer save for window \(window.windowID)")
-                    if window.workspaceSticker.state.color != expected {
+                    if window.workspaceAccent.state.color != expected {
                         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
-                            if window.workspaceSticker.state.color == expected { resolved.fire() }
+                            if window.workspaceAccent.state.color == expected { resolved.fire() }
                         }
                         defer { window.setWindowTitleResolutionDidCompleteHandlerForTesting(nil) }
                         try await f.wait(resolved)
                     }
-                    XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: expected))
+                    XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: expected))
                 }
                 for target in coloredSeeds {
                     let document = try Data(contentsOf: f.workspaceURL(for: target))

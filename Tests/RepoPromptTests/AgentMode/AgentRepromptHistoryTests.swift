@@ -13,6 +13,14 @@ final class AgentRepromptHistoryTests: XCTestCase {
         XCTAssertFalse(message.conversationMessages[0].content.contains("recentChat"))
     }
 
+    func testExternalInputDoesNotBecomeRepromptHistory() {
+        let external: [AgentChatItem] = [.user("external task", externalInputMetadata: .init(origin: .externalClient, context: "reference")), .assistant("external answer")]
+        let items = sequenced(turn("one", "reply one") + external + turn("two", "reply two"))
+        let history = AgentRepromptHistory.make(items: items, compactedAt: nil, hasActiveTurn: false)
+        XCTAssertEqual(history.map(\.user), ["one", "two"])
+        XCTAssertEqual(history.map(\.assistant), ["reply one", "reply two"])
+    }
+
     func testCanonicalCompletionProofIsRequiredWhenProvided() {
         let first = turn("one", "reply one")
         let second = turn("two", "reply two")
@@ -183,7 +191,9 @@ final class AgentRepromptHistoryTests: XCTestCase {
 
     private func sequenced(_ items: [AgentChatItem]) -> [AgentChatItem] {
         items.enumerated().map { index, item in
-            .init(id: item.id, timestamp: item.timestamp, kind: item.kind, text: item.text, sequenceIndex: index)
+            var copy = item
+            copy.sequenceIndex = index
+            return copy
         }
     }
 }

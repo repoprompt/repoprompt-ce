@@ -758,6 +758,59 @@ extension AgentQuietCheckInLifecycleTests {
         }
     }
 
+    func testACPConcurrentApprovalEventsPreserveFIFOAndExactCancellation() async {
+        let (h, s, owner, runID) = fixture(.codexExec)
+        _ = h
+        let runner = ACPIntegratedAgentModeRunner(
+            hooks: h.hooks,
+            terminalCommitBarrier: AgentRunTerminalCommitBarrier(),
+            toolTrackingHooks: .noOp
+        )
+        func approval(_ providerID: String) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                requestID: .acp(providerID),
+                method: "session/request_permission",
+                kind: .commandExecution,
+                threadID: "current",
+                turnID: "current",
+                itemID: providerID
+            )
+        }
+        let first = approval("first")
+        let second = approval("second")
+        let third = approval("third")
+
+        await runner.testConsumeQuietEvents([
+            .approvalRequested(first),
+            .approvalRequested(second),
+            .approvalRequested(third)
+        ], session: s, runID: runID, owner: owner)
+        XCTAssertEqual(s.pendingApprovals, [first, second, third])
+        XCTAssertEqual(s.pendingApproval, first, "The visible singular card remains the FIFO head")
+        XCTAssertEqual(s.runState, .waitingForApproval)
+
+        await runner.testConsumeQuietEvents([
+            .approvalCancelled(second.requestID)
+        ], session: s, runID: runID, owner: owner)
+        XCTAssertEqual(s.pendingApprovals, [first, third], "Cancellation removes the exact non-head request")
+        XCTAssertEqual(s.pendingApproval, first)
+        XCTAssertEqual(s.runState, .waitingForApproval)
+
+        await runner.testConsumeQuietEvents([
+            .approvalCancelled(first.requestID)
+        ], session: s, runID: runID, owner: owner)
+        XCTAssertEqual(s.pendingApprovals, [third], "Removing the head promotes the next queued approval")
+        XCTAssertEqual(s.pendingApproval, third)
+        XCTAssertEqual(s.runState, .waitingForApproval)
+
+        await runner.testConsumeQuietEvents([
+            .approvalCancelled(third.requestID)
+        ], session: s, runID: runID, owner: owner)
+        XCTAssertTrue(s.pendingApprovals.isEmpty)
+        XCTAssertNil(s.pendingApproval)
+        XCTAssertEqual(s.runState, .running)
+    }
+
     func testDevinRawUnknownPlanEchoAndControllerForeignLoadFencesRemainDisabledTogether() async throws {
         for providerID in [ACPProviderID.devin, .openCode] {
             for (method, update) in [

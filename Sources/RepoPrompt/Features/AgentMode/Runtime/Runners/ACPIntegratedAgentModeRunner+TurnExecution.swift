@@ -174,18 +174,29 @@ extension ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
+            let dispatchObservation = providerLaunchInput?.dispatchObservation
+            let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
+            dispatchObservation?.beginAttempt()
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             do {
                 try await controller.prompt(
-                    oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes,
-                    acknowledgeBeforeTerminal: acknowledge
+                    oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
+                    maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
                 )
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
                 // The successor's acceptance settles the written predecessor even without its own
                 // response. Publish its captured wake placement through the same acceptance seam.
                 acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
+            } catch {
+                if error is ACPAgentSessionController.PromptTextBudgetExceeded || writeReceipt?.mayHaveBeenWritten == false {
+                    dispatchObservation?.confirmNotAttempted()
+                } else {
+                    dispatchObservation?.finish()
+                }
+                throw error
             }
+            dispatchObservation?.confirmDispatch()
             // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
@@ -738,18 +749,25 @@ extension ACPIntegratedAgentModeRunner {
                 if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: owner, kind: .interaction, stage: .waitingForInteraction)
                 }
-                session.pendingApproval = request
+                let previousHead = session.pendingApproval
+                session.enqueuePendingApproval(request)
                 session.runState = .waitingForApproval
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
                 setRunningStatus(nil, source: nil, session: session, urgent: true)
             case let .approvalCancelled(requestID):
-                if session.pendingApproval?.requestID == requestID {
-                    session.pendingApproval = nil
-                    if session.runState == .waitingForApproval {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    } else {
-                        hooks.bindingObservation.updateBindings(session)
-                    }
+                let previousHead = session.pendingApproval
+                guard session.removePendingApproval(requestID: requestID) != nil else { continue }
+                let wasWaitingForApproval = session.runState == .waitingForApproval
+                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
+                if wasWaitingForApproval, session.runState == .running {
+                    setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+                } else {
+                    hooks.bindingObservation.updateBindings(session)
                 }
             case let .terminal(state, errorText):
                 if session.pendingSupersedingTurnCompletions > 0 {

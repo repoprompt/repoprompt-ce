@@ -307,9 +307,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     func rename(_ sessionID: UUID, to name: String) -> Bool {
-        guard let location = locate(sessionID), location.stashedTabID == nil else { return false }
-        location.window.agentModeViewModel.renameSession(tabID: location.tabID, to: name)
-        return true
+        rename([sessionID: name]).contains(sessionID)
     }
 
     func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
@@ -317,15 +315,32 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     func rename(_ names: [UUID: String]) -> Set<UUID> {
-        var changed: Set<UUID> = []
+        var attempted: [UUID: (original: Location, name: String)] = [:]
         for (window, entries) in activeLocationsByWindow(Array(names.keys)) {
             for entry in entries {
-                guard let name = names[entry.sessionID] else { continue }
-                window.agentModeViewModel.renameSession(tabID: entry.location.tabID, to: name)
-                changed.insert(entry.sessionID)
+                let location = entry.location
+                let manager = window.workspaceManager
+                guard let raw = names[entry.sessionID],
+                      manager.activeWorkspaceID == location.workspaceID,
+                      let before = manager.modelRoutingTab(workspaceID: location.workspaceID, tabID: location.tabID),
+                      before.activeAgentSessionID == location.tab.activeAgentSessionID,
+                      window.agentModeViewModel.sessions[location.tabID]?.activeAgentSessionID.map({ $0 == entry.sessionID }) ?? true
+                else { continue }
+                let name = AgentSession.validatedName(raw)
+                guard before.name != name else { continue }
+                window.agentModeViewModel.renameSession(tabID: location.tabID, to: name)
+                attempted[entry.sessionID] = (location, name)
             }
         }
-        return changed
+        // Read back one batch with the same carrier rules, including sessions
+        // indexed by tab. A detached subscription can silently refuse a write.
+        let after = locations(for: Set(attempted.keys), windows: liveWindows(), writableOnly: true)
+        return Set(attempted.compactMap { id, change -> UUID? in
+            guard let current = after[id]?.location, current.stashedTabID == nil,
+                  current.window === change.original.window, current.workspaceID == change.original.workspaceID,
+                  current.tabID == change.original.tabID, current.tab.name == change.name else { return nil }
+            return id
+        })
     }
 
     func setPinned(_ pinned: Bool, sessionIDs: [UUID]) -> Set<UUID> {

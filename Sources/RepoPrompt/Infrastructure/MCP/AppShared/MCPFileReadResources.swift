@@ -231,9 +231,10 @@ struct MCPFileReadResources {
                 value = try await MCPFileToolProvider.executeContentRead(toolName: tool, args: args, authority: .init(
                     metadata: invocationContext.metadata, lookupContext: lookup, store: store,
                     isRunlessOneShotHint: false, validate: validate,
-                    readFile: { input, start, count, lookup in
+                    readFile: { input, start, count, lookup, worktreeScope in
                         try await MCPWorkspaceFileRead.readStoreFile(
                             input: input, startLine1Based: start, lineCount: count, lookupContext: lookup, store: store,
+                            worktreeScope: worktreeScope,
                             workspaceMessage: { await Self.workspaceMessage(store: store, rootScope: lookup.rootScope, path: $0) }
                         )
                     }, readArtifact: contentEffects.artifact,

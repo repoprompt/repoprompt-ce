@@ -155,7 +155,6 @@ package actor AgentSessionDataService {
     package enum SaveDurability {
         case allowCoalescing
         case requireOwnCommit
-        case createIfAbsent
     }
 
     package enum StrictSaveError: Error {
@@ -176,7 +175,7 @@ package actor AgentSessionDataService {
         guard !session.subscriptionAccountBinding.blocksProviderOperations else {
             throw StrictSaveError.accountBindingNotWritable
         }
-        if durability != .allowCoalescing { try Task.checkCancellation() }
+        if durability == .requireOwnCommit { try Task.checkCancellation() }
         let agentSessionsFolder = try ensureAgentSessionsFolder(for: workspace)
 
         let filename = "AgentSession-\(session.id.uuidString).json"
@@ -237,6 +236,14 @@ package actor AgentSessionDataService {
         try readSavedConversation(id: id, workspaceID: workspace.id, directory: resolvedWorkspaceFolderURL(for: workspace))
     }
 
+    /// Export the same cold transcript as hydration, without running any repair or metadata writes.
+    package func readSavedConversationProjection(id: UUID, for workspace: some AgentSessionWorkspaceTarget) throws -> AgentSession? {
+        guard let record = try savedConversationRecord(
+            id: id, workspaceID: workspace.id, directory: resolvedWorkspaceFolderURL(for: workspace)
+        ) else { return nil }
+        return normalizedRuntimeSession(record.session, fileURL: record.fileURL)
+    }
+
     /// Recheck the bound file in an already-qualified workspace directory. Existing entries
     /// and other lookup errors cannot establish absence.
     package nonisolated func confirmsMissingSavedConversation(id: UUID, directory: URL) -> Bool {
@@ -257,6 +264,10 @@ package actor AgentSessionDataService {
     /// Read-only history presentation. Unlike runtime restoration this must not repair the
     /// payload/index, reconcile worktrees, allocate a writer, or create missing storage.
     package func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {
+        try savedConversationRecord(id: id, workspaceID: workspaceID, directory: directory)?.session
+    }
+
+    private func savedConversationRecord(id: UUID, workspaceID: UUID, directory: URL) throws -> (session: AgentSession, fileURL: URL)? {
         try Task.checkCancellation()
         let folder = directory.appendingPathComponent("AgentSessions")
         let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id)).standardizedFileURL
@@ -271,7 +282,7 @@ package actor AgentSessionDataService {
             throw AgentSessionDataError.invalidFilename(fileURL.lastPathComponent)
         }
         try Task.checkCancellation()
-        return session
+        return (session, fileURL)
     }
 
     /// Load an AgentSession from disk.

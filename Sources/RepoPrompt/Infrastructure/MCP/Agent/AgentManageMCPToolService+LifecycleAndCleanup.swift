@@ -1093,48 +1093,71 @@ extension AgentManageMCPToolService {
         guard let referenceUUID = UUID(uuidString: normalizedReference) else {
             throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
         }
-        if let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
-           let sessionID = liveSession.activeAgentSessionID
-        {
-            let binding = liveSession.currentRestorationBindingToken
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID, expectedWorkspaceID: workspace.id)
-            guard hydrated === liveSession, binding == hydrated.currentRestorationBindingToken,
-                  binding?.bindingIdentity.workspaceID == workspace.id, hydrated.permitsBoundOperationAndSave
-            else {
-                throw MCPError.invalidParams(liveSession.restorationAdmissionFailureMessage ?? "The session changed while loading its transcript.")
+        let manager = targetWindow.workspaceManager
+        func currentWriter() throws -> AgentSessionRuntimeStore.Writer? {
+            guard manager.activeWorkspaceID == workspace.id else {
+                throw MCPError.invalidParams("The active workspace changed while resolving the session.")
             }
-            let liveName = targetWindow.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: hydrated.tabID)?.name
-                ?? agentModeVM.sessionIndex[sessionID]?.name
-                ?? "Agent Session"
-            return HandoffSessionInfo(
-                sessionID: sessionID,
-                parentSessionID: hydrated.parentSessionID,
-                name: liveName,
-                transcript: hydrated.transcript,
-                sourceTabID: hydrated.tabID,
-                sourceTabName: liveName,
-                sourceAgentName: hydrated.selectedAgent.displayName,
-                sourceModelName: agentModeVM.modelDisplayName(
-                    rawModel: hydrated.selectedModelRaw,
-                    agentKind: hydrated.selectedAgent
-                ),
-                isLive: true
-            )
+            let local = try agentModeVM.authoritativeLiveSession(for: referenceUUID)
+            let writer: AgentSessionRuntimeStore.Writer?
+            switch AgentMCPCanonicalSessionResolver.resolveLiveTarget(sessionID: referenceUUID, agentModeVM: agentModeVM) {
+            case let .local(current):
+                guard current.session === local, current.identity.workspaceID == workspace.id else {
+                    throw agentModeVM.ambiguousAgentSessionError()
+                }
+                writer = current
+            case let .detachedCanonical(current, _):
+                // A retained host owns its original workspace even after the window switches.
+                guard local == nil else { throw agentModeVM.ambiguousAgentSessionError() }
+                writer = current
+            case .unavailable(.absent):
+                guard local == nil else { throw agentModeVM.ambiguousAgentSessionError() }
+                writer = nil
+            case .otherWindowPresented, .conflicting, .unavailable:
+                throw MCPError.invalidParams("The session has no available writer in this window.")
+            }
+
+            // The local binding census collapses equal IDs. Count physical claims as well,
+            // including duplicate copies of the same tab/session pair and stashed tabs.
+            let claims = manager.sessionCarriers(sessionIDs: [referenceUUID])
+            if let owner = claims.first {
+                guard claims.count == 1, owner.workspaceID == (writer?.identity.workspaceID ?? workspace.id),
+                      manager.composeTabCarrierWorkspace(workspaceID: owner.workspaceID) != nil,
+                      manager.uniqueSessionCarrier(tabID: owner.tab.id) != nil,
+                      writer == nil || writer?.session.tabID == owner.tab.id
+                else { throw agentModeVM.ambiguousAgentSessionError() }
+            } else if local != nil {
+                throw MCPError.invalidParams("The session no longer owns its tab.")
+            }
+            return writer
         }
-        if let (writer, _) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
-            sessionID: referenceUUID, agentModeVM: agentModeVM
-        ) {
+
+        if let writer = try currentWriter() {
             let session = writer.session
-            guard session.permitsBoundOperationAndSave else {
-                throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The background session transcript is unavailable.")
+            let isLocal = writer.scope === agentModeVM.runtimeSessionStore
+            let liveName: String
+            if isLocal {
+                let hydrated = await agentModeVM.ensureSessionReady(tabID: session.tabID, expectedWorkspaceID: workspace.id)
+                guard hydrated === session, writer.scope === agentModeVM.runtimeSessionStore,
+                      try currentWriter()?.identity == writer.identity
+                else {
+                    throw MCPError.invalidParams("The session changed while loading its transcript.")
+                }
+                liveName = manager.modelRoutingTab(workspaceID: workspace.id, tabID: session.tabID)?.name
+                    ?? agentModeVM.sessionIndex[referenceUUID]?.name
+                    ?? "Agent Session"
+            } else {
+                liveName = AgentMCPCanonicalSessionResolver.displayName(for: writer)
             }
-            let liveName = AgentMCPCanonicalSessionResolver.displayName(for: writer)
+            guard session.permitsBoundOperationAndSave else {
+                throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? "The session transcript is unavailable.")
+            }
             return HandoffSessionInfo(
                 sessionID: referenceUUID,
                 parentSessionID: session.parentSessionID,
                 name: liveName,
                 transcript: session.transcript,
-                sourceTabID: nil,
+                sourceTabID: isLocal ? session.tabID : nil,
                 sourceTabName: liveName,
                 sourceAgentName: session.selectedAgent.displayName,
                 sourceModelName: agentModeVM.modelDisplayName(
@@ -1145,8 +1168,11 @@ extension AgentManageMCPToolService {
             )
         }
 
-        guard let persisted = try await AgentSessionDataService.shared.readSavedConversation(id: referenceUUID, for: workspace) else {
+        guard let persisted = try await AgentSessionDataService.shared.readSavedConversationProjection(id: referenceUUID, for: workspace) else {
             throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
+        }
+        guard try currentWriter() == nil else {
+            throw MCPError.invalidParams("The session became live while loading its saved transcript.")
         }
         let agentKind = persisted.agentKind.flatMap { AgentProviderKind(rawValue: $0) }
         let agentName = agentKind?.displayName
@@ -1161,15 +1187,13 @@ extension AgentManageMCPToolService {
                 agentKind: agentKind
             )
         }()
-        let transcript = persisted.transcript
-            ?? AgentTranscriptIO.importLegacyItems(persisted.items.map { $0.toItem() })
-        let sourceTabName = persisted.composeTabID.flatMap { targetWindow.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: $0)?.name }
+        let sourceTabName = persisted.composeTabID.flatMap { manager.modelRoutingTab(workspaceID: workspace.id, tabID: $0)?.name }
             ?? persisted.name
         return HandoffSessionInfo(
             sessionID: persisted.id,
             parentSessionID: persisted.parentSessionID,
             name: persisted.name,
-            transcript: transcript,
+            transcript: persisted.transcript ?? .empty,
             sourceTabID: nil,
             sourceTabName: sourceTabName,
             sourceAgentName: agentName,

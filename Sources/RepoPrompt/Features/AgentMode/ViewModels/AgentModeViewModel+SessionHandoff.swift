@@ -214,6 +214,11 @@ extension AgentModeViewModel {
         }
         let sourceHost = runtimeHost
         let sourceBindingToken = sourceSession.currentRestorationBindingToken
+        let sourceOracle = oracleViewModel
+        let sourceChatID = workspaceManager.activeChatSessionID(forTabID: sourceTabID)
+        let sourceChats = sourceOracle?.sessions(forTabID: sourceTabID).filter {
+            $0.workspaceID == sourceWorkspaceID && ($0.agentModeSessionID == nil || $0.agentModeSessionID == sourceSession.activeAgentSessionID)
+        } ?? []
         let sourceTabName = workspaceManager.composeTabName(with: sourceTabID) ?? "Session"
         let sourceAgent = sourceSession.selectedAgent
         let sourceModel = sourceSession.selectedModelRaw
@@ -319,7 +324,8 @@ extension AgentModeViewModel {
         func destinationIsCurrent() -> Bool {
             // Storage placement can change without rebinding the tab. Copied paths must still
             // belong to the destination's current root at every later preparation boundary.
-            runtimeHost === sourceHost && freshSessionCreationIsCurrent(destinationCreation)
+            runtimeHost === sourceHost && self.workspaceManager === workspaceManager
+                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost.scope, manager: workspaceManager, handoff: true)
                 && (localAttachments.isEmpty || sessionAttachmentsRootURL() == handoffAttachmentStore?.rootURL)
         }
         #if DEBUG
@@ -531,12 +537,14 @@ extension AgentModeViewModel {
         }
         // Oracle history is optional. A stalled clone must never strand a saved tab without a transcript.
         var clonedActiveChatSessionID: UUID?
-        if let oracleViewModel {
-            do {
-                _ = try await oracleViewModel.cloneChatSessions(fromTabID: sourceTabID, toTabID: destTabID)
-                clonedActiveChatSessionID = workspaceManager.activeChatSessionID(forTabID: destTabID)
-            } catch {
-                print("[AgentVM] Warning: failed to clone chat sessions for handoff: \(error)")
+        if let sourceOracle, !sourceChats.isEmpty {
+            clonedActiveChatSessionID = await sourceOracle.cloneChatSessions(
+                sourceChats, activeID: sourceChatID, toTabID: destTabID
+            ) {
+                !Task.isCancelled && destinationIsCurrent() && oracleViewModel === sourceOracle
+                    && sessions[sourceTabID] === sourceSession && sourceSession.currentRestorationBindingToken == sourceBindingToken
+                    && workspaceManager.activeChatSessionID(forTabID: sourceTabID) == sourceChatID
+                    && workspaceManager.activeChatSessionID(forTabID: destTabID) == nil
             }
         }
 
@@ -569,17 +577,18 @@ extension AgentModeViewModel {
                 detail: "The fork was saved, but its destination changed before activation."
             )
         }
-        guard activateDestination else {
+        guard activateDestination, !Task.isCancelled else {
             if omittedImageCount > 0 { onImagesOmitted?(omittedImageCount) }
             return destTabID
         }
         // Switch to the destination tab, focus the cloned active Oracle chat if one
         //    exists, then update active bindings for the handoff session.
         await promptManager.switchComposeTab(destTabID)
-        if let oracleViewModel,
-           let clonedActiveChatSessionID
+        if !Task.isCancelled, destinationIsCurrent(), promptManager.activeComposeTabID == destTabID,
+           let sourceOracle, oracleViewModel === sourceOracle, let clonedActiveChatSessionID,
+           workspaceManager.activeChatSessionID(forTabID: destTabID) == clonedActiveChatSessionID
         {
-            await oracleViewModel.focusSession(clonedActiveChatSessionID, forTab: destTabID)
+            await sourceOracle.focusSession(clonedActiveChatSessionID, forTab: destTabID, setActiveForTab: false)
         }
         guard destinationIsCurrent() else {
             throw SessionAdminPartialForkError(

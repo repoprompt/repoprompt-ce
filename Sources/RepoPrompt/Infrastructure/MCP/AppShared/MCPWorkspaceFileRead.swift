@@ -4,6 +4,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -14,12 +15,14 @@ enum MCPWorkspaceFileRead {
     static func readStoreFile(
         input: WorkspaceExactFileInput, startLine1Based: Int?, lineCount: Int?,
         lookupContext: WorkspaceLookupContext, store: WorkspaceFileContextStore,
+        worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil,
         workspaceMessage: (String) async -> String
     ) async throws -> MCPAppFileReadResult {
         try await MCPToolWorkCountDiagnostics.withReadFileInvocation {
             try await readFileBody(
                 input: input, startLine1Based: startLine1Based, lineCount: lineCount,
-                lookupContext: lookupContext, store: store, workspaceMessage: workspaceMessage
+                lookupContext: lookupContext, store: store, worktreeScope: worktreeScope,
+                workspaceMessage: workspaceMessage
             )
         }
     }
@@ -56,6 +59,7 @@ enum MCPWorkspaceFileRead {
         lineCount: Int?,
         lookupContext: WorkspaceLookupContext,
         store: WorkspaceFileContextStore,
+        worktreeScope: ToolResultDTOs.WorktreeScopeDTO?,
         workspaceMessage: (String) async -> String
     ) async throws -> MCPAppFileReadResult {
         try Task.checkCancellation()
@@ -111,11 +115,12 @@ enum MCPWorkspaceFileRead {
 
         let preparedReply: MCPReadFileToolProjection.PreparedReply
         do {
-            preparedReply = try await MCPReadFileToolProjection.makeBaseReply(
+            preparedReply = try await MCPReadFileToolProjection.makeReply(
                 preparedContent: preparedContent,
                 startLine1Based: startLine1Based,
                 lineCount: lineCount,
-                displayPath: displayPath
+                displayPath: displayPath,
+                worktreeScope: worktreeScope
             )
         } catch WorkspaceInteractiveReadRangeError.limitWithNegativeStart {
             throw MCPError.invalidParams("limit parameter is not allowed with negative start_line. Use start_line=-N to read the last N lines.")

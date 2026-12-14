@@ -7,6 +7,29 @@ import XCTest
 
 @MainActor
 final class AgentSessionPersistenceRuntimeTests: XCTestCase {
+    func testExternalInputMetadataSurvivesCanonicalDiskSaveAndReload() async throws {
+        let fixture = try Fixture(canonicalOnly: true)
+        defer { fixture.cleanUp() }
+        let metadata = AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Launcher", context: "reference <x>")
+        let input = AgentChatItem.user("plain body", sequenceIndex: 0, externalInputMetadata: metadata, dispatchedProviderText: "prepared provider input")
+        fixture.session.setItemsSilently([input, .assistant("done", sequenceIndex: 1)], reason: .persistedSessionHydration)
+        fixture.session.isDirty = true
+        fixture.scope.persistence.saver = { payload, workspace, count in
+            try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+        }
+        try await fixture.scope.persistence.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.placement.workspace.id).get()
+        let id = try XCTUnwrap(fixture.session.activeAgentSessionID)
+        let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: id, for: fixture.placement.workspace)
+        let transcript = try XCTUnwrap(loaded?.transcript)
+        let restored = try XCTUnwrap(AgentTranscriptIO.flattenFullTranscript(transcript).first { $0.kind == .user })
+        XCTAssertEqual(restored.id, input.id)
+        XCTAssertEqual(restored.text, input.text)
+        XCTAssertEqual(restored.externalInputMetadata, metadata)
+        XCTAssertTrue(restored.hasNonLocalProvenance)
+        XCTAssertNil(restored.userInputOrigin)
+        XCTAssertNil(restored.dispatchedProviderText, "Canonical replay must safely drop an unavailable prepared payload")
+    }
+
     func testConcurrentSourceBurstsCoalesceAndDoNotRearmIdleSessions() async throws {
         let fixtures = try (0 ..< 3).map { _ in try Fixture() }
         let gate = TestReleaseFence(name: "streaming burst debounce")

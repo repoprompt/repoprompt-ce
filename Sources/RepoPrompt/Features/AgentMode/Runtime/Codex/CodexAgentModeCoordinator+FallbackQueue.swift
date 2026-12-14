@@ -25,7 +25,8 @@ extension CodexAgentModeCoordinator {
         attachmentReservationID: UUID?,
         reason: CodexTurnFallbackDecision,
         controller: any CodexSessionControlling,
-        stopFence: AgentRunStartStopFence
+        stopFence: AgentRunStartStopFence,
+        launchFence: AgentProviderLaunchInput.DispatchFence?
     ) -> NativeSendOutcome {
         guard stopFence.permitsStart(of: session) else { return .stale(reason: "Codex queued fallback was invalidated by Stop.") }
         guard let threadID = session.codexConversationID,
@@ -35,6 +36,10 @@ extension CodexAgentModeCoordinator {
             return .stale(reason: "Codex could not queue fallback delivery because its run lineage changed.")
         }
         let submission = fallbackSubmissionContext(context, text: text, attachments: attachments, stopFence: stopFence)
+        let externalInputFence = submission.externalInputFence ?? launchFence
+        guard externalInputFence?.isCurrent() != false else {
+            return .stale(reason: "The queued input's originating route changed before admission.")
+        }
         if session.codexFallbackQueue.contains(where: { $0.id == submission.queueID })
             || session.codexFallbackDispatchInFlight?.id == submission.queueID
         {
@@ -70,7 +75,8 @@ extension CodexAgentModeCoordinator {
             blockingTurn: recoverableCodexFallbackBlockingTurn(session: session),
             state: .queued,
             monitoringDispatchContext: AgentSessionLinkDispatchContext(session: session, dispatchID: .codexFallback(queueID: submission.queueID)),
-            stopFence: submission.stopFence ?? stopFence
+            stopFence: submission.stopFence ?? stopFence,
+            externalInputFence: externalInputFence
         )
         detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
         session.codexFallbackQueue.append(entry)
@@ -147,6 +153,7 @@ extension CodexAgentModeCoordinator {
             let observedHookGateGeneration = session.codexHookGateGeneration
             do {
                 let snapshot = try await controller.readThreadSnapshot(includeTurns: true, timeout: 2)
+                guard !Task.isCancelled else { return }
                 // Reading the snapshot suspends, so the answer only describes a queue that is
                 // still exactly as it was when the read was issued. A blocker installed or
                 // rebound in that window refers to a turn the read never saw, and an owner
@@ -217,6 +224,7 @@ extension CodexAgentModeCoordinator {
               session.codexControllerGeneration == head.originControllerGeneration,
               session.codexConversationID == head.originThreadID,
               session.runID == head.originRunID,
+              head.externalInputFence?.isCurrent() != false,
               head.stopFence?.permitsStart(of: session) ?? true
         else { return nil }
         if beginsSuccessorAttempt {
@@ -250,14 +258,39 @@ extension CodexAgentModeCoordinator {
         return head
     }
 
+    private func discardStaleExternalFallbackHead(
+        _ head: AgentTabSession.CodexFallbackQueueEntry, session: AgentTabSession
+    ) -> Bool {
+        guard head.externalInputFence?.isCurrent() == false,
+              session.codexFallbackQueue.first?.id == head.id else { return false }
+        // Drop only the exact stale producer, before hook review or run ownership changes.
+        // A previous queued receipt remains true and does not promise eventual dispatch.
+        _ = session.codexFallbackQueue.removeFirst()
+        return true
+    }
+
+    private func firstUsableCodexFallback(
+        session: AgentTabSession,
+        blockedBy blocker: AgentTabSession.CodexFallbackBlockingTurn?
+    ) -> AgentTabSession.CodexFallbackQueueEntry? {
+        // Advance only over stale external entries waiting on the same proven boundary.
+        // Never let losing one external admission strand a valid local queued instruction.
+        while let head = session.codexFallbackQueue.first,
+              head.state == .queued, head.blockingTurn == blocker
+        {
+            if !discardStaleExternalFallbackHead(head, session: session) { return head }
+        }
+        return nil
+    }
+
     @discardableResult
     func dispatchCodexFallbackHead(
         session: AgentTabSession,
         expectedQueueID: UUID,
         beginsSuccessorAttempt: Bool
     ) async -> Bool {
-        guard let queuedHead = session.codexFallbackQueue.first,
-              queuedHead.id == expectedQueueID,
+        guard session.codexFallbackQueue.first?.id == expectedQueueID,
+              let queuedHead = firstUsableCodexFallback(session: session, blockedBy: nil),
               let controller = session.codexController,
               ObjectIdentifier(controller) == queuedHead.originControllerInstanceID
         else {
@@ -281,11 +314,12 @@ extension CodexAgentModeCoordinator {
                 )
             }
         }
-        guard let head = claimCodexFallbackHead(
-            session: session,
-            expectedQueueID: expectedQueueID,
-            beginsSuccessorAttempt: beginsSuccessorAttempt
-        ) else {
+        guard session.codexFallbackQueue.first?.id == queuedHead.id,
+              let ready = firstUsableCodexFallback(session: session, blockedBy: nil),
+              let head = claimCodexFallbackHead(
+                  session: session, expectedQueueID: ready.id, beginsSuccessorAttempt: beginsSuccessorAttempt
+              )
+        else {
             return false
         }
         dispatched = await dispatchClaimedCodexFallback(head, session: session)
@@ -299,6 +333,16 @@ extension CodexAgentModeCoordinator {
     ) async -> Bool {
         var head = initialHead
         guard session.codexFallbackDispatchInFlight?.id == head.id else { return false }
+        // A published successor claims first and schedules a separate task. Recheck
+        // before installing tool tracking or qualifying a provider route for that task.
+        if head.externalInputFence?.isCurrent() == false {
+            linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                for: session,
+                dispatchID: .codexFallback(queueID: head.id)
+            )
+            await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+            return false
+        }
         guard var controller = session.codexController,
               ObjectIdentifier(controller) == head.originControllerInstanceID
         else {
@@ -451,6 +495,7 @@ extension CodexAgentModeCoordinator {
             return false
         }
         guard !Task.isCancelled,
+              head.externalInputFence?.isCurrent() != false,
               head.stopFence?.permitsStart(of: session) ?? true,
               workspaceIsCurrent, reconnectLaunchInput?.isCurrent(for: session) != false,
               qualification.allowsDispatch,
@@ -494,7 +539,8 @@ extension CodexAgentModeCoordinator {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
             return false
         }
-        guard !Task.isCancelled, head.stopFence?.permitsStart(of: session) ?? true,
+        guard !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
+              head.stopFence?.permitsStart(of: session) ?? true,
               reconnectLaunchInput?.isCurrent(for: session) != false,
               linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification) == true
         else {
@@ -528,7 +574,7 @@ extension CodexAgentModeCoordinator {
             persistenceRuntime?.scheduleSave(for: session)
         }
         let released = inputProof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
-        guard released?.mustAbortDispatch != true else {
+        guard released?.mustAbortDispatch != true, head.externalInputFence?.isCurrent() != false else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(
                 for: session,
                 dispatchID: promptDispatchID
@@ -1043,28 +1089,66 @@ extension CodexAgentModeCoordinator {
         )
     }
 
+    /// A completed turn can be waiting for its own start receipt. Only that event may
+    /// settle the run if the receipt is lost. Other hook waiters still fail closed.
+    @MainActor
+    final class EarlyCompletion {
+        let owner: UUID
+        let turn: AgentTabSession.CodexAuthoritativeTurnIdentity
+        let head: AgentTabSession.CodexFallbackQueueEntry
+        var sender: CheckedContinuation<Void, Never>?
+
+        init(owner: UUID, turn: AgentTabSession.CodexAuthoritativeTurnIdentity, head: AgentTabSession.CodexFallbackQueueEntry) {
+            self.owner = owner
+            self.turn = turn
+            self.head = head
+        }
+    }
+
     func codexFallbackSuccessorForCompletion(
         turnID: String?,
         status: CodexNativeSessionController.TurnStatus,
         completedIdentity: AgentTabSession.CodexAuthoritativeTurnIdentity?,
+        earlyCompletion: inout EarlyCompletion?,
         session: AgentTabSession
     ) async -> AgentRunTerminalCommitBarrier.ProviderSuccessor? {
         guard status == .completed,
               let turnID,
               let completedIdentity,
               completedIdentity.turnID == turnID,
-              let queuedHead = session.codexFallbackQueue.first,
-              queuedHead.state == .queued,
-              queuedHead.blockingTurn == codexFallbackBlockingTurn(for: completedIdentity),
-              let controller = session.codexController,
-              ObjectIdentifier(controller) == queuedHead.originControllerInstanceID
+              let controller = session.codexController
         else { return nil }
+        let blocker = codexFallbackBlockingTurn(for: completedIdentity)
+        guard let queuedHead = firstUsableCodexFallback(session: session, blockedBy: blocker),
+              ObjectIdentifier(controller) == queuedHead.originControllerInstanceID else { return nil }
+        let origin = session.codexHookGateOrigin
+        let generation = session.codexHookGateGeneration
+        let binding = session.codexHookGateActiveBinding
+        if let owner = session.codexHookGateDispatchOwnerToken, earlyCompletionsByDispatchOwner[owner] == nil,
+           completedIdentity.turnKind == .user, queuedHead.origin.isMCP,
+           let binding, session.codexHookGateBindingMemo == binding
+        {
+            // The exact lifecycle event owns this blocker even if an older idle read returns first.
+            session.codexFallbackPumpTask?.cancel()
+            earlyCompletion = EarlyCompletion(owner: owner, turn: completedIdentity, head: queuedHead)
+            earlyCompletionsByDispatchOwner[owner] = earlyCompletion
+        }
         let hookGateDispatchOwnerToken: UUID?
         do {
             hookGateDispatchOwnerToken = try await gateFirstTurnForProjectHooks(
                 session: session,
                 controller: controller
             )
+        } catch is CancellationError {
+            guard earlyCompletion?.sender != nil, !Task.isCancelled, !session.hasActiveCodexHookGateOperation,
+                  session.codexHookGateGeneration == generation, session.codexHookGateBindingMemo == binding,
+                  session.codexAuthoritativeActiveTurn == nil, session.codexAnonymousActiveTurn == nil,
+                  let origin, let command = try? interactions?.codexHookCommand(for: session), command.identity == origin.writer,
+                  authoritativeCodexTurnIsCurrent(completedIdentity, session: session),
+                  session.codexFallbackQueue.first == queuedHead,
+                  queuedHead.stopFence?.permitsStart(of: session) != false
+            else { return nil }
+            hookGateDispatchOwnerToken = nil
         } catch {
             return nil
         }
@@ -1077,10 +1161,10 @@ extension CodexAgentModeCoordinator {
                 )
             }
         }
-        guard var head = session.codexFallbackQueue.first,
-              head.id == queuedHead.id,
-              head.state == .queued,
-              head.blockingTurn == codexFallbackBlockingTurn(for: completedIdentity)
+        guard session.codexFallbackQueue.first?.id == queuedHead.id,
+              var head = firstUsableCodexFallback(session: session, blockedBy: blocker),
+              session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID,
+              session.codexControllerGeneration == head.originControllerGeneration
         else { return nil }
         head.state = .eligibleForSuccessor(completedTurnID: turnID)
         session.codexFallbackQueue[0] = head
@@ -1119,6 +1203,15 @@ extension CodexAgentModeCoordinator {
                 else {
                     session.mcpFollowUpRunPending = false
                     mcpRuntime?.handleObservedMCPStateChange(for: session)
+                    return false
+                }
+                if head.externalInputFence?.isCurrent() == false {
+                    // The publication names this entry. Do not swap in another payload after it
+                    // committed; use the existing recovery path to return siblings to drafts.
+                    abandonCodexFallbackQueue(
+                        session: session,
+                        reason: "The queued input's originating route changed before dispatch."
+                    )
                     return false
                 }
                 guard let claimedHead = claimCodexFallbackHead(
