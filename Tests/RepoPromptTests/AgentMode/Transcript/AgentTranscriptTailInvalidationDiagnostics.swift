@@ -670,14 +670,15 @@
                 }
                 return ProcessInfo.processInfo.systemUptime - quietSince >= 0.22
             }
-            var next = fixture.store.snapshot
+            let next = fixture.store.snapshot
             let bash = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == bashID })
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == ordinaryID }?.text, source[46].text)
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == loginID }?.text, source[47].text)
             var tail = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == tailID })
             tail.text += " BASH_AND_ERROR_TAIL"
-            next = replacing(tail, in: next)
-            next.activeBashLiveExecutionByItemID[bashID] = .init(
+            // Use the same owner for both changes. Updating the UI store alone lets a
+            // pending view-model publication overwrite the probe before SwiftUI draws.
+            session.setBashLiveExecution(.init(
                 executionKey: "synthetic-bash",
                 transcriptItemID: bashID,
                 toolName: "bash",
@@ -690,12 +691,17 @@
                 output: "updated output",
                 isSummaryOnly: false,
                 lastSignalAt: tail.timestamp
-            )
+            ))
             recorder.bodies = [:]
             recorder.counts = [:]
-            fixture.store.update(next)
-            try await wait(fixture, seconds: 5, gate: "tail and Bash refresh") {
-                recorder.latestBody[tailID]?.hasSuffix("BASH_AND_ERROR_TAIL") == true && recorder.bodies[bashID, default: 0] > 0
+            publishSourceItem(tail, in: fixture)
+            try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
+                let current = fixture.store.snapshot
+                let live = current.activeBashLiveExecutionByItemID[bashID]?.executionKey
+                return "tail rendered=\(recorder.latestBody[tailID] == tail.text), live=\(live ?? "none"), Bash bodies=\(recorder.bodies[bashID, default: 0])"
+            }) {
+                recorder.latestBody[tailID] == tail.text && recorder.bodies[bashID, default: 0] > 0
+                    && fixture.store.snapshot.activeBashLiveExecutionByItemID[bashID]?.output == "updated output"
             }
             XCTAssertEqual(recorder.bodies[ordinaryID, default: 0], 0)
             XCTAssertEqual(recorder.bodies[loginID, default: 0], 0)
