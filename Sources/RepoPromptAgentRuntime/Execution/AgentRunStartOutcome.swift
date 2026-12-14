@@ -315,6 +315,7 @@ package final class AgentRunStartOutcomeRecorder {
     }
 
     package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+    package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
 
     package let allowsStartup: () -> Bool
     private let attemptStarted: ((AgentRunOwnership) -> Void)?

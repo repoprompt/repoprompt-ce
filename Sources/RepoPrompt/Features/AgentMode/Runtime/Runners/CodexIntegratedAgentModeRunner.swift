@@ -116,7 +116,8 @@ final class CodexIntegratedAgentModeRunner {
                     terminalizeRejectedSend: createdOwnership,
                     autoEffortSelection: autoEffortSelection,
                     selfCompactDispatchID: selfCompactDispatchID,
-                    providerLaunchInput: providerLaunchInput
+                    providerLaunchInput: providerLaunchInput,
+                    recoverRejectedCodexStart: createdOwnership ? startOutcome?.recoverRejectedCodexStart : nil
                 )
                 // Explicit cancellation can terminalize the original run before its
                 // suspended send observes CancellationError. Preserve the caller-level
