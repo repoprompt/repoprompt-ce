@@ -376,6 +376,13 @@ extension CodexAgentModeCoordinator {
         }
 
         func finalizeRejectedSend(message: String, reason: String) async {
+            // Once a retry may have reached the provider, keep its files on disk
+            // without offering them again. Never settle another turn by a nil ID.
+            if unconfirmedSteerRetry, let attachmentReservationID {
+                attachmentRuntime?.finalizeAttachmentsForTurn(
+                    for: session, reservationID: attachmentReservationID, disposition: .keepFiles
+                )
+            }
             if terminalizeRejectedSend {
                 await finalizeCodexRun(
                     session,
@@ -385,11 +392,11 @@ extension CodexAgentModeCoordinator {
                     notifyOnCompleted: false
                 )
             } else {
-                attachmentRuntime?.finalizeAttachmentsForTurn(
-                    for: session,
-                    reservationID: attachmentReservationID,
-                    disposition: .restoreToPending
-                )
+                if !unconfirmedSteerRetry {
+                    attachmentRuntime?.finalizeAttachmentsForTurn(
+                        for: session, reservationID: attachmentReservationID, disposition: .restoreToPending
+                    )
+                }
                 session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
                 setRunningStatus(nil, source: nil, session: session)
                 presentationRuntime.requestUIRefresh(for: session, urgent: true)
@@ -971,6 +978,8 @@ extension CodexAgentModeCoordinator {
                         acceptedDispatchTurnID: actualTurnID
                     )
                     session.codexPendingSteerLifecycleReconciliation = reconciliation
+                    let releaseReservation = attachmentRuntime?.protectSteerReservation(attachmentReservationID)
+                    defer { releaseReservation?() }
                     do {
                         // This logical input already crossed handoff. A bounded transport retry
                         // reuses only its exact baseline; optional inputs never replay.

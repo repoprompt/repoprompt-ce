@@ -1541,6 +1541,14 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await assertMismatchRetry(.uncertain)
     }
 
+    func testUnconfirmedLiveSteerRetryKeepsFilesOutOfTheNextDraft() async throws {
+        try await assertMismatchRetry(.uncertain, liveAttachments: true)
+    }
+
+    func testEarlyTurnFailureCannotRequeueFilesDuringUnconfirmedSteerRetry() async throws {
+        try await assertMismatchRetry(.uncertain, liveAttachments: true, earlyFailure: true)
+    }
+
     func testMismatchRetryWithCurrentOwner() async throws {
         try await assertMismatchRetry(.unchanged)
     }
@@ -1562,7 +1570,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         case reacquiredDuringWrite, reacquiredDuringPreparation
     }
 
-    private func assertMismatchRetry(_ scenario: MismatchScenario) async throws {
+    private func assertMismatchRetry(_ scenario: MismatchScenario, liveAttachments: Bool = false, earlyFailure: Bool = false) async throws {
         let fixture = try makeFixture()
         let session = fixture.session
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
@@ -1645,6 +1653,12 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             case .acceptedOtherTurn, .reacquiredDuringPreparation:
                 return CodexTurnSteerReceipt(acceptedTurnID: "turn-3")
             case .uncertain:
+                if earlyFailure {
+                    await fixture.coordinator.test_handleCodexNativeEvent(
+                        .turnCompleted(turnID: expected, status: .failed), session: session, sourceController: fixture.controller
+                    )
+                    XCTAssertEqual(session.runState, .failed)
+                }
                 throw CancellationError()
             case .rejected:
                 throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
@@ -1653,9 +1667,41 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             }
         }
 
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-retry-\(UUID())")
+        let file = AgentAttachmentStore.managedStorageRootURL(for: root).appendingPathComponent("steer.png")
+        let bytes = Data([1, 2, 3])
+        let runtime = fixture.viewModel.attachmentRuntime
+        let configuration = runtime.configuration
+        if liveAttachments {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: file, options: .withoutOverwriting)
+            runtime.configuration = .canonical { _ in .init(workspaceDirectory: root, retainedRoot: nil) }
+        }
+        defer {
+            if liveAttachments {
+                runtime.configuration = configuration
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+        let submitted = AgentFileAttachment(source: .localFile(path: file.path))
+        let newer = AgentFileAttachment(source: .localFile(path: "/nonexistent-newer-draft.png"))
+        var reservation: UUID?
+        if liveAttachments {
+            let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+            reservation = try XCTUnwrap(command.writer.scope.attachments.reserveAttachmentsForTurn([submitted], session: session))
+            session.pendingFileAttachments = [newer]
+        }
         let outcome = await fixture.coordinator.test_sendCodexNativeMessage(
-            session: session, ownership: owner, text: "ordinary steer", attachments: [], fallbackContext: fallback, stopFence: fence
+            session: session, ownership: owner, text: "ordinary steer", attachments: liveAttachments ? [submitted] : [],
+            fallbackContext: fallback, stopFence: fence, attachmentReservationID: reservation,
+            terminalizeRejectedSend: !liveAttachments
         )
+        if liveAttachments {
+            XCTAssertEqual(session.attachmentTurnState, .idle)
+            XCTAssertEqual(session.pendingFileAttachments, [newer])
+            await runtime.waitForRetention(for: session)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
         XCTAssertEqual(turns, scenario == .stop ? ["turn-1"] : ["turn-1", "turn-2"])
         let first = try XCTUnwrap(payloads.first)
         MonitorSupplementAssertions.assertCarriesExactlyOneSupplement(first, userContent: "ordinary steer")
@@ -1693,7 +1739,11 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertEqual(fixture.controller.preparedTurnIDs, [accepted])
             XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, accepted)
         case .uncertain:
-            guard case .failed = outcome else { return XCTFail("Expected uncertain send failure, got \(outcome)") }
+            if earlyFailure {
+                guard case .stale = outcome else { return XCTFail("Expected a settled turn, got \(outcome)") }
+            } else {
+                guard case .failed = outcome else { return XCTFail("Expected uncertain send failure, got \(outcome)") }
+            }
         case .rejected:
             guard case let .queuedFallback(queueID, .noActiveTurn) = outcome else { return XCTFail("Expected final rejection, got \(outcome)") }
             XCTAssertEqual(session.codexFallbackQueue.first?.id, queueID)
