@@ -1097,6 +1097,9 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             session.noteAcceptedStream(.init(type: "content", text: "Allowed non-keyword closing output"), owner: f.owner)
             session.appendItem(.assistant("Allowed non-keyword closing output", sequenceIndex: session.nextSequenceIndex))
             var members = Set(session.items.dropFirst(memberStart).map(\.id))
+            // Flush the declaration's tool result while its own attempt is active.
+            // A later wake cannot certify a range rewritten by deferred compaction.
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             let legacyWakeID = f.wakeID
             XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
             session.runState = .completed
@@ -1105,9 +1108,15 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             // Provider selection is part of the sync state captured at attempt entry.
             session.selectedAgent = .antigravity
             f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            let preparedRevision = session.sourceItemsRevision
             try f.beginNextAttempt()
+            XCTAssertEqual(session.sourceItemsRevision, preparedRevision, "A prior result must not be compacted during the token wake")
             XCTAssertNotNil(session.quietLedger.baseline(owner: f.owner))
-            session.quietLedger.markRoutineWake(owner: f.owner, wakeID: f.wakeID)
+            session.quietLedger.recordPhysicalDispatch(
+                owner: f.owner, wakeID: f.wakeID, routineQuietMode: .exactZeroToolToken,
+                alreadyAcquired: false, sourceRevision: session.sourceItemsRevision
+            )
+            XCTAssertNotNil(session.quietLedger.candidateStartKey(owner: f.owner))
             let token = AgentChatItem.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex)
             session.noteAcceptedStream(.init(type: "content", text: token.text), owner: f.owner)
             session.appendItem(token)
