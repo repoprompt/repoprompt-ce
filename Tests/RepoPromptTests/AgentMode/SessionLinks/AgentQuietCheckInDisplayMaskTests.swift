@@ -1088,6 +1088,12 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 : ordinaryRows(base: 0, toolCount: tools)
             let f = try AgentSelfNoopTests.Fixture(ordinaryRows: source)
             let session = f.session
+            // The source fixture has separate call and result rows. An ACP autosave
+            // repairs pending calls and would change that input during the hydration awaits.
+            // Only the fresh windows below persist and restore the retained transcripts.
+            let sourceVM = f.window.agentModeViewModel
+            sourceVM.test_setSuppressesAgentSessionPersistence(true)
+            defer { sourceVM.test_setSuppressesAgentSessionPersistence(nil) }
             // Capture the same origin's ordinary formatter inputs before Q exists, not a
             // second imported/recompacted history or the candidate's local output.
             let ordinaryOrigin = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed, compact: false).turns.first)
@@ -1169,6 +1175,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 guard fresh.qualifiedRestorationReadiness.isAuthoritative else {
                     XCTFail("Expected authoritative hydration for tier \(tier), tools=\(tools): \(fresh.qualifiedRestorationReadiness)")
                     await vm.test_retireAndCancelFixture()
+                    await sourceVM.test_retireAndCancelFixture()
                     return
                 }
                 XCTAssertEqual(fresh.quietLedger.facts, .zero)
@@ -1178,6 +1185,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 await vm.test_retireAndCancelFixture()
             }
             XCTAssertEqual(session.transcript, canonical, "Local projection never rewrites canonical source")
+            await sourceVM.test_retireAndCancelFixture()
         }
     }
 
