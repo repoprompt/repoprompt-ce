@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import RepoPromptAgentRuntime
@@ -12,13 +13,54 @@ struct AgentSessionLinkCardPresentation: Equatable {
     let targetCount: Int
     let laneName: String?
 
+    struct SubtitleSegments: Equatable {
+        let plainText: String
+        let link: Link?
+
+        struct Link: Equatable {
+            let sessionID: UUID
+            let label: String
+
+            var tooltip: String {
+                "Open session “\(label)” (\(sessionID.uuidString))"
+            }
+
+            var accessibilityLabel: String {
+                "Open linked agent session \(label)"
+            }
+
+            var accessibilityValue: String {
+                "Session ID \(sessionID.uuidString)"
+            }
+        }
+    }
+
     var jumpSessionID: UUID? {
         targetCount == 1 ? firstSessionID : nil
     }
 
     func subtitle(displayName: String? = nil) -> String {
+        let segments = subtitleSegments(displayName: displayName)
+        guard let link = segments.link else { return segments.plainText }
+        return "\(segments.plainText) \(link.label)"
+    }
+
+    func subtitleSegments(displayName: String? = nil) -> SubtitleSegments {
+        if let jumpSessionID {
+            return SubtitleSegments(
+                plainText: "\(operation) ·",
+                link: SubtitleSegments.Link(
+                    sessionID: jumpSessionID,
+                    label: resolvedName(for: jumpSessionID, displayName: displayName)
+                )
+            )
+        }
+        return SubtitleSegments(plainText: plainSubtitle(displayName: displayName), link: nil)
+    }
+
+    private func plainSubtitle(displayName: String?) -> String {
         if let firstSessionID {
-            let name = Self.nonempty(displayName) ?? laneName ?? AgentMonitorSessionIDFormatter.short(firstSessionID)
+            let name = resolvedName(for: firstSessionID, displayName: displayName)
             return targetCount > 1 ? "\(operation) · \(name) (+\(targetCount - 1))" : "\(operation) · \(name)"
         }
         if targetCount > 1 {
@@ -28,6 +70,10 @@ struct AgentSessionLinkCardPresentation: Equatable {
             return "\(operation) · \(laneName)"
         }
         return operation
+    }
+
+    private func resolvedName(for sessionID: UUID, displayName: String?) -> String {
+        Self.nonempty(displayName) ?? laneName ?? AgentMonitorSessionIDFormatter.short(sessionID)
     }
 
     static func build(argsJSON: String?, resultJSON: String? = nil, toolIsError: Bool? = nil) -> Self? {
@@ -149,6 +195,8 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
 extension EnvironmentValues {
     @Entry var agentSessionLinkPresentationVM: AgentModeViewModel? = nil
+    /// Allows hosted clients to activate the real Button without a window-server click.
+    @Entry var agentSessionLinkButtonStyle: (any PrimitiveButtonStyle)? = nil
 }
 
 struct AgentSessionLinkToolCard: View {
@@ -176,8 +224,9 @@ struct AgentSessionLinkToolCard: View {
         // The observed snapshot invalidates this card; always display the settled name.
         let _ = nameSnapshot
         let name = lookupName(firstID)
-        let subtitle = presentation?.subtitle(displayName: name)
-        let target = presentation?.jumpSessionID
+        let segments = presentation?.subtitleSegments(displayName: name)
+        let subtitle = segments?.plainText
+        let subtitleAccessory = segments?.link.map { AnyView(AgentSessionLinkJumpButton(link: $0)) }
         let title = toolDisplayName(for: normalizedToolCardName(item.toolName) ?? item.toolName)
 
         Group {
@@ -189,7 +238,7 @@ struct AgentSessionLinkToolCard: View {
                     oracleOpenContext: nil,
                     showRunScopedToolCancel: showRunScopedToolCancel,
                     cancelActiveToolsAction: cancelActiveToolsAction,
-                    sessionLinkTarget: target
+                    subtitleAccessory: subtitleAccessory
                 )
             } else if presentation != nil {
                 ToolCardContainer(
@@ -197,16 +246,9 @@ struct AgentSessionLinkToolCard: View {
                     iconColor: ToolCardAccentResolver.color(for: item.toolName),
                     title: title,
                     subtitle: subtitle,
+                    subtitleAccessory: subtitleAccessory,
                     status: ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral),
                     item: item,
-                    headerTrailingView: target.map { target in
-                        AnyView(HStack(spacing: 6) {
-                            AgentSessionLinkJumpButton(sessionID: target)
-                            MessageTimestampText(date: item.timestamp)
-                                .font(.system(size: 10))
-                                .foregroundColor(.secondary.opacity(0.7))
-                        })
-                    },
                     isExpanded: $isExpanded
                 )
             } else {
@@ -236,28 +278,52 @@ struct AgentSessionLinkToolCard: View {
 }
 
 struct AgentSessionLinkJumpButton: View {
-    let sessionID: UUID
+    let link: AgentSessionLinkCardPresentation.SubtitleSegments.Link
     @Environment(\.navigateToLoadedAgentSession) private var navigateToLoadedAgentSession
+    @Environment(\.agentSessionLinkButtonStyle) private var buttonStyle
     @State private var isOpening = false
+    @State private var isHovering = false
 
     var body: some View {
-        Button {
+        let button = Button {
             guard !isOpening else { return }
             isOpening = true
             Task {
                 defer { isOpening = false }
-                await navigateToLoadedAgentSession(sessionID)
+                await navigateToLoadedAgentSession(link.sessionID)
             }
         } label: {
-            Label("Open", systemImage: "arrow.up.right")
-                .font(.system(size: 11, weight: .medium))
+            Text(verbatim: link.label)
+                .font(.system(size: 11))
                 .foregroundStyle(Color.accentColor)
-                .fixedSize()
+                .underline(isHovering)
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .hoverTooltip("Open session \(sessionID.uuidString)")
-        .accessibilityLabel("Open linked agent session")
+        Group {
+            if let buttonStyle {
+                styled(button, with: buttonStyle)
+            } else {
+                button.buttonStyle(.plain)
+            }
+        }
+        .onHover { hovering in
+            isHovering = hovering
+            (hovering ? NSCursor.pointingHand : NSCursor.arrow).set()
+        }
+        .onDisappear {
+            if isHovering {
+                NSCursor.arrow.set()
+            }
+        }
+        .hoverTooltip(link.tooltip)
+        .accessibilityLabel(Text(verbatim: link.accessibilityLabel))
+        .accessibilityValue(Text(verbatim: link.accessibilityValue))
         .disabled(isOpening)
+    }
+
+    private func styled(_ button: some View, with style: some PrimitiveButtonStyle) -> AnyView {
+        AnyView(button.buttonStyle(style))
     }
 }
