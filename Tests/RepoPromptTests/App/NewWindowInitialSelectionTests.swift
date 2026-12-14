@@ -124,6 +124,285 @@ import XCTest
             }
         }
 
+        func testTablessSessionRoutesWaitForInitialCatalogEvenWithoutARestoreSlot() async throws {
+            for endpoint in ["agent/session", "workspace/open"] {
+                try await Fixture.run(deferredStart: true) { f in
+                    let cold = await f.holdColdBootstrap()
+                    let window = f.makeWindow()
+                    guard await XCTWaiter.fulfillment(of: [cold.entered], timeout: 15) == .completed else {
+                        throw Fixture.Failure.timedOut("cold bootstrap entry")
+                    }
+                    let registry = WindowStatesManager.makeForTesting(
+                        windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("cold-link-\(UUID()).json")
+                    )
+                    window.windowStatesManager = registry
+                    registry.registerWindowState(window)
+                    defer { registry.unregisterWindowState(window) }
+                    registry.loadWindowRestoreSessionIfNeeded()
+                    let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                    let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                    let url = try XCTUnwrap(URL(string: "repoprompt-ce://\(endpoint)?workspace_id=\(Fixture.requestedID)&session_id=\(UUID())"))
+                    f.startRuntime()
+                    await window.workspaceManager.awaitInitialized()
+                    let route = f.startOwned { await router.route(url: url) }
+                    try await AsyncTestWait.waitUntil("the session lookup joins cold catalog bootstrap") {
+                        bridge.initialProjectionWaiterCountForTesting == 1
+                    }
+                    await cold.gate.release()
+                    try await f.joinRuntimeStartAndValidateSeeds()
+                    await route.value
+                    XCTAssertNotNil(window.workspaceManager.workspace(withID: Fixture.requestedID))
+                    XCTAssertEqual(registry.allWindows.count, 1, "An unknown session cannot open a new window")
+                }
+            }
+        }
+
+        func testTablessSessionLinksNavigateSavedThenLiveSessionAndIgnoreUnknownTargets() async throws {
+            let tabs = [ComposeTabState(name: "Selected"), ComposeTabState(name: "Destination")]
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            workspace.composeTabs = tabs
+            workspace.activeComposeTabID = tabs[0].id
+            let sessionID = UUID()
+            let defaultWorkspace = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            try await Fixture.run(seeds: [defaultWorkspace, workspace]) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let windowStates = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("session-link-\(UUID()).json")
+                )
+                window.windowStatesManager = windowStates
+                windowStates.registerWindowState(window)
+                defer { windowStates.unregisterWindowState(window) }
+                windowStates.loadWindowRestoreSessionIfNeeded()
+                let router = AppDeepLinkRouter(windowStatesManager: windowStates, workspaceStore: f.runtime.workspaceStore)
+                let switched = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                let payload = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tabs[1].id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: active)
+                func url(_ endpoint: String, workspaceID: UUID, sessionID: UUID) throws -> URL {
+                    try XCTUnwrap(URL(string: "repoprompt-ce://\(endpoint)?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
+                }
+                try await router.route(url: url("agent/session", workspaceID: active.id, sessionID: UUID()))
+                try await router.route(url: url("agent/session", workspaceID: defaultWorkspace.id, sessionID: sessionID))
+                XCTAssertEqual(manager.activeWorkspaceID, active.id)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tabs[0].id)
+                XCTAssertFalse(manager.hasPendingSwitchConfirmation)
+                XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
+
+                try await router.route(url: url("agent/session", workspaceID: active.id, sessionID: sessionID))
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tabs[1].id)
+                XCTAssertEqual(manager.activeAgentSessionID(forTabID: tabs[1].id), sessionID)
+
+                await window.promptManager.switchComposeTab(tabs[0].id)
+                try await router.route(url: url("workspace/open", workspaceID: active.id, sessionID: sessionID))
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tabs[1].id)
+            }
+        }
+
+        func testTablessSessionOpensClosedWorkspaceWithoutSwitchingExistingWindow() async throws {
+            let original = Fixture.model(id: Fixture.aardvarkID, name: "Original")
+            var destination = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            let tab = ComposeTabState(name: "Destination")
+            destination.composeTabs = [tab]
+            destination.activeComposeTabID = tab.id
+            try await Fixture.run(seeds: [original, destination]) { f in
+                let window = f.makeWindow()
+                await window.workspaceManager.awaitInitialized()
+                _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let switched = await window.workspaceManager.requestWorkspaceSwitch(to: original, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let oldTabID = window.promptManager.activeComposeTabID
+                let saved = try XCTUnwrap(window.workspaceManager.workspace(withID: destination.id))
+                let session = AgentSession(id: UUID(), workspaceID: saved.id, composeTabID: tab.id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(session, for: saved)
+                var opened: WindowState?
+                var open: ((MainWindowOpenIntent) -> Void)?
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("closed-session-link-\(UUID()).json"),
+                    openMainWindow: { open?($0) }
+                )
+                window.windowStatesManager = registry
+                registry.registerWindowState(window)
+                open = { intent in
+                    let newWindow = f.makeWindow(intent: intent, registry: registry)
+                    opened = newWindow
+                    registry.registerWindowState(newWindow)
+                }
+                defer {
+                    open = nil
+                    if let opened { registry.unregisterWindowState(opened) }
+                    registry.unregisterWindowState(window)
+                }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(saved.id)&session_id=\(session.id)&window_id=\(window.windowID)"))
+                await router.route(url: url)
+                XCTAssertEqual(window.workspaceManager.activeWorkspaceID, original.id)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, oldTabID)
+                let target = try XCTUnwrap(opened)
+                XCTAssertEqual(target.workspaceManager.activeWorkspaceID, destination.id)
+                XCTAssertEqual(target.promptManager.activeComposeTabID, tab.id)
+                XCTAssertEqual(target.agentModeViewModel.sessions[tab.id]?.activeAgentSessionID, session.id)
+            }
+        }
+
+        func testTablessSessionRestoresStashedTabWithoutAnAttachedRuntime() async throws {
+            let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            let selected = ComposeTabState(name: "Selected")
+            let sessionID = UUID()
+            var tab = ComposeTabState(name: "Stashed")
+            tab.activeAgentSessionID = sessionID
+            workspace.composeTabs = [selected]
+            workspace.activeComposeTabID = selected.id
+            workspace.stashedTabs = [StashedTab(tab: tab)]
+            try await Fixture.run(seeds: [original, workspace]) { f in
+                let window = f.makeWindow()
+                await window.workspaceManager.awaitInitialized()
+                _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                let session = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(session, for: active)
+                XCTAssertNil(window.agentModeViewModel.sessions[tab.id])
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("stashed-session-link-\(UUID()).json")
+                )
+                window.windowStatesManager = registry
+                registry.registerWindowState(window)
+                defer { registry.unregisterWindowState(window) }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(active.id)&session_id=\(sessionID)"))
+                let originalStash = try XCTUnwrap(active.stashedTabs.first)
+                await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
+                    if id == sessionID { throw CancellationError() }
+                }
+                await router.route(url: url)
+                await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, selected.id)
+                XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [originalStash.id])
+                XCTAssertFalse(window.workspaceManager.activeWorkspace?.composeTabs.contains(where: { $0.id == tab.id }) ?? true)
+                await window.workspaceManager.awaitOwnSavesForWindowClose()
+                let snapshot = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(active.id)
+                let document = try XCTUnwrap(snapshot?.document)
+                let persisted = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                    documentBytes: document.documentBytes, fileURL: document.fileURL, preserveUnreadableDocument: false
+                )
+                XCTAssertEqual(persisted.stashedTabs.map(\.id), [originalStash.id])
+                XCTAssertFalse(persisted.composeTabs.contains { $0.id == tab.id })
+
+                await router.route(url: url)
+                XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+                XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, 0)
+                XCTAssertEqual(window.agentModeViewModel.sessions[tab.id]?.activeAgentSessionID, sessionID)
+                XCTAssertEqual(window.agentModeViewModel.sessions[tab.id]?.hasLoadedPersistedState, true)
+            }
+        }
+
+        func testTablessSessionRefusesAmbiguousStashesAcrossWindows() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: false)
+        }
+
+        func testTablessSessionRefusesASecondStashAppearingDuringHydration() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: true)
+        }
+
+        func testTablessSessionRefusesConflictingStashBindings() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: false, requiresRebind: true)
+        }
+
+        func testTablessSessionRefusesDuplicateStashWrapperBeforeRestoringAnotherTab() async throws {
+            try await assertTablessSessionRefusesAmbiguousStashes(secondWindowArrivesDuringHydration: false, duplicateWrapper: true)
+        }
+
+        private func assertTablessSessionRefusesAmbiguousStashes(
+            secondWindowArrivesDuringHydration: Bool, requiresRebind: Bool = false, duplicateWrapper: Bool = false
+        ) async throws {
+            let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
+            let selected = ComposeTabState(name: "Selected")
+            let sessionID = UUID()
+            let originalSessionID = requiresRebind ? UUID() : sessionID
+            let tab = ComposeTabState(name: "Stashed", activeAgentSessionID: originalSessionID)
+            let stash = StashedTab(tab: tab)
+            workspace.composeTabs = [selected]
+            workspace.activeComposeTabID = selected.id
+            let unrelated = StashedTab(id: stash.id, tab: ComposeTabState(name: "Unrelated", activeAgentSessionID: UUID()))
+            let stashes = duplicateWrapper ? [unrelated, stash] : [stash]
+            workspace.stashedTabs = stashes
+            try await Fixture.run(seeds: [original, workspace]) { f in
+                let first = f.makeWindow()
+                let second = f.makeWindow()
+                let registry = WindowStatesManager.makeForTesting(
+                    windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("ambiguous-session-link-\(UUID()).json")
+                )
+                for window in [first, second] {
+                    await window.workspaceManager.awaitInitialized()
+                    _ = try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                    XCTAssertNil(window.agentModeViewModel.sessions[tab.id])
+                    window.windowStatesManager = registry
+                    if window === first || (!duplicateWrapper && !secondWindowArrivesDuringHydration) { registry.registerWindowState(window) }
+                }
+                defer {
+                    if registry.allWindows.contains(where: { $0 === second }) { registry.unregisterWindowState(second) }
+                    registry.unregisterWindowState(first)
+                }
+                registry.loadWindowRestoreSessionIfNeeded()
+                let active = try XCTUnwrap(first.workspaceManager.activeWorkspace)
+                let session = AgentSession(id: sessionID, workspaceID: active.id, composeTabID: tab.id, name: "Saved", agentKind: AgentProviderKind.claudeCode.rawValue)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(session, for: active)
+                let router = AppDeepLinkRouter(windowStatesManager: registry, workspaceStore: f.runtime.workspaceStore)
+                let url = try XCTUnwrap(URL(string: "repoprompt-ce://agent/session?workspace_id=\(workspace.id)&session_id=\(sessionID)&window_id=\(first.windowID)"))
+
+                for window in [first, second] {
+                    await window.workspaceManager.awaitOwnSavesForWindowClose()
+                    window.workspaceManager.resetWorkspaceSaveDiagnosticsForTesting()
+                }
+                let before = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(active.id)
+                XCTAssertNotNil(before)
+                XCTAssertNil(before?.revisions.dirtyRevision)
+                if secondWindowArrivesDuringHydration {
+                    await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
+                        if id == sessionID { await MainActor.run { registry.registerWindowState(second) } }
+                    }
+                    await router.route(url: url)
+                    await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
+                    XCTAssertTrue(registry.allWindows.contains { $0 === second }, "The competing carrier arrived during hydration")
+                } else {
+                    await router.route(url: url)
+                    XCTAssertNil(first.agentModeViewModel.sessions[tab.id], "Ambiguity must stop hydration")
+                }
+                XCTAssertNil(second.agentModeViewModel.sessions[tab.id])
+                for window in [first, second] {
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, selected.id)
+                    XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), stashes.map(\.id))
+                    XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.tab.id), stashes.map(\.tab.id))
+                    XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.last?.tab.activeAgentSessionID, originalSessionID)
+                    XCTAssertFalse(window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tab.id } ?? true)
+                    await window.workspaceManager.awaitOwnSavesForWindowClose()
+                    XCTAssertEqual(window.workspaceManager.workspaceSaveDiagnosticsForTesting(workspaceID: active.id).attemptCount, 0)
+                }
+                let snapshot = await f.runtime.workspaceStore.canonicalWorkspaceSnapshot(active.id)
+                let document = try XCTUnwrap(snapshot?.document)
+                let persisted = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                    documentBytes: document.documentBytes, fileURL: document.fileURL, preserveUnreadableDocument: false
+                )
+                XCTAssertEqual(persisted.stashedTabs.map(\.id), stashes.map(\.id))
+                XCTAssertEqual(persisted.stashedTabs.map(\.tab.id), stashes.map(\.tab.id))
+                XCTAssertEqual(persisted.stashedTabs.last?.tab.activeAgentSessionID, originalSessionID)
+                XCTAssertNil(snapshot?.revisions.dirtyRevision)
+                XCTAssertEqual(snapshot?.revisions.workingRevision, before?.revisions.workingRevision)
+                XCTAssertFalse(persisted.composeTabs.contains { $0.id == tab.id })
+            }
+        }
+
         func testWorkspaceLinkRefusesPreparedOwnerAppearingDuringHydration() async throws {
             final class Registry: PreparedAgentSessionRuntimeRegistry {
                 var preparedID: UUID?
@@ -6982,6 +7261,12 @@ import XCTest
         }
 
         // MARK: Construction
+
+        func makeWindow(intent: MainWindowOpenIntent, registry: WindowStatesManager) -> WindowState {
+            let window = WindowState(openIntentOverride: intent, windowStatesManager: registry, domainRuntime: runtime)
+            windows.append(window)
+            return window
+        }
 
         /// Production composition with its sole bridge; no NSWindow, registration, or server.
         func makeWindow(configureOracle: (@MainActor (OracleViewModel) -> Void)? = nil) -> WindowState {

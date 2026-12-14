@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // MARK: - Response rendering
@@ -205,6 +206,21 @@ enum AgentSessionLinkResponseRenderer {
         ])
     }
 
+    static func inventoryItemValue(_ item: DomainAgentSessionLinkInventoryItem, createdByYou: Bool) -> Value {
+        var fields: [String: Value] = [
+            "link_id": .string(item.linkID.uuidString),
+            "session_id": .string(item.targetSessionID.uuidString),
+            "name": AgentMCPToolHelpers.stringOrNull(item.displayName),
+            "capabilities": .array(item.capabilityNames.map { .string($0) }),
+            "managed": .bool(item.capabilities.contains(.manage)),
+            "created_by_you": .bool(createdByYou)
+        ]
+        if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: item.targetWorkspaceID, sessionID: item.targetSessionID) {
+            fields["deep_link"] = .string(url.absoluteString)
+        }
+        return .object(fields)
+    }
+
     static func targetEntryValue(
         _ state: DomainAgentSessionLinkTargetState,
         pendingSend projection: AgentSessionLinkPendingSendProjection = .empty
@@ -214,6 +230,9 @@ enum AgentSessionLinkResponseRenderer {
             "snapshot": snapshotValue(state),
             "wait_cursor": .string(state.waitCursor)
         ]
+        if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+            payload["deep_link"] = .string(url.absoluteString)
+        }
         payload.merge(
             pendingSendFields(projection, targetSessionID: state.sessionID)
         ) { _, new in new }
@@ -640,6 +659,9 @@ enum AgentSessionLinkResponseRenderer {
             if let state = result.targets.first {
                 payload["snapshot"] = snapshotValue(state)
                 payload["wait_cursor"] = .string(state.waitCursor)
+                if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+                    payload["deep_link"] = .string(url.absoluteString)
+                }
                 if let managedTargets {
                     payload["managed"] = .bool(managedTargets.contains(state.sessionID))
                 }

@@ -623,6 +623,17 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(unknownObject["context"], .null)
     }
 
+    func testUnboundRowsOmitDeepLink() throws {
+        let state = makeContextTargetState(context: nil)
+        XCTAssertNil(AgentSessionLinkResponseRenderer.pollTargetEntryValue(state, autoWakeSnooze: nil).objectValue?["deep_link"])
+        let result = DomainAgentSessionLinkWaitResult(outcome: .changed(sessionID: state.sessionID), targets: [state])
+        XCTAssertNil(AgentSessionLinkResponseRenderer.waitValue(result, isSingle: true).objectValue?["deep_link"])
+        let row = try XCTUnwrap(AgentSessionLinkResponseRenderer.waitValue(result, isSingle: false).objectValue?["targets"]?.arrayValue?.first?.objectValue)
+        XCTAssertNil(row["deep_link"])
+        let item = DomainAgentSessionLinkInventoryItem(linkID: state.linkID, generation: 1, observerSessionID: UUID(), targetSessionID: state.sessionID, displayName: nil, capabilities: [.poll], createdAt: Date(timeIntervalSince1970: 0))
+        XCTAssertNil(AgentSessionLinkResponseRenderer.inventoryItemValue(item, createdByYou: false).objectValue?["deep_link"])
+    }
+
     func testPollAndWaitRowsCarryTheSameContextLoad() throws {
         let load = try XCTUnwrap(DomainAgentSessionContextLoad(
             usedTokens: 210_000,
@@ -1649,6 +1660,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(first["workspace"], .string(originalWorkspaceName))
         XCTAssertEqual(replay["workspace"], first["workspace"])
         XCTAssertEqual(replay["session_id"], first["session_id"])
+        let createdID = try XCTUnwrap(first["session_id"]?.stringValue)
+        XCTAssertEqual(first["deep_link"], .string("repoprompt-ce://agent/session?workspace_id=\(workspace.id)&session_id=\(createdID)"))
+        XCTAssertEqual(replay["deep_link"], first["deep_link"])
         XCTAssertEqual(replay["duplicate"], .bool(true))
         XCTAssertEqual(first["lanes"], .string("1"))
         XCTAssertEqual(replay["lanes"], .string("1"))
@@ -1662,6 +1676,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let conflict = try await Self.executeObject(fixture.service, args: conflictArgs)
         XCTAssertEqual(conflict["result"], .string("idempotency_conflict"))
         XCTAssertNil(conflict["workspace"])
+        XCTAssertNil(conflict["deep_link"])
         XCTAssertEqual(fixture.host.laneCreationCount, 1)
 
         AgentModelCatalogRuntime.shared.record([
@@ -1761,6 +1776,24 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseTargets([:]))
     }
 
+    func testListPollAndWaitExposeExactTargetWorkspaceDeepLink() async throws {
+        let fixture = try await makeReadReleaseFixture()
+        defer { fixture.tearDown() }
+        let target = fixture.target
+        XCTAssertNotEqual(target.workspaceID, fixture.observer.workspaceID)
+        let expected = Value.string("repoprompt-ce://agent/session?workspace_id=\(target.workspaceID)&session_id=\(target.sessionID)")
+        let list = try await Self.executeObject(fixture.service, args: ["op": .string("list")])
+        let item = try XCTUnwrap(list["items"]?.arrayValue?.first?.objectValue)
+        XCTAssertEqual(item["session_id"], .string(target.sessionID.uuidString))
+        XCTAssertEqual(item["deep_link"], expected)
+        let poll = try await Self.executeObject(fixture.service, args: ["op": .string("poll"), "session_id": .string(target.sessionID.uuidString)])
+        XCTAssertEqual(poll["deep_link"], expected)
+        XCTAssertNil(poll["snapshot"]?.objectValue?["deep_link"])
+        let wait = try await Self.executeObject(fixture.service, args: ["op": .string("wait"), "session_id": .string(target.sessionID.uuidString), "timeout_seconds": .int(0)])
+        XCTAssertEqual(wait["deep_link"], expected)
+        XCTAssertNil(wait["snapshot"]?.objectValue?["deep_link"])
+    }
+
     func testCursorOnlyWaitReplaysBothPolledTargetsAndSuccessorCursors() async throws {
         let fixture = try await makeReadReleaseFixture()
         defer { fixture.tearDown() }
@@ -1776,6 +1809,8 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             "op": .string("poll"), "session_ids": .array(requested)
         ])
         var rows = try XCTUnwrap(polled["targets"]?.arrayValue)
+        let expectedLinks = [second, fixture.target].map { Value.string("repoprompt-ce://agent/session?workspace_id=\($0.workspaceID)&session_id=\($0.sessionID)") }
+        XCTAssertEqual(rows.map { $0.objectValue?["deep_link"] }, expectedLinks.map(Optional.some))
         fixture.host.waitingOn = try XCTUnwrap(DomainAgentSessionWaitingOn(
             summary: "Waiting for LANE_OK", declaredAt: Date(timeIntervalSince1970: 1001)
         ))
@@ -1793,6 +1828,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             XCTAssertEqual(waited["triggered_session_id"], expectedResult == "changed" ? requested[0] : .null)
             XCTAssertNil(waited["unavailable_session_ids"])
             rows = try XCTUnwrap(waited["targets"]?.arrayValue)
+            XCTAssertEqual(rows.map { $0.objectValue?["deep_link"] }, expectedLinks.map(Optional.some))
         }
         XCTAssertEqual(rows.map { $0.objectValue?["session_id"] }, requested.map(Optional.some))
         let authorityState = await fixture.authority.snapshot()

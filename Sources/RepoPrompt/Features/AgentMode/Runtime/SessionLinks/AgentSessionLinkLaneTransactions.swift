@@ -199,6 +199,7 @@ struct AgentSessionLaneCreateReceipt: Equatable {
     var refusalStage: String?
     /// Original destination display name, preserved on replay; not a live location or selector.
     var workspaceName: String?
+    var targetWorkspaceID: UUID?
 
     static func refused(_ reason: Reason, laneCount: Int = 0) -> Self {
         Self(

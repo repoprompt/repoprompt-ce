@@ -1120,6 +1120,44 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
 
     // MARK: Budgets
 
+    func testInventoryDeepLinksRespectWorkspacePresenceAndBudget() throws {
+        let workspaceID = try XCTUnwrap(UUID(uuidString: "11111111-1111-1111-1111-111111111111"))
+        let items = try (0 ..< 30).map { index in
+            let targetSessionID = try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", index)))
+            return AgentSessionLinkPromptInventoryItem(
+                targetSessionID: targetSessionID,
+                displayName: "Lane \(index) & \"review\"",
+                capabilityNames: ["poll", "read", "wait"],
+                targetWorkspaceID: index == 0 ? nil : workspaceID
+            )
+        }
+        func render(_ items: [AgentSessionLinkPromptInventoryItem]) -> String {
+            AgentSessionLinkPrompts.render(kind: .inventory, inventory: inventory(items: items), toolReference: "agent_session_link")
+        }
+        let ordinary = render(items)
+        XCTAssertLessThanOrEqual(ordinary.utf8.count, AgentSessionLinkPrompts.maximumRenderedBytes)
+        XCTAssertFalse(ordinary.contains("omitted_link_count"))
+        XCTAssertEqual(ordinary, render(Array(items.reversed())))
+        for item in items {
+            let row = try XCTUnwrap(ordinary.split(separator: "\n").first { $0.contains("<session id=\"\(item.targetSessionID)\"") })
+            if item.targetWorkspaceID == nil {
+                XCTAssertFalse(row.contains("deep_link="))
+            } else {
+                XCTAssertTrue(row.contains("deep_link=\"repoprompt-ce://agent/session?workspace_id=\(workspaceID)&amp;session_id=\(item.targetSessionID)\""))
+            }
+        }
+        let heavy = items.map {
+            AgentSessionLinkPromptInventoryItem(targetSessionID: $0.targetSessionID, displayName: String(repeating: "&", count: 256), capabilityNames: $0.capabilityNames, targetWorkspaceID: $0.targetWorkspaceID)
+        }
+        let truncated = render(heavy)
+        XCTAssertLessThanOrEqual(truncated.utf8.count, AgentSessionLinkPrompts.maximumRenderedBytes)
+        XCTAssertTrue(truncated.contains("omitted_link_count"))
+        XCTAssertEqual(truncated, render(Array(heavy.reversed())))
+        for row in truncated.split(separator: "\n") where row.contains("deep_link=") {
+            XCTAssertTrue(row.hasSuffix("\" />"))
+        }
+    }
+
     func testOrdinaryInventoryIncludesEveryLink() {
         let items = (0 ..< 10).map { index in
             item(String(format: "0000000%d-0000-0000-0000-000000000001", index), name: "Session \(index)")

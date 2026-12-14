@@ -1,7 +1,8 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 enum AppDeepLinkURLScheme {
-    static let canonical = "repoprompt-ce"
+    static let canonical = AgentSessionDeepLink.scheme
     static let legacy = "repoprompt"
 
     static func isSupported(_ scheme: String?) -> Bool {
@@ -239,7 +240,40 @@ struct AgentOversightDeepLinkOperation: Hashable {
     }
 }
 
+struct AgentSessionLookupDeepLinkRoute: Equatable {
+    let opensWorkspace: Bool
+    let workspaceID: UUID
+    let sessionID: UUID
+    let windowID: Int?
+    let interactionID: UUID?
+
+    init?(_ components: URLComponents, opensWorkspace: Bool) {
+        guard components.user == nil, components.password == nil, components.port == nil, components.fragment == nil else { return nil }
+        var values: [String: String] = [:]
+        let keys = ["workspace_id", "session_id", "window_id"] + (opensWorkspace ? [] : ["interaction_id"])
+        for item in components.queryItems ?? [] where keys.contains(item.name) {
+            guard values[item.name] == nil, let value = item.value else { return nil }
+            values[item.name] = value
+        }
+        func uuid(_ key: String) -> UUID? {
+            guard let value = values[key], value.utf8.count == 36 else { return nil }
+            return UUID(uuidString: value)
+        }
+        guard let workspaceID = uuid("workspace_id"), let sessionID = uuid("session_id") else { return nil }
+        let windowID = values["window_id"].flatMap { Int($0) }
+        let interactionID = uuid("interaction_id")
+        guard values["window_id"] == nil || windowID != nil,
+              values["interaction_id"] == nil || interactionID != nil else { return nil }
+        self.opensWorkspace = opensWorkspace
+        self.workspaceID = workspaceID
+        self.sessionID = sessionID
+        self.windowID = windowID
+        self.interactionID = interactionID
+    }
+}
+
 enum AppDeepLinkRoute: Equatable {
+    case sessionLookup(AgentSessionLookupDeepLinkRoute)
     case workspace(WorkspaceDeepLinkRoute)
     case agentSession(AgentSessionDeepLinkRoute)
     case legacyURL(URL)
@@ -252,7 +286,19 @@ enum AppDeepLinkRoute: Equatable {
             return .unsupported
         }
 
-        if components.host?.lowercased() == "agent" {
+        let host = components.host?.lowercased()
+        let opensWorkspace = host == "workspace" && components.path == "/open"
+        if opensWorkspace || (host == "agent" && components.path == "/session") {
+            let items = components.queryItems ?? []
+            if items.contains(where: { $0.name == "session_id" }), !items.contains(where: { $0.name == "tab_id" }) {
+                guard let route = AgentSessionLookupDeepLinkRoute(components, opensWorkspace: opensWorkspace) else {
+                    return .invalidSessionLookupRoute
+                }
+                return .route(.sessionLookup(route))
+            }
+        }
+
+        if host == "agent" {
             if components.path == "/oversight" {
                 guard let operations = AgentOversightDeepLinkOperation.parse(components) else { return .invalidOversightRoute }
                 return .route(.agentOversight(operations))
@@ -352,6 +398,7 @@ struct NotificationUserInfoReader {
 
 enum AppDeepLinkURLParseResult: Equatable {
     case route(AppDeepLinkRoute)
+    case invalidSessionLookupRoute
     case invalidScopedRoute
     case invalidOversightRoute
     case invalidWorkspaceRoute

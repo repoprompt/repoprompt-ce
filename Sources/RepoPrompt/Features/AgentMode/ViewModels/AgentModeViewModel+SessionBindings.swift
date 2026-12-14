@@ -1041,7 +1041,8 @@ extension AgentModeViewModel {
         expectedTransition: PersistentBindingTransitionToken? = nil,
         requiresHydration: Bool = false,
         workspaceLink: Bool = false,
-        visitIntent: UUID? = nil
+        visitIntent: UUID? = nil,
+        bindingCommitIsCurrent: (@MainActor () -> Bool)? = nil
     ) async throws -> AgentPersistentSessionBindingIdentity {
         let owners = preparedSessionRuntimes
         let intent = visitIntent
@@ -1213,6 +1214,7 @@ extension AgentModeViewModel {
         }
         func validateRebindCommit() throws {
             guard !Task.isCancelled, !hasPreparedForWindowClose, preparationIsCurrent(),
+                  bindingCommitIsCurrent?() != false,
                   workspaceManager?.activeWorkspaceID == sourceWorkspaceID,
                   !workspaceLink || workspaceManager?.isSwitchingWorkspace == false,
                   persistentBindingTransitionIsCurrent(targetToken),
