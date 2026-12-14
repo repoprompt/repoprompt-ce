@@ -14,6 +14,100 @@ import XCTest
             var oldSaveObserved = false
         }
 
+        func testRelocateMissingFolderPreservesWorkspaceAndRootOrder() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let old = fixture.rootPaths[0]
+                let moved = old + "-moved"
+                try FileManager.default.moveItem(atPath: old, toPath: moved)
+                try await fixture.perform("relocate first root") {
+                    try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: moved), workspaceID: before.model.id)
+                }
+                let after = try await fixture.capturePassive()
+                // The retained root stays loaded. The relocated root is loaded after it,
+                // while the workspace and visible shells keep the user's original order.
+                assertPassiveConvergence(
+                    after, paths: [moved, fixture.rootPaths[1]],
+                    primaryLoadOrder: [fixture.rootPaths[1], moved]
+                )
+                XCTAssertEqual(after.disk.id, before.disk.id)
+                XCTAssertEqual(after.disk.name, before.disk.name)
+                XCTAssertEqual(after.disk.composeTabs.map(\.id), before.disk.composeTabs.map(\.id))
+            }
+        }
+
+        func testRelocateTwoMissingActiveFoldersOneAtATime() async throws {
+            for siblingBecameFile in [false, true] {
+                try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                    let paths = fixture.rootPaths
+                    let moved = paths.map { $0 + "-moved" }
+                    for (old, new) in zip(paths, moved) {
+                        try FileManager.default.moveItem(atPath: old, toPath: new)
+                    }
+                    if siblingBecameFile {
+                        try Data().write(to: URL(fileURLWithPath: paths[1]))
+                    }
+                    for index in paths.indices {
+                        try await fixture.perform("relocate missing root") {
+                            try await fixture.manager.relocateFolder(
+                                paths[index], to: URL(fileURLWithPath: moved[index]), workspaceID: fixture.workspace.id
+                            )
+                        }
+                        let saved = try await fixture.capturePassive()
+                        let expected = paths.indices.map { $0 <= index ? moved[$0] : paths[$0] }
+                        XCTAssertEqual(saved.model.repoPaths, expected)
+                        XCTAssertEqual(saved.disk.repoPaths, expected)
+                    }
+                    let restored = try await fixture.capturePassive()
+                    assertPassiveConvergence(restored, paths: moved)
+                }
+            }
+        }
+
+        func testRelocateOnlyInactiveFolderPreservesActiveRoots() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let old = fixture.rootPaths[0] + "-inactive"
+                let moved = old + "-moved"
+                try FileManager.default.createDirectory(atPath: old, withIntermediateDirectories: true)
+                let inactive = try await fixture.createAdditionalWorkspace(name: "Moved", repoPaths: [old])
+                try FileManager.default.moveItem(atPath: old, toPath: moved)
+                try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: moved), workspaceID: inactive.id)
+                let saved = try XCTUnwrap(fixture.manager.workspace(withID: inactive.id))
+                let bytes = try Data(contentsOf: fixture.manager.workspaceFileURL(for: saved))
+                XCTAssertEqual(try JSONDecoder().decode(WorkspaceModel.self, from: bytes).repoPaths, [moved])
+                let active = try await fixture.capturePassive()
+                assertPassiveConvergence(active, paths: fixture.rootPaths)
+            }
+        }
+
+        func testRelocateFolderRejectsMissingFileAndDuplicateDestinationsWithoutSaving() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let old = fixture.rootPaths[0]
+                let sibling = fixture.rootPaths[1]
+                try FileManager.default.moveItem(atPath: old, toPath: old + "-moved")
+                let alias = old + "-alias"
+                try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: sibling)
+                let nested = sibling + "/nested"
+                try FileManager.default.createDirectory(atPath: nested, withIntermediateDirectories: true)
+                do {
+                    try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: nested), workspaceID: before.model.id)
+                    XCTFail("Accepted an overlapping root")
+                } catch WorkspaceManagerViewModel.AddFolderError.nestedWithinExisting {}
+                for path in [old + "-missing", sibling + "/README.md", sibling, alias] {
+                    do {
+                        try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: path), workspaceID: before.model.id)
+                        XCTFail("Accepted an invalid replacement: \(path)")
+                    } catch let error as WorkspaceManagerViewModel.RelocationError {
+                        XCTAssertEqual(error, path == sibling || path == alias ? .duplicateFolder : .invalidFolder)
+                    }
+                }
+                let after = try await fixture.capturePassive()
+                XCTAssertEqual(after.model.repoPaths, before.model.repoPaths)
+                XCTAssertEqual(after.disk.repoPaths, before.disk.repoPaths)
+            }
+        }
+
         func testPassiveCheckpointDetectsOmittedActionReconciliationBeforeSeparateAdmissionRepairsIt() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
                 let before = try await fixture.capturePassive()
@@ -1224,13 +1318,14 @@ import XCTest
 
         private func assertPassiveConvergence(
             _ capture: WorkspaceAuthorityRootTestFixture.Capture, paths: [String],
+            primaryLoadOrder: [String]? = nil,
             file: StaticString = #filePath, line: UInt = #line
         ) {
             XCTAssertEqual(capture.model.repoPaths, paths, "manager roots", file: file, line: line)
             let working = try? JSONDecoder().decode(WorkspaceModel.self, from: capture.canonical.document.documentBytes)
             XCTAssertEqual(working?.repoPaths, paths, "canonical working roots", file: file, line: line)
             XCTAssertEqual(capture.disk.repoPaths, paths, "saved disk roots", file: file, line: line)
-            XCTAssertEqual(capture.primaryRoots.map(\.standardizedFullPath), paths, "primary store roots", file: file, line: line)
+            XCTAssertEqual(capture.primaryRoots.map(\.standardizedFullPath), primaryLoadOrder ?? paths, "primary store roots", file: file, line: line)
             XCTAssertEqual(capture.shellPaths, paths, "visible shell order", file: file, line: line)
             XCTAssertEqual(capture.readinessObservation.requestedRoots.map(\.standardizedFullPath), paths, "passive ordered coverage", file: file, line: line)
             XCTAssertEqual(capture.shellIDs, capture.readinessObservation.requestedRoots.map(\.id), "passive exact shell/store IDs", file: file, line: line)

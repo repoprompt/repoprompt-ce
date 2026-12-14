@@ -908,9 +908,8 @@ package final class CLIProcessRunner: Sendable {
         case let .spawnFileActionsFailed(operation, errnoValue):
             let message = String(cString: strerror(errnoValue))
             return .spawnFailed("Failed to configure spawn file actions (\(operation)) for \(command): \(message)")
-        case let .changeDirectoryFailed(path, errnoValue):
-            let message = String(cString: strerror(errnoValue))
-            return .spawnFailed("Unable to set working directory to \(path): \(message)")
+        case .changeDirectoryFailed:
+            return .spawnFailed(error.localizedDescription)
         case let .spawnAttributesFailed(operation, errnoValue):
             let message = String(cString: strerror(errnoValue))
             if let workingDirectory {

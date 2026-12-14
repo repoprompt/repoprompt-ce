@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -35,6 +36,19 @@ enum WorkspaceOpeningAvailability: LocalizedError, Equatable {
         case .documentUnavailable: "This workspace is unavailable. Choose another workspace or restore it in Manage Workspaces."
         case .foldersUnavailable: "This workspace’s folders are unavailable. Reconnect a folder or choose another workspace."
         }
+    }
+
+    static func canOpenDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && access(path, R_OK | X_OK) == 0
+    }
+
+    /// A permission or transient I/O failure is not evidence that a root moved.
+    static func isMissingFolder(_ rawPath: String) -> Bool {
+        guard let path = StandardizedPath.canonicalWorkspaceRootPath(rawPath) else { return false }
+        var info = stat()
+        guard stat(path, &info) == 0 else { return errno == ENOENT || errno == ENOTDIR }
+        return info.st_mode & S_IFMT != S_IFDIR
     }
 
     static func requireAvailable(_ snapshot: DomainWorkspaceSnapshot) async throws {

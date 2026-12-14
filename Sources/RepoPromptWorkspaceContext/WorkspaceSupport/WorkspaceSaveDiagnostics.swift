@@ -28,6 +28,7 @@ package struct WorkspaceSaveSource: Equatable, Hashable, ExpressibleByStringLite
     package static let setWorkspaceHiddenFromSnapshot = WorkspaceSaveSource("setWorkspaceHiddenFromSnapshot")
     package static let setWorkspaceColor = WorkspaceSaveSource("setWorkspaceColor")
     package static let consolidatedWorkspaceRestore = WorkspaceSaveSource("consolidatedWorkspaceRestore")
+    package static let rootRelocate = WorkspaceSaveSource("rootRelocate")
     package static let rootReorder = WorkspaceSaveSource("rootReorder")
     package static let rootRemove = WorkspaceSaveSource("rootRemove")
     package static let rootAdd = WorkspaceSaveSource("rootAdd")
