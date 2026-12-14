@@ -1546,10 +1546,18 @@ extension CodexAgentModeCoordinator {
             if let completedIdentity {
                 upgradeCodexFallbackHookGateOwnerBlocker(to: completedIdentity, session: session)
             }
+            var earlyCompletion: EarlyCompletion?
+            defer {
+                if let earlyCompletion, earlyCompletionsByDispatchOwner[earlyCompletion.owner] === earlyCompletion {
+                    earlyCompletionsByDispatchOwner.removeValue(forKey: earlyCompletion.owner)
+                    earlyCompletion.sender?.resume()
+                }
+            }
             let providerSuccessor = await codexFallbackSuccessorForCompletion(
                 turnID: turnID,
                 status: status,
                 completedIdentity: completedIdentity,
+                earlyCompletion: &earlyCompletion,
                 session: session
             )
             abandonCodexFallbackQueueBlockedByTerminalTurn(
