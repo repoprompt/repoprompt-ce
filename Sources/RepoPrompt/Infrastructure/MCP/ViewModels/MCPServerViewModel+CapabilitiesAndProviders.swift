@@ -1534,7 +1534,7 @@ extension MCPServerViewModel {
                 guard let self else { return nil }
                 return await resolveAgentSessionLinkObserverEndpoint(route: routeResources, metadata: metadata, targetWindow: targetWindow)
             },
-            runRouting: routeResources.identity.kind == .independent ? makeRunRouting(route: routeResources) : nil
+            runRouting: makeRunRouting(route: routeResources)
         )
     }
 

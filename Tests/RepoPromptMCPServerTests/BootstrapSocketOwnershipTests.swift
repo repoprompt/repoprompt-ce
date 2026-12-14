@@ -399,7 +399,7 @@ final class BootstrapSocketOwnershipTests: XCTestCase {
                 sessionToken: UUID().uuidString,
                 clientPid: Int(getpid()),
                 clientName: "RepoPrompt CLI (Interactive)",
-                protocolVersion: MCPBootstrapProtocol.currentVersion
+                protocolVersion: MCPBootstrapProtocol.legacyCompatibleVersion
             )
             var payload = try JSONEncoder().encode(request)
             payload.append(UInt8(ascii: "\n"))

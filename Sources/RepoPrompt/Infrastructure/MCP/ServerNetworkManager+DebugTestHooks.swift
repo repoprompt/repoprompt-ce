@@ -163,6 +163,22 @@ import SwiftUI
                 }
             }
 
+            func debugSetBootstrapRunBindingTicketForTesting(
+                _ ticket: String?,
+                connectionID: UUID,
+                pendingClientName: String? = nil
+            ) {
+                if let ticket = MCPBootstrapProtocol.sanitizedRunBindingTicket(ticket) {
+                    bootstrapRunBindingTicketByConnectionID[connectionID] = ticket
+                    if let pendingClientName {
+                        pendingConnections[connectionID] = pendingClientName
+                    }
+                } else {
+                    bootstrapRunBindingTicketByConnectionID.removeValue(forKey: connectionID)
+                    pendingConnections.removeValue(forKey: connectionID)
+                }
+            }
+
             func debugDirectAdmissionStateForTesting(connectionID: UUID) -> DebugDirectAdmissionState {
                 DebugDirectAdmissionState(
                     pendingClientID: pendingConnections[connectionID],

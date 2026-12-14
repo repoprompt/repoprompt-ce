@@ -35,10 +35,13 @@ extension ServerNetworkManager {
         typealias Result = ExternalClientSend.Response
     }
 
-    nonisolated static func directSendIdentityMatches(bootstrap: String?, initialized: String) -> Bool {
+    nonisolated static func directSendIdentityMatches(
+        bootstrap: String?, initialized: String, hasRunBindingTicket: Bool = false
+    ) -> Bool {
         let channels = [AgentsMapDirectSend.clientName, ExternalClientSend.clientName]
         guard channels.contains(initialized) || bootstrap.map({ channels.contains($0) }) == true else { return true }
-        return bootstrap == initialized
+        // A provider attempt and an independent direct client are disjoint roles.
+        return !hasRunBindingTicket && bootstrap == initialized
     }
 
     func recordAgentsMapApprovedPeer(
@@ -49,6 +52,7 @@ extension ServerNetworkManager {
         guard let generation = connectionLifecycleGenerationByID[connectionID],
               isCurrentConnection(connectionID, lifecycleGeneration: generation),
               bootstrapObservedPeerPIDByConnectionID[connectionID] == Int(peer.pid),
+              bootstrapRunBindingTicketByConnectionID[connectionID] == nil,
               peer.effectiveUID == geteuid(),
               ServerController.bundledRepoPromptHelperIdentity(peerPID: peer.pid) == peer,
               isIndependentAgentsMapPeer(peer)
@@ -109,6 +113,7 @@ extension ServerNetworkManager {
         guard isRunningState, let generation = connectionLifecycleGenerationByID[connectionID],
               isCurrentConnection(connectionID, lifecycleGeneration: generation),
               let connection = connections[connectionID] as? BootstrapSocketConnectionManager,
+              bootstrapRunBindingTicketByConnectionID[connectionID] == nil,
               let approvedPeer = agentsMapApprovedPeers[connectionID], approvedPeer.clientName == clientName,
               await connection.hasApprovedInitialization()
         else { return false }
@@ -130,6 +135,7 @@ extension ServerNetworkManager {
         return originAllowsExternal && isRunningState
             && isCurrentConnection(connectionID, lifecycleGeneration: generation)
             && agentsMapOrigin(connectionID) == origin
+            && bootstrapRunBindingTicketByConnectionID[connectionID] == nil
             && agentsMapApprovedPeers[connectionID] == approvedPeer
             && bootstrapObservedPeerPIDByConnectionID[connectionID] == Int(peer.pid)
             && ServerController.bundledRepoPromptHelperIdentity(peerPID: peer.pid) == peer

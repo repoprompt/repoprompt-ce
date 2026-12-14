@@ -2444,12 +2444,26 @@ actor InteractiveMCPClientSession {
         }
     }
 
-    private func sendHandshakeRequest(fd: Int32, deadline: ContinuousClock.Instant?) throws {
-        let request = MCPBootstrapRequest(
+    static func interactiveBootstrapRequest(
+        sessionToken: String, clientName: String, environment: [String: String]
+    ) throws -> MCPBootstrapRequest {
+        // A provider child must not drop its ticket and present as an independent direct sender.
+        if clientName == AgentsMapDirectSend.clientName || clientName == ExternalClientSend.clientName {
+            guard environment[MCPBootstrapProtocol.runBindingTicketEnvironmentKey] == nil else {
+                throw InteractiveSessionError.approvalDenied
+            }
+        }
+        return MCPBootstrapRequest(
             sessionToken: sessionToken,
             clientPid: Int(getpid()),
             clientName: clientName,
-            protocolVersion: MCPBootstrapProtocol.currentVersion
+            protocolVersion: MCPBootstrapProtocol.legacyCompatibleVersion
+        )
+    }
+
+    private func sendHandshakeRequest(fd: Int32, deadline: ContinuousClock.Instant?) throws {
+        let request = try Self.interactiveBootstrapRequest(
+            sessionToken: sessionToken, clientName: clientName, environment: ProcessInfo.processInfo.environment
         )
 
         guard let jsonData = try? JSONEncoder().encode(request) else {

@@ -284,6 +284,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let external = ExternalClientSend.clientName
         for channel in [map, external] {
             XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: channel, initialized: channel))
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(
+                bootstrap: channel, initialized: channel, hasRunBindingTicket: true
+            ))
             XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: nil, initialized: channel))
             XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: "codex", initialized: channel))
             XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: channel, initialized: "codex"))
@@ -293,6 +296,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: map, initialized: external))
         XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: external, initialized: map))
         XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: "helper", initialized: "codex"))
+        XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(
+            bootstrap: "codex", initialized: "codex", hasRunBindingTicket: true
+        ))
     }
 
     func testDirectSendRejectsProviderFromAnIndependentRoute() async throws {

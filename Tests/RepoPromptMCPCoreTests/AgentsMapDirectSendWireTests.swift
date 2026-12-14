@@ -6,6 +6,25 @@ import XCTest
 final class AgentsMapDirectSendWireTests: XCTestCase {
     private let id = "01234567-89ab-cdef-0123-456789abcdef"
 
+    func testDirectChannelsCannotSilentlyDiscardAnInheritedRunTicket() throws {
+        for channel in [AgentsMapDirectSend.clientName, ExternalClientSend.clientName] {
+            let request = try InteractiveMCPClientSession.interactiveBootstrapRequest(
+                sessionToken: id, clientName: channel, environment: [:]
+            )
+            XCTAssertEqual(request.protocolVersion, MCPBootstrapProtocol.legacyCompatibleVersion)
+            XCTAssertEqual(request.clientName, channel)
+            XCTAssertNil(request.runBindingTicket)
+            for value in ["", UUID().uuidString] {
+                XCTAssertThrowsError(try InteractiveMCPClientSession.interactiveBootstrapRequest(
+                    sessionToken: id, clientName: channel,
+                    environment: [MCPBootstrapProtocol.runBindingTicketEnvironmentKey: value]
+                )) { error in
+                    guard case InteractiveSessionError.approvalDenied = error else { return XCTFail("Expected direct channel refusal") }
+                }
+            }
+        }
+    }
+
     func testDedicatedArgumentsRejectLegacySideEffectsAndAlternateBackends() {
         let cases: [([String], Bool)] = [
             (["--agents-map-send"], true),

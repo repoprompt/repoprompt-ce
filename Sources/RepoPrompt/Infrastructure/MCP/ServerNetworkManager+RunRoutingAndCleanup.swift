@@ -647,7 +647,8 @@ extension ServerNetworkManager {
         sessionKey: String?,
         runID: UUID?,
         windowID: Int?,
-        purpose: MCPRunPurpose?
+        purpose: MCPRunPurpose?,
+        ticketOwner: LiveRunAffinity.TicketOwner? = nil
     ) {
         guard !clientName.isEmpty, let sessionKey, let runID, let windowID else { return }
         let resolvedPurpose = purpose ?? runPolicyStateByRunID[runID]?.purpose ?? .unknown
@@ -658,7 +659,9 @@ extension ServerNetworkManager {
             for: clientName,
             in: Array(liveRunAffinityByClientSession.keys)
         )
+        let previous = liveRunAffinityByClientSession[storageKey]?[sessionKey]
         liveRunAffinityByClientSession[storageKey, default: [:]][sessionKey] = LiveRunAffinity(
+            ticketOwner: ticketOwner ?? (previous?.runID == runID ? previous?.ticketOwner : nil),
             windowID: windowID,
             runID: runID,
             purpose: resolvedPurpose,
@@ -690,6 +693,7 @@ extension ServerNetworkManager {
             return nil
         }
         let refreshed = LiveRunAffinity(
+            ticketOwner: affinity.ticketOwner,
             windowID: cached.windowID,
             runID: affinity.runID,
             purpose: cached.purpose,
@@ -948,6 +952,9 @@ extension ServerNetworkManager {
         for key in Array(pendingPoliciesByClient.keys) {
             pendingPoliciesByClient[key]?.removeAll { $0.id == receipt.policyID }
             if pendingPoliciesByClient[key]?.isEmpty == true { pendingPoliciesByClient.removeValue(forKey: key) }
+        }
+        if routeOwner.identity.kind == .legacyWindow {
+            await drainWindowDiscoveryChildren(ownedBy: receipt)
         }
         let connections = runCleanupOwnershipByConnectionID.compactMap { $0.value.policyID == receipt.policyID ? $0.key : nil }
         for connectionID in connections {

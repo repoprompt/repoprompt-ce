@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 
 // The `agent_session_link` MCP tool surface: argument validation, operation dispatch, the
 // per-response untrusted-content notice, and response rendering.
@@ -874,8 +875,11 @@ struct AgentSessionLinkMCPToolService {
     // MARK: - wait
 
     func executeWait(args: [String: Value]) async throws -> Value {
-        let timeoutSeconds = try AgentMCPToolHelpers.parseTimeoutSeconds(args["timeout_seconds"])
+        let requestedTimeoutSeconds = try AgentMCPToolHelpers.parseTimeoutSeconds(args["timeout_seconds"])
             ?? Self.defaultWaitTimeoutSeconds
+        let deadline = MCPInvocationContextBridge.current?.budget?.effectiveWaitDeadline(
+            requestedWaitSeconds: requestedTimeoutSeconds, anchorToIngress: true
+        ).deadline
         let capturedInput = captureWaitInput()
         let observerEndpoint = try await resolveCallerEndpointIdentity()
         // Rehydration may resolve an endpoint unavailable at capture time. Preserve upstream wait
@@ -922,7 +926,8 @@ struct AgentSessionLinkMCPToolService {
             let waitResult = await bridge.wait(
                 requests: waitRequests,
                 until: predicate,
-                timeoutSeconds: timeoutSeconds,
+                timeoutSeconds: requestedTimeoutSeconds,
+                deadline: deadline,
                 observerInput: observerInput
             )
             if waitResult.interruptedByLocalInput {

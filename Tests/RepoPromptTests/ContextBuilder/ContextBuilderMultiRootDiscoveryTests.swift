@@ -2738,6 +2738,14 @@ import XCTest
     @MainActor
     final class ContextBuilderAgentRunAbortTests: XCTestCase {
         func testAbortingInvokingRunDuringDiscoveryDisposesProviderAndLeavesNoSpinnerOrExecution() async throws {
+            try await checkAbortedDiscovery(connectChild: false)
+        }
+
+        func testAbortingRoutedDiscoveryRemovesOnlyItsOwnChildBeforeFixtureShutdown() async throws {
+            try await checkAbortedDiscovery(connectChild: true)
+        }
+
+        private func checkAbortedDiscovery(connectChild: Bool) async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: ["A", "B", "Unrelated"], routedRuntime: true) { driver in
                 let context = try await driver.resolve()
                 let parent = try await driver.fixture.perform("actual invoking Agent Mode socket") {
@@ -2752,7 +2760,14 @@ import XCTest
                 // Hold the discovery provider mid-stream: the thread is aborted *during* discovery.
                 let streaming = XCTestExpectation(description: "discovery provider stream held")
                 let gate = driver.fixture.makeGate()
-                driver.streamBody = { _ in
+                var childID: UUID?
+                var sessionToken: String?
+                driver.streamBody = { runID in
+                    if connectChild {
+                        let child = try await driver.connectChild(runID: runID)
+                        childID = child.connectionID
+                        sessionToken = child.server.capabilityToken
+                    }
                     streaming.fulfill()
                     await gate.wait()
                 }
@@ -2807,6 +2822,18 @@ import XCTest
                 await request.value
                 try await driver.assertReleased(runID: nestedRunID)
                 try await driver.assertLeaseFailedExactlyOnce(runID: nestedRunID)
+                if connectChild {
+                    let child = try XCTUnwrap(childID)
+                    let network = ServerNetworkManager.shared
+                    let token = try XCTUnwrap(sessionToken)
+                    let blocked = await network.isSessionBlocked(token)
+                    XCTAssertFalse(blocked, "Ending one child must allow the same provider session to reconnect")
+                    let state = await network.debugDirectAdmissionStateForTesting(connectionID: child)
+                    XCTAssertNil(state.connectionLifecycleGeneration)
+                    XCTAssertNil(state.indexedClientID)
+                    let invoking = await network.debugDirectAdmissionStateForTesting(connectionID: parent.connectionID)
+                    XCTAssertNotNil(invoking.connectionLifecycleGeneration)
+                }
                 // Teardown joins asynchronously after the aborted reply settles; it must complete exactly once.
                 XCTAssertEqual(observer.teardownCount, 1)
                 XCTAssertEqual(driver.streamStarts, 1)

@@ -78,6 +78,7 @@ extension ServerNetworkManager {
                 sessionToken: sessionToken,
                 clientPid: clientPid,
                 observedKernelPeerPID: processIdentity.observedKernelPID,
+                runBindingTicket: processIdentity.runBindingTicket,
                 clientName: clientName,
                 clientFD: committedFD
             )
@@ -363,13 +364,14 @@ extension ServerNetworkManager {
         connectionID: UUID,
         sessionToken: String,
         clientPid: Int,
-        observedKernelPeerPID: Int? = nil,
+        observedKernelPeerPID: Int?,
+        runBindingTicket: String?,
         clientName: String?,
         clientFD: Int32
     ) throws -> BootstrapSocketConnectionManager {
         let purpose = purposeForNewBootstrapConnection(
-            clientName: clientName,
-            sessionToken: sessionToken
+            clientName: clientName, sessionToken: sessionToken,
+            runBindingTicket: runBindingTicket, observedKernelPeerPID: observedKernelPeerPID
         )
 
         // Do not block first-frame MCP startup on MainActor/global settings during bootstrap.
@@ -425,6 +427,9 @@ extension ServerNetworkManager {
         if let observedKernelPID = processIdentity.observedKernelPID {
             bootstrapObservedPeerPIDByConnectionID[connectionID] = observedKernelPID
         }
+        if let runBindingTicket = processIdentity.runBindingTicket {
+            bootstrapRunBindingTicketByConnectionID[connectionID] = runBindingTicket
+        }
         callLimiters[connectionID] = MCPConnectionCallLimiters()
         connectionLifecycleGenerationByID[connectionID] = lifecycleGeneration
         bindSessionToken(sessionToken, to: connectionID)
@@ -479,10 +484,24 @@ extension ServerNetworkManager {
         windowCountAtConnectionTime[connectionID] = count
     }
 
-    private func purposeForNewBootstrapConnection(
-        clientName: String?,
-        sessionToken: String
+    func purposeForNewBootstrapConnection(
+        clientName: String?, sessionToken: String,
+        runBindingTicket: String?, observedKernelPeerPID: Int?
     ) -> MCPRunPurpose {
+        // Initialize instructions are fixed before admission. A ticketed helper must never
+        // inherit the oldest same-client policy while another run is starting.
+        if let runBindingTicket {
+            guard let clientName, !clientName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .unknown }
+            pruneExpiredPolicies(for: clientName)
+            if let entry = pendingPolicyEntry(matchingRunBindingTicket: runBindingTicket, for: clientName) {
+                return entry.policy.reservationConnectionID == nil ? entry.policy.purpose : .unknown
+            }
+            return ticketReconnectPolicy(
+                for: clientName, sessionKey: sessionToken,
+                observedHelperPID: observedKernelPeerPID, ticket: runBindingTicket
+            )?.purpose ?? .unknown
+        }
+
         if let existingConnectionID = existingConnectionID(forSessionToken: sessionToken),
            let existingPurpose = runPurposeByConnection[existingConnectionID],
            existingPurpose != .unknown
@@ -637,7 +656,10 @@ extension ServerNetworkManager {
         }
 
         let bootstrapClientName = pendingConnections[connectionID]
-        guard Self.directSendIdentityMatches(bootstrap: bootstrapClientName, initialized: clientInfo.name) else {
+        guard Self.directSendIdentityMatches(
+            bootstrap: bootstrapClientName, initialized: clientInfo.name,
+            hasRunBindingTicket: bootstrapRunBindingTicketByConnectionID[connectionID] != nil
+        ) else {
             pendingConnections.removeValue(forKey: connectionID)
             return false
         }
@@ -871,6 +893,7 @@ extension ServerNetworkManager {
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+            bootstrapRunBindingTicketByConnectionID.removeValue(forKey: id)
             agentsMapApprovedPeers.removeValue(forKey: id)
             automaticAgentAdmissions.removeValue(forKey: id)
             #if DEBUG
@@ -976,6 +999,7 @@ extension ServerNetworkManager {
         preassignedConnections.removeAll()
         policyGenerationByConnectionID.removeAll()
         pendingPoliciesByClient.removeAll()
+        bootstrapRunBindingTicketByConnectionID.removeAll()
         agentsMapApprovedPeers.removeAll()
         expectedAgentPIDsByClient.removeAll()
         expectedAgentPIDsByRunID.removeAll()
