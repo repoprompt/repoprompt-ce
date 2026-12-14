@@ -290,7 +290,16 @@ extension WorkspaceManagerViewModel {
                     }
                     throw CancellationError()
                 }
-                throw completionError ?? error
+                // A workspace with several moved folders cannot finish loading
+                // until the last one is repaired. A persisted relocation is still
+                // valid when the missing folder is an unchanged sibling.
+                guard source == .rootRelocate, completionError == nil,
+                      let failure = error as? WorkspaceRootReadinessFailure,
+                      case let .rootsUnavailable(availability) = failure.reason,
+                      availability == .missingDirectory || availability == .notDirectory,
+                      await Self.relocatedRootIsAvailable(previous: context.previousPaths, proposed: context.proposedPaths),
+                      workspace(withID: context.workspaceID)?.repoPaths == context.proposedPaths
+                else { throw completionError ?? error }
             }
         } else {
             pendingRepoPathSyncWorkspaceIDs.insert(context.workspaceID)
@@ -393,6 +402,16 @@ extension WorkspaceManagerViewModel {
         }
     }
 
+    private static func relocatedRootIsAvailable(previous: [String], proposed: [String]) async -> Bool {
+        guard previous.count == proposed.count else { return false }
+        let changed = proposed.indices.filter { previous[$0] != proposed[$0] }
+        guard changed.count == 1, let index = changed.first else { return false }
+        return await Task.detached(priority: .utility) {
+            WorkspaceOpeningAvailability.canOpenDirectory(proposed[index])
+                && proposed.indices.contains { $0 != index && WorkspaceOpeningAvailability.isMissingFolder(proposed[$0]) }
+        }.value
+    }
+
     enum RelocationError: LocalizedError {
         case staleRoot, invalidFolder, duplicateFolder
 
@@ -417,8 +436,7 @@ extension WorkspaceManagerViewModel {
         let resolved = try await Task.detached(priority: .userInitiated) {
             guard WorkspaceOpeningAvailability.isMissingFolder(oldPath) else { throw RelocationError.staleRoot }
             let directory = replacement.resolvingSymlinksInPath()
-            let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isReadableKey])
-            guard values?.isDirectory == true, values?.isReadable == true else { throw RelocationError.invalidFolder }
+            guard WorkspaceOpeningAvailability.canOpenDirectory(directory.path) else { throw RelocationError.invalidFolder }
             let siblings = otherPaths.map { URL(fileURLWithPath: $0, isDirectory: true).resolvingSymlinksInPath().path }
             return (directory.path, siblings)
         }.value
@@ -432,8 +450,8 @@ extension WorkspaceManagerViewModel {
         }
         var proposed = paths
         proposed[index] = path
+        defer { refreshWorkspaceOpeningAvailability() }
         try await performExplicitRootEdit(proposedPaths: proposed, workspaceID: workspaceID, source: .rootRelocate)
-        refreshWorkspaceOpeningAvailability()
     }
 
     enum AddFolderError: LocalizedError {

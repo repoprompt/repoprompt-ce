@@ -38,6 +38,11 @@ enum WorkspaceOpeningAvailability: LocalizedError, Equatable {
         }
     }
 
+    static func canOpenDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && access(path, R_OK | X_OK) == 0
+    }
+
     /// A permission or transient I/O failure is not evidence that a root moved.
     static func isMissingFolder(_ rawPath: String) -> Bool {
         guard let path = StandardizedPath.canonicalWorkspaceRootPath(rawPath) else { return false }

@@ -106,7 +106,7 @@ struct OptimizedWorkspaceRow: View {
                         Spacer()
                         Button("Relocate Folder…") {
                             let panel = NSOpenPanel()
-                            panel.message = "Choose the new location of “\(path)”."
+                            panel.message = "Choose the new location of “\(path)”. Saved file selections and presets keep their previous paths."
                             panel.canChooseDirectories = true
                             panel.canChooseFiles = false
                             panel.allowsMultipleSelection = false
@@ -151,8 +151,11 @@ struct OptimizedWorkspaceRow: View {
         )
         .contentShape(RoundedRectangle(cornerRadius: 8))
         .workspaceColorContextMenu(selection: workspace.workspaceColor, onSelect: onSetColor)
-        .task(id: workspace.repoPaths) {
-            guard onRelocate != nil else { return }
+        .task(id: onRelocate == nil ? nil : workspace.repoPaths) {
+            guard onRelocate != nil else {
+                missingPaths = []
+                return
+            }
             let paths = workspace.repoPaths
             let missing = await Task.detached(priority: .utility) {
                 paths.filter(WorkspaceOpeningAvailability.isMissingFolder)
