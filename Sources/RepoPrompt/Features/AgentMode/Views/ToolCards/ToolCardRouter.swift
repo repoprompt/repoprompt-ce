@@ -235,8 +235,8 @@ enum ToolCardRouter {
         case "app_settings":
             return AnyView(AppSettingsResultCard(item: item))
         default:
-            if NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) != nil {
-                return AnyView(NativeToolResultCard(item: item, normalizedToolName: key))
+            if let presentation = NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) {
+                return AnyView(NativeToolResultCard(item: item, normalizedToolName: key, presentation: presentation))
             }
             return AnyView(UnknownToolResultCard(item: item, title: toolDisplayName(for: normalized ?? item.toolName)))
         }
