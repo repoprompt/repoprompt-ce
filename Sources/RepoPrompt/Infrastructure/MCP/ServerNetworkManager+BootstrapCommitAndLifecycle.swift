@@ -637,6 +637,10 @@ extension ServerNetworkManager {
         }
 
         let bootstrapClientName = pendingConnections[connectionID]
+        guard Self.directSendIdentityMatches(bootstrap: bootstrapClientName, initialized: clientInfo.name) else {
+            pendingConnections.removeValue(forKey: connectionID)
+            return false
+        }
         pendingConnections[connectionID] = clientInfo.name
         emitDashboardUpdate()
 
@@ -657,6 +661,12 @@ extension ServerNetworkManager {
         let approved = await approvalHandler(connectionID, clientInfo)
         guard isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
         connectionLog("Approval handler returned \(approved) for \(connectionID)")
+        if clientInfo.name == AgentsMapDirectSend.clientName || clientInfo.name == ExternalClientSend.clientName {
+            // This one-shot connection does not bind a window or warm the tool catalog.
+            pendingConnections.removeValue(forKey: connectionID)
+            return approved && bootstrapClientName == clientInfo.name
+                && agentsMapApprovedPeers[connectionID]?.clientName == clientInfo.name
+        }
         if approved {
             #if DEBUG
                 let diagnosticPolicy = oldestPendingPolicyEntry(for: clientInfo.name) { policy in
@@ -861,6 +871,7 @@ extension ServerNetworkManager {
             connectionLifecycleGenerationByID.removeValue(forKey: id)
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+            agentsMapApprovedPeers.removeValue(forKey: id)
             automaticAgentAdmissions.removeValue(forKey: id)
             #if DEBUG
                 debugDomainPeerIdentityByConnectionID.removeValue(forKey: id)
@@ -965,6 +976,7 @@ extension ServerNetworkManager {
         preassignedConnections.removeAll()
         policyGenerationByConnectionID.removeAll()
         pendingPoliciesByClient.removeAll()
+        agentsMapApprovedPeers.removeAll()
         expectedAgentPIDsByClient.removeAll()
         expectedAgentPIDsByRunID.removeAll()
         runPolicyStateByRunID.removeAll()

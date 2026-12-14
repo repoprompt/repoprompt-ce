@@ -17,7 +17,7 @@ struct WorkspaceColorDot: View {
     }
 }
 
-/// The `Workspace Color` context-menu section on Manage Workspaces rows: None plus the fixed
+/// The `Workspace Color` context-menu section on workspace rows and the window title: None plus the fixed
 /// palette, with a native checkmark on the current choice.
 struct WorkspaceColorMenuSection: View {
     let selection: WorkspaceColor?
@@ -61,5 +61,55 @@ extension View {
         } else {
             self
         }
+    }
+}
+
+/// Observed by the line and title menu only. A colour change need not redraw the session list.
+@MainActor
+final class WorkspaceAccentModel: ObservableObject {
+    struct State: Equatable {
+        var workspaceID: UUID?
+        var color: WorkspaceColor?
+    }
+
+    @Published private(set) var state = State()
+    private var activation: UInt64?
+    private(set) var menuAction: ((WorkspaceColor?) -> Void)?
+
+    func update(
+        workspaceID: UUID?,
+        color: WorkspaceColor?,
+        activation: UInt64,
+        menuAction: ((WorkspaceColor?) -> Void)?
+    ) {
+        let next = State(workspaceID: workspaceID, color: workspaceID == nil ? nil : color)
+        // A rapid switch away and back can leave the title unchanged. Refresh the
+        // captured menu even then, without invalidating the rest of the window.
+        guard next != state || self.activation != activation || (self.menuAction == nil) != (menuAction == nil) else { return }
+        self.activation = activation
+        self.menuAction = menuAction
+        state = next
+    }
+}
+
+struct WorkspaceAccentLine: View {
+    @ObservedObject var model: WorkspaceAccentModel
+
+    var body: some View {
+        if let color = model.state.color {
+            Rectangle()
+                .fill(color.color.opacity(0.85))
+                .frame(height: 2)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+struct WorkspaceTitleColorMenu: ViewModifier {
+    @ObservedObject var model: WorkspaceAccentModel
+
+    func body(content: Content) -> some View {
+        content.workspaceColorContextMenu(selection: model.state.color, onSelect: model.menuAction)
     }
 }

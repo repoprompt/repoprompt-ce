@@ -1343,6 +1343,21 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         XCTAssertEqual(completions(events).map(\.0), [[host]])
     }
 
+    func testResultWithTurnOpeningSingularResolvesAllConsumedInputsInOrder() throws {
+        let a = UUID(), b = UUID(), c = UUID()
+        var state = ClaudeNativeTurnCorrelation()
+        state.observeInit(initFrame)
+        state.register(a)
+        try state.observeActivity(assistant(a))
+        state.register(b)
+        state.register(c)
+
+        var frame = result([a, b, c])
+        frame["user_message_uuid"] = a.uuidString
+        XCTAssertEqual(try state.resolve(frame).inputIDs, [a, b, c])
+        XCTAssertFalse(state.hasOutstanding)
+    }
+
     func testMalformedGroupsFailAtomicallyAndInterruptBindingCannotMoveToLaterInput() throws {
         let a = UUID(), b = UUID()
         var state = ClaudeNativeTurnCorrelation()
@@ -1366,7 +1381,9 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         for malformed: [String: Any] in [
             ["user_message_uuids": [b.uuidString, "invalid"]],
             ["user_message_uuids": Array(repeating: b.uuidString, count: 65)],
-            ["user_message_uuids": [b.uuidString], "user_message_uuid": a.uuidString]
+            ["user_message_uuids": [b.uuidString], "user_message_uuid": a.uuidString],
+            ["user_message_uuids": [String](), "user_message_uuid": b.uuidString],
+            ["user_message_uuids": [b.uuidString], "user_message_uuid": "invalid"]
         ] {
             XCTAssertThrowsError(try state.resolve(malformed))
             XCTAssertTrue(state.hasOutstanding)

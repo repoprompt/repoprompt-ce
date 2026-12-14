@@ -123,12 +123,16 @@ class WorkspaceManagerViewModel: ObservableObject {
     var authorityRestoreClassificationAttemptID: UUID?
     var authorityRestoreClassificationCoverage: (protectedIDs: Set<UUID>, pendingScopedAttemptID: UUID?) = ([], nil)
     var lastAuthorityRecoveryClassificationSequence: UInt64 = 0
+    /// A new menu activation starts only on an ID change. Refreshing the same workspace
+    /// invalidates root reconciliation, but must leave its displayed colour actions usable.
+    private(set) var workspaceColorMenuGeneration: UInt64 = 0
     @Published private(set) var activeWorkspaceID: UUID? = nil {
         didSet {
             // Latched before the unchanged-ID return so a previously dangling ID that now
             // resolves still establishes history. Clearing never resets it.
             latchEstablishedWorkspaceSelectionIfValid()
             guard oldValue != activeWorkspaceID else { return }
+            workspaceColorMenuGeneration &+= 1
             rootActivationDidChange()
             workspaceSearchReadinessFence.publish(nil)
             refreshSelectionMirrorContextRevision()

@@ -107,9 +107,13 @@ struct AgentModeView: View {
                     },
                     onNewSession: {
                         navigationController.requestNewSession(agentModeVM: agentModeVM)
-                    },
-                    workspaceSticker: windowState.workspaceSticker
+                    }
                 )
+                .overlay(alignment: .top) {
+                    if navigationController.columnVisibility != .detailOnly {
+                        WorkspaceAccentLine(model: windowState.workspaceAccent)
+                    }
+                }
                 .navigationSplitViewColumnWidth(
                     min: sidebarMinWidth,
                     ideal: sidebarIdealWidth,
@@ -159,6 +163,11 @@ struct AgentModeView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                if navigationController.columnVisibility == .detailOnly {
+                    WorkspaceAccentLine(model: windowState.workspaceAccent)
+                }
+            }
         }
         .onAppear {
             navigationController.onAppear(

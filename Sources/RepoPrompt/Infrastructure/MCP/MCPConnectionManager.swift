@@ -787,6 +787,13 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     var bootstrapClaimedPIDByConnectionID: [UUID: Int] = [:]
     var bootstrapObservedPeerPIDByConnectionID: [UUID: Int] = [:]
+    var agentsMapApprovedPeers: [UUID: DirectClientPeer] = [:]
+    var agentsMapDirectSendService: AgentsMapDirectSendService?
+
+    struct DirectClientPeer: Equatable {
+        let identity: MCPApprovalProcessIdentity
+        let clientName: String
+    }
 
     struct AutomaticAgentAdmission {
         enum Source {

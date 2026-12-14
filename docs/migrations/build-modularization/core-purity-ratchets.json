@@ -27,9 +27,7 @@
       "main_actor": 2
     },
     "RepoPromptDomainRuntime": {
-      "dispatch_semaphore": 1,
       "import_core_graphics": 2,
-      "import_security": 1,
       "import_uniform_type_identifiers": 6,
       "userdefaults_standard": 1
     },
@@ -46,7 +44,6 @@
       "dispatch_semaphore": 7
     },
     "RepoPromptPersistence": {
-      "import_security": 1,
       "main_actor": 2
     },
     "RepoPromptProviderQuota": {
@@ -65,7 +62,7 @@
       "userdefaults_standard": 4
     },
     "RepoPromptWorkspaceContext": {
-      "import_combine": 21,
+      "import_combine": 3,
       "main_actor": 12
     }
   }

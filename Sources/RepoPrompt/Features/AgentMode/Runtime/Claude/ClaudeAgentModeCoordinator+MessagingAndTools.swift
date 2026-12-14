@@ -772,8 +772,10 @@ extension ClaudeAgentModeCoordinator {
                 let turnID: UUID
                 do {
                     defer { withdrawnVouchRevision = invalidateWakeUsageAfterSend(controller, previousVouch: previousVouch) }
+                    providerLaunchInput?.dispatchObservation?.beginAttempt()
                     turnID = try await controller.sendUserMessage(providerBoundText, configuration: configurationProof)
                 }
+                providerLaunchInput?.dispatchObservation?.confirmDispatch()
                 session.oracleBackgroundAwareness.accept(oracle)
                 recordOrdinaryDispatchAttempt()
                 if let parked {
@@ -819,6 +821,7 @@ extension ClaudeAgentModeCoordinator {
                 NativeAgentRuntimeControllerError.cancelledBeforeWrite
             {
                 inputAttemptChanged?(false)
+                providerLaunchInput?.dispatchObservation?.confirmNotAttempted()
                 // The controller guarantees zero writes for these typed refusals. Undo only this
                 // note's attempt marker, never a replacement's state or a transport failure.
                 if let attemptedParkedNoteID {
