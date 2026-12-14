@@ -90,6 +90,7 @@ final class ClaudeIntegratedAgentModeRunner {
         session.codexReasoningSegmentsByKey.removeAll()
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.claudeExpectedTurnIDs = [turnID]
         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         session.setRunningStatus("Thinking…", source: .transport)
@@ -280,6 +281,7 @@ final class ClaudeIntegratedAgentModeRunner {
         session.runState = .running
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
+        session.clearClaudeCooperativeSettlementHolds()
         session.claudeExpectedTurnIDs.removeAll()
         let parkedIDs = listener.providerTurnIDs.union(listener.pendingProviderTurnID.map { [$0] } ?? [])
         session.claudeExpectedTurnIDs.formUnion(parkedIDs)
@@ -708,10 +710,17 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 fallthrough
             case .settlementRecheck:
-                if abandonedProtectedIDs.contains(where: { completedProtectedStatuses[$0] != nil }),
-                   session.claudeExpectedTurnIDs.isEmpty, session.pendingClaudeSteeringInstructions.isEmpty,
+                let hasRetainedOutcome = answeredUnprotected
+                    || abandonedProtectedIDs.contains(where: { completedProtectedStatuses[$0] != nil })
+                if hasRetainedOutcome,
+                   !session.hasActiveClaudeCooperativeSettlementHolds(for: runAttemptID),
+                   session.claudeLiveSuccessorTurnIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
+                   session.claudeExpectedTurnIDs.isEmpty,
+                   session.pendingClaudeSteeringInstructions.isEmpty,
                    session.claudeSteeringFlushTask == nil
                 {
+                    session.pendingSupersedingTurnCompletions = 0
+                    session.claudeSupersedingProtectedTurnIDs.removeAll()
                     switch unprotectedTurnStatus {
                     case .completed: return .completed
                     case .cancelled: return .cancelled
@@ -722,9 +731,10 @@ final class ClaudeIntegratedAgentModeRunner {
                 continue eventLoop
             }
             if let knownHostIDs = hostIDsAtFirstSuccessor {
-                let activeHostIDs = session.claudeAcceptedHostTurnIDs
+                let activeHostIDs = session.claudeLegacyHostTurnIDs
                 if !activeHostIDs.subtracting(knownHostIDs).isEmpty {
-                    // A newly registered host input supersedes earlier provider work, not later starts.
+                    // Only a newly registered legacy superseding host input resets earlier
+                    // accumulated outcomes and live provider successors.
                     session.claudeLiveSuccessorTurnIDs.removeAll()
                     hostIDsAtFirstSuccessor = activeHostIDs
                     answeredUnprotected = false
@@ -744,7 +754,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     session.pendingSupersedingTurnCompletions += 1
                     if hasLivePredecessor {
                         if hostIDsAtFirstSuccessor == nil {
-                            hostIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                            hostIDsAtFirstSuccessor = session.claudeLegacyHostTurnIDs
                         }
                         session.claudeLiveSuccessorTurnIDs.insert(id)
                     }
@@ -855,7 +865,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 if settlement.answeredUnprotected || answersSuccessor {
                     if hostIDsAtFirstSuccessor == nil, !protectedIDs.isEmpty {
-                        hostIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                        hostIDsAtFirstSuccessor = session.claudeLegacyHostTurnIDs
                     }
                     unprotectedTurnStatus = strongest(unprotectedTurnStatus, turnStatus)
                 }
@@ -940,10 +950,14 @@ final class ClaudeIntegratedAgentModeRunner {
         )
         let answeredUnprotected = matched.count > explicitlyProtected.count + legacyProtectedCount
         let otherUnprotected = session.claudeExpectedTurnIDs.subtracting(session.claudeSupersedingProtectedTurnIDs)
+        let hasCooperativeHolds = session.hasActiveClaudeCooperativeSettlementHolds()
         // A later provider execution is already in this inbox. Keep its owner until
         // its result; an unread-tail handback cannot recover a consumed start event.
         // Pre-send predecessors remain protected but do not hold up the host answer.
+        // Active cooperative settlement holds unconditionally defer terminal publication
+        // while keeping answered UUIDs removed above.
         guard answeredUnprotected || previouslyAnsweredUnprotected,
+              !hasCooperativeHolds,
               liveSuccessorProviderIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
               answeredUnprotected || (session.pendingClaudeSteeringInstructions.isEmpty && session.claudeSteeringFlushTask == nil),
               !previouslyAnsweredUnprotected || otherUnprotected.isEmpty,
@@ -1107,6 +1121,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 session.pendingSupersedingTurnCompletions = 0
                 session.claudeSupersedingProtectedTurnIDs.removeAll()
                 session.claudeExpectedTurnIDs.removeAll()
+                session.clearClaudeCooperativeSettlementHolds()
                 guard shouldShutdownSession else { return nil }
                 let oldController = claudeCoordinator.prepareClaudeCancelSync(session)
                 return {

@@ -35,6 +35,8 @@ package extension AgentTabSession {
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeAcceptedHostTurnIDs.removeAll()
+        claudeLegacyHostTurnIDs.removeAll()
+        clearClaudeCooperativeSettlementHolds()
         let baseline = currentQuietBaseline()
         // Host-specific responsibilities stay here: Codex routing resets and
         // exactly-once MCP prepared-epoch consumption. The neutral attempt

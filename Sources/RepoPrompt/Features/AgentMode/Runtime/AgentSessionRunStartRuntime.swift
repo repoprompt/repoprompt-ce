@@ -496,10 +496,22 @@ final class AgentSessionRunStartRuntime {
               !owner.hasReleasedWriterClaims else { return false }
         // Claude Code preserves draft text and wakes current MCP waiters as soon
         // as the local steering request is accepted, then sends after MCP tools idle.
+        let deliveryMode: AgentTabSession.ClaudeSteeringDeliveryMode =
+            if session.selectedAgent.usesClaudeNativeRuntime,
+            session.runState == .running || session.runState == .waitingForApproval,
+            session.runID != nil,
+            session.activeRunAttemptID != nil,
+            let controller = session.claudeController,
+            session.supportsClaudeCooperativeSteeringForCurrentController {
+                .cooperativeNext(controllerID: ObjectIdentifier(controller as AnyObject))
+            } else {
+                .legacyInterrupt
+            }
         let steering = AgentTabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: session.runID,
             targetRunAttemptID: session.activeRunAttemptID,
+            deliveryMode: deliveryMode,
             providerText: wrappedText,
             attachments: attachments,
             taggedFileAttachments: taggedFiles,
@@ -514,7 +526,11 @@ final class AgentSessionRunStartRuntime {
         session.pendingClaudeSteeringInstructions.append(steering)
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         accepted?()
-        service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
+        if steering.isCooperative, let attemptID = steering.targetRunAttemptID {
+            session.acquireClaudeCooperativeSettlementHold(id: steering.id, attemptID: attemptID)
+        } else {
+            service.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
+        }
         Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(session.isMCPInstructionDispatchInProgress)")
         guard !session.isMCPInstructionDispatchInProgress else {
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingClaudeSteeringInstructions.count)")

@@ -4594,9 +4594,16 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
 
     private var configuration = SessionLinkNativeConfigurationFixture()
     private(set) var sentMessages: [String] = []
+    private(set) var sentDeliveries: [NativeAgentRuntimeUserMessageDelivery] = []
+    private(set) var permissionResponses: [(id: String, decision: AgentApprovalDecision)] = []
     private(set) var inputBoundaryCalls: [String] = []
     private var immediateReplyDuringSend = false
     private var rejectBeforeWrite = false
+    private var cooperativeSteeringSupported = false
+
+    func setSupportsCooperativeSteering(_ enabled: Bool) {
+        cooperativeSteeringSupported = enabled
+    }
 
     func setRejectBeforeWrite(_ enabled: Bool) {
         rejectBeforeWrite = enabled
@@ -4673,6 +4680,10 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         turnInFlight
     }
 
+    var supportsCooperativeSteering: Bool {
+        cooperativeSteeringSupported
+    }
+
     var events: AsyncStream<NativeAgentRuntimeEvent> {
         if let stream {
             return stream
@@ -4727,13 +4738,26 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     }
 
     func sendUserMessage(_ text: String, configuration proof: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
+        try await sendUserMessage(text, configuration: proof, delivery: .standard)
+    }
+
+    func sendUserMessage(
+        _ text: String,
+        configuration proof: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID {
         try configuration.validate(proof)
+        if delivery == .cooperativeNext, !cooperativeSteeringSupported {
+            await sendSuspension?()
+            throw NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
+        }
         if rejectBeforeWrite {
             await sendSuspension?()
             throw NativeAgentRuntimeControllerError.configurationNotCurrent
         }
-        inputBoundaryCalls.append("send")
+        inputBoundaryCalls.append(delivery == .cooperativeNext ? "send:cooperative" : "send")
         sentMessages.append(text)
+        sentDeliveries.append(delivery)
         if immediateReplyDuringSend {
             let id = UUID()
             lastSentTurnID = id
@@ -4793,6 +4817,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     }
 
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        permissionResponses.append((id, decision))
         inputBoundaryCalls.append("permission:\(id):\(decision)")
     }
 }
