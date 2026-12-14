@@ -4,6 +4,69 @@ import Security
 import XCTest
 
 final class KeychainServiceTests: XCTestCase {
+    func testSuccessorProbeIgnoresUnrelatedAndSuccessorServicesAndReadsNoPasswords() throws {
+        let fake = FakeSecItemClient { query, result in
+            XCTAssertEqual(query.stringValue(for: kSecClass), kSecClassGenericPassword as String)
+            XCTAssertEqual(query.stringValue(for: kSecMatchLimit), kSecMatchLimitAll as String)
+            XCTAssertNil(query.stringValue(for: kSecUseAuthenticationUI))
+            XCTAssertNil(query.stringValue(for: kSecAttrService))
+            XCTAssertEqual(query.boolValue(for: kSecUseDataProtectionKeychain), false)
+            XCTAssertEqual(query.boolValue(for: kSecReturnAttributes), true)
+            XCTAssertNil(query.boolValue(for: kSecReturnData))
+            result?.pointee = [
+                [kSecAttrService as String: "unrelated.service"],
+                [kSecAttrService as String: KeychainService.successorServiceName]
+            ] as NSArray
+            return errSecSuccess
+        }
+
+        XCTAssertFalse(try KeychainService.hasLegacyMigrationFootprint(secItemClient: fake))
+        XCTAssertEqual(fake.copyQueries.count, 1)
+        XCTAssertTrue(fake.operationLog.isEmpty)
+    }
+
+    func testSuccessorProbeFindsLegacyJournalAndOrphanedBridgeEntries() throws {
+        for service in [
+            KeychainService.legacyCanonicalServiceName,
+            KeychainService.officialV2ServiceName,
+            KeychainService.identityMigrationLegacyStateServiceName,
+            KeychainService.identityMigrationBridgeServiceNamePrefix + "00000000-0000-0000-0000-000000000001"
+        ] {
+            let fake = FakeSecItemClient { _, result in
+                result?.pointee = [[kSecAttrService as String: service]] as NSArray
+                return errSecSuccess
+            }
+            XCTAssertTrue(try KeychainService.hasLegacyMigrationFootprint(secItemClient: fake))
+        }
+    }
+
+    func testSuccessorProbeSeparatesAbsenceFromUnavailableOrIncompleteResults() throws {
+        XCTAssertFalse(try KeychainService.hasLegacyMigrationFootprint(
+            secItemClient: FakeSecItemClient { _, _ in errSecItemNotFound }
+        ))
+        XCTAssertThrowsError(try KeychainService.hasLegacyMigrationFootprint(
+            secItemClient: FakeSecItemClient { _, _ in errSecInteractionNotAllowed }
+        )) { error in
+            XCTAssertEqual(error as? KeychainService.KeychainError, .interactionNotAllowed)
+        }
+        XCTAssertThrowsError(try KeychainService.hasLegacyMigrationFootprint(
+            secItemClient: FakeSecItemClient { _, _ in errSecSuccess }
+        )) { error in
+            XCTAssertEqual(error as? KeychainService.KeychainError, .invalidData)
+        }
+    }
+
+    func testCommittedBridgeConflictProbeUsesOnlyTheSuccessorService() throws {
+        let fake = FakeSecItemClient { query, result in
+            XCTAssertEqual(query.stringValue(for: kSecAttrService), KeychainService.successorServiceName)
+            XCTAssertNil(query.boolValue(for: kSecReturnData))
+            result?.pointee = [[kSecAttrService as String: KeychainService.successorServiceName]] as NSArray
+            return errSecSuccess
+        }
+        XCTAssertTrue(try KeychainService.hasSuccessorCredentials(secItemClient: fake))
+        XCTAssertTrue(fake.operationLog.isEmpty)
+    }
+
     func testNoninteractiveReadAddsUISkip() throws {
         let fake = FakeSecItemClient { _, result in
             result?.pointee = Data("stored-value".utf8) as NSData

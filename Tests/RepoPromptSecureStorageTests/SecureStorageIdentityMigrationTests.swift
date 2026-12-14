@@ -330,6 +330,57 @@ final class SecureStorageIdentityMigrationTests: XCTestCase {
         )
     }
 
+    func testSuccessorWithAbsentJournalAndEmptyLegacyFootprintUsesStandaloneBackend() throws {
+        let backend = try XCTUnwrap(SecureStorageIdentityMigrationBootstrap.successorStandaloneBackend(
+            after: .absent,
+            hasLegacyFootprint: { false }
+        ))
+        XCTAssertTrue(backend.persistsValuesAcrossLaunches)
+        XCTAssertEqual(backend.serviceName, KeychainService.successorServiceName)
+        XCTAssertNotEqual(backend.serviceName, KeychainService.officialV2Shared.serviceName)
+        XCTAssertNil(SecureStorageIdentityMigrationBootstrap.successorStandaloneBackend(
+            after: .absent,
+            hasLegacyFootprint: { true }
+        ))
+    }
+
+    func testSuccessorDoesNotProbeForAnEmptyFootprintWhenTheJournalIsPreparing() {
+        XCTAssertNil(SecureStorageIdentityMigrationBootstrap.successorStandaloneBackend(
+            after: .preparing,
+            hasLegacyFootprint: {
+                XCTFail("A preparing journal already establishes a legacy footprint")
+                return false
+            }
+        ))
+    }
+
+    func testSuccessorFootprintProbeFailurePropagates() {
+        XCTAssertThrowsError(try SecureStorageIdentityMigrationBootstrap.successorStandaloneBackend(
+            after: .absent,
+            hasLegacyFootprint: { throw TestStateError.failed }
+        ))
+    }
+
+    func testCommittedBridgeStartupBlocksWhenSuccessorCredentialsAlsoExist() {
+        var installedBridge = false
+        let outcome = SecureStorageIdentityMigrationBootstrap.committedStartupOutcome(
+            loadManifest: { makeManifest(status: .committed) },
+            activate: { _ in
+                try SecureStorageIdentityMigrationBootstrap.verifySuccessorBridgeDoesNotConflict { true }
+                installedBridge = true
+            }
+        )
+
+        guard case let .blocked(error) = outcome else {
+            return XCTFail("Expected a credential store conflict to block activation")
+        }
+        XCTAssertEqual(
+            error as? SecureStorageIdentityMigrationBootstrap.SuccessorActivationError,
+            .conflictingCredentialStores
+        )
+        XCTAssertFalse(installedBridge)
+    }
+
     func testCommittedJournalWithoutMatchingBridgeManifestBlocks() {
         let manifest = makeManifest(status: .committed)
 

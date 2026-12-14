@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import LocalAuthentication
 import Security
 
 /// Controls whether a Keychain operation may display macOS authentication/approval UI.
@@ -655,6 +656,7 @@ struct ExistingKeychainItemAccessAttributeProvider: KeychainItemCreationAttribut
 package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Sendable {
     static let legacyCanonicalServiceName = "com.pvncher.repoprompt.ce.keychain"
     static let officialV2ServiceName = "com.pvncher.repoprompt.ce.developer-id.keychain.v2"
+    static let successorServiceName = "com.repoprompt.ce.developer-id.keychain.v1"
     static let identityMigrationBridgeServiceNamePrefix = "com.repoprompt.ce.identity-migration.keychain.v1."
     static let identityMigrationLegacyStateServiceName = "com.pvncher.repoprompt.ce.identity-migration.state.v2"
     static let localSelfSignedServiceNamePrefix = "com.pvncher.repoprompt.ce.local-self-signed."
@@ -662,6 +664,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
     static let appleDevelopmentDebugServiceNamePrefix = "com.repoprompt.ce.debug.apple-development."
 
     static let officialV2Shared = KeychainService(serviceName: officialV2ServiceName)
+    static let successorShared = KeychainService(serviceName: successorServiceName)
     static let debugShared = KeychainService(serviceName: debugServiceName)
 
     static func appleDevelopmentDebugServiceName(teamIdentifier: String) -> String {
@@ -700,6 +703,58 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
             return nil
         }
         return "\(identityMigrationBridgeServiceNamePrefix)\(attemptIdentifier)"
+    }
+
+    /// The classic search list is also the scope used by legacy and bridge reads.
+    /// An attribute search can see service names without reading password data.
+    static func hasLegacyMigrationFootprint(secItemClient: SecItemClient = SystemSecItemClient()) throws -> Bool {
+        let records = try migrationMetadata(secItemClient: secItemClient)
+        for record in records {
+            guard let service = record[kSecAttrService as String] as? String else {
+                throw KeychainError.invalidData
+            }
+            if service == legacyCanonicalServiceName || service == officialV2ServiceName
+                || service == identityMigrationLegacyStateServiceName
+                || service.hasPrefix(identityMigrationBridgeServiceNamePrefix)
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func hasSuccessorCredentials(secItemClient: SecItemClient = SystemSecItemClient()) throws -> Bool {
+        try !migrationMetadata(service: successorServiceName, secItemClient: secItemClient).isEmpty
+    }
+
+    private static func migrationMetadata(
+        service: String? = nil,
+        secItemClient: SecItemClient
+    ) throws -> [[String: Any]] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true,
+            kSecUseDataProtectionKeychain as String: false,
+            kSecUseAuthenticationContext as String: context
+        ]
+        query[kSecAttrService as String] = service
+
+        var result: AnyObject?
+        let status = secItemClient.copyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecItemNotFound:
+            return []
+        case errSecSuccess:
+            guard let records = result as? [[String: Any]], !records.isEmpty else {
+                throw KeychainError.invalidData
+            }
+            return records
+        default:
+            throw Self.keychainError(for: status)
+        }
     }
 
     let serviceName: String
@@ -769,7 +824,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
         var result: AnyObject?
         let status = secItemClient.copyMatching(referenceQuery as CFDictionary, &result)
         guard status == errSecSuccess else {
-            throw keychainError(for: status)
+            throw Self.keychainError(for: status)
         }
         guard let result else {
             throw KeychainItemAccessProviderError.invalidItemReference
@@ -777,7 +832,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
         return result
     }
 
-    private func keychainError(for status: OSStatus) -> KeychainError {
+    private static func keychainError(for status: OSStatus) -> KeychainError {
         switch status {
         case errSecItemNotFound:
             .itemNotFound
@@ -881,7 +936,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
             case errSecItemNotFound:
                 break
             default:
-                throw keychainError(for: updateStatus)
+                throw Self.keychainError(for: updateStatus)
             }
 
             try add(data, for: key, accessMode: accessMode)
@@ -927,7 +982,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
 
         let addStatus = secItemClient.add(addQuery as CFDictionary, nil)
         guard addStatus == errSecSuccess else {
-            throw keychainError(for: addStatus)
+            throw Self.keychainError(for: addStatus)
         }
         if itemAccessValidator != nil {
             try validateExistingItem(for: key, accessMode: accessMode)
@@ -955,7 +1010,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
             let status = secItemClient.copyMatching(itemQuery as CFDictionary, &result)
 
             guard status == errSecSuccess else {
-                throw keychainError(for: status)
+                throw Self.keychainError(for: status)
             }
 
             guard let data = result as? Data else {
@@ -1000,7 +1055,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
                   let validatedItem,
                   let itemAccessValidator
             else {
-                throw keychainError(for: status)
+                throw Self.keychainError(for: status)
             }
             let access = try itemAccessProvider.copyAccess(from: validatedItem)
             try itemAccessValidator.validate(access)
@@ -1009,7 +1064,7 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
                 || recoveryStatus == errSecItemNotFound
                 || recoveryStatus == errSecInvalidItemRef
             else {
-                throw keychainError(for: recoveryStatus)
+                throw Self.keychainError(for: recoveryStatus)
             }
 
             // Never follow a replacement item with another delete. The held
