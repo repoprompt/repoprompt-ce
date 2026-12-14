@@ -1749,30 +1749,38 @@ import XCTest
         }
 
         func testSlowFirstCatalogListResamplesInvalidatedResponse() async throws {
-            try await checkSlowFirstCatalogList(.fresh)
+            try await checkFirstCatalogList(.fresh)
         }
 
         func testSlowFirstCatalogListRejectsTwoInvalidatedResponses() async throws {
-            try await checkSlowFirstCatalogList(.invalidatedAgain)
+            try await checkFirstCatalogList(.invalidatedAgain)
         }
 
         func testSlowFirstCatalogListRejectsExpiredResampleBeforeCommit() async throws {
-            try await checkSlowFirstCatalogList(.expired)
+            try await checkFirstCatalogList(.expired)
         }
 
         func testSlowFirstCatalogListDoesNotResampleAcrossAdmissionReplacement() async throws {
-            try await checkSlowFirstCatalogList(.replacedAdmission)
+            try await checkFirstCatalogList(.replacedAdmission)
         }
 
         func testSlowFirstCatalogListRejectsAdmissionReplacementDuringResample() async throws {
-            try await checkSlowFirstCatalogList(.replacedDuringResample)
+            try await checkFirstCatalogList(.replacedDuringResample)
         }
 
-        private enum SlowListScenario {
+        func testImmediateFirstCatalogListRetryRejectsExpiredResponseBeforeCommit() async throws {
+            try await checkFirstCatalogList(.expired, firstDelay: .zero)
+        }
+
+        func testImmediateFirstCatalogListRetryRejectsReplacementDuringResample() async throws {
+            try await checkFirstCatalogList(.replacedDuringResample, firstDelay: .zero)
+        }
+
+        private enum FirstListScenario {
             case fresh, invalidatedAgain, expired, replacedAdmission, replacedDuringResample
         }
 
-        private func checkSlowFirstCatalogList(_ scenario: SlowListScenario) async throws {
+        private func checkFirstCatalogList(_ scenario: FirstListScenario, firstDelay: Duration = .milliseconds(450)) async throws {
             let stagedSamples = OSAllocatedUnfairLock(initialState: 0)
             try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID, client in
                 let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
@@ -1784,11 +1792,13 @@ import XCTest
                 let before = await manager.debugRunCatalogProjection(for: runID)
                 await manager.debugSetBeforeCatalogResponseCommitForTesting {
                     stagedSamples.withLock { $0 += 1 }
-                    // Cross the settling window at the first commit fence. Its start is already
-                    // later than request entry, so two seconds from here guarantees expiry.
+                    // Only slow samples cross the settling window here. Two seconds
+                    // from this fence always exceeds the original readiness deadline.
                     let clock = ContinuousClock()
                     let start = clock.now
-                    try? await clock.sleep(until: start.advanced(by: .milliseconds(450)))
+                    if firstDelay > .zero {
+                        try? await clock.sleep(until: start.advanced(by: firstDelay))
+                    }
                     @Sendable func replaceAdmission() async {
                         // Restore identical policy on the same socket with a new admission revision.
                         guard let original = await manager.runPolicyStateByRunID[runID] else { return XCTFail("Missing run policy") }

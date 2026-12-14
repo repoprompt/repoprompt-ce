@@ -187,7 +187,14 @@ extension ServerNetworkManager {
         var retryDelays: ArraySlice<Duration> = [.zero, .milliseconds(25), .milliseconds(75), .milliseconds(150)]
         while true {
             do {
-                return try await listToolsOnce(incarnation: incarnation)
+                if firstAttempt {
+                    return try await listToolsOnce(incarnation: incarnation)
+                }
+                // Even an immediate retry may suspend past the original wait or
+                // outlive the admission that qualified this first list.
+                return try await listToolsOnce(
+                    incarnation: incarnation, readinessDeadline: readinessDeadline, admissionIsCurrent: canResample
+                )
             } catch {
                 let invalidated = error is CatalogSampleRejected
                 if !invalidated {
