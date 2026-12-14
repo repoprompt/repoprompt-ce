@@ -1113,6 +1113,22 @@ extension AgentSessionLinkExecutionRuntime {
             && agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatchID)
     }
 
+    /// The first steer was refused, so its reservation is pending. Check the original live
+    /// Manage leases without claiming newer notices or consuming another local input.
+    func agentSessionLinkCanRetryManagedBaseline(
+        for session: TabSession, dispatchID: AgentSessionLinkPromptDispatchID,
+        claim: AgentSessionLinkOutboundPromptClaim, proof: AgentSessionLinkProviderInputRelease.Proof?
+    ) -> Bool {
+        AgentSessionLinkRuntimeBridge.shared.reconcileManagedMetadataAuthority()
+        guard commands.isAvailable(), sessions[session.tabID] === session,
+              agentSessionLinkEffectiveDispatchID(for: session, dispatchID: dispatchID) == claim.dispatchID,
+              let context = agentSessionLinkPromptContext(for: session),
+              agentSessionLinkPromptClaimStore.canRetryPendingClaim(claim, context: context) else { return false }
+        return AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
+            claim.baselineOnly, proof: proof, isCurrent: true, requiresLaneBatch: claim.dispatchID.isAutoWakeFamily
+        ).claim != nil
+    }
+
     /// Auth recovery has already paid its receipt. Preserve those immutable bytes rather than
     /// claiming a new batch, while still requiring current exact Manage at the final handoff.
     func agentSessionLinkHandoffAcceptedReplay(

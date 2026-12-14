@@ -1279,6 +1279,27 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
         states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
     }
 
+    /// A refused write has no acceptance revision. Only its original pending baseline is eligible.
+    package func canRetryPendingClaim(_ claim: AgentSessionLinkOutboundPromptClaim, context: AgentSessionLinkPromptContext) -> Bool {
+        guard let state = states[claim.observerSessionID], state.epochIdentity == context.epoch,
+              state.epochToken == claim.epochToken, isPending(claim),
+              context.inventory.observerSessionID == claim.observerSessionID else { return false }
+        if let membership = claim.membership,
+           membership.linkSetRevision != context.inventory.linkSetRevision || membership.hasLinks != !context.inventory.isEmpty
+        { return false }
+        guard let queue = claim.passiveQueue else { return true }
+        guard let snapshot = Self.deliverablePassiveBatch(context.passiveNotices, epoch: context.epoch, inventory: context.inventory),
+              snapshot.queueEpoch == queue.queueEpoch else { return false }
+        if snapshot.queueRevision == queue.queueRevision { return true }
+        // A newer correction can advance an existing status. Keep only the old receipt and
+        // only while the same links and target incarnations are still pending.
+        guard let passive = claim.passive, !passive.includesUnattributedOverflow,
+              passive.receipt.deliveredAttentionOccurrences.isEmpty else { return false }
+        return passive.receipt.deliveredStatuses.allSatisfy { delivered in
+            snapshot.entries.contains { $0.reference == delivered.reference && $0.targetEndpoint == delivered.targetEndpoint }
+        }
+    }
+
     /// Optional-returning form for the dispatches that cannot fail closed.
     ///
     /// Every ordinary provider dispatch treats "nothing owed" and "could not render" identically, so

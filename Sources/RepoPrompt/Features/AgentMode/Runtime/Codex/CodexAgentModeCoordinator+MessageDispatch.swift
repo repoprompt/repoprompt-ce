@@ -149,6 +149,7 @@ extension CodexAgentModeCoordinator {
         }
         let priorAuthRetryTurn = session.codexPendingAuthRetryTurn
         var preparedSteerAuthRetryTurn: AgentTabSession.CodexPendingAuthRetryTurn?
+        var unconfirmedSteerRetry = false
         let sendRunAttemptIDAtEntry = session.activeRunAttemptID
         let activeSendRunID = wasRunAlreadyActive ? session.runID : nil
         let activeSendRunAttemptID = wasRunAlreadyActive ? session.activeRunAttemptID : nil
@@ -848,6 +849,7 @@ extension CodexAgentModeCoordinator {
                     session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexSteerAccepted() }
                     persistenceRuntime?.scheduleSave(for: session)
                 }
+                var steerProof: AgentSessionLinkProviderInputRelease.Proof?
                 do {
                     preparedSteerAuthRetryTurn = session.codexPendingAuthRetryTurn
                     guard await providerLaunchInput?.validate(for: session) ?? true,
@@ -855,6 +857,7 @@ extension CodexAgentModeCoordinator {
                           await validateInputResources?() ?? true,
                           ownsPhysicalSendAfterProof(allowSelfNote: false) else { throw CancellationError() }
                     let proof = await linkExecutionRuntime?.agentSessionLinkProveProviderInput(for: session, claim: monitoring?.claim)
+                    steerProof = proof
                     guard ownsPhysicalSendAfterProof(allowSelfNote: false)
                     else { throw CancellationError() }
                     guard acquireFinalizedAgentSessionLinkDispatch() else { throw CancellationError() }
@@ -921,15 +924,39 @@ extension CodexAgentModeCoordinator {
                         persistenceRuntime?.scheduleSave(for: session)
                         throw mismatch
                     }
-                    guard case let .expectedTurnMismatch(expectedTurnID, actualTurnID, failure) = mismatch,
+                    guard case let .expectedTurnMismatch(expectedTurnID, actualTurnID, _) = mismatch,
                           let actualTurnID = actualTurnID?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !actualTurnID.isEmpty,
                           session.codexAuthoritativeActiveTurn == identity,
                           authoritativeCodexTurnIsCurrent(identity, session: session),
                           session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
-                    else {
-                        throw mismatch
+                    else { throw mismatch }
+
+                    /// The first RPC was refused. The same logical input still needs authority for a second write.
+                    func ownsRetry() -> Bool {
+                        session.activeRunOwnership == ownership && session.codexAuthoritativeActiveTurn == identity
+                            && authoritativeCodexTurnIsCurrent(identity, session: session)
+                            && ownsPhysicalSendAfterProof(allowSelfNote: false)
                     }
+                    func refuseRetry() -> CancellationError {
+                        if writerReceipt.disposition(for: session) == .current, session.activeRunOwnership == ownership {
+                            attemptedPhysicalSend = false
+                        }
+                        return CancellationError()
+                    }
+                    guard ownsRetry(),
+                          await providerLaunchInput?.validate(for: session) ?? true,
+                          ownsRetry(), await validateInputResources?() ?? true,
+                          ownsRetry(), await computerUsePhysicalDispatchIsCurrent(), ownsRetry() else { throw refuseRetry() }
+                    if let claim = releasedMonitoringClaim, !claim.managedMetadataRequirements.isEmpty,
+                       linkExecutionRuntime?.agentSessionLinkCanRetryManagedBaseline(
+                           for: session, dispatchID: promptDispatchID, claim: claim, proof: steerProof
+                       ) != true
+                    {
+                        guard !claim.dispatchID.isAutoWakeFamily else { throw refuseRetry() }
+                        releasedMonitoringClaim = nil
+                    }
+                    guard ownsRetry() else { throw refuseRetry() }
                     logCodex(
                         "[AgentModeVM] sendCodexNativeMessage: retrying turn/steer once expected=\(expectedTurnID) actual=\(actualTurnID)"
                     )
@@ -939,9 +966,6 @@ extension CodexAgentModeCoordinator {
                     )
                     session.codexPendingSteerLifecycleReconciliation = reconciliation
                     do {
-                        guard await computerUsePhysicalDispatchIsCurrent() else {
-                            return .preDispatchRejected(message: CodexComputerUseWorkflow.ineligibleMessage)
-                        }
                         // This logical input already crossed handoff. A bounded transport retry
                         // reuses only its exact baseline; optional inputs never replay.
                         let retryText = releasedMonitoringClaim.map { AgentSessionLinkPromptComposer.decorated(text, with: $0) } ?? text
@@ -953,38 +977,38 @@ extension CodexAgentModeCoordinator {
                         )
                         session.oracleBackgroundAwareness.accept(oracleAwareness)
                         recordAcceptedSteer()
-                        guard receipt.acceptedTurnID == actualTurnID else {
-                            throw CodexTurnSteerError.expectedTurnMismatch(
-                                expectedTurnID: expectedTurnID,
-                                actualTurnID: actualTurnID,
-                                failure: failure
-                            )
+                        /// A receipt proves delivery even when lifecycle preparation is unavailable.
+                        func ownsReconciliation(_ current: AgentTabSession.CodexAuthoritativeTurnIdentity) -> Bool {
+                            if current == identity {
+                                return session.codexPendingSteerLifecycleReconciliation == reconciliation
+                            }
+                            return current.turnID == actualTurnID && session.codexPendingSteerLifecycleReconciliation == nil
                         }
-                        guard await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
-                            expectedCurrentTurnID: identity.turnID,
-                            acceptedDispatchTurnID: actualTurnID
-                        ) else {
-                            throw CodexTurnSteerError.expectedTurnMismatch(
-                                expectedTurnID: expectedTurnID,
-                                actualTurnID: actualTurnID,
-                                failure: failure
-                            )
-                        }
-                        if session.codexPendingSteerLifecycleReconciliation == reconciliation,
-                           session.codexAuthoritativeActiveTurn != identity
+                        if writerReceipt.disposition(for: session) != .claimLost, session.activeRunOwnership == ownership,
+                           authoritativeCodexTurnIsCurrent(identity, session: session),
+                           let current = session.codexAuthoritativeActiveTurn, authoritativeCodexTurnIsCurrent(current, session: session),
+                           ownsReconciliation(current)
                         {
-                            session.codexPendingSteerLifecycleReconciliation = nil
+                            // A start for the provisional target may have consumed the marker. The
+                            // session follows that start, but the controller still tracks the original turn.
+                            session.codexPendingSteerLifecycleReconciliation = current.turnID == receipt.acceptedTurnID ? nil : .init(
+                                priorIdentity: current, acceptedDispatchTurnID: receipt.acceptedTurnID
+                            )
+                            if identity.turnID != receipt.acceptedTurnID {
+                                _ = await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
+                                    expectedCurrentTurnID: identity.turnID, acceptedDispatchTurnID: receipt.acceptedTurnID
+                                )
+                            }
                         }
                     } catch {
                         guard writerReceipt.disposition(for: session) != .claimLost else { throw error }
                         if session.codexPendingSteerLifecycleReconciliation == reconciliation {
                             session.codexPendingSteerLifecycleReconciliation = nil
                         }
-                        throw CodexTurnSteerError.expectedTurnMismatch(
-                            expectedTurnID: expectedTurnID,
-                            actualTurnID: actualTurnID,
-                            failure: failure
-                        )
+                        // Only a typed refusal of this write can authorize fallback. Even cancellation
+                        // after dispatch can leave the provider holding the input.
+                        unconfirmedSteerRetry = !(error is CodexTurnSteerError)
+                        throw error
                     }
                 } catch {
                     guard writerReceipt.disposition(for: session) != .claimLost else { throw error }
@@ -1113,7 +1137,7 @@ extension CodexAgentModeCoordinator {
                     dispatchID: promptDispatchID
                 )
             }
-            if error is CancellationError {
+            if !unconfirmedSteerRetry, error is CancellationError {
                 guard Self.capturedSendIsCurrent(
                     session: session,
                     sendRunID: sendRunID,
@@ -1169,7 +1193,7 @@ extension CodexAgentModeCoordinator {
             }
             session.codexPendingTurnKind = nil
             logCodex("[AgentModeVM] sendCodexNativeMessage: error - \(error)")
-            if await attemptManagedCodexAuthRecovery(
+            if !unconfirmedSteerRetry, await attemptManagedCodexAuthRecovery(
                 for: session,
                 issue: nil,
                 message: error.localizedDescription,
