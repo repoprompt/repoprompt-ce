@@ -1,8 +1,7 @@
 import Foundation
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 
-protocol CodexManagedAuthRPCClient: Sendable {
+package protocol CodexManagedAuthRPCClient: Sendable {
     func updateDefaultRequestTimeout(_ timeout: TimeInterval?) async
     func startIfNeeded() async throws
     func stop() async
@@ -14,32 +13,32 @@ protocol CodexManagedAuthRPCClient: Sendable {
     func subscribeNotifications() async -> AsyncStream<CodexAppServerClient.Notification>
 }
 
-protocol CodexManagedAuthRecovering: Sendable {
+package protocol CodexManagedAuthRecovering: Sendable {
     func refreshManagedAccount() async -> CodexManagedAuthRefreshResult
     func managedAccountSnapshot() async -> CodexManagedAccount?
     func startManagedChatgptLogin(
-        openURL: @MainActor @escaping @Sendable (URL) -> Void
+        openURL: @escaping @Sendable (URL) async -> Void
     ) async -> CodexManagedChatgptLoginResult
     func startManagedChatgptDeviceCodeLogin(
-        presentDeviceCode: @MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void
+        presentDeviceCode: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
     ) async -> CodexManagedChatgptLoginResult
     func logoutManagedAccount() async -> CodexManagedAuthLogoutResult
 }
 
-enum CodexManagedLoginFlow: Equatable {
+package enum CodexManagedLoginFlow: Equatable {
     case browser
     case deviceCode
 }
 
-struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    let email: String?
-    let planType: String?
-    let accountType: String?
-    let accountID: String?
-    let authenticationMode: String?
-    let managedLoginValidated: Bool
+package struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    package let email: String?
+    package let planType: String?
+    package let accountType: String?
+    package let accountID: String?
+    package let authenticationMode: String?
+    package let managedLoginValidated: Bool
 
-    init(
+    package init(
         email: String? = nil,
         planType: String? = nil,
         accountType: String? = nil,
@@ -55,15 +54,15 @@ struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStrin
         self.managedLoginValidated = managedLoginValidated
     }
 
-    var description: String {
+    package var description: String {
         "CodexManagedAccount(present)"
     }
 
-    var debugDescription: String {
+    package var debugDescription: String {
         description
     }
 
-    var customMirror: Mirror {
+    package var customMirror: Mirror {
         Mirror(
             self,
             children: [
@@ -78,19 +77,19 @@ struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStrin
         )
     }
 
-    var identityLabel: String {
+    package var identityLabel: String {
         email ?? "Managed Codex account"
     }
 
-    var planDisplayLabel: String {
+    package var planDisplayLabel: String {
         Self.normalizedLabel(planType) ?? "Plan not provided"
     }
 
-    var authenticationModeDisplayLabel: String {
+    package var authenticationModeDisplayLabel: String {
         Self.normalizedLabel(authenticationMode) ?? "Managed Codex sign-in"
     }
 
-    var settingsProjection: CodexManagedAccountSettingsProjection {
+    package var settingsProjection: CodexManagedAccountSettingsProjection {
         CodexManagedAccountSettingsProjection(
             account: identityLabel,
             plan: planDisplayLabel,
@@ -98,7 +97,7 @@ struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStrin
         )
     }
 
-    var isConfirmedManagedAuthentication: Bool {
+    package var isConfirmedManagedAuthentication: Bool {
         if let accountType,
            accountType.trimmingCharacters(in: .whitespacesAndNewlines)
            .caseInsensitiveCompare("chatgpt") == .orderedSame
@@ -133,32 +132,38 @@ struct CodexManagedAccount: Equatable, CustomStringConvertible, CustomDebugStrin
     }
 }
 
-struct CodexManagedAccountSettingsProjection: Equatable {
-    let account: String
-    let plan: String
-    let authentication: String
+package struct CodexManagedAccountSettingsProjection: Equatable {
+    package let account: String
+    package let plan: String
+    package let authentication: String
+
+    package init(account: String, plan: String, authentication: String) {
+        self.account = account
+        self.plan = plan
+        self.authentication = authentication
+    }
 }
 
-enum CodexManagedAuthRefreshResult: Equatable {
+package enum CodexManagedAuthRefreshResult: Equatable {
     case recovered(account: CodexManagedAccount?)
     case requiresUserLogin(message: String)
     case temporarilyUnavailable(message: String)
     case executableUnavailable(message: String)
 }
 
-enum CodexManagedChatgptLoginResult: Equatable {
+package enum CodexManagedChatgptLoginResult: Equatable {
     case authenticated(account: CodexManagedAccount)
     case authenticatedWithoutManagedAccount
     case failed(message: String)
     case executableUnavailable(message: String)
 }
 
-enum CodexManagedAuthLogoutResult: Equatable {
+package enum CodexManagedAuthLogoutResult: Equatable {
     case signedOut
     case failed(message: String)
     case executableUnavailable(message: String)
 
-    var failureMessage: String? {
+    package var failureMessage: String? {
         switch self {
         case .signedOut:
             nil
@@ -176,47 +181,38 @@ enum CodexManagedAuthLogoutResult: Equatable {
 /// `signOutStarted`: a sign-out began and moved the auth-mutation generation. Because both
 /// kinds share one stream, an `established` from an earlier generation is always delivered
 /// before the sign-out that supersedes it.
-enum CodexManagedAuthTransition: Equatable {
+package enum CodexManagedAuthTransition: Equatable {
     case established(accountID: String?, generation: UInt64)
     case signOutStarted(generation: UInt64)
 }
 
-struct CodexManagedChatgptDeviceCode: Equatable {
-    let loginID: String
-    let userCode: String
-    let verificationURL: URL
+package struct CodexManagedChatgptDeviceCode: Equatable {
+    package let loginID: String
+    package let userCode: String
+    package let verificationURL: URL
+
+    package init(loginID: String, userCode: String, verificationURL: URL) {
+        self.loginID = loginID
+        self.userCode = userCode
+        self.verificationURL = verificationURL
+    }
 }
 
-enum CodexManagedAuthRecoveryClassifier {
-    static let loginActionTitle = "Login with ChatGPT"
-    static let deviceCodeActionTitle = "Use device code instead"
-    static let separateSignInExplanation =
+package enum CodexManagedAuthRecoveryClassifier {
+    package static let loginActionTitle = "Login with ChatGPT"
+    package static let deviceCodeActionTitle = "Use device code instead"
+    package static let separateSignInExplanation =
         "RepoPrompt CE uses a separate Codex sign-in from any ~/.codex CLI credentials; sign in once here."
-    static let temporaryVerificationFailureMessage =
+    package static let temporaryVerificationFailureMessage =
         "Codex authentication could not be checked. Try again when Codex is available."
-    static let manualLoginGuidanceMessage =
+    package static let manualLoginGuidanceMessage =
         "Codex authentication could not be refreshed automatically. Use 'Login with ChatGPT' or 'Use device code instead', then retry. \(separateSignInExplanation)"
 
-    static func isRecoverable(issue: CodexNativeSessionController.ServerRequestIssue) -> Bool {
-        guard issue.method == "account/chatgptAuthTokens/refresh" else { return false }
-        switch issue.kind {
-        case .authTokensRefreshInvalidParams, .authTokensRefreshUnavailable, .authTokensRefreshFailed:
-            return true
-        case .requestUserInputInvalidParams,
-             .mcpElicitationInvalidParams,
-             .mcpElicitationUnsupported,
-             .permissionsRequestUnsupported,
-             .dynamicToolCallUnsupported,
-             .unsupportedMethod:
-            return false
-        }
-    }
-
-    static func isRecoverable(error: Error) -> Bool {
+    package static func isRecoverable(error: Error) -> Bool {
         isRecoverable(message: error.localizedDescription)
     }
 
-    static func isRecoverable(message: String) -> Bool {
+    package static func isRecoverable(message: String) -> Bool {
         let lowered = message.lowercased()
         let isRawUnauthorizedResponsesError =
             (lowered.contains("unexpected status 401") || lowered.contains("401 unauthorized"))
@@ -229,27 +225,27 @@ enum CodexManagedAuthRecoveryClassifier {
             || isRawUnauthorizedResponsesError
     }
 
-    static func preservesAsUserFacingGuidance(_ message: String) -> Bool {
+    package static func preservesAsUserFacingGuidance(_ message: String) -> Bool {
         message == manualLoginGuidanceMessage
             || message.localizedCaseInsensitiveContains(loginActionTitle)
             || message.localizedCaseInsensitiveContains(deviceCodeActionTitle)
     }
 }
 
-actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
-    static let shared = CodexManagedAuthRecoveryService {
-        CodexProviderHelpers.makeOwnedNonAgentAppServerClient()
-    }
-
+package actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     private struct InFlightRefresh {
         let id: UUID
         let task: Task<CodexManagedAuthRefreshResult, Never>
     }
 
+    private typealias DeviceCodePresenter = @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
+
     private struct InFlightLogin {
         let id: UUID
         let flow: CodexManagedLoginFlow
         let task: Task<CodexManagedChatgptLoginResult, Never>
+        var presenters: [DeviceCodePresenter]
+        var deviceCode: CodexManagedChatgptDeviceCode?
     }
 
     private struct InFlightLogout {
@@ -271,8 +267,6 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     private var inFlightLogout: InFlightLogout?
     private var latestManagedAccount: CodexManagedAccount?
     private var authMutationGeneration: UInt64 = 0
-    private var deviceCodePresenters: [UUID: @MainActor @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void] = [:]
-    private var currentDeviceCode: CodexManagedChatgptDeviceCode?
 
     /// What this authority last concluded about managed credentials. `unknown` until the first
     /// conclusion, so the launch-time account check is not reported as a transition.
@@ -285,7 +279,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     private var observedAuthState: ObservedAuthState = .unknown
     private var authTransitionContinuations: [UUID: AsyncStream<CodexManagedAuthTransition>.Continuation] = [:]
 
-    init(
+    package init(
         clientFactory: @escaping @Sendable () -> any CodexManagedAuthRPCClient,
         refreshRequestTimeout: TimeInterval = 30,
         browserLoginValidationTimeout: TimeInterval = 300,
@@ -311,7 +305,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         self.retirementSleep = retirementSleep
     }
 
-    func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+    package func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
         if let inFlightLogout {
             switch await inFlightLogout.task.value {
             case .signedOut:
@@ -395,20 +389,21 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return result
     }
 
-    func managedAccountSnapshot() -> CodexManagedAccount? {
+    package func managedAccountSnapshot() -> CodexManagedAccount? {
         latestManagedAccount
     }
 
     /// Credential transitions in observation order. Only the newest pending transition is
     /// buffered: each one supersedes the previous for transport replacement.
-    func authTransitions() -> AsyncStream<CodexManagedAuthTransition> {
+    package func authTransitions() -> AsyncStream<CodexManagedAuthTransition> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<CodexManagedAuthTransition>.makeStream(
             bufferingPolicy: .bufferingNewest(1)
         )
         authTransitionContinuations[id] = continuation
         continuation.onTermination = { [weak self] _ in
-            Task { await self?.removeAuthTransitionObserver(id) }
+            guard let self else { return }
+            Task { await self.removeAuthTransitionObserver(id) }
         }
         return stream
     }
@@ -458,8 +453,8 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         }
     }
 
-    func startManagedChatgptLogin(
-        openURL: @MainActor @escaping @Sendable (URL) -> Void
+    package func startManagedChatgptLogin(
+        openURL: @escaping @Sendable (URL) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
         await startManagedLogin(flow: .browser) { [
             clientFactory,
@@ -484,18 +479,10 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         }
     }
 
-    func startManagedChatgptDeviceCodeLogin(
-        presentDeviceCode: @MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void
+    package func startManagedChatgptDeviceCodeLogin(
+        presentDeviceCode: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
-        let presenterID = UUID()
-        deviceCodePresenters[presenterID] = presentDeviceCode
-        defer { deviceCodePresenters[presenterID] = nil }
-
-        if let currentDeviceCode, inFlightLogin?.flow == .deviceCode {
-            await presentDeviceCode(currentDeviceCode, false)
-        }
-
-        return await startManagedLogin(flow: .deviceCode) { [
+        await startManagedLogin(flow: .deviceCode, presenter: presentDeviceCode) { [
             clientFactory,
             refreshRequestTimeout,
             deviceCodeLoginValidationTimeout,
@@ -515,7 +502,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 sleep: sleep,
                 browserOpened: nil,
                 deviceCodeStarted: { [self] code in
-                    await self?.publishDeviceCode(code, initiatingPresenterID: presenterID)
+                    await self?.publishDeviceCode(code)
                 }
             )
         }
@@ -523,6 +510,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
 
     private func startManagedLogin(
         flow: CodexManagedLoginFlow,
+        presenter: DeviceCodePresenter? = nil,
         operation: @escaping @Sendable () async -> CodexManagedChatgptLoginResult
     ) async -> CodexManagedChatgptLoginResult {
         if let inFlightLogout {
@@ -536,6 +524,18 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             }
             if let slot = inFlightLogin {
                 if slot.flow == flow {
+                    guard !slot.task.isCancelled else {
+                        return .failed(message: "A different Codex sign-in method was selected.")
+                    }
+                    // The async presenter can outlive sign out or a browser replacement.
+                    // Always join this exact attempt, including after a suspended presentation.
+                    if let presenter {
+                        if let code = slot.deviceCode {
+                            await presenter(code, false)
+                        } else {
+                            inFlightLogin?.presenters.append(presenter)
+                        }
+                    }
                     let result = await slot.task.value
                     guard operationGeneration == authMutationGeneration else {
                         return .failed(message: "Codex sign-in was canceled because sign out started.")
@@ -546,7 +546,6 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 _ = await slot.task.value
                 if inFlightLogin?.id == slot.id {
                     inFlightLogin = nil
-                    currentDeviceCode = nil
                 }
                 continue
             }
@@ -581,11 +580,10 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             let task = Task<CodexManagedChatgptLoginResult, Never> {
                 await operation()
             }
-            inFlightLogin = InFlightLogin(id: id, flow: flow, task: task)
+            inFlightLogin = InFlightLogin(id: id, flow: flow, task: task, presenters: presenter.map { [$0] } ?? [])
             let result = await task.value
             if inFlightLogin?.id == id {
                 inFlightLogin = nil
-                currentDeviceCode = nil
             }
             guard operationGeneration == authMutationGeneration else {
                 return .failed(message: "Codex sign-in was canceled because sign out started.")
@@ -607,7 +605,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         }
     }
 
-    func logoutManagedAccount() async -> CodexManagedAuthLogoutResult {
+    package func logoutManagedAccount() async -> CodexManagedAuthLogoutResult {
         if let inFlightLogout {
             return await inFlightLogout.task.value
         }
@@ -622,7 +620,6 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         let refreshTask = inFlightRefresh?.task
         refreshTask?.cancel()
         inFlightRefresh = nil
-        currentDeviceCode = nil
 
         var retirementTasks: [Task<Void, Never>] = []
         if let loginTask {
@@ -713,13 +710,13 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return retired
     }
 
-    private func publishDeviceCode(
-        _ code: CodexManagedChatgptDeviceCode,
-        initiatingPresenterID: UUID
-    ) async {
-        currentDeviceCode = code
-        for (presenterID, presenter) in deviceCodePresenters {
-            await presenter(code, presenterID == initiatingPresenterID)
+    private func publishDeviceCode(_ code: CodexManagedChatgptDeviceCode) async {
+        guard !Task.isCancelled, let slot = inFlightLogin, slot.flow == .deviceCode else { return }
+        inFlightLogin?.deviceCode = code
+        inFlightLogin?.presenters.removeAll()
+        for (index, presenter) in slot.presenters.enumerated() {
+            guard !Task.isCancelled, inFlightLogin?.id == slot.id else { return }
+            await presenter(code, index == 0)
         }
     }
 
@@ -731,7 +728,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         pollInterval: TimeInterval,
         now: @escaping @Sendable () -> Date,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void,
-        browserOpened: (@MainActor @Sendable (URL) -> Void)?,
+        browserOpened: (@Sendable (URL) async -> Void)?,
         deviceCodeStarted: (@Sendable (CodexManagedChatgptDeviceCode) async -> Void)?
     ) async -> CodexManagedChatgptLoginResult {
         let cancellation = LoginCancellationState()
@@ -776,6 +773,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                     try Task.checkCancellation()
                     await deviceCodeStarted?(deviceCode)
                 }
+                try Task.checkCancellation()
 
                 let notificationTask = Task {
                     var iterator = notifications.makeAsyncIterator()
@@ -947,7 +945,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             return message
         }
         let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard CodexProviderHelpers.isCodexExecutableUnavailableMessage(message) else {
+        guard CodexProviderRuntime.isCodexExecutableUnavailableMessage(message) else {
             return nil
         }
         return message
@@ -992,7 +990,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         throw AIProviderError.invalidResponse(detail: detail)
     }
 
-    static func parseManagedChatgptLoginStartResponse(
+    package static func parseManagedChatgptLoginStartResponse(
         _ response: [String: Any]
     ) -> ManagedChatgptBrowserLoginStartResponse? {
         guard let loginID = stringValue(in: response, keys: ["loginId", "login_id"]),
@@ -1005,7 +1003,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return ManagedChatgptBrowserLoginStartResponse(loginID: loginID, authURL: authURL)
     }
 
-    static func parseManagedChatgptDeviceCodeStartResponse(
+    package static func parseManagedChatgptDeviceCodeStartResponse(
         _ response: [String: Any]
     ) -> CodexManagedChatgptDeviceCode? {
         guard let loginID = stringValue(in: response, keys: ["loginId", "login_id"]),
@@ -1026,7 +1024,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         )
     }
 
-    static func browserCallbackPort(from authURL: URL) -> Int? {
+    package static func browserCallbackPort(from authURL: URL) -> Int? {
         if authURL.host?.localizedCaseInsensitiveCompare("localhost") == .orderedSame {
             return authURL.port
         }
@@ -1042,7 +1040,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return redirectURL.port
     }
 
-    static func browserFailureGuidance(message: String, authURL: URL?) -> String {
+    package static func browserFailureGuidance(message: String, authURL: URL?) -> String {
         var parts = [trimmedMessage(message, fallback: "Codex ChatGPT login failed.")]
         if let authURL, let port = browserCallbackPort(from: authURL) {
             parts.append(
@@ -1097,7 +1095,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return true
     }
 
-    static func parseManagedAccount(from result: [String: Any]) -> CodexManagedAccount? {
+    package static func parseManagedAccount(from result: [String: Any]) -> CodexManagedAccount? {
         guard boolValue(in: result, keys: ["requiresOpenaiAuth", "requires_openai_auth"]) != false else {
             return nil
         }
@@ -1140,9 +1138,14 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         return nil
     }
 
-    struct ManagedChatgptBrowserLoginStartResponse: Equatable {
-        let loginID: String
-        let authURL: URL
+    package struct ManagedChatgptBrowserLoginStartResponse: Equatable {
+        package let loginID: String
+        package let authURL: URL
+
+        package init(loginID: String, authURL: URL) {
+            self.loginID = loginID
+            self.authURL = authURL
+        }
     }
 
     private enum ManagedChatgptLoginStartResponse {

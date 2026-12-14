@@ -212,7 +212,8 @@ else:
     core_products = {(dependency["product"][0], dependency["product"][1]) for dependency in core_dependencies if "product" in dependency}
     if len(core_dependencies) != 1 or core_products != {("SystemPackage", "swift-system")}:
         errors.append("RepoPromptWorkspaceCore must depend only on the existing Swift System native path package")
-    if workspace_core.get("settings", []): errors.append("RepoPromptWorkspaceCore must not declare compiler settings")
+    if workspace_core.get("settings", []) != [{"kind": {"swiftLanguageMode": {"_0": "6"}}, "tool": "swift"}]:
+        errors.append("RepoPromptWorkspaceCore must declare only Swift 6 language mode compiler settings")
 
 workspace_core_tests = targets.get("RepoPromptWorkspaceCoreTests")
 if workspace_core_tests is None:
@@ -223,6 +224,8 @@ else:
     if workspace_core_tests.get("path") != "Tests/RepoPromptWorkspaceCoreTests": errors.append("RepoPromptWorkspaceCoreTests target path drifted")
     if test_dependencies != ["RepoPromptWorkspaceCore"] or len(workspace_core_tests.get("dependencies", [])) != 1:
         errors.append("RepoPromptWorkspaceCoreTests must depend only on RepoPromptWorkspaceCore")
+    if workspace_core_tests.get("settings", []) != [{"kind": {"swiftLanguageMode": {"_0": "6"}}, "tool": "swift"}]:
+        errors.append("RepoPromptWorkspaceCoreTests must declare only Swift 6 language mode compiler settings")
 
 app_by_name_dependencies = [dependency["byName"][0] for dependency in repo_prompt_app_dependencies if dependency.get("byName")]
 if app_by_name_dependencies.count("RepoPromptWorkspaceCore") != 1:

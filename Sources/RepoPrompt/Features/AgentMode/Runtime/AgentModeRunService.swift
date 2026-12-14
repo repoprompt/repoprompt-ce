@@ -97,6 +97,11 @@ final class AgentModeRunService {
             set { acpRunner.testAfterExistingControllerProbe = newValue }
         }
 
+        var testAtACPStartupBoundary: ((ACPIntegratedAgentModeRunner.StartupBoundary) -> Void)? {
+            get { acpRunner.testAtStartupBoundary }
+            set { acpRunner.testAtStartupBoundary = newValue }
+        }
+
         func test_consumeClaudeTerminalEvents(
             _ events: AsyncStream<NativeAgentRuntimeEvent>, session: AgentTabSession,
             runID: UUID, owner: AgentRunOwnership
@@ -312,6 +317,19 @@ final class AgentModeRunService {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             }
         }
+        // A queued turn can arrive before terminal teardown has even called the lease.
+        // Join only this controller's published attempt, then repeat normal admission below.
+        if session.selectedAgent == .antigravity, let controller = session.acpController,
+           let previous = session.lastTerminalCommitRevision
+        {
+            await terminalCommitBarrier.awaitTerminalTeardown(for: previous.ownership, lifecycle: session.runLifecycle)
+            guard !Task.isCancelled, session.selectedAgent == .antigravity, session.acpController === controller,
+                  session.lastTerminalCommitRevision?.ownership == previous.ownership
+            else {
+                startOutcome?.recordStartFailure(message: nil)
+                return .completed(nil)
+            }
+        }
         guard case .restored = origin.requirement, origin.writer.session === session, origin.isCurrent,
               startOutcome?.allowsStartup() != false, providerLaunchInput?.isCurrent(for: session) != false
         else {
@@ -427,7 +445,7 @@ final class AgentModeRunService {
                 originatingContextSource: originatingContextSource,
                 processRegistrationProvider: {
                     if selectedAgent.usesClaudeNativeRuntime { return await claudeProcess?.routingProcessRegistration() }
-                    if selectedAgent.acpProviderID != nil { return await acpProcess?.routingProcessRegistration() }
+                    if selectedAgent.acpProviderID != nil { return await acpProcess?.routingProcessRegistration(includeCompletedTurn: selectedAgent == .antigravity) }
                     return nil
                 }
             )
@@ -482,6 +500,12 @@ final class AgentModeRunService {
                 return .completed(nil)
             }
             recordNonCodexStartOutcome(startOutcome, session: session)
+            return .completed(nil)
+        }
+        // A generic headless stream can defer its actual prompt beyond this authority.
+        // Keep external submissions on the integrated runners with late input checks.
+        guard providerLaunchInput?.dispatchFence == nil else {
+            startOutcome?.recordStartFailure(message: nil)
             return .completed(nil)
         }
         candidateTransferred = true
@@ -1118,7 +1142,12 @@ final class AgentModeRunService {
             restoreLocalACPSteeringDrafts(instructions, tabID: tabID, session: session, stopFence: stopFence)
             return
         }
-        let current = currentACPSteeringInstructions(instructions, session: session)
+        let qualified = currentACPSteeringInstructions(instructions, session: session)
+        // The generic pending-instruction queue cannot retain an external route proof.
+        // Withdraw these producers instead of replaying their text on an unfenced successor.
+        let external = qualified.filter { $0.runtimeInputAdmission?.externalInputFence != nil }
+        withdrawManagedACPSteering(external, session: session, stopFence: stopFence)
+        let current = qualified.filter { $0.runtimeInputAdmission?.externalInputFence == nil }
         guard !current.isEmpty else { return }
         if let first = current.first, current.contains(where: { $0.skipsSlashExpansion != first.skipsSlashExpansion }) {
             var groups: [[AgentTabSession.ACPSteeringInstruction]] = []

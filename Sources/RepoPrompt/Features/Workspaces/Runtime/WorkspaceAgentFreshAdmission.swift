@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 enum AgentAdmissionPersistenceCommitEvidence: Equatable {
     case none
@@ -53,6 +54,7 @@ enum WorkspaceAgentFreshAdmission {
         workspace: WorkspaceModel,
         sessionID: UUID,
         bindingEmptyTabID: UUID? = nil,
+        bindingEmptyTabName: String? = nil,
         makeTab: () -> ComposeTabState?
     ) -> Preparation {
         let existing = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
@@ -65,6 +67,12 @@ enum WorkspaceAgentFreshAdmission {
             guard matching.count == 1, var empty = workspace.composeTabs.first(where: { $0.id == bindingEmptyTabID }),
                   empty.activeAgentSessionID == nil
             else { return .rejected(rejected("target_tab_binding_changed", reason: .sessionIdentityChanged)) }
+            if empty.hasDefaultName,
+               let trimmedName = bindingEmptyTabName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedName.isEmpty
+            {
+                empty.name = AgentSession.validatedName(trimmedName)
+            }
             empty.activeAgentSessionID = sessionID
             empty.lastModified = Date()
             tab = empty

@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAIContracts
 import RepoPromptInstrumentation
 
 private func acpLeaseLog(_ message: @autoclosure () -> String) {
@@ -277,7 +278,8 @@ actor MCPBootstrapLease {
         guard let routingOwner else { return await expectedPIDPolicyArmer(spec) }
         guard let receipt = cleanupReceipts.last, let client = spec.clientName else { return false }
         let armed = await ServerNetworkManager.shared.requireExpectedAgentPIDForPendingPolicy(
-            for: client, runID: spec.runID, windowID: spec.windowID, registration: receipt
+            for: client, runID: spec.runID, windowID: spec.windowID, registration: receipt,
+            onDeferredReservation: { await self.releaseOwnedGate(reason: "deferred_transport_reserved") }
         )
         #if DEBUG
             if armed, let onArmed = await routingOwner.test_afterExpectedPIDPolicyArmed {
@@ -312,9 +314,9 @@ actor MCPBootstrapLease {
         return cleanupReceipts.filter { !$0.isConsumed }
     }
 
-    private func clearOwnedPolicies() async {
+    private func clearOwnedPolicies(completedDeferredTurn: Bool) async {
         for receipt in cleanupReceipts {
-            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt)
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt, completedDeferredTurn: completedDeferredTurn)
         }
     }
 
@@ -377,6 +379,20 @@ actor MCPBootstrapLease {
             }
             acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) MCP server enabler completed")
             if shouldAbortAcquire {
+                await cancelAndCleanup()
+                return false
+            }
+        }
+
+        // A deferred controller can outlive the attempt. Wait outside the global gate
+        // and before replacing the previous waiter. Installation samples the controller again.
+        if let routingOwner, spec.purpose == .agentModeRun,
+           MCPClientIdentity.sameFamily(spec.clientName, AgentProviderKind.antigravity.mcpClientNameHint),
+           let origin = await existingProcessRegistration(on: routingOwner),
+           origin.receipt.routeOwner === routingOwner, origin.receipt.runID == runID
+        {
+            await ServerNetworkManager.shared.joinDeferredCleanup(origin.receipt)
+            guard !shouldAbortAcquire else {
                 await cancelAndCleanup()
                 return false
             }
@@ -801,8 +817,14 @@ actor MCPBootstrapLease {
     /// the same in-flight clear: such a caller never returns before a clear started on another path
     /// (e.g. a racing ``cancelAndCleanup()``) has completed. Fast-path exits that skip this helper —
     /// e.g. a repeated call on an already-released lease — are outside that barrier.
-    private func clearPolicyOnce() async {
+    private func clearPolicyOnce(completedDeferredTurn: Bool = false) async {
         if let existing = policyClearOperation {
+            // A cancellation joining completion still revokes that exact handoff.
+            if !completedDeferredTurn, routingOwner != nil {
+                for receipt in cleanupReceipts {
+                    await ServerNetworkManager.shared.discardDeferredTransport(receipt)
+                }
+            }
             #if DEBUG
                 debugPolicyClearJoinerCount += 1
                 for waiter in debugPolicyClearJoinWaiters {
@@ -823,7 +845,7 @@ actor MCPBootstrapLease {
         let reinstall = policyReinstallOperation
         let operation = Task {
             await reinstall?.value
-            if self.routingOwner != nil { await self.clearOwnedPolicies() }
+            if self.routingOwner != nil { await self.clearOwnedPolicies(completedDeferredTurn: completedDeferredTurn) }
             else { await self.policyClearer(self.spec) }
         }
         policyClearOperation = operation
@@ -906,7 +928,9 @@ actor MCPBootstrapLease {
 
     /// Cleans up deferred routing state after a prompt-deferred provider reaches a terminal state
     /// without needing to report a bootstrap failure.
-    func cleanupDeferredRouting() async {
+    /// A retained controller can also reach this path after a failed control command.
+    /// Only a completed turn may supply evidence for the next policy.
+    func cleanupDeferredRouting(completedTurn: Bool) async {
         if hasReleased {
             acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) cleanupDeferredRouting() ignored because lease already released")
             return
@@ -914,7 +938,7 @@ actor MCPBootstrapLease {
         cleanupRequested = true
         hasReleased = true
         acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) cleaning up deferred routing state")
-        await performDeferredRoutingCleanup(reason: "deferred_terminal")
+        await performDeferredRoutingCleanup(reason: "deferred_terminal", completedTurn: completedTurn)
     }
 
     // MARK: - Failure & Cancellation
@@ -1117,7 +1141,7 @@ actor MCPBootstrapLease {
         return decision == .committed && policyClearOperation == nil
     }
 
-    private func performDeferredRoutingCleanup(reason: String) async {
+    private func performDeferredRoutingCleanup(reason: String, completedTurn: Bool) async {
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: spec.runID,
@@ -1131,7 +1155,7 @@ actor MCPBootstrapLease {
         #endif
         await releaseOwnedGate(reason: reason)
         if policyInstalled {
-            await clearPolicyOnce()
+            await clearPolicyOnce(completedDeferredTurn: completedTurn)
         }
         if routingRegistered {
             await cleanupRoutingOnce()
