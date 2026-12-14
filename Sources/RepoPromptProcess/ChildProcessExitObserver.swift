@@ -10,6 +10,16 @@ package final class ChildProcessExitObserver: @unchecked Sendable {
         ChildProcessExitObserver(pid: pid)
     }
 
+    /// For synchronous callers, publish on the observer's dispatch queue without
+    /// requiring another Swift task to run. This notification precedes async waiters.
+    /// Keep it short and never wait on this observer from the callback.
+    package static func observe(
+        pid: pid_t,
+        onExit: @escaping @Sendable (Outcome) -> Void
+    ) -> ChildProcessExitObserver {
+        ChildProcessExitObserver(pid: pid, beforePublishingOutcome: onExit)
+    }
+
     typealias StatusObserver = @Sendable (
         _ pid: pid_t,
         _ beforeReap: @escaping @Sendable () -> Void,

@@ -36,7 +36,6 @@
         "RepoPromptACPProviders",
         "RepoPromptCodexProvider",
         "RepoPromptAIContracts",
-        "CCodexZstdDecoder",
         "CSwiftPCRE2",
         "Cuchardet",
         "UniversalCharsetDetection",

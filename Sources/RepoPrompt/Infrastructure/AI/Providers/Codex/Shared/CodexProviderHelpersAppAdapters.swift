@@ -29,9 +29,9 @@ extension CodexProviderHelpers {
             environment: environment,
             additionalPathHints: additionalPathHints,
             resourcesURL: Bundle.main.resourceURL,
-            launchSnapshot: launchSnapshot,
             logger: logger,
-            selection: selection
+            selection: launchSnapshot?.selection ?? selection ?? CodexRuntimeAuthority.currentLaunchSnapshot().selection,
+            versionReader: CodexExternalVersionProbe.cachedExternalVersion
         )
     }
 
@@ -53,7 +53,8 @@ extension CodexProviderHelpers {
             shellEnvironmentProvider: shellEnvironmentProvider,
             resourcesURL: Bundle.main.resourceURL,
             environmentFilter: { await ProviderEnvironmentFiltering.filter($0, for: .codexExec) },
-            launchSnapshot: launchSnapshot
+            selection: { (launchSnapshot ?? CodexRuntimeAuthority.currentLaunchSnapshot()).selection },
+            versionReader: { CodexExternalVersionProbe.cachedExternalVersion(executableURL: $0, environment: $1) }
         )
     }
 
@@ -72,8 +73,9 @@ extension CodexProviderHelpers {
             shellEnvironmentProvider: shellEnvironmentProvider,
             resourcesURL: Bundle.main.resourceURL,
             environmentFilter: { await ProviderEnvironmentFiltering.filter($0, for: .codexExec) },
-            activeSelection: injectedActiveSelection,
-            pendingSelection: injectedPendingSelection
+            activeSelection: injectedActiveSelection ?? CodexRuntimePreferences.activeSelection,
+            pendingSelection: { injectedPendingSelection ?? CodexRuntimePreferences.selection() },
+            versionReader: { CodexExternalVersionProbe.cachedExternalVersion(executableURL: $0, environment: $1) }
         )
     }
 }

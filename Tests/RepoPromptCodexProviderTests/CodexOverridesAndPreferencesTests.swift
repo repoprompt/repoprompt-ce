@@ -33,6 +33,38 @@ final class CodexOverridesAndPreferencesTests: XCTestCase {
         XCTAssertEqual(CodexExecServerEntry.cliPathComponent(forNormalizedServerName: "a.b\"c"), "\"a.b\\\"c\"")
     }
 
+    func testConfiguredRuntimeUsesTheInjectedSelectionAndFiltersTheLegacyOverride() throws {
+        let executable = URL(fileURLWithPath: "/bin/sh")
+        let key = CodexRuntimeAuthority.externalExecutableOverrideEnvironmentKey
+        let result = try CodexRuntimeAuthority.resolveConfigured(
+            environment: [key: "/legacy", "PATH": "/captured"],
+            resourcesURL: nil,
+            applicationSupportURL: FileManager.default.temporaryDirectory,
+            selection: .external(path: executable.path),
+            versionReader: { url, environment in
+                XCTAssertEqual(url.path, executable.path)
+                XCTAssertEqual(environment, ["PATH": "/captured"])
+                return .init(major: 0, minor: 156, patch: 0)
+            }
+        ).get()
+        XCTAssertEqual(result.source, .externalOverride)
+    }
+
+    func testExplicitExecutableDoesNotReadTheProcessSelection() {
+        func unavailableSelection() -> CodexRuntimePreferences.Selection {
+            XCTFail("An explicit override must not initialize the launch snapshot")
+            return .invalidExternalPreference
+        }
+        let resolution = CodexProviderHelpers.resolveCodexExecutable(
+            commandName: "/bin/sh",
+            environment: [:],
+            resourcesURL: nil,
+            selection: unavailableSelection(),
+            versionReader: { _, _ in .init(major: 0, minor: 156, patch: 0) }
+        )
+        XCTAssertEqual(resolution.status, .available)
+    }
+
     func testRuntimePreferencesSelectionRoundTrip() throws {
         let suiteName = "CodexOverridesAndPreferencesTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

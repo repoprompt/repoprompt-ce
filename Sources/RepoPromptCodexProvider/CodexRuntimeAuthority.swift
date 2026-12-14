@@ -1,5 +1,4 @@
 import Foundation
-import RepoPromptProcess
 
 package extension CodexProviderRuntime.Runtime {
     var redactedDiagnosticSummary: String {
@@ -34,46 +33,6 @@ package enum CodexRuntimeAuthority {
         package init(selection: CodexRuntimePreferences.Selection) {
             self.selection = selection
         }
-    }
-
-    private static let launchSnapshotLock = NSLock()
-    private static var storedLaunchSnapshot: LaunchSnapshot?
-
-    /// Builds a deterministic launch snapshot without touching process-global state. Tests inject
-    /// these values into runtime consumers instead of resetting the process snapshot.
-    package static func makeLaunchSnapshot(defaults: UserDefaults = .standard) -> LaunchSnapshot {
-        LaunchSnapshot(selection: CodexRuntimePreferences.selection(defaults: defaults))
-    }
-
-    /// Captures the persisted runtime choice once, before the app creates settings or provider
-    /// clients. Repeated calls are intentionally no-ops so a settings write cannot retarget this
-    /// process; the next app launch captures the new persisted value.
-    @discardableResult
-    package static func initializeLaunchSnapshot(defaults: UserDefaults = .standard) -> LaunchSnapshot {
-        let candidate = makeLaunchSnapshot(defaults: defaults)
-        launchSnapshotLock.lock()
-        if let storedLaunchSnapshot {
-            launchSnapshotLock.unlock()
-            return storedLaunchSnapshot
-        }
-        storedLaunchSnapshot = candidate
-        launchSnapshotLock.unlock()
-        return candidate
-    }
-
-    /// Returns the immutable process launch choice. Production initializes this explicitly from
-    /// `RepoPromptApplication.main`; the fallback keeps non-app callers safe without exposing a
-    /// reset API.
-    package static func currentLaunchSnapshot() -> LaunchSnapshot {
-        launchSnapshotLock.lock()
-        if let storedLaunchSnapshot {
-            launchSnapshotLock.unlock()
-            return storedLaunchSnapshot
-        }
-        let snapshot = makeLaunchSnapshot()
-        storedLaunchSnapshot = snapshot
-        launchSnapshotLock.unlock()
-        return snapshot
     }
 
     package typealias Source = CodexProviderRuntime.Source
@@ -137,45 +96,7 @@ package enum CodexRuntimeAuthority {
         let pathDir: String
     }
 
-    private struct ExternalVersionCacheKey: Hashable {
-        let path: String
-        let modificationDate: Date?
-        let fileSize: UInt64?
-        let environmentFingerprint: Int
-    }
-
-    private struct ExternalVersionCacheEntry {
-        let version: Version?
-        let failureExpiresAt: Date?
-    }
-
-    private final class ProcessExitSignal: @unchecked Sendable {
-        private let condition = NSCondition()
-        private var finished = false
-
-        func signal() {
-            condition.lock()
-            finished = true
-            condition.broadcast()
-            condition.unlock()
-        }
-
-        func wait(timeout: TimeInterval) -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            condition.lock()
-            defer { condition.unlock() }
-            while !finished {
-                if !condition.wait(until: deadline) {
-                    return finished
-                }
-            }
-            return true
-        }
-    }
-
-    private static let externalVersionFailureCacheDuration: TimeInterval = 5
-    private static let externalVersionCacheLock = NSLock()
-    private static var externalVersionCache: [ExternalVersionCacheKey: ExternalVersionCacheEntry] = [:]
+    package typealias VersionReader = (URL, [String: String]) -> Version?
 
     package static var currentArchitectureTarget: String? {
         #if arch(arm64)
@@ -210,7 +131,7 @@ package enum CodexRuntimeAuthority {
         architectureTarget: String? = currentArchitectureTarget,
         applicationSupportURL: URL? = nil,
         explicitExecutableOverride: String? = nil,
-        externalVersionReader: ((URL) -> String?)? = nil
+        versionReader: VersionReader
     ) -> Result<Runtime, Failure> {
         let state = statePaths(applicationSupportURL: applicationSupportURL)
         let configuredOverride = explicitExecutableOverride
@@ -221,7 +142,7 @@ package enum CodexRuntimeAuthority {
                 configuredOverride,
                 statePaths: state,
                 environment: environment,
-                versionReader: externalVersionReader
+                versionReader: versionReader
             )
         }
 
@@ -298,21 +219,16 @@ package enum CodexRuntimeAuthority {
         )
     }
 
-    /// Resolves the production configuration without making persistence part of the pure
-    /// validation path. A call-site override wins, followed by the supplied launch snapshot,
-    /// an explicit selection or injected defaults for preflight/tests, and finally the process
-    /// launch snapshot. Both an absent legacy selection and an explicitly bundled selection
-    /// suppress the legacy environment override so the included runtime is predictable.
+    /// An explicit executable wins. Otherwise resolve the selection supplied by the host,
+    /// ignoring the legacy environment override for both inherited and bundled runtimes.
     package static func resolveConfigured(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         resourcesURL: URL?,
         architectureTarget: String? = currentArchitectureTarget,
         applicationSupportURL: URL? = nil,
         explicitExecutableOverride: String? = nil,
-        defaults: UserDefaults? = nil,
-        launchSnapshot: LaunchSnapshot? = nil,
-        selection: CodexRuntimePreferences.Selection? = nil,
-        externalVersionReader: ((URL) -> String?)? = nil
+        selection: @autoclosure () -> CodexRuntimePreferences.Selection,
+        versionReader: VersionReader
     ) -> Result<Runtime, Failure> {
         if let explicitExecutableOverride {
             return resolve(
@@ -321,17 +237,13 @@ package enum CodexRuntimeAuthority {
                 architectureTarget: architectureTarget,
                 applicationSupportURL: applicationSupportURL,
                 explicitExecutableOverride: explicitExecutableOverride,
-                externalVersionReader: externalVersionReader
+                versionReader: versionReader
             )
         }
 
         var configuredEnvironment = environment
         let configuredOverride: String?
-        let effectiveSelection = launchSnapshot?.selection
-            ?? selection
-            ?? defaults.map { CodexRuntimePreferences.selection(defaults: $0) }
-            ?? currentLaunchSnapshot().selection
-        switch effectiveSelection {
+        switch selection() {
         case .inherited, .bundled:
             configuredEnvironment.removeValue(forKey: externalExecutableOverrideEnvironmentKey)
             configuredOverride = nil
@@ -348,7 +260,7 @@ package enum CodexRuntimeAuthority {
             architectureTarget: architectureTarget,
             applicationSupportURL: applicationSupportURL,
             explicitExecutableOverride: configuredOverride,
-            externalVersionReader: externalVersionReader
+            versionReader: versionReader
         )
     }
 
@@ -367,7 +279,7 @@ package enum CodexRuntimeAuthority {
         _ rawPath: String,
         statePaths: StatePaths,
         environment: [String: String],
-        versionReader: ((URL) -> String?)?
+        versionReader: VersionReader
     ) -> Result<Runtime, Failure> {
         let expandedPath = (rawPath as NSString).expandingTildeInPath
         guard expandedPath.hasPrefix("/") else {
@@ -381,12 +293,7 @@ package enum CodexRuntimeAuthority {
         guard !isDirectory.boolValue, FileManager.default.isExecutableFile(atPath: url.path) else {
             return .failure(.externalOverrideNotExecutable(url.path))
         }
-        let version: Version? = if let versionReader {
-            versionReader(url).flatMap(Version.parse)
-        } else {
-            cachedExternalVersion(executableURL: url, environment: environment)
-        }
-        guard let version else {
+        guard let version = versionReader(url, environment) else {
             return .failure(.externalOverrideVersionUnreadable(url.path))
         }
         guard version >= minimumExternalVersion else {
@@ -400,95 +307,6 @@ package enum CodexRuntimeAuthority {
                 statePaths: statePaths
             )
         )
-    }
-
-    private static func cachedExternalVersion(
-        executableURL: URL,
-        environment: [String: String]
-    ) -> Version? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: executableURL.path)
-        let key = ExternalVersionCacheKey(
-            path: executableURL.path,
-            modificationDate: attributes?[.modificationDate] as? Date,
-            fileSize: (attributes?[.size] as? NSNumber)?.uint64Value,
-            environmentFingerprint: environmentFingerprint(environment)
-        )
-        let now = Date()
-
-        externalVersionCacheLock.lock()
-        if let cached = externalVersionCache[key] {
-            if let version = cached.version {
-                externalVersionCacheLock.unlock()
-                return version
-            }
-            if let failureExpiresAt = cached.failureExpiresAt, failureExpiresAt > now {
-                externalVersionCacheLock.unlock()
-                return nil
-            }
-            externalVersionCache.removeValue(forKey: key)
-        }
-        externalVersionCacheLock.unlock()
-
-        // Version probing may launch an invalid or hanging executable. Never hold the global
-        // cache lock while waiting for that child; cache identity-bound failures briefly so
-        // repeated callers do not serialize behind the same bad override.
-        let version = readExternalVersion(
-            executableURL: executableURL,
-            environment: environment
-        ).flatMap(Version.parse)
-
-        externalVersionCacheLock.lock()
-        if let version {
-            externalVersionCache[key] = ExternalVersionCacheEntry(version: version, failureExpiresAt: nil)
-        } else {
-            externalVersionCache[key] = ExternalVersionCacheEntry(
-                version: nil,
-                failureExpiresAt: Date().addingTimeInterval(externalVersionFailureCacheDuration)
-            )
-        }
-        externalVersionCacheLock.unlock()
-        return version
-    }
-
-    private static func readExternalVersion(
-        executableURL: URL,
-        environment: [String: String]
-    ) -> String? {
-        do {
-            try ProviderProcessLaunchPolicy.check()
-        } catch {
-            return nil
-        }
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = executableURL
-        process.environment = environment
-        process.arguments = ["--version"]
-        process.standardOutput = output
-        process.standardError = output
-        let completed = ProcessExitSignal()
-        process.terminationHandler = { _ in completed.signal() }
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-        if !completed.wait(timeout: 3) {
-            process.terminate()
-            _ = completed.wait(timeout: 1)
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-        return String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
-    }
-
-    private static func environmentFingerprint(_ environment: [String: String]) -> Int {
-        var hasher = Hasher()
-        for key in environment.keys.sorted() {
-            hasher.combine(key)
-            hasher.combine(environment[key])
-        }
-        return hasher.finalize()
     }
 
     fileprivate static func redactedStateDescription(_ paths: StatePaths) -> String {

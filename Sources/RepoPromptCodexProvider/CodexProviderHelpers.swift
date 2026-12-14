@@ -49,9 +49,9 @@ package enum CodexProviderHelpers {
         environment: [String: String],
         additionalPathHints: [String] = CLILaunchProfiles.codex.supplementalSearchPaths,
         resourcesURL: URL?,
-        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil,
         logger: ((String) -> Void)? = nil,
-        selection: CodexRuntimePreferences.Selection? = nil
+        selection: @autoclosure () -> CodexRuntimePreferences.Selection,
+        versionReader: CodexRuntimeAuthority.VersionReader
     ) -> CodexExecutableResolution {
         _ = additionalPathHints // Kept for source compatibility; PATH fallback is intentionally disabled.
         let injectedOverride = commandName == CLILaunchProfiles.codex.commandName ? nil : commandName
@@ -59,8 +59,8 @@ package enum CodexProviderHelpers {
             environment: environment,
             resourcesURL: resourcesURL,
             explicitExecutableOverride: injectedOverride,
-            launchSnapshot: launchSnapshot,
-            selection: selection
+            selection: selection(),
+            versionReader: versionReader
         ) {
         case let .success(runtime):
             let debugMessage = runtime.redactedDiagnosticSummary
@@ -110,7 +110,8 @@ package enum CodexProviderHelpers {
         shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider? = nil,
         resourcesURL: URL?,
         environmentFilter: @escaping @Sendable ([String: String]) async -> [String: String] = { $0 },
-        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil
+        selection readSelection: @escaping @Sendable () -> CodexRuntimePreferences.Selection,
+        versionReader: @escaping @Sendable (URL, [String: String]) -> CodexRuntimeAuthority.Version?
     ) async -> CodexExecutableResolution {
         let environment = await codexPreflightEnvironment(
             enableDebugLogging: enableDebugLogging,
@@ -127,7 +128,8 @@ package enum CodexProviderHelpers {
                     environment: environment,
                     additionalPathHints: additionalPathHints,
                     resourcesURL: resourcesURL,
-                    launchSnapshot: launchSnapshot
+                    selection: readSelection(),
+                    versionReader: versionReader
                 )
             }
         }.value
@@ -146,8 +148,9 @@ package enum CodexProviderHelpers {
         shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider? = nil,
         resourcesURL: URL?,
         environmentFilter: @escaping @Sendable ([String: String]) async -> [String: String] = { $0 },
-        activeSelection injectedActiveSelection: CodexRuntimePreferences.Selection? = nil,
-        pendingSelection injectedPendingSelection: CodexRuntimePreferences.Selection? = nil
+        activeSelection: CodexRuntimePreferences.Selection,
+        pendingSelection readPendingSelection: @Sendable () -> CodexRuntimePreferences.Selection,
+        versionReader: @escaping @Sendable (URL, [String: String]) -> CodexRuntimeAuthority.Version?
     ) async -> CodexRuntimeSettingsPreflight {
         let environment = await codexPreflightEnvironment(
             enableDebugLogging: enableDebugLogging,
@@ -155,8 +158,7 @@ package enum CodexProviderHelpers {
             shellEnvironmentProvider: shellEnvironmentProvider,
             environmentFilter: environmentFilter
         )
-        let activeSelection = injectedActiveSelection ?? CodexRuntimePreferences.activeSelection
-        let pendingSelection = injectedPendingSelection ?? CodexRuntimePreferences.selection()
+        let pendingSelection = readPendingSelection()
         let allowsFixtureProcess = ProviderProcessLaunchPolicy.allowsLaunchForTesting
         let preflight = await Task.detached(priority: .utility) {
             ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(allowsFixtureProcess) {
@@ -164,17 +166,20 @@ package enum CodexProviderHelpers {
                     bundledResolution: resolveCodexExecutable(
                         environment: environment,
                         resourcesURL: resourcesURL,
-                        selection: .bundled
+                        selection: .bundled,
+                        versionReader: versionReader
                     ),
                     activeResolution: resolveCodexExecutable(
                         environment: environment,
                         resourcesURL: resourcesURL,
-                        selection: activeSelection
+                        selection: activeSelection,
+                        versionReader: versionReader
                     ),
                     pendingResolution: resolveCodexExecutable(
                         environment: environment,
                         resourcesURL: resourcesURL,
-                        selection: pendingSelection
+                        selection: pendingSelection,
+                        versionReader: versionReader
                     ),
                     ignoredLegacyEnvironmentOverride: CodexRuntimeAuthority.ignoredLegacyEnvironmentOverride(
                         environment: environment,

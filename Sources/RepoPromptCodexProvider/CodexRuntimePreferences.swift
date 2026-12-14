@@ -27,16 +27,10 @@ package enum CodexRuntimePreferences {
         }
     }
 
-    /// Returns the process-active choice from the single runtime authority. Pending choices only
-    /// become active in the next process, including when Settings opens before any client.
-    package static var activeSelection: Selection {
-        CodexRuntimeAuthority.currentLaunchSnapshot().selection
-    }
-
     private static let selectionModeKey = "codexRuntimeSelectionMode"
     private static let executablePathKey = "codexRuntimeExecutablePath"
 
-    package static func selection(defaults: UserDefaults = .standard) -> Selection {
+    package static func selection(defaults: UserDefaults) -> Selection {
         switch defaults.string(forKey: selectionModeKey) {
         case "bundled":
             .bundled
@@ -49,8 +43,8 @@ package enum CodexRuntimePreferences {
     }
 
     package static func runtimeSelectionProjection(
-        active: Selection = activeSelection,
-        pending: Selection = selection()
+        active: Selection,
+        pending: Selection
     ) -> RuntimeSelectionProjection {
         RuntimeSelectionProjection(active: active, pending: pending)
     }
@@ -64,7 +58,7 @@ package enum CodexRuntimePreferences {
         }
     }
 
-    package static func setSelection(_ selection: Selection, defaults: UserDefaults = .standard) {
+    package static func setSelection(_ selection: Selection, defaults: UserDefaults) {
         switch selection {
         case .inherited:
             defaults.removeObject(forKey: selectionModeKey)

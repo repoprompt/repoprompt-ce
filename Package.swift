@@ -80,7 +80,7 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptWorkspaceCore",
     "RepoPromptShared",
     .product(name: "RepoPromptRemoteProtocol", package: remoteNetworkingPackage),
-    "RepoPromptC", "CSwiftPCRE2", "CCodexZstdDecoder",
+    "RepoPromptC", "CSwiftPCRE2",
     "Sparkle",
     .product(name: "Logging", package: "swift-log"),
     .product(name: "KeyboardShortcuts", package: "KeyboardShortcuts"),
