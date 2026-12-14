@@ -29,7 +29,7 @@ private final class FakeNotificationActionTarget: AgentNotificationActionTarget 
     func notificationSubmitApproval(tabID: UUID, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
         guard let session = sessions[tabID], session.pendingApproval?.id == requestID else { return false }
         approvals.append((requestID, decision))
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         return true
     }
 
@@ -87,7 +87,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
     }
 
     private func installApproval(command: String = "swift test", id: UUID = UUID(), plainApproveAvailable: Bool = true) -> UUID {
-        session.pendingApproval = AgentApprovalRequest(
+        session.enqueuePendingApproval(AgentApprovalRequest(
             id: id,
             requestID: .acp("req"),
             method: "session/request_permission",
@@ -97,7 +97,7 @@ final class AgentNotificationActionResolverTests: XCTestCase {
             itemID: "i",
             command: command,
             plainApproveAvailable: plainApproveAvailable
-        )
+        ))
         return id
     }
 

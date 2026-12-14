@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptSettingsCore
 
 /// Narrow app-runtime surface consumed by `Features/Settings` without depending on `App/WindowStateManager`.

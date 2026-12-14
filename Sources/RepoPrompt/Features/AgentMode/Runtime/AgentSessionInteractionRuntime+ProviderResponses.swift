@@ -47,14 +47,14 @@ extension AgentSessionInteractionRuntime {
     ) -> Bool {
         let session = command.writer.session
         guard command.writer.scope === scope, command.isCurrent,
-              let request = session.pendingApproval, request.id == requestID,
+              let request = session.pendingApproval(matching: requestID),
               Self.allowsApprovalDecision(decision, request: request, session: session, rememberExplicitSessionApproval: rememberExplicitSessionApproval)
         else { return false }
         switch request.requestID {
         case let .codex(receipt):
             guard let controller = session.codexController,
                   let result = CodexAgentModeCoordinator.buildApprovalResult(decision: decision, request: request) else { return false }
-            session.pendingApproval = nil
+            session.removePendingApproval(id: request.id)
             Self.reconcileInteractiveRunState(session)
             publishRunInteractionStateChange(for: session, reason: .approvalResponseSubmitted)
             performEffect(for: session) {
@@ -62,18 +62,22 @@ extension AgentSessionInteractionRuntime {
             }
         case let .claudeControl(providerRequestID):
             guard let controller = session.claudeController else { return false }
-            session.pendingApproval = nil
-            session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
-            session.setRunningStatus("Thinking…", source: .transport)
-            session.runState = .running
+            session.removePendingApproval(id: request.id)
+            Self.reconcileInteractiveRunState(session)
+            if session.runState == .running {
+                session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
+                session.setRunningStatus("Thinking…", source: .transport)
+            }
+            publishRunInteractionStateChange(for: session, reason: .approvalResponseSubmitted)
             performEffect(for: session) {
                 let rememberApproval = rememberExplicitSessionApproval && session.permissionProfile != .mcpSafeDefaults
                 await controller.respondToPermissionRequest(id: providerRequestID, decision: decision, rememberExplicitSessionApproval: rememberApproval)
             }
         case let .acp(providerRequestID):
             let controller = session.acpController
-            session.pendingApproval = nil
-            if session.runState == .waitingForApproval { session.runState = .running }
+            session.removePendingApproval(id: request.id)
+            Self.reconcileInteractiveRunState(session)
+            publishRunInteractionStateChange(for: session, reason: .approvalResponseSubmitted)
             performEffect(for: session) {
                 let currentDecision = Self.allowsApprovalDecision(decision, request: request, session: session) ? decision : .cancel
                 await controller?.respondToPermissionRequest(id: providerRequestID, decision: currentDecision)

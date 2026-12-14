@@ -12,9 +12,9 @@ import RepoPromptWorkspaceCore
 extension AgentSessionRuntimeHost {
     func makeHostFileReadResources(_ lease: AgentHostWorkspaceResources.Lease) -> MCPFileReadResources {
         .init(workspace: lease, settings: modelRouterSettingsStore, contentEffects: .init(
-            artifact: { [weak self] requested, translated, start, count, _, lookup in
+            artifact: { [weak self] requested, translated, start, count, _, lookup, worktreeScope in
                 guard let self else { throw MCPFileToolAuthorityFailure.superseded }
-                return try await readHostSelectedGitArtifact(requested: requested, translated: translated, start: start, count: count, lookup: lookup)
+                return try await readHostSelectedGitArtifact(requested: requested, translated: translated, start: start, count: count, lookup: lookup, worktreeScope: worktreeScope)
             },
             selectRead: { [weak self] connection, snapshot, validateResources, lookup, reply, path, physical in
                 guard let self, let intent = AutoSliceSelection.readFileSelection(from: reply, fallbackPath: path) else { return nil }

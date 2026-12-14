@@ -563,7 +563,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(replacement.startedTurns.count, 1, file: file, line: line)
     }
 
-    private func prepareAutoWake(_ fixture: Fixture) throws -> UUID {
+    private func makeWakeSnapshot(_ fixture: Fixture) throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
             fixture.viewModel,
             tabID: fixture.tabID
@@ -578,10 +578,9 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             persistentBindingGeneration: UUID(),
             bindingTransitionGeneration: 1
         )
-        let queueEpoch = UUID()
-        let snapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+        return AgentSessionLinkPassiveStatusNotices.Snapshot(
             observerEndpoint: endpoint,
-            queueEpoch: queueEpoch,
+            queueEpoch: UUID(),
             queueRevision: 1,
             linkSetRevision: 1,
             isEnabled: true,
@@ -606,14 +605,19 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 isEffectivelySelected: true
             )]
         )
+    }
+
+    private func prepareAutoWake(_ fixture: Fixture) throws -> UUID {
+        let snapshot = try makeWakeSnapshot(fixture)
+        let endpoint = snapshot.observerEndpoint
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
         fixture.session.oversight.autoWakeOnUpdates = true
         let wakeID = UUID()
         fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
             wakeID: wakeID,
             observerEndpoint: endpoint,
-            queueEpoch: queueEpoch,
-            queueRevision: 1,
+            queueEpoch: snapshot.queueEpoch,
+            queueRevision: snapshot.queueRevision,
             wakeFingerprint: snapshot.wakeEligibilityFingerprint,
             admissionBasis: .routineStatusOrOverflow,
             attemptedFingerprint: nil,
@@ -2242,6 +2246,181 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         #else
             throw XCTSkip("Route authority seam requires DEBUG helpers.")
         #endif
+    }
+
+    func testScheduledCompletionHandsOffManagedQueueDespiteLostReceipt() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true)
+    }
+
+    func testScheduledCompletionBeforeSuccessfulReceiptHandsOffManagedQueue() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: false)
+    }
+
+    func testScheduledCompletionWithLostReceiptStillCancelsUnrelatedHookWaiter() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true, overlap: .hookWaiter)
+    }
+
+    func testScheduledCompletionKeepsManagedQueueWhenIdleReadReturnsBeforeLostReceipt() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true, overlap: .idleRead)
+    }
+
+    func testScheduledCompletionSkipsExpiredRouteBeforeLostReceipt() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true, overlap: .expiredRoute)
+    }
+
+    private enum CompletionOverlap { case hookWaiter, idleRead, expiredRoute }
+
+    private func checkScheduledCompletionHandoff(lostReceipt: Bool, overlap: CompletionOverlap? = nil) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let controller = fixture.controller
+        let vm = fixture.viewModel
+        let gate = CatalogAuthorityGate()
+        addTeardownBlock { await gate.open() }
+        controller.setStartGate(gate, fail: false, loseFirstReceipt: lostReceipt)
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let snapshot = try makeWakeSnapshot(fixture)
+        let entry = try XCTUnwrap(snapshot.entries.first)
+        vm.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(.init(
+            observerSessionID: fixture.sessionID, linkSetRevision: snapshot.linkSetRevision,
+            items: [.init(
+                targetSessionID: entry.targetSessionID, displayName: entry.displayName,
+                capabilityNames: ["poll", "read", "send_when_idle", "wait"], reference: entry.reference
+            )]
+        ), to: snapshot.observerEndpoint)
+        session.oversight.autoWakeOnUpdates = true
+        vm.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: snapshot.observerEndpoint)
+        let wake = try XCTUnwrap(session.oversight.pendingAutoWake?.task)
+        defer {
+            wake.cancel()
+            session.codexFallbackPumpTask?.cancel()
+            session.codexFallbackSuccessorDispatchTask?.cancel()
+            vm.test_setTerminalPublicationOverride(nil)
+        }
+        try await gate.waitUntilEntered(timeout: 8)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .dispatching)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        // Hold idle polling until the completion has consumed the authoritative turn.
+        controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: controller
+        )
+        XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, "turn-1")
+        let idleRead = CatalogAuthorityGate()
+        if overlap == .idleRead {
+            addTeardownBlock { await idleRead.open() }
+            controller.setSnapshotGate(idleRead)
+        }
+        let expired = "earlier instruction with an expiring route"
+        let message = "managed follow-up after scheduled wake"
+        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+            tabID: fixture.tabID, sessionID: fixture.sessionID, tabName: "Observer", isWindowClosing: false
+        ))
+        var steerTargets: [String] = []
+        controller.steerHandler = { payload, turnID in
+            steerTargets.append(turnID)
+            XCTAssertTrue(payload.contains(overlap == .expiredRoute && steerTargets.count == 1 ? expired : message))
+            throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        }
+        defer { controller.steerHandler = nil }
+        var routeIsCurrent = true
+        if overlap == .expiredRoute {
+            let sink = AgentSessionLinkManagedSteerSink()
+            XCTAssertTrue(vm.submitNoncomposerSteer(
+                tabID: fixture.tabID, session: session, displayText: expired,
+                turn: .init(endpoint: snapshot.observerEndpoint, providerText: expired, sink: sink),
+                route: .codex, routeIsCurrent: { routeIsCurrent }
+            ))
+            let outcome = await sink.awaitOutcome(timeoutSeconds: 5)
+            XCTAssertEqual(outcome, .delivered(.queuedFollowUp))
+        }
+        let result = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+            to: candidate, request: .init(
+                linkID: UUID(), linkGeneration: 1, observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()),
+                observerDisplayName: "Manager", message: message, workflow: nil
+            ),
+            liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+            commitAuthorization: { .committed }
+        )
+        guard case let .delivered(receipt) = result else { return XCTFail("Expected queued steer, got \(result)") }
+        XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+        XCTAssertEqual(session.codexFallbackQueue.count, overlap == .expiredRoute ? 2 : 1)
+        let head = try XCTUnwrap(session.codexFallbackQueue.last)
+        routeIsCurrent = false
+        XCTAssertEqual(head.optimisticUserItemID, receipt.targetItemID)
+        XCTAssertEqual(head.blockingTurn?.turnID, "turn-1")
+        if overlap == .idleRead {
+            try await idleRead.waitUntilEntered(timeout: 5)
+        }
+
+        var publications: [AgentRunTerminalCommitRevision] = []
+        vm.test_setTerminalPublicationOverride { revision, _, _ in
+            publications.append(revision)
+            return .accepted(successorEpoch: nil)
+        }
+        let completion = Task { @MainActor in
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller
+            )
+        }
+        defer { completion.cancel() }
+        try await AsyncTestWait.waitUntil("completion consumed before the start receipt") {
+            session.codexAuthoritativeActiveTurn == nil
+        }
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertTrue(publications.isEmpty)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        var waiter: Task<Void, Never>?
+        defer { waiter?.cancel() }
+        if overlap == .idleRead {
+            controller.threadRuntimeStatus = .idle
+            await idleRead.open()
+            try await AsyncTestWait.waitUntil("in-flight idle read retired without taking the queue") {
+                session.codexFallbackPumpTask == nil || session.codexFallbackQueue.first != head
+            }
+            XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn, head.blockingTurn)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+        }
+        if overlap == .hookWaiter {
+            let waiting = session.codexHookGateCoalescedContinuations.count
+            waiter = Task { @MainActor in
+                do {
+                    try await fixture.coordinator.test_gateFirstTurnForProjectHooks(session: session, controller: controller)
+                    XCTFail("The completed turn must not authorize an unrelated waiter")
+                } catch is CancellationError {
+                    // A lost receipt still cancels ordinary gate waiters.
+                } catch {
+                    XCTFail("Unexpected hook gate error: \(error)")
+                }
+            }
+            try await AsyncTestWait.waitUntil("unrelated hook waiter joined") {
+                session.codexHookGateCoalescedContinuations.count == waiting + 1
+            }
+        }
+        await gate.open()
+        var settled = false
+        let join = Task { @MainActor in
+            await completion.value
+            await wake.value
+            await waiter?.value
+            await session.codexFallbackSuccessorDispatchTask?.value
+            settled = true
+        }
+        defer { join.cancel() }
+        try await AsyncTestWait.waitUntil("wake, completion and successor dispatch returned", timeout: 8) { settled }
+
+        XCTAssertEqual(steerTargets, overlap == .expiredRoute ? ["turn-1", "turn-1"] : ["turn-1"])
+        XCTAssertFalse(fixture.startedTurns.contains { $0.contains(expired) })
+        XCTAssertEqual(publications.map(\.ownership), [owner])
+        XCTAssertEqual(publications.first?.terminalState, .completed)
+        XCTAssertEqual(publications.first?.providerSuccessorID, head.id)
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, head.id)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.state, .awaitingLifecycleStart)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains(message))
     }
 
     // MARK: Auto-wake dispatch identity
@@ -5216,7 +5395,14 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         await gate?.enterAndWait()
     }
 
+    private var snapshotGate: CatalogAuthorityGate?
+
+    fileprivate func setSnapshotGate(_ gate: CatalogAuthorityGate) {
+        lock.withLock { snapshotGate = gate }
+    }
+
     private var startGate: CatalogAuthorityGate?
+    private var loseFirstStartReceipt = false
     private var failStartAfterGate = false
     private var startSuspension: (@Sendable () async -> Void)?
 
@@ -5227,9 +5413,11 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         }
     }
 
-    fileprivate func setStartGate(_ gate: CatalogAuthorityGate, fail: Bool) {
-        lock.withLock { startGate = gate
+    fileprivate func setStartGate(_ gate: CatalogAuthorityGate, fail: Bool, loseFirstReceipt: Bool = false) {
+        lock.withLock {
+            startGate = gate
             failStartAfterGate = fail
+            loseFirstStartReceipt = loseFirstReceipt
         }
     }
 
@@ -5341,9 +5529,14 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         }
         let sendGate = lock.withLock { self.sendGate }
         await sendGate?.enterAndWait()
-        let (gate, fail, suspension) = lock.withLock { (startGate, failStartAfterGate, startSuspension) }
+        let (gate, fail, suspension, lostReceipt) = lock.withLock {
+            (startGate, failStartAfterGate, startSuspension, loseFirstStartReceipt && submissionNumber == 1)
+        }
         await suspension?()
         if let gate { _ = await gate.requirement() }
+        if lostReceipt {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
         if fail { throw NativeAgentRuntimeControllerError.processNotRunning }
         return CodexTurnStartReceipt(provisionalSubmissionID: "sub-\(submissionNumber)")
     }
@@ -5375,7 +5568,10 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         includeTurns _: Bool,
         timeout _: TimeInterval?
     ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-        CodexNativeSessionController.ThreadSnapshot(
+        if let gate = lock.withLock({ snapshotGate }) {
+            _ = await gate.requirement()
+        }
+        return CodexNativeSessionController.ThreadSnapshot(
             conversationID: "monitor-thread",
             rolloutPath: nil,
             model: nil,
@@ -5439,13 +5635,13 @@ actor MonitorStubCodexAuthRecovery: CodexManagedAuthRecovering {
     }
 
     func startManagedChatgptLogin(
-        openURL _: @MainActor @escaping @Sendable (URL) -> Void
+        openURL _: @escaping @Sendable (URL) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
         .failed(message: "unused")
     }
 
     func startManagedChatgptDeviceCodeLogin(
-        presentDeviceCode _: @MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void
+        presentDeviceCode _: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
         .failed(message: "unused")
     }

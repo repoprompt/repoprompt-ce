@@ -647,7 +647,9 @@ extension APISettingsViewModel {
 
         applyCodexConnectionPhase(.loggingIn)
 
-        let result = await codexManagedAuthRecovery.startManagedChatgptLogin(openURL: openURL)
+        let result = await codexManagedAuthRecovery.startManagedChatgptLogin { url in
+            await openURL(url)
+        }
         guard codexManagedLoginOperationID == operationID,
               codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
         else { return false }
@@ -728,9 +730,9 @@ extension APISettingsViewModel {
 
         applyCodexConnectionPhase(.loggingIn)
 
-        let result = await codexManagedAuthRecovery.startManagedChatgptDeviceCodeLogin(
-            presentDeviceCode: presentDeviceCode
-        )
+        let result = await codexManagedAuthRecovery.startManagedChatgptDeviceCodeLogin { code, isInitiator in
+            await presentDeviceCode(code, isInitiator)
+        }
         guard codexManagedLoginOperationID == operationID,
               codexSessionFence.allowsAuthenticationPublication(authenticationGeneration)
         else { return false }

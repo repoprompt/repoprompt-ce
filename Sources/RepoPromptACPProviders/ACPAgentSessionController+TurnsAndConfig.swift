@@ -771,6 +771,32 @@ extension ACPAgentSessionController {
         }
     }
 
+    /// Validate the owning run after a mode change, then check the provider's
+    /// live mode and the same pending approval immediately before writing.
+    package func respondToPendingPermissionAfterModeChange(
+        id: String, expectedID: UUID, authorize: @Sendable () async -> Bool
+    ) async -> Bool {
+        guard let key = permissionStorageKeyByApprovalID[id],
+              pendingPermissionRequests[key]?.request.id == expectedID,
+              await authorize(), state == .promptRunning,
+              permissionStorageKeyByApprovalID[id] == key,
+              let pending = pendingPermissionRequests[key], pending.request.id == expectedID
+        else { return false }
+        if provider.providerID == .cursor { return respondToPendingPermissionRequestForFullAccess(id: id) }
+        guard provider.providerID == .openCode,
+              sessionModeSnapshot?.currentValue == OpenCodeAgentConfig.managedFullAccessSessionModeID,
+              let option = preferredAllowOptionID(for: pending.options, sessionScoped: true)
+        else { return false }
+        do {
+            try sendPermissionSelectionResponse(id: pending.rpcID, optionID: option)
+            removePendingPermissionRequest(approvalID: id)
+            return true
+        } catch {
+            log("Failed to respond to pending OpenCode permission request: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// Applying full access to an already surfaced prompt uses the same per-request
     /// policy as a new request. Ineligible prompts remain available for manual approval.
     @discardableResult
