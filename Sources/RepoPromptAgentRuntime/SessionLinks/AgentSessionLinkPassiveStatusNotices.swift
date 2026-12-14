@@ -1042,10 +1042,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
                 }
                 changed = pendingByReference.removeValue(forKey: reference) != nil || changed
                 changed = pendingAttentionByReference.removeValue(forKey: reference) != nil || changed
-                let hadPendingOverseerMessage = pendingOverseerMessagesByReference[reference] != nil
-                removePendingOverseerMessage(for: reference)
-                lastAcceptedOverseerMessageMonotonicByReference.removeValue(forKey: reference)
-                changed = hadPendingOverseerMessage || changed
+                // A source status gap doesn't revoke the exact link or reset its message spacing.
                 continue
             }
 

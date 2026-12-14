@@ -1705,6 +1705,93 @@ extension AgentSessionLinkPassiveStatusNoticeTests {
         XCTAssertEqual(reducer.pendingOverseerMessageRawBytes, 0)
     }
 
+    func testOverseerMessageSurvivesSameEndpointStatusGapWithoutResettingSpacing() throws {
+        for hasRunFacts in [false, true] {
+            var reducer = makeReducer()
+            let source = sample(0, status: .idle, runFacts: hasRunFacts ? .init(settledThrough: 1, ordinaryThrough: 1) : nil)
+            let gap = sample(0, status: .unavailable)
+            let start = ContinuousClock.now
+            reducer.enable(samples: [source], linkSetRevision: 1)
+            func enqueue(after seconds: Int) -> Reducer.OverseerMessageEnqueueResult {
+                reducer.enqueueOverseerMessage(
+                    reference: source.reference, sourceEndpoint: source.targetEndpoint, linkSetRevision: 1,
+                    body: "Update", nowMonotonic: start.advanced(by: .seconds(seconds))
+                )
+            }
+            XCTAssertEqual(enqueue(after: 0), .accepted)
+            let original = try XCTUnwrap(reducer.snapshot.overseerMessages.first)
+            reducer.reconcile(samples: [gap], linkSetRevision: 1, deliverable: true)
+            XCTAssertEqual(enqueue(after: 1), .unavailable)
+            XCTAssertEqual(reducer.pendingOverseerMessageCount, 1)
+            XCTAssertEqual(reducer.pendingOverseerMessageRawBytes, original.rawByteCount)
+
+            reducer.reconcile(samples: [source], linkSetRevision: 1, deliverable: true)
+            XCTAssertEqual(reducer.snapshot.overseerMessages, [original])
+            XCTAssertEqual(enqueue(after: 2), .messagePending)
+            reducer.apply(.init(snapshot: reducer.snapshot))
+            XCTAssertEqual(enqueue(after: 3), .rateLimited)
+            // A gap after payment must not reset the clock either.
+            reducer.reconcile(samples: [gap], linkSetRevision: 1, deliverable: true)
+            reducer.reconcile(samples: [source], linkSetRevision: 1, deliverable: true)
+            XCTAssertEqual(enqueue(after: 9), .rateLimited)
+            XCTAssertEqual(enqueue(after: 10), .accepted)
+            XCTAssertNotEqual(reducer.snapshot.overseerMessages.first?.occurrence, original.occurrence)
+        }
+    }
+
+    func testOverseerMessageCannotCrossRevocationEndpointReplacementOrObserverIneligibility() {
+        let source = sample(0, status: .idle)
+        let sibling = sample(1, status: .idle)
+        let replacement = sample(0, status: .idle, endpointGeneration: 2)
+        var queued = makeReducer()
+        queued.enable(samples: [source, sibling], linkSetRevision: 1)
+        XCTAssertEqual(queued.enqueueOverseerMessage(
+            reference: source.reference, sourceEndpoint: source.targetEndpoint, linkSetRevision: 1, body: "Private"
+        ), .accepted)
+        queued.reconcile(samples: [sample(0, status: .unavailable), sibling], linkSetRevision: 1, deliverable: true)
+        XCTAssertEqual(queued.pendingOverseerMessageCount, 1)
+
+        for (samples, deliverable) in [([sibling], true), ([replacement, sibling], true), ([source, sibling], false)] {
+            var reducer = queued
+            reducer.reconcile(samples: samples, linkSetRevision: 2, deliverable: deliverable)
+            XCTAssertTrue(reducer.snapshot.overseerMessages.isEmpty)
+            XCTAssertEqual(reducer.pendingOverseerMessageRawBytes, 0)
+            XCTAssertEqual(reducer.enqueueOverseerMessage(
+                reference: source.reference, sourceEndpoint: source.targetEndpoint, linkSetRevision: 2, body: "Stale"
+            ), .unavailable)
+            reducer.reconcile(samples: [source, sibling], linkSetRevision: 3, deliverable: true)
+            XCTAssertTrue(reducer.snapshot.overseerMessages.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testRetainedMessageRequiresTheExactEligibleObserverAtClaim() {
+        var reducer = makeReducer()
+        let source = sample(0, status: .idle)
+        reducer.enable(samples: [source], linkSetRevision: 1)
+        XCTAssertEqual(reducer.enqueueOverseerMessage(
+            reference: source.reference, sourceEndpoint: source.targetEndpoint, linkSetRevision: 1, body: "Private update"
+        ), .accepted)
+        reducer.reconcile(samples: [sample(0, status: .unavailable)], linkSetRevision: 1, deliverable: true)
+        let snapshot = reducer.snapshot
+        let inventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observerSessionID, linkSetRevision: 1,
+            items: [.init(targetSessionID: source.targetSessionID, displayName: nil, capabilityNames: ["read"], reference: source.reference)]
+        )
+        func claim(_ observer: DomainAgentSessionLinkEndpointIdentity, eligible: Bool) -> AgentSessionLinkOutboundPromptClaim? {
+            AgentSessionLinkOutboundPromptClaimStore().claim(
+                dispatchID: .codexNativeSend(UUID()), epoch: .init(endpoint: observer, allowsSupplement: eligible),
+                inventory: inventory, passiveNotices: snapshot, render: AgentSessionLinkPrompts.rendered
+            )
+        }
+        let rebound = endpoint(sessionID: observerSessionID, generation: 2)
+        XCTAssertNil(claim(snapshot.observerEndpoint, eligible: false))
+        let wrong = claim(rebound, eligible: true)
+        XCTAssertNil(wrong?.overseerMessage)
+        XCTAssertFalse(wrong?.fragment.contains("Private update") == true)
+        XCTAssertTrue(claim(snapshot.observerEndpoint, eligible: true)?.fragment.contains("Private update") == true)
+    }
+
     func testOverseerMessageObserverWideEightMessageAnd128KBQueueCaps() {
         var reducer = makeReducer()
         let samples = (0 ..< 9).map { sample($0, status: .idle) }

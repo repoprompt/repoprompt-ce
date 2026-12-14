@@ -1124,6 +1124,7 @@ extension AgentSessionLinkExecutionRuntime {
                 return AgentSessionLinkRuntimeBridge.shared.consumeLocalInputHandoff(decoration, observer: observer)
             }
         )
+        agentSessionLinkReconcileReleasedWakeMessages(for: session, dispatchID: dispatchID, finalized: finalized, released: released)
         // Callers retain their transport fences around proof. Synchronous handoff may only
         // remove qualification, including qualification first gained by this proof.
         if finalized?.routineQuietCheckIn == true, released.claim?.routineQuietCheckIn != true,

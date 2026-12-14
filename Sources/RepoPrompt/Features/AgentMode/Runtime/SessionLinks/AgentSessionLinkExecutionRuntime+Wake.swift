@@ -755,12 +755,11 @@ extension AgentSessionLinkExecutionRuntime {
             attempt.attemptedFingerprint = AgentSessionLinkPassiveStatusNotices
                 .WakeEligibilityFingerprint(
                     queueEpoch: fingerprint.queueEpoch,
-                    // Deliberately preserve the pre-attention status-side behavior: only the
-                    // attention component is frozen from the immutable claim at this assignment.
+                    // A parked note can still veto dispatch. Only final handoff records messages.
                     edges: fingerprint.edges,
                     attentionOccurrences: claim.passive?.receipt
                         .deliveredAttentionOccurrences ?? [],
-                    overseerMessageOccurrences: claim.passive?.receipt.deliveredOverseerMessageOccurrences ?? [],
+                    overseerMessageOccurrences: [],
                     overflowProduced: fingerprint.overflowProduced
                 )
             attempt.physicalOutcome = .ambiguous
@@ -1137,6 +1136,39 @@ extension AgentSessionLinkExecutionRuntime {
             $0.reference == request.reference
                 && $0.targetSessionID == request.targetSessionID
         }
+    }
+
+    /// Overlapping handoffs share one wake. A later refusal cannot retract an earlier release.
+    func agentSessionLinkReconcileReleasedWakeMessages(
+        for session: TabSession,
+        dispatchID: AgentSessionLinkPromptDispatchID,
+        finalized: AgentSessionLinkOutboundPromptClaim?,
+        released: AgentSessionLinkProviderInputRelease.ReleasedDispatchContext
+    ) {
+        guard !released.mustAbortDispatch, let claim = released.claim,
+              let receipt = claim.passive?.receipt, !receipt.deliveredOverseerMessageOccurrences.isEmpty,
+              sessions[session.tabID] === session,
+              var attempt = pendingWakeForPhysicalDispatch(session: session, dispatchID: dispatchID),
+              attempt.phase == .dispatching, let fingerprint = attempt.attemptedFingerprint,
+              receipt.queueEpoch == fingerprint.queueEpoch,
+              agentSessionLinkObserverEndpoint(tabID: session.tabID) == attempt.observerEndpoint,
+              let finalized, finalized.dispatchID == .autoWake(wakeID: attempt.wakeID),
+              finalized.observerEndpoint == attempt.observerEndpoint,
+              claim.dispatchID == finalized.dispatchID, claim.observerEndpoint == attempt.observerEndpoint
+        else { return }
+        var occurrences = fingerprint.overseerMessageOccurrences
+        for occurrence in receipt.deliveredOverseerMessageOccurrences where !occurrences.contains(occurrence) {
+            occurrences.append(occurrence)
+        }
+        guard occurrences.count != fingerprint.overseerMessageOccurrences.count else { return }
+        attempt.attemptedFingerprint = .init(
+            queueEpoch: fingerprint.queueEpoch,
+            edges: fingerprint.edges,
+            attentionOccurrences: fingerprint.attentionOccurrences,
+            overseerMessageOccurrences: occurrences,
+            overflowProduced: fingerprint.overflowProduced
+        )
+        session.oversight.pendingAutoWake = attempt
     }
 
     private func pendingWakeForPhysicalDispatch(

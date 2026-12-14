@@ -7268,7 +7268,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
-    func testPurposefulOverseerMessageBypassesRoutineSelectionAndObeysComputerUseAndExactFence() throws {
+    func testPurposefulOverseerMessageBypassesRoutineSelectionAndObeysComputerUseAndExactFence() async throws {
         let fixture = try makeFixture()
         try publishInventory(fixture, revision: 1)
         fixture.session.oversight.autoWakeOnUpdates = false
@@ -7412,10 +7412,15 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         rePreparing.phase = .preparingDispatch
         rePreparing.task = nil
         fixture.session.oversight.pendingAutoWake = rePreparing
-        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
-            for: fixture.session,
-            dispatchID: reClaim.dispatchID
-        ))
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: reClaim)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: reClaim.dispatchID))
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [])
+        let released = runtime.agentSessionLinkHandoffProviderInput(
+            for: fixture.session, dispatchID: reClaim.dispatchID, claim: reClaim, proof: proof
+        )
+        XCTAssertEqual(released.claim?.overseerMessage?.occurrence, message2.occurrence)
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, reReserved.wakeID)
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .dispatching)
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [message2.occurrence])
@@ -7428,7 +7433,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertNil(fixture.session.oversight.pendingAutoWake, "the same failed occurrence must not re-arm")
     }
 
-    func testTwoFailedOverseerMessagesCannotRearmEachOther() throws {
+    func testTwoFailedOverseerMessagesCannotRearmEachOther() async throws {
         let fixture = try makeFixture()
         try publishInventory(fixture, revision: 1)
         fixture.session.oversight.autoWakeOnUpdates = false
@@ -7457,30 +7462,131 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 unacknowledgedOverflowCount: 0, overflowProduced: 0, autoWakeLanes: lanes
             ), to: endpoint)
         }
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        func failAfterHandoff(_ message: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage) async throws {
+            let attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+            if !attempt.isManual { XCTAssertEqual(attempt.requiredOverseerMessageOccurrence, message.occurrence) }
+            let claim = try reserveQuietWake(fixture)
+            let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
+            XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
+            let released = runtime.agentSessionLinkHandoffProviderInput(
+                for: fixture.session, dispatchID: claim.dispatchID, claim: claim, proof: proof
+            )
+            XCTAssertFalse(released.mustAbortDispatch)
+            XCTAssertEqual(released.claim?.overseerMessage?.occurrence, message.occurrence)
+            runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: claim.dispatchID)
+        }
         for (index, message) in messages.enumerated() {
             publish(UInt64(index + 1), pending: messages)
-            var attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
-            XCTAssertEqual(attempt.requiredOverseerMessageOccurrence, message.occurrence)
-            attempt.task?.cancel()
-            let dispatchID = AgentSessionLinkPromptDispatchID.autoWake(wakeID: attempt.wakeID)
-            let claim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: dispatchID))
-            XCTAssertEqual(claim.overseerMessage?.occurrence, message.occurrence)
-            attempt.phase = .preparingDispatch
-            attempt.task = nil
-            fixture.session.oversight.pendingAutoWake = attempt
-            XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: dispatchID))
-            runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: dispatchID)
+            try await failAfterHandoff(message)
         }
         publish(3, pending: messages)
         XCTAssertNil(fixture.session.oversight.pendingAutoWake, "Neither still-pending failed occurrence may re-arm")
-        fixture.session.oversight.pendingAutoWake?.task?.cancel()
-        let snapshot = try XCTUnwrap(runtime.agentSessionLinkCurrentPassiveSnapshot(for: endpoint))
-        let manual = runtime.agentSessionLinkAutoWakeAdmission(snapshot, session: fixture.session, endpoint: endpoint, basis: .manual)
-        XCTAssertEqual(manual.admittingOverseerMessageOccurrences, messages.map(\.occurrence))
+        fixture.session.runState = .idle
+        XCTAssertEqual(runtime.agentSessionLinkRequestManualWakeNow(for: endpoint), .scheduled)
+        XCTAssertTrue(try XCTUnwrap(fixture.session.oversight.pendingAutoWake).isManual)
+        try await failAfterHandoff(messages[0])
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        XCTAssertEqual(fixture.session.oversight.suppressedOverseerMessageOccurrences, Set(messages.map(\.occurrence)))
 
-        publish(4, pending: [messages[1]])
+        // Re-enabling routine wakes clears only the structural failure, not pending message failures.
+        XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(true, for: endpoint))
+        XCTAssertNil(fixture.session.oversight.suppressedWakeFingerprint)
+        publish(4, pending: messages)
+        XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        publish(5, pending: [messages[1]])
         XCTAssertEqual(fixture.session.oversight.suppressedOverseerMessageOccurrences, [messages[1].occurrence])
         XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+    }
+
+    private func publishWakeWithStatusAndMessage(_ fixture: Fixture) throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
+        try publishInventory(fixture, revision: 1)
+        fixture.session.oversight.autoWakeOnUpdates = true
+        fixture.session.runState = .running
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        let peer = Self.attentionRequest(0)
+        let message = AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage(
+            occurrence: .init(queueEpoch: Self.laneQueueEpoch, reference: peer.reference, messageSequence: 1),
+            sourceEndpoint: peer.targetEndpoint, observerEndpoint: endpoint,
+            queuedAt: Date(timeIntervalSince1970: 0), body: "Still owed"
+        )
+        let snapshot = Self.laneSnapshot(observerEndpoint: endpoint, overseerMessages: [message])
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        return snapshot
+    }
+
+    func testMessageStrippedAtRawHeadlessHandoffIsNotSuppressedAfterFailure() async throws {
+        let fixture = try makeFixture(fenceProviderLaunch: true)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let snapshot = try publishWakeWithStatusAndMessage(fixture)
+        let endpoint = snapshot.observerEndpoint
+        let message = try XCTUnwrap(snapshot.overseerMessages.first)
+        let wake = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
+        XCTAssertNil(wake.requiredOverseerMessageOccurrence)
+        wake.task?.cancel()
+        XCTAssertNotNil(runtime.agentSessionLinkPrepareAutoWakeDispatch(wakeID: wake.wakeID, endpoint: endpoint))
+        let rawID = AgentSessionLinkPromptDispatchID.headlessRun(runID: UUID())
+        let claim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: rawID))
+        XCTAssertEqual(claim.dispatchID, .autoWake(wakeID: wake.wakeID))
+        XCTAssertEqual(claim.overseerMessage?.occurrence, message.occurrence)
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: rawID))
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [])
+
+        // Lose message eligibility after successful proof; status still admits the dispatch.
+        fixture.session.codexComputerUseArmingRequestID = UUID()
+        let released = runtime.agentSessionLinkHandoffProviderInput(for: fixture.session, dispatchID: rawID, claim: claim, proof: proof)
+        XCTAssertFalse(released.mustAbortDispatch)
+        let releasedClaim = try XCTUnwrap(released.claim)
+        XCTAssertNil(releasedClaim.overseerMessage)
+        XCTAssertEqual(releasedClaim.passive?.receipt.deliveredStatuses.count, 1)
+        runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: rawID)
+
+        XCTAssertFalse(fixture.session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence))
+        fixture.session.codexComputerUseArmingRequestID = nil
+        fixture.session.oversight.autoWakeOnUpdates = false
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
+        let retry = fixture.session.oversight.pendingAutoWake
+        retry?.task?.cancel()
+        XCTAssertEqual(retry?.requiredOverseerMessageOccurrence, message.occurrence)
+    }
+
+    func testOverlappingSteerCannotEraseReleasedWakeMessageOnFailure() async throws {
+        let fixture = try makeFixture(fenceProviderLaunch: true)
+        let session = fixture.session
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let snapshot = try publishWakeWithStatusAndMessage(fixture)
+        let message = try XCTUnwrap(snapshot.overseerMessages.first)
+        let claim = try reserveQuietWake(fixture)
+        let runAttemptID = UUID()
+        let prompt = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: runAttemptID)
+        let steer = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: runAttemptID)
+
+        // Keep the first transport unsettled while a second handoff shares its wake identity.
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: prompt))
+        let first = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: prompt, claim: claim, proof: proof)
+        XCTAssertEqual(first.claim?.overseerMessage?.occurrence, message.occurrence)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [message.occurrence])
+
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in false }
+        let next = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: session, dispatchID: steer))
+        XCTAssertEqual(next.dispatchID, claim.dispatchID)
+        let denied = await runtime.agentSessionLinkProveProviderInput(for: session, claim: next)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: steer))
+        let second = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: steer, claim: next, proof: denied)
+        XCTAssertFalse(second.mustAbortDispatch)
+        XCTAssertNil(second.claim?.overseerMessage)
+        XCTAssertEqual(second.claim?.passive?.receipt.deliveredStatuses.count, 1)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [message.occurrence])
+        runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: steer)
+        runtime.agentSessionLinkRecordPhysicalDispatchFailure(for: session, dispatchID: prompt)
+        XCTAssertTrue(session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence))
+        runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: snapshot.observerEndpoint)
+        XCTAssertNil(session.oversight.pendingAutoWake)
     }
 
     func testMessageRequiredWakeWithHitchhikingStatusFailsClosedViaProductionAdmissionDecision() async throws {
@@ -12357,7 +12463,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         referenceGeneration: UInt64 = 1,
         queueEpoch: UUID = laneQueueEpoch,
         latestVisibleAssistantPreview: String = "Done.",
-        attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest] = []
+        attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest] = [],
+        overseerMessages: [AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage] = []
     ) -> AgentSessionLinkPassiveStatusNotices.Snapshot {
         let entries = targetIndices.map { index in
             AgentSessionLinkPassiveStatusNotices.PendingEntry(
@@ -12383,6 +12490,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             isDeliverable: true,
             entries: entries,
             attentionRequests: attentionRequests,
+            overseerMessages: overseerMessages,
             unacknowledgedOverflowCount: overflow,
             overflowProduced: overflow,
             autoWakeLanes: (laneIndices ?? targetIndices).map { index in
