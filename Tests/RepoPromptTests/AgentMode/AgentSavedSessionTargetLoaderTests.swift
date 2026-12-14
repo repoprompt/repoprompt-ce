@@ -425,7 +425,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 fixture.placement.workspace.copyPresetId = BuiltInCopyPresets.codeReview.id
                 let workspace = fixture.placement.workspace
                 let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
-                let created = try await authority.create(workspace, fileURL: fixture.root.appendingPathComponent("saved.json"))
+                let created = try await authority.create(workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace))
                 XCTAssertEqual(created.disposition, .applied)
                 try await fixture.save(agentKind: "openCode", agentModel: "model-a")
                 let expiredChildID = try XCTUnwrap(visible.activeAgentSessionID)

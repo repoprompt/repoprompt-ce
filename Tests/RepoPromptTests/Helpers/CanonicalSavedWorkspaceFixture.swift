@@ -5,6 +5,10 @@ import XCTest
 
 @MainActor
 enum CanonicalSavedWorkspaceFixture {
+    static func documentURL(for workspace: WorkspaceModel) throws -> URL {
+        try XCTUnwrap(workspace.customStoragePath).appendingPathComponent("workspace.json")
+    }
+
     static func run(
         _ workspace: WorkspaceModel, perform: (WorkspaceModel) async throws -> Void
     ) async throws {
@@ -22,7 +26,7 @@ enum CanonicalSavedWorkspaceFixture {
             var canonical = workspace
             canonical.isEphemeral = false
             canonical.customStoragePath = workspace.customStoragePath ?? directory.appendingPathComponent("sessions")
-            let created = try await authority.create(canonical, fileURL: directory.appendingPathComponent("workspace.json"))
+            let created = try await authority.create(canonical, fileURL: documentURL(for: canonical))
             guard created.disposition == .applied else {
                 XCTFail("Expected canonical workspace fixture placement: \(created.diagnostic ?? created.disposition.rawValue)")
                 throw CocoaError(.fileWriteUnknown)

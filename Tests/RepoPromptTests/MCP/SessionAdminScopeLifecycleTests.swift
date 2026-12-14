@@ -9021,7 +9021,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     duplicate.composeTabs = [tab]
                     duplicate.activeComposeTabID = tab.id
                     let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: 101)
-                    let created = try await authority.create(duplicate, fileURL: fixture.directory.appendingPathComponent("conflicting.json"))
+                    let created = try await authority.create(duplicate, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: duplicate))
                     XCTAssertEqual(created.disposition, .applied)
                     var conflicting = AgentSession(id: id, workspaceID: duplicate.id, composeTabID: tab.id, name: "Conflicting")
                     conflicting.parentSessionID = UUID()
@@ -11543,10 +11543,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
             let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
             _ = try await authority.create(
-                workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+                workspaceA, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
             )
             _ = try await authority.create(
-                workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+                workspaceB, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
             )
             try await AsyncTestWait.waitUntil("project workspaces A and B") {
                 window.workspaceManager.workspace(withID: workspaceA.id) != nil

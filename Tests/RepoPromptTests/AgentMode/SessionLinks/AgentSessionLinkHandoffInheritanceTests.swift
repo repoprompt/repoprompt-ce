@@ -5365,7 +5365,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 var workspace = WorkspaceModel(name: "Saved carrier", repoPaths: [], customStoragePath: directory.appendingPathComponent("sessions"))
                 workspace.composeTabs = [ComposeTabState()]
                 workspace.stashedTabs = [StashedTab(tab: tab)]
-                let url = directory.appendingPathComponent("workspace.json")
+                let url = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
                 let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
                 let created = try await authority.create(workspace, fileURL: url)
                 XCTAssertEqual(created.disposition, .applied)
@@ -5519,7 +5519,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             for candidate in [workspace, secondaryWorkspace] {
                 let created = try await authority.create(
                     candidate,
-                    fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(candidate.id.uuidString).json")
+                    fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: candidate)
                 )
                 XCTAssertEqual(created.disposition, .applied)
             }
