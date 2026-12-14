@@ -337,8 +337,7 @@ extension AgentSessionInteractionRuntime {
                 }
                 return .permissions(request: request, decision: decision)
             }
-            guard let approval = session.pendingApproval,
-                  approval.id == interactionID
+            guard let approval = session.pendingApproval(matching: interactionID)
             else {
                 throw MCPError.invalidParams("The pending approval no longer matches interaction_id.")
             }
@@ -420,7 +419,7 @@ extension AgentSessionInteractionRuntime {
             }
         case let .approval(request, decision):
             guard submitApprovalDecision(command: command, requestID: request.id, decision: decision) else {
-                let current = session.pendingApproval ?? request
+                let current = session.pendingApproval(matching: request.id) ?? session.pendingApproval ?? request
                 throw MCPError.invalidParams(
                     "The approval is unavailable, unsupported, or no longer matches interaction_id. response must be one of: \(mcpApprovalDecisionLabels(for: current, session: session, includeAliases: false).joined(separator: ", ")). No response was applied."
                 )

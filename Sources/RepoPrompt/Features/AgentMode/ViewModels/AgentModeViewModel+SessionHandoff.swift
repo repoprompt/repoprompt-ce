@@ -214,6 +214,11 @@ extension AgentModeViewModel {
         }
         let sourceHost = runtimeHost
         let sourceBindingToken = sourceSession.currentRestorationBindingToken
+        let sourceOracle = oracleViewModel
+        let sourceChatID = workspaceManager.activeChatSessionID(forTabID: sourceTabID)
+        let sourceChats = sourceOracle?.sessions(forTabID: sourceTabID).filter {
+            $0.workspaceID == sourceWorkspaceID && ($0.agentModeSessionID == nil || $0.agentModeSessionID == sourceSession.activeAgentSessionID)
+        } ?? []
         let sourceTabName = workspaceManager.composeTabName(with: sourceTabID) ?? "Session"
         let sourceAgent = sourceSession.selectedAgent
         let sourceModel = sourceSession.selectedModelRaw
@@ -274,15 +279,13 @@ extension AgentModeViewModel {
         else {
             throw PersistentBindingMutationError.staleTransition
         }
-        let requiresCarrier = sourceHost.workspaceActivation != nil && workspaceManager.activeWorkspace?.isEphemeral == false
         let destinationClaim = AgentSessionCreationClaim(workspaceID: sourceWorkspaceID)
         var destinationCreation: FreshSessionCreation?
         guard isStillAuthorized?() ?? true else { throw SessionAdminHostError.authorityEnded }
         guard let destTab = await promptManager.createBackgroundForkComposeTab(
             sourceTabID: sourceTabID,
             named: "\(sourceTabName) (handoff)",
-            freshAgentSessionID: destinationClaim.sessionID,
-            schedulesWorkspaceSave: !requiresCarrier,
+            schedulesWorkspaceSave: false,
             isMutationContextCurrent: isStillAuthorized,
             onCreated: { [self] tab in
                 destinationCreation = captureFreshSessionCreation(tab: tab, claim: destinationClaim)
@@ -321,68 +324,17 @@ extension AgentModeViewModel {
         func destinationIsCurrent() -> Bool {
             // Storage placement can change without rebinding the tab. Copied paths must still
             // belong to the destination's current root at every later preparation boundary.
-            runtimeHost === sourceHost && freshSessionCreationIsCurrent(destinationCreation)
+            runtimeHost === sourceHost && self.workspaceManager === workspaceManager
+                && AgentSessionCarrierPublication.matches(destinationCreation, in: sourceHost.scope, manager: workspaceManager, handoff: true)
                 && (localAttachments.isEmpty || sessionAttachmentsRootURL() == handoffAttachmentStore?.rootURL)
-        }
-        if requiresCarrier {
-            guard let command = try? sourceHost.scope.admit(
-                session: destSession, expectedWorkspaceID: sourceWorkspaceID, requirement: .creation(destinationCreation)
-            ) else {
-                throw SessionAdminPartialForkError(
-                    sessionID: destinationClaim.sessionID, code: "target_changed",
-                    detail: "The fork was created, but its destination changed before the workspace save."
-                )
-            }
-            // Canonical payload writes derive the title from the workspace carrier.
-            let saved = await workspaceManager.persistAgentCarrier(expectedChildBindingToken.bindingIdentity)
-            guard command.isCurrent, destinationIsCurrent() else {
-                throw SessionAdminPartialForkError(
-                    sessionID: destinationClaim.sessionID, code: "target_changed",
-                    detail: "The fork was created, but its destination changed during the workspace save."
-                )
-            }
-            guard !Task.isCancelled else {
-                throw SessionAdminPartialForkError(
-                    sessionID: destinationClaim.sessionID, code: "cancelled",
-                    detail: "The fork was created, but preparation was cancelled during the workspace save."
-                )
-            }
-            guard saved else {
-                throw SessionAdminPartialForkError(
-                    sessionID: destinationClaim.sessionID, code: "persist_failed",
-                    detail: "The fork tab was created, but its workspace save could not be confirmed. It remains unavailable."
-                )
-            }
         }
         #if DEBUG
             await test_afterHandoffDestinationCreation?(destSession)
         #endif
-        guard destinationIsCurrent() else {
-            throw SessionAdminPartialForkError(
-                sessionID: destinationClaim.sessionID, code: "target_changed",
-                detail: "The fork was created, but its destination changed before chat cloning."
-            )
-        }
-
-        // 4) Clone Oracle/chat sessions before switching tabs
-        var clonedActiveChatSessionID: UUID?
-        if let oracleViewModel {
-            do {
-                _ = try await oracleViewModel.cloneChatSessions(fromTabID: sourceTabID, toTabID: destTabID)
-                clonedActiveChatSessionID = workspaceManager.activeChatSessionID(forTabID: destTabID)
-            } catch {
-                print("[AgentVM] Warning: failed to clone chat sessions for handoff: \(error)")
-            }
-        }
-
-        #if DEBUG
-            await test_afterHandoffChatClone?(destSession)
-        #endif
-        // Clone completion may arrive after tab replacement or a workspace switch.
         guard destinationIsCurrent(), !Task.isCancelled else {
             throw SessionAdminPartialForkError(
                 sessionID: destinationClaim.sessionID, code: "target_changed",
-                detail: "The fork was created, but its destination changed during chat cloning."
+                detail: "The fork changed before its conversation was prepared."
             )
         }
         var omittedImageCount = 0
@@ -439,7 +391,7 @@ extension AgentModeViewModel {
                 )
             }
         }
-        // 5) Populate only the captured fresh destination.
+        // Configure only the captured fresh destination.
         destSession.selectedAgent = destinationAgent
         destSession.selectedModelRaw = destinationModelRaw
         destSession.selectedReasoningEffortRaw = destinationReasoningEffortRaw
@@ -466,7 +418,10 @@ extension AgentModeViewModel {
             )
         }
 
-        let needsDurableExecutionGate = isStillAuthorized != nil && !sourceWorktreeSnapshot.bindings.isEmpty
+        // Canonical worktree admission requires the durable tab binding. Publish it only
+        // after saving the transcript with the same send blocker as delegated forks.
+        let needsDurableExecutionGate = !sourceWorktreeSnapshot.bindings.isEmpty
+            && (sourceHost.workspaceActivation != nil || isStillAuthorized != nil)
         if needsDurableExecutionGate {
             // Save the recovery marker before awaiting mapping installation. If installation or a
             // later write fails, the last acknowledged record already blocks sends after restart.
@@ -475,7 +430,7 @@ extension AgentModeViewModel {
             destSession.saveDebounceTask?.cancel()
             destSession.saveDebounceTask = nil
             let stagedSave = await persistenceRuntime.saveSessionCore(for: destTabID, creationSave: .recovery(destinationCreation))
-            guard case let .durablySaved(token) = stagedSave,
+            guard case let .durablySaved(token) = await publishCreationIfSaved(destinationCreation, result: stagedSave),
                   token == expectedChildBindingToken,
                   destSession.currentRestorationBindingToken == expectedChildBindingToken,
                   destinationIsCurrent()
@@ -487,15 +442,15 @@ extension AgentModeViewModel {
             }
         }
 
-        // 5b) Install the captured source worktree mappings on the fresh destination through the
+        // Install the captured source worktree mappings on the fresh destination through the
         // ordinary transition authority, before a runnable record, activation, or provider turn.
         // The destination gets its own projection ownership; provider identity, merge operations,
         // spawn parentage, and oversight provenance are not copied. A failed delegated fork retains
         // its durable blocker. Failed human Handoff also retains its blocked destination.
         if !sourceWorktreeSnapshot.bindings.isEmpty {
             // Transcript/payload mutation above already armed the ordinary autosave debounce.
-            // Disarm it before awaiting installation; step 6 saves the installed mappings. The
-            // delegated path already saved an inert recovery record with a durable send blocker.
+            // Disarm it before awaiting installation. The configured save includes the mappings. The
+            // canonical and delegated paths already saved the transcript with a durable send blocker.
             // The background tab is visible, so also hold the existing initial-worktree send gate:
             // the destination must not start a provider turn on the primary checkout mid-install.
             destSession.isInstallingHandoffWorktreeBindings = true
@@ -580,6 +535,29 @@ extension AgentModeViewModel {
             if omittedImageCount > 0 { onImagesOmitted?(omittedImageCount) }
             return destTabID
         }
+        // Oracle history is optional. A stalled clone must never strand a saved tab without a transcript.
+        var clonedActiveChatSessionID: UUID?
+        if let sourceOracle, !sourceChats.isEmpty {
+            clonedActiveChatSessionID = await sourceOracle.cloneChatSessions(
+                sourceChats, activeID: sourceChatID, toTabID: destTabID
+            ) {
+                !Task.isCancelled && destinationIsCurrent() && oracleViewModel === sourceOracle
+                    && sessions[sourceTabID] === sourceSession && sourceSession.currentRestorationBindingToken == sourceBindingToken
+                    && workspaceManager.activeChatSessionID(forTabID: sourceTabID) == sourceChatID
+                    && workspaceManager.activeChatSessionID(forTabID: destTabID) == nil
+            }
+        }
+
+        #if DEBUG
+            await test_afterHandoffChatClone?(destSession)
+        #endif
+        guard destinationIsCurrent() else {
+            throw SessionAdminPartialForkError(
+                sessionID: destinationClaim.sessionID, code: "target_changed",
+                detail: "The saved fork changed during chat cloning."
+            )
+        }
+        if Task.isCancelled { return destTabID }
         let childEndpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: destTabID)
 
         // Only the canonical user Handoff/Fork path invokes inheritance. It settles before the tab
@@ -599,17 +577,18 @@ extension AgentModeViewModel {
                 detail: "The fork was saved, but its destination changed before activation."
             )
         }
-        guard activateDestination else {
+        guard activateDestination, !Task.isCancelled else {
             if omittedImageCount > 0 { onImagesOmitted?(omittedImageCount) }
             return destTabID
         }
-        // 7) Switch to the destination tab, focus the cloned active Oracle chat if one
+        // Switch to the destination tab, focus the cloned active Oracle chat if one
         //    exists, then update active bindings for the handoff session.
         await promptManager.switchComposeTab(destTabID)
-        if let oracleViewModel,
-           let clonedActiveChatSessionID
+        if !Task.isCancelled, destinationIsCurrent(), promptManager.activeComposeTabID == destTabID,
+           let sourceOracle, oracleViewModel === sourceOracle, let clonedActiveChatSessionID,
+           workspaceManager.activeChatSessionID(forTabID: destTabID) == clonedActiveChatSessionID
         {
-            await oracleViewModel.focusSession(clonedActiveChatSessionID, forTab: destTabID)
+            await sourceOracle.focusSession(clonedActiveChatSessionID, forTab: destTabID, setActiveForTab: false)
         }
         guard destinationIsCurrent() else {
             throw SessionAdminPartialForkError(

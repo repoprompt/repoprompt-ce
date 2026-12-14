@@ -1950,7 +1950,7 @@ private actor PolicyRefreshConnection: MCPServerConnection {
         nil
     }
 
-    func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws {}
+    func start(approvalHandler: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws {}
     func stop() async {}
     func abortForExecutionWatchdog(context: MCPExecutionWatchdogTerminalContext) async {}
     func notifyToolListChanged() async {}

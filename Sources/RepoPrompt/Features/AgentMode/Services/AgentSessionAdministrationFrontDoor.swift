@@ -28,6 +28,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     /// The session a tab is explicitly bound to right now, or `nil` when unbound or ambiguous.
     private let liveBoundSession: @MainActor (UUID) -> UUID?
     private var handlers: [DomainAgentSessionTargetOperation: any AgentSessionAdministrationOperationHandler] = [:]
+    private var organizingBackend: (any AgentSessionOrganizingBackend)?
     private weak var undoer: (any AgentSessionAdministrationUndoing)?
     private var retainedHandlers: [any AgentSessionAdministrationOperationHandler] = []
     private var idempotency = DomainAgentSessionAdministrationIdempotencyLedger<Value>()
@@ -135,6 +136,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
 
     /// Registers Lane B's inventory, organize, and release handlers on the core.
     func registerOrganizingHandlers(backend: any AgentSessionOrganizingBackend, links: any AgentSessionLinkReleasing) {
+        organizingBackend = backend
         let scopes = scopes
         let context = SessionAdminHandlerContext(scopes: scopes, projector: projector)
         let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool = { lease in
@@ -214,11 +216,21 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     ) async throws -> AgentSessionAdministrationOutcome {
         try Task.checkCancellation()
         // Anything the front door cannot shape (no handler, no unique live scope, a non-Agent caller)
-        // goes straight to the core, which owns every denial.
+        // goes straight to the core, which owns every denial. Unscoped self-rename is the narrow
+        // exception: exact server-owned caller identity is already stronger than target membership.
         guard handlers[request.operation] != nil,
-              let callerSessionID = request.caller.agentSessionID,
-              let scope = scopes.authorization.scopeForAdministrationShaping(request)
+              let callerSessionID = request.caller.agentSessionID
         else { return try await core.perform(request) }
+        let inherentSelfRename = Self.isInherentSelfRename(request, callerSessionID: callerSessionID)
+            && organizingBackend != nil
+        let shapingScope: DomainDelegationScopeRecord?
+        if inherentSelfRename {
+            shapingScope = nil
+        } else {
+            guard let scope = scopes.authorization.scopeForAdministrationShaping(request)
+            else { return try await core.perform(request) }
+            shapingScope = scope
+        }
         // Cards left behind on a tab that no longer shows the caller can never be presented again;
         // release their pending slots before the call may need a new card.
         scopes.confirmations.invalidateUnpresentableConfirmations(
@@ -227,7 +239,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         prunePendingApplies()
 
         let mutating = request.operation.mutatesTarget
-        let fingerprint = Self.fingerprint(request, scopeID: scope.id)
+        let fingerprint = Self.fingerprint(request, scopeID: shapingScope?.id)
         let directKey = mutating && !request.preview && request.confirmationID == nil ? request.idempotencyKey : nil
         if let directKey {
             switch idempotency.lookup(granteeSessionID: callerSessionID, idempotencyKey: directKey, fingerprint: fingerprint) {
@@ -252,6 +264,17 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         defer {
             if let inFlightKey { inFlight.removeValue(forKey: inFlightKey) }
         }
+
+        if inherentSelfRename {
+            let outcome = try performInherentSelfRename(request, callerSessionID: callerSessionID)
+            if case let .completed(value) = outcome, let directKey, Self.changedSomething(value) {
+                idempotency.record(
+                    granteeSessionID: callerSessionID, idempotencyKey: directKey, fingerprint: fingerprint, result: value
+                )
+            }
+            return outcome
+        }
+        guard let scope = shapingScope else { return try await core.perform(request) }
 
         var shaped = request.rebuilt(scopeID: scope.id)
         var selectionCoverage: FilterSelectionCoverage?
@@ -376,6 +399,76 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
             break
         }
         return outcome
+    }
+
+    // MARK: - Inherent self-rename
+
+    /// Exact session and caller tab identity are both required. This is deliberately narrower
+    /// than ordinary administration: no targets/filter combinators, no confirmation token, no scope
+    /// synthesis, and no undo token (undo tokens are scope-generation-bound). It reuses the organizing
+    /// backend so replicated carriers and loaded-state checks fail closed exactly like scoped rename.
+    private static func isInherentSelfRename(
+        _ request: AgentSessionAdministrationRequest,
+        callerSessionID: UUID
+    ) -> Bool {
+        request.operation == .adminRename
+            && request.scopeID == nil
+            && request.arguments["targets"] == nil
+            && request.arguments["filter"] == nil
+            && request.targetSessionIDs == [callerSessionID]
+    }
+
+    private func performInherentSelfRename(
+        _ request: AgentSessionAdministrationRequest,
+        callerSessionID: UUID
+    ) throws -> AgentSessionAdministrationOutcome {
+        guard request.confirmationID == nil else {
+            throw AgentSessionAdminArguments.invalid("unscoped self-rename does not use confirmation_id.")
+        }
+        guard let backend = organizingBackend else {
+            return .denied(.operationNotScopeAuthorizable, sessionID: callerSessionID)
+        }
+        let name = try AgentSessionOrganizeOperationHandler.validatedRenameName(request.arguments)
+        let before = backend.state(of: callerSessionID)
+        let inactive: AgentSessionAdminItemResult? = if before == nil {
+            .init(sessionID: callerSessionID, status: .skipped, reason: "workspace_not_loaded")
+        } else if before?.tabID != request.callerTabID {
+            .init(sessionID: callerSessionID, status: .skipped, reason: "session_moved")
+        } else if before?.isArchived == true {
+            .init(sessionID: callerSessionID, status: .skipped, reason: "archived")
+        } else if before?.name == name {
+            .init(sessionID: callerSessionID, status: .unchanged)
+        } else {
+            nil
+        }
+
+        if request.preview {
+            var item = inactive?.value.objectValue ?? ["session_id": .string(callerSessionID.uuidString)]
+            let title = before?.tabID == request.callerTabID ? before?.name : nil
+            item["title"] = .string(title ?? callerSessionID.uuidString)
+            item["effect"] = .string(inactive == nil ? "Rename to \u{201C}\(name)\u{201D}" : "No change")
+            return .completed(.object([
+                "result": .string("preview"),
+                "op": .string(request.operation.adminOperationName),
+                "item_count": .int(1),
+                "items": .array([.object(item)]),
+                "requires_confirmation": .bool(false)
+            ]))
+        }
+
+        let result: AgentSessionAdminItemResult
+        if let inactive {
+            result = inactive
+        } else {
+            let changed = backend.rename([callerSessionID], to: name).contains(callerSessionID)
+            result = .init(
+                sessionID: callerSessionID, status: changed ? .changed : .failed,
+                reason: changed ? nil : "mutation_rejected"
+            )
+        }
+        return .completed(AgentSessionAdminRendering.mutationValue(
+            operation: request.operation, items: [result], itemsRequiringControl: []
+        ))
     }
 
     // MARK: - Undo
@@ -811,7 +904,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
 
     /// Canonical request identity for idempotency: operation, scope, explicit targets, and every
     /// argument except the transport-only ones.
-    static func fingerprint(_ request: AgentSessionAdministrationRequest, scopeID: UUID) -> String {
+    static func fingerprint(_ request: AgentSessionAdministrationRequest, scopeID: UUID?) -> String {
         var args = request.arguments
         for key in ["idempotency_key", "preview", "confirmation_id", "scope_id"] {
             args.removeValue(forKey: key)
@@ -820,7 +913,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         encoder.outputFormatting = [.sortedKeys]
         let argsText = (try? encoder.encode(Value.object(args))).map { String(decoding: $0, as: UTF8.self) } ?? ""
         let targets = request.targetSessionIDs.map(\.uuidString).joined(separator: ",")
-        return "\(request.operation.rawValue)|\(scopeID.uuidString)|\(targets)|\(argsText)"
+        return "\(request.operation.rawValue)|\(scopeID?.uuidString ?? "inherent-self")|\(targets)|\(argsText)"
     }
 
     private static func markReplay(_ value: Value) -> Value {

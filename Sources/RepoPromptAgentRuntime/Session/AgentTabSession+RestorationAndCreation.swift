@@ -60,6 +60,7 @@ package extension AgentTabSession {
         oversight.overseerActivation = nil
         // Clear the outgoing proof before the generation moves so it cannot be observed under the
         // incoming incarnation.
+        unpublishedCarrier = nil
         restorationReadiness = .unbound
         bindingRestoration.bindingTransitionGeneration &+= 1
         bindingTransitionInProgress = true
@@ -214,7 +215,30 @@ package extension AgentTabSession {
         configurationStamp: Data
     ) -> Bool {
         guard creationHandleIsCurrent(handle), creationConfigurationStamp == configurationStamp else { return false }
-        restorationReadiness = .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
+        if unpublishedCarrier?.ownerID == handle.ownerID {
+            // Keep the ready stamp and the operation gate while the carrier save is outstanding.
+            unpublishedCarrier?.configuredPayloadSaved = true
+        } else {
+            restorationReadiness = .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
+        }
+        return true
+    }
+
+    func hasConfiguredCreationReceipt(_ handle: AgentSessionCreationHandle) -> Bool {
+        if qualifiedRestorationReadiness == .authoritative(handle.bindingToken, .freshBindingDurablyCreated) { return true }
+        return creationHandleIsCurrent(handle) && unpublishedCarrier?.ownerID == handle.ownerID
+            && unpublishedCarrier?.configuredPayloadSaved == true
+    }
+
+    /// A recovery record may publish a carrier before its worktree mappings are installed.
+    /// Only an acknowledged configured payload can release the creation gate.
+    func confirmCarrierPublication(_ handle: AgentSessionCreationHandle) -> Bool {
+        guard creationHandleIsCurrent(handle), let pending = unpublishedCarrier,
+              pending.ownerID == handle.ownerID, pending.installed else { return false }
+        unpublishedCarrier = nil
+        if pending.configuredPayloadSaved {
+            restorationReadiness = .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
+        }
         return true
     }
 

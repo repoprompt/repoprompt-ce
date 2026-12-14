@@ -3820,7 +3820,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             // PrepareGate.open is sticky, including when this expectation resumes before
             // the actor registers hold(); do not reintroduce an unbounded entry wait here.
             await fulfillment(of: [prepared], timeout: 3)
-            session.pendingApproval = approval
+            session.enqueuePendingApproval(approval)
             vm.syncTranscriptUIState()
             session.runState = .waitingForApproval
             await rebindGate.open()
@@ -3834,7 +3834,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertEqual(after.panePresentation, .transcript)
             XCTAssertEqual(after.presentation.workingRows.map(\.id), before.presentation.workingRows.map(\.id))
             XCTAssertEqual(session.items.map(\.text), ["Keep this transcript"])
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.runState = .idle
         }
     }

@@ -1,10 +1,11 @@
 import Darwin
 import Foundation
+import os
 import RepoPromptFoundation
 
 /// Separate diagnostic logger for deadlock debugging (independent of config.enableDebugLogging)
 enum ProcessDiagnostics {
-    static var enableLogging = false
+    static let enableLogging = false
 
     static func log(_ message: String) {
         guard enableLogging else { return }
@@ -191,7 +192,7 @@ package enum CLIProcessRunnerError: Error, LocalizedError {
     }
 }
 
-package final class CLIProcessRunner {
+package final class CLIProcessRunner: Sendable {
     package struct Result {
         package let stdout: Data
         package let stderr: Data
@@ -414,8 +415,8 @@ package final class CLIProcessRunner {
                     let (status, timedOut) = try waited.get()
                     inputWriter?.stop()
                     if cancelChildOnTaskCancellation { try Task.checkCancellation() }
-                    let deadline = DispatchTime.now() + outputDrainTimeout
-                    beforeOutputDrain?()
+                    let deadline = DispatchTime.now() + self.outputDrainTimeout
+                    self.beforeOutputDrain?()
                     let captured: (Data, Data)? = await withCheckedContinuation { continuation in
                         DispatchQueue.global(qos: .userInitiated).async {
                             guard let stdout = stdoutCapture.drainedData(deadline: deadline),
@@ -606,8 +607,8 @@ package final class CLIProcessRunner {
             let group = DispatchGroup()
             let stdoutTailLimit = config.captureStdoutTailBytes
             let stderrTailLimit = config.captureStderrTailBytes
-            var stdoutTail = Data()
-            var stderrTail = Data()
+            let stdoutTail = OSAllocatedUnfairLock(initialState: Data())
+            let stderrTail = OSAllocatedUnfairLock(initialState: Data())
 
             let gateCoordinator = GateReleaseCoordinator()
             let descriptorCleanup = ProcessDescriptorCleanup(process: spawned)
@@ -620,7 +621,7 @@ package final class CLIProcessRunner {
                 let chunkSize = 64 * 1024
                 while true {
                     guard let chunk = try? spawned.stdout.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                    appendTail(&stdoutTail, chunk: chunk, limit: stdoutTailLimit)
+                    stdoutTail.withLock { appendTail(&$0, chunk: chunk, limit: stdoutTailLimit) }
                     if case .terminated = continuation.yield(.stdout(chunk)) {
                         break
                     }
@@ -634,7 +635,7 @@ package final class CLIProcessRunner {
                 let chunkSize = 64 * 1024
                 while true {
                     guard let chunk = try? spawned.stderr.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                    appendTail(&stderrTail, chunk: chunk, limit: stderrTailLimit)
+                    stderrTail.withLock { appendTail(&$0, chunk: chunk, limit: stderrTailLimit) }
                     if case .terminated = continuation.yield(.stderr(chunk)) {
                         break
                     }
@@ -736,11 +737,13 @@ package final class CLIProcessRunner {
                 }
                 descriptorCleanup.closeAll()
 
-                if !stdoutTail.isEmpty {
-                    collector?.appendDataSection(title: "STDOUT", data: stdoutTail)
+                let stdoutTailSnapshot = stdoutTail.withLock { $0 }
+                if !stdoutTailSnapshot.isEmpty {
+                    collector?.appendDataSection(title: "STDOUT", data: stdoutTailSnapshot)
                 }
-                if !stderrTail.isEmpty {
-                    collector?.appendDataSection(title: "STDERR", data: stderrTail)
+                let stderrTailSnapshot = stderrTail.withLock { $0 }
+                if !stderrTailSnapshot.isEmpty {
+                    collector?.appendDataSection(title: "STDERR", data: stderrTailSnapshot)
                 }
 
                 ProcessDiagnostics.log("🧹 [CLEANUP] Cleaning up pid=\(spawned.pid)")

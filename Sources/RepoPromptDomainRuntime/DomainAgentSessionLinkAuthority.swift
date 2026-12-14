@@ -1282,6 +1282,7 @@ package actor DomainAgentSessionLinkAuthority {
             idleSince: idleSince,
             waitingOn: incoming.waitingOn,
             pendingInteractionKind: incoming.pendingInteractionKind,
+            pendingApprovalID: incoming.pendingApprovalID,
             latestVisibleAssistantPreview: incoming.latestVisibleAssistantPreview,
             visibleRowCount: incoming.visibleRowCount,
             lastActivityAt: incoming.lastActivityAt,

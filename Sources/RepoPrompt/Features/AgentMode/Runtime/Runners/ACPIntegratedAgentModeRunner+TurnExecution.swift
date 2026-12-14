@@ -749,18 +749,25 @@ extension ACPIntegratedAgentModeRunner {
                 if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: owner, kind: .interaction, stage: .waitingForInteraction)
                 }
-                session.pendingApproval = request
+                let previousHead = session.pendingApproval
+                session.enqueuePendingApproval(request)
                 session.runState = .waitingForApproval
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
                 setRunningStatus(nil, source: nil, session: session, urgent: true)
             case let .approvalCancelled(requestID):
-                if session.pendingApproval?.requestID == requestID {
-                    session.pendingApproval = nil
-                    if session.runState == .waitingForApproval {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    } else {
-                        hooks.bindingObservation.updateBindings(session)
-                    }
+                let previousHead = session.pendingApproval
+                guard session.removePendingApproval(requestID: requestID) != nil else { continue }
+                let wasWaitingForApproval = session.runState == .waitingForApproval
+                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
+                if wasWaitingForApproval, session.runState == .running {
+                    setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
+                } else {
+                    hooks.bindingObservation.updateBindings(session)
                 }
             case let .terminal(state, errorText):
                 if session.pendingSupersedingTurnCompletions > 0 {

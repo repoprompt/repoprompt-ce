@@ -666,22 +666,15 @@ extension AgentModeViewModel {
         )
         guard let handle = claim.creationHandle,
               session.creationHandleIsCurrent(handle) else { return nil }
+        if tab.activeAgentSessionID == nil { session.unpublishedCarrier = .init(ownerID: handle.ownerID, displayName: tab.name) }
         installRuntimeSession(session)
         markSessionAsFreshlyCreated(session)
         return handle
     }
 
     func freshSessionCreationIsCurrent(_ creation: FreshSessionCreation) -> Bool {
-        guard workspaceManager?.activeWorkspaceID == creation.workspaceID,
-              sessions[creation.session.tabID] === creation.session,
-              creation.session.currentRestorationBindingToken == creation.bindingToken,
-              workspaceManager?.activeAgentSessionID(
-                  forTabID: creation.session.tabID, inWorkspaceID: creation.workspaceID
-              ) == creation.bindingToken.bindingIdentity.sessionID else { return false }
-        return creation.session.creationHandleIsCurrent(creation)
-            || creation.session.qualifiedRestorationReadiness == .authoritative(
-                creation.bindingToken, .freshBindingDurablyCreated
-            )
+        guard let workspaceManager else { return false }
+        return AgentSessionCarrierPublication.matches(creation, in: runtimeSessionStore, manager: workspaceManager)
     }
 
     func requireCurrentCreationPreparation(_ handle: AgentSessionCreationHandle) throws {
@@ -786,7 +779,24 @@ extension AgentModeViewModel {
     func commitConfiguredSessionCreationResult(
         handle: AgentSessionCreationHandle
     ) async -> AgentSessionSaveCoreResult {
-        await persistenceRuntime.commitConfiguredCreation(handle)
+        let result = await persistenceRuntime.commitConfiguredCreation(handle)
+        return await publishCreationIfSaved(handle, result: result)
+    }
+
+    func publishCreationIfSaved(
+        _ handle: AgentSessionCreationHandle, result: AgentSessionSaveCoreResult
+    ) async -> AgentSessionSaveCoreResult {
+        guard case let .durablySaved(token) = result, handle.session.unpublishedCarrier != nil else { return result }
+        guard let workspaceManager, token == handle.bindingToken else { return .deferred("The destination changed before publication.") }
+        let scope = runtimeSessionStore
+        return await AgentSessionCarrierPublication.publish(handle, in: scope, manager: workspaceManager) { [self] in
+            self.workspaceManager === workspaceManager && runtimeSessionStore === scope
+        } persist: { [self] in
+            #if DEBUG
+                if let test_persistHandoffCarrier { return await test_persistHandoffCarrier(handle) }
+            #endif
+            return await workspaceManager.persistAgentCarrier(token.bindingIdentity)
+        }
     }
 
     /// Retry restoration of the same identity. An absent payload is never a new-session claim.

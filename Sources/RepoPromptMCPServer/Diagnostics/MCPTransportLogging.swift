@@ -8,16 +8,16 @@ package enum MCPDebugLogging {
     }
 
     /// Log transport-level details (send/receive byte counts, message previews)
-    package static var transportVerbose = envDebugEnabled
+    package static let transportVerbose = envDebugEnabled
 
     /// Log connection lifecycle events (connect, disconnect, EOF)
-    package static var connectionLifecycle = envDebugEnabled
+    package static let connectionLifecycle = envDebugEnabled
 
     /// Log routing decisions and tab context binding
-    package static var routing = envDebugEnabled
+    package static let routing = envDebugEnabled
 
     /// Log all debug messages (master switch - overrides individual flags when false)
-    package static var enabled = envDebugEnabled
+    package static let enabled = envDebugEnabled
 }
 
 /// Logs MCP transport-level debug messages when enabled.

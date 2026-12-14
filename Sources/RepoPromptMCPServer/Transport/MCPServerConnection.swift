@@ -57,7 +57,7 @@ package struct MCPExecutionWatchdogTerminalContext {
 }
 
 package protocol MCPServerConnection: MCPDomainProgressTransport {
-    func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws
+    func start(approvalHandler: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws
     func stop() async
     /// Sends terminal JSON-RPC errors for outstanding requests, then severs delivery for
     /// a tool execution that ignored cancellation. This must not await handler/server shutdown.
