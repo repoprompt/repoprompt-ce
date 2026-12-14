@@ -460,6 +460,11 @@ final class AppGlobalMCPServiceComposition {
         status = .registering
         let attempt = registrationAttempt.start {
             @MainActor [runtime, networkManager, appSettingsService, windowRoutingService] in
+            // Decode the canonical tool catalog off the main thread; the main actor suspends
+            // here instead of blocking in the one-time static initializer (REPOPROMPT-1GW).
+            await Task.detached(priority: .userInitiated) {
+                MCPCanonicalToolSchemaCache.warmUp()
+            }.value
             try await runtime.start()
             await windowRoutingService.prepareDomainTools()
             let appSettingsTools = await appSettingsService.tools

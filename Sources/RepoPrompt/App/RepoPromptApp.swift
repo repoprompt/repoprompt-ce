@@ -88,6 +88,11 @@ struct RepoPromptSwiftUIApp: App {
             MessageTimestampFormatter.warmUp()
         }
 
+        // Start decoding the canonical MCP tool catalog early, off the main thread.
+        Task.detached(priority: .utility) {
+            MCPCanonicalToolSchemaCache.warmUp()
+        }
+
         SentryTelemetryBootstrap.start()
 
         AgentSessionDataServiceAppIntegration.installHooks()

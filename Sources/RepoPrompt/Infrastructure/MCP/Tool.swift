@@ -80,6 +80,13 @@ enum MCPCanonicalToolSchemaCache {
         return result
     }()
 
+    /// Forces the canonical definitions and their converted schemas to be built. Await this
+    /// off the main actor before constructing canonical tools on the main thread.
+    static func warmUp() {
+        MCPDomainCanonicalToolDefinitions.warmUp()
+        _ = schemasByName.count
+    }
+
     static func schema(for definition: MCPDomainToolDefinition) throws -> JSONSchema {
         if let canonical = MCPDomainCanonicalToolDefinitions.definition(named: definition.name),
            canonical.inputSchema == definition.inputSchema,

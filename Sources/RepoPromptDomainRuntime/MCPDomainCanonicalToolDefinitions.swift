@@ -20,6 +20,13 @@ package enum MCPDomainCanonicalToolDefinitions {
         definitionsByName[name]
     }
 
+    /// Forces the one-time decode of the canonical catalog. The decode is expensive (hundreds
+    /// of KB of JSON into recursive `Value` trees), so callers on the main actor should await
+    /// this from a detached task instead of paying the cost on the main thread.
+    package static func warmUp() {
+        _ = definitionsByName.count
+    }
+
     /// Deterministic, human-readable review projection. Runtime composition never loads this
     /// representation; the checked-in generated artifact is guarded byte-for-byte by tests.
     package static func reviewSnapshotData() throws -> Data {
