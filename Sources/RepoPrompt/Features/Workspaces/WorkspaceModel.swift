@@ -338,6 +338,10 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     /// compose-tab invariant normalization once. Excluded from CodingKeys/Equatable.
     var normalizationRequiresSave: Bool
 
+    /// An active tab shadowed a stashed tab in the decoded document. Preserve
+    /// that ambiguity for recovery even after normalizing the presentation.
+    private(set) var discardedOverlappingStashDuringDecode = false
+
     /// Transient decode-time count of compose tabs that could not be decoded and were dropped
     /// (at least 1 when the whole `composeTabs` value was unreadable). Excluded from
     /// CodingKeys/Equatable. Loaders use it to preserve the original document bytes before any
@@ -510,7 +514,9 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
             }
         }
         normalizationRequiresSave = false
+        let decodedStashCount = stashedTabs.count
         normalizeComposeTabInvariants()
+        discardedOverlappingStashDuringDecode = stashedTabs.count != decodedStashCount
     }
 
     func encode(to encoder: Encoder) throws {
