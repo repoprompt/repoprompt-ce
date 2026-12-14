@@ -382,10 +382,14 @@ extension ContextBuilderAgentViewModel {
         instructionsOverride: String? = nil,
         workspaceContext: ContextBuilderWorkspaceContext? = nil,
         mcpControlToken: UUID,
+        discoveryDeadline: ContinuousClock.Instant? = nil,
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
         activityReporter: ContextBuilderMCPActivityReporter? = nil
     ) async throws -> MCPContextBuilderRunCompletion {
         guard !hasPreparedForWindowClose else { throw CancellationError() }
+        if let discoveryDeadline, discoveryDeadline <= .now {
+            throw MCPError.invalidRequest("Context Builder has no client call budget left for discovery. Retry context_builder.")
+        }
         let configuration = authority.configuration
         let identity = configuration.identity
         let tabID = identity.tabID
@@ -476,6 +480,7 @@ extension ContextBuilderAgentViewModel {
                     modelParameterSelections: authority.modelParameterSelections,
                     workspaceContext: workspaceContext,
                     mcpConfiguration: configuration,
+                    discoveryDeadline: discoveryDeadline,
                     continuation: continuation,
                     restoreConfiguration: restoreConfiguration,
                     progressReporter: progressReporter,
@@ -800,7 +805,8 @@ extension ContextBuilderAgentViewModel {
             terminalDisposition: outcome,
             agentOutput: session.lastAgentOutput,
             usedAgentOutputAsPrompt: session.usedAgentOutputAsPrompt,
-            committedTab: record.committedTabSnapshot
+            committedTab: record.committedTabSnapshot,
+            discoveryBudgetReached: outcome == .completed && record.discoveryBudgetReached
         )
 
         scheduleRunTeardown(record, cancelExecution: cancelExecution)
@@ -1043,9 +1049,12 @@ extension ContextBuilderAgentViewModel {
     func performContextBuilderAgentRun(
         record: ContextBuilderRunRecord
     ) async -> ContextBuilderRunTerminalOutcome {
-        await AsyncScope.withCleanup({}, cleanup: { [weak self, weak record] in
-            guard let self, let record else { return }
-            await clearTabContextForAgent(agent: record.agentKind, runID: record.runID)
+        var discoveryLease: MCPBootstrapLease?
+        return await AsyncScope.withCleanup({}, cleanup: { [weak self, weak record] in
+            if let self, let record {
+                await clearTabContextForAgent(agent: record.agentKind, runID: record.runID)
+            }
+            await discoveryLease?.finishOwnedProviderRouting()
         }) { [weak self, weak record] in
             guard let self, let record, acceptsEvents(from: record) else { return .cancelled }
             let session = record.session
@@ -1099,8 +1108,9 @@ extension ContextBuilderAgentViewModel {
                 lease = try await ContextBuilderExecutionService.startDiscovery(
                     runID: runID, agent: record.agentKind, routeID: mcpServer.windowID,
                     tabID: record.workspaceContext == nil && record.mcpConfiguration == nil ? record.tabID : nil,
-                    behavior: runBehavior
+                    behavior: runBehavior, routingOwner: mcpServer.routeResources, discoveryDeadline: record.discoveryDeadline
                 )
+                discoveryLease = lease
             } catch is CancellationError {
                 return .cancelled
             } catch {
@@ -1160,12 +1170,31 @@ extension ContextBuilderAgentViewModel {
             let providerWorkspacePath = record.mcpConfiguration?.providerWorkspacePath
                 ?? record.workspaceContext?.providerWorkspacePath
                 ?? currentWorkspacePath
-            let provider = providerFactory(
-                record.agentKind,
-                record.providerModelOverride,
-                providerWorkspacePath,
-                record.modelParameterSelections
-            )
+            let provider: HeadlessAgentProvider
+            if let providerFactory {
+                provider = providerFactory(
+                    record.agentKind, record.providerModelOverride, providerWorkspacePath, record.modelParameterSelections
+                )
+            } else {
+                let route = mcpServer.routeResources
+                guard let registration = await lease.originatingRoutingCleanupReceipts()?.last,
+                      registration.routeOwner === route, registration.runID == runID,
+                      acceptsEvents(from: record)
+                else { return .cancelled }
+                provider = AgentRuntimeProviderService.shared.makeProvider(
+                    for: record.agentKind, modelString: record.providerModelOverride,
+                    workspacePath: providerWorkspacePath, modelParameterSelections: record.modelParameterSelections,
+                    discoveryRegistration: registration,
+                    replacementRegistration: { [weak self, weak record] in
+                        guard let self, let record, acceptsEvents(from: record),
+                              await lease.reinstallPolicyForReplacementProcess(),
+                              let next = await lease.originatingRoutingCleanupReceipts()?.last,
+                              next.routeOwner === route, next.runID == runID, acceptsEvents(from: record)
+                        else { throw CancellationError() }
+                        return next
+                    }
+                )
+            }
             guard record.installProvider(provider) else {
                 await provider.dispose()
                 await lease.failAndCleanup()
@@ -1203,22 +1232,23 @@ extension ContextBuilderAgentViewModel {
                 #if DEBUG
                     observeStartupBoundary(.streamStart, record: record)
                 #endif
-                let stream = try await provider.streamAgentMessage(message, runID: runID)
-                guard !Task.isCancelled, acceptsEvents(from: record) else {
-                    await lease.failAndCleanup()
-                    return .cancelled
+                let streamOutcome = try await record.runDiscoveryStream(routeIsCurrent: {
+                    if await lease.currentRoutingTerminalOutcome()?.routed == true { return true }
+                    return await lease.resolveRouteAuthorityAtProviderCompletion() == .committed
+                }) { [self] in
+                    guard acceptsEvents(from: record) else { return .cancelled }
+                    let stream = try await provider.streamAgentMessage(message, runID: runID)
+                    try Task.checkCancellation()
+                    guard acceptsEvents(from: record) else { return .cancelled }
+                    session.recordRunProgress(
+                        ownership: record.ownership,
+                        kind: .stageTransition,
+                        stage: .running
+                    )
+                    return await consumeContextBuilderProviderStreamWhileAwaitingRoute(
+                        stream, record: record, lease: lease
+                    )
                 }
-                session.recordRunProgress(
-                    ownership: record.ownership,
-                    kind: .stageTransition,
-                    stage: .running
-                )
-
-                let streamOutcome = await consumeContextBuilderProviderStreamWhileAwaitingRoute(
-                    stream,
-                    record: record,
-                    lease: lease
-                )
                 guard streamOutcome == .completed else {
                     return streamOutcome
                 }

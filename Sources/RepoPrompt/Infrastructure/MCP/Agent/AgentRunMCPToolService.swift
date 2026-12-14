@@ -366,7 +366,7 @@ struct AgentRunMCPToolService {
             detach: request.detached, timeoutSeconds: request.timeoutSeconds, capturedDefaultWaitSeconds: request.defaultWaitSeconds
         )
         if let remainingSafe = MCPInvocationContextBridge.current?.budget?.remainingSafeSeconds() {
-            resolvedStartBudgetSeconds = min(resolvedStartBudgetSeconds, max(1, remainingSafe))
+            resolvedStartBudgetSeconds = min(resolvedStartBudgetSeconds, remainingSafe)
         }
         let defaultExpiry = AgentRunStartExpiry(toolName: toolName, budgetSeconds: resolvedStartBudgetSeconds)
         #if DEBUG
@@ -375,6 +375,7 @@ struct AgentRunMCPToolService {
             let expiry = defaultExpiry
         #endif
 
+        try expiry.throwIfExpired()
         let result = try await AgentRunStartBudget.run(expiry: expiry) {
             try await operation(expiry)
         } onExpiry: {

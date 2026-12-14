@@ -1,6 +1,7 @@
 import Foundation
 import os
 @testable import RepoPromptApp
+import RepoPromptCodexProvider
 @testable import RepoPromptMCPServer
 import RepoPromptShared
 import XCTest
@@ -74,8 +75,8 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let connectionID = UUID()
         await waiter.notifyRouted(runID: ownedRunID, generation: ownedGeneration, connectionID: connectionID)
 
-        // Yield so any accidentally scheduled expiry task would run immediately on our instant clock.
-        await Task.yield()
+        // Advance well beyond the legacy TTL before observing the owned result.
+        nowLock.withLock { $0 += .seconds(360) }
         let ownedOutcome = await waiter.currentTerminalOutcome(runID: ownedRunID, expectedGeneration: ownedGeneration)
         let committedID = await waiter.committedConnectionID(runID: ownedRunID, expectedGeneration: ownedGeneration)
         XCTAssertEqual(ownedOutcome, .routed)
@@ -91,10 +92,56 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let legacyRunID = UUID()
         _ = await waiter.register(runID: legacyRunID)
         await waiter.notifyRouted(runID: legacyRunID)
-        try? await Task.sleep(for: .milliseconds(20))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await waiter.currentTerminalOutcome(runID: legacyRunID) != nil, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
         XCTAssertGreaterThanOrEqual(expiryTriggered.withLock { $0 }, 1)
         let legacyOutcome = await waiter.currentTerminalOutcome(runID: legacyRunID)
         XCTAssertNil(legacyOutcome)
+    }
+
+    @MainActor
+    func testWindowDiscoveryFollowsOnlyTheCurrentAttemptAcrossProviderRetry() async throws {
+        let route = MCPHostRouteResources(identity: .legacyWindow(MCPRouteIdentityAllocator.allocateWindowID()), coordinator: nil)
+        let runID = UUID()
+        let lease = MCPBootstrapLease(
+            spec: MCPBootstrapLeaseSpec(
+                runID: runID, gateID: UUID(), windowID: route.identity.routeID, tabID: UUID(),
+                clientName: "window-discovery-\(runID.uuidString)", restrictedTools: [], additionalTools: nil,
+                oneShot: true, reason: "discovery retry", ttl: 60, purpose: .discoverRun, taskLabelKind: nil,
+                allowsAgentExternalControlTools: false, requiresExpectedAgentPID: true
+            ),
+            routingOwner: route
+        )
+        addTeardownBlock { await lease.finishOwnedProviderRouting() }
+        let acquired = await lease.acquire()
+        XCTAssertTrue(acquired)
+        let first = await lease.originatingRoutingCleanupReceipts()?.last
+        let oldGeneration = try XCTUnwrap(first?.routingWaitGeneration)
+        let observation = Task { await lease.observeDiscoveryRoute { _ in } }
+        defer { observation.cancel() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while await MCPRoutingWaiter.debugContinuationCount(runID: runID) == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        let observers = await MCPRoutingWaiter.debugContinuationCount(runID: runID)
+        XCTAssertEqual(observers, 1)
+        let replaced = await lease.reinstallPolicyForReplacementProcess()
+        XCTAssertTrue(replaced)
+        let next = await lease.originatingRoutingCleanupReceipts()?.last
+        let current = try XCTUnwrap(next?.routingWaitGeneration)
+        XCTAssertNotEqual(oldGeneration, current)
+        XCTAssertNotEqual(first?.runBindingTicket, next?.runBindingTicket)
+        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: oldGeneration, connectionID: UUID())
+        let stale = await lease.currentRoutingTerminalOutcome()
+        XCTAssertNil(stale)
+        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: current, connectionID: UUID())
+        let outcome = await observation.value
+        XCTAssertEqual(outcome, .routed)
+        await lease.finishOwnedProviderRouting()
+        let afterCleanup = await MCPRoutingWaiter.generation(runID: runID)
+        XCTAssertNil(afterCleanup)
     }
 
     func testDiscoverRunRetryCollapsesStalePendingPolicyAndArmsExpectedPID() async throws {
@@ -103,10 +150,8 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let tabID = UUID()
         let windowID = 987_651
         let clientName = "discover-retry-collapse-\(UUID().uuidString)"
-        defer {
-            Task {
-                await manager.revokeClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
-            }
+        addTeardownBlock {
+            await manager.revokeClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
         }
 
         let firstReceipt = await manager.installClientConnectionPolicy(
@@ -162,12 +207,10 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let clientName = "ticket-binding-client-\(UUID().uuidString)"
         let validConnectionID = UUID()
         let invalidTicketConnectionID = UUID()
-        defer {
-            Task {
-                await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: validConnectionID)
-                await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: invalidTicketConnectionID)
-                await manager.revokeClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
-            }
+        addTeardownBlock {
+            await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: validConnectionID)
+            await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: invalidTicketConnectionID)
+            await manager.revokeClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
         }
 
         // Install a PID-gated policy WITHOUT registering any expected PID — the v3 ticket alone must bind it.
@@ -200,6 +243,13 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
             requireRunRouting: false
         )
         XCTAssertEqual(invalidOutcome, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
+
+        await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: invalidTicketConnectionID)
+        let wrongProvider = await manager.applyPendingPolicyIfAvailable(
+            clientName: "another-provider", connectionID: invalidTicketConnectionID,
+            requireRunRouting: false
+        )
+        XCTAssertEqual(wrongProvider, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
 
         // The exact issued ticket consumes the policy deterministically without PID ancestry.
         await manager.debugSetBootstrapRunBindingTicketForTesting(
@@ -234,6 +284,57 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         XCTAssertEqual(replayOutcome, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
     }
 
+    func testTicketReconnectRequiresTheOriginalLiveHelperAndCurrentRegistration() async throws {
+        let manager = ServerNetworkManager.shared
+        let runID = UUID()
+        let windowID = 987_654
+        let client = "ticket-reconnect-\(runID.uuidString)"
+        let token = UUID().uuidString
+        let helperPID = Int(getpid())
+        addTeardownBlock {
+            await manager.revokeClientConnectionPolicy(for: client, windowID: windowID, runID: runID)
+            await manager.debugClearPersistedRoutingState(for: client)
+        }
+
+        func install() async throws -> String {
+            let receipt = await manager.installClientConnectionPolicy(
+                for: client, windowID: windowID, restrictedTools: ["edit_file"], oneShot: true,
+                runID: runID, purpose: .discoverRun, requiresExpectedAgentPID: true, prunesOnlyAfterSettlement: true
+            )
+            return try XCTUnwrap(receipt?.runBindingTicket)
+        }
+        let ticket = try await install()
+        func connect(_ session: String, pid: Int) async -> ServerNetworkManager.PendingPolicyApplicationOutcome {
+            let id = UUID()
+            await manager.debugBindSessionTokenForAdmissionTesting(session, to: id)
+            await manager.debugSetObservedPeerPIDForTesting(pid, connectionID: id)
+            await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: id, pendingClientName: client)
+            let outcome = await manager.applyPendingPolicyIfAvailable(
+                clientName: client, connectionID: id, clientPid: pid, requireRunRouting: false
+            )
+            await manager.debugUnbindSessionTokenForAdmissionTesting(session, from: id)
+            await manager.debugSetObservedPeerPIDForTesting(nil, connectionID: id)
+            await manager.debugSetBootstrapRunBindingTicketForTesting(nil, connectionID: id)
+            await manager.debugRemoveConnection(id)
+            return outcome
+        }
+
+        let initial = await connect(token, pid: helperPID)
+        XCTAssertEqual(initial, .applied(runID: runID))
+        let differentProcess = await connect(token, pid: helperPID + 1)
+        XCTAssertEqual(differentProcess, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
+        let differentToken = await connect(UUID().uuidString, pid: helperPID)
+        XCTAssertEqual(differentToken, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
+        let reconnect = await connect(token, pid: helperPID)
+        XCTAssertEqual(reconnect, .applied(runID: runID))
+        let replacement = try await install()
+        XCTAssertNotEqual(ticket, replacement)
+        let stale = await connect(token, pid: helperPID)
+        XCTAssertEqual(stale, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
+        let pending = await manager.debugPendingPolicySnapshot(for: client)
+        XCTAssertEqual(pending.map(\.runID), [runID])
+    }
+
     func testUnroutedDiscoverRunChildFailsClosedInsteadOfFallback() async {
         let manager = ServerNetworkManager.shared
         let runID = UUID()
@@ -241,11 +342,9 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let clientName = "unrouted-discover-child-\(UUID().uuidString)"
         let connectionID = UUID()
         let selfPID = getpid()
-        defer {
-            Task {
-                await manager.clearExpectedAgentPID(selfPID, for: clientName, runID: runID)
-                await manager.revokeClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
-            }
+        addTeardownBlock {
+            await manager.clearExpectedAgentPID(selfPID, for: clientName, runID: runID)
+            await manager.revokeClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
         }
 
         // Seed a live `.discoverRun` state + expected PID with NO pending policy remaining.
@@ -271,6 +370,21 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         XCTAssertEqual(outcome, .rejected(runID: runID, reason: "unrouted_discovery_child"))
     }
 
+    func testCodexLaunchForwardsOnlyTheVariableNameAndUsesTheAttemptTicket() {
+        let callbacks: CodexExecPIDCallbacks = (started: { _ in }, terminated: { _ in })
+        let key = MCPBootstrapProtocol.runBindingTicketEnvironmentKey
+        let first = CodexExecAttemptLaunchBinding.discovery(pidCallbacks: callbacks, runBindingTicket: "first-attempt")
+        let second = CodexExecAttemptLaunchBinding.discovery(pidCallbacks: callbacks, runBindingTicket: "replacement-attempt")
+        XCTAssertEqual(first.additionalEnvironment, [key: "first-attempt"])
+        XCTAssertEqual(second.additionalEnvironment, [key: "replacement-attempt"])
+        XCTAssertEqual(first.additionalArguments, second.additionalArguments)
+        XCTAssertTrue(first.additionalArguments.contains { $0.contains(".env_vars=") && $0.contains(key) })
+        XCTAssertFalse(first.additionalArguments.contains { $0.contains("first-attempt") })
+        let plain = CodexExecAttemptLaunchBinding.discovery(pidCallbacks: callbacks, runBindingTicket: nil)
+        XCTAssertTrue(plain.additionalEnvironment.isEmpty)
+        XCTAssertTrue(plain.additionalArguments.isEmpty)
+    }
+
     func testBootstrapProtocolV2AndV3CompatibilityAndTicketDecoding() throws {
         XCTAssertFalse(MCPBootstrapProtocol.supports(1))
         XCTAssertTrue(MCPBootstrapProtocol.supports(2))
@@ -282,6 +396,14 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(MCPBootstrapRequest.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decodedLegacy.protocolVersion, 2)
         XCTAssertNil(decodedLegacy.runBindingTicket)
+        XCTAssertTrue(decodedLegacy.hasValidRunBinding)
+        for (version, rawTicket) in [(2, "ticket-123"), (3, "   "), (3, "broken\nticket"), (3, nil)] {
+            var payload: [String: Any] = ["type": "connect", "sessionToken": "tok", "clientPid": 123, "protocolVersion": version]
+            payload["runBindingTicket"] = rawTicket
+            let wire = try JSONSerialization.data(withJSONObject: payload)
+            let invalid = try JSONDecoder().decode(MCPBootstrapRequest.self, from: wire)
+            XCTAssertFalse(invalid.hasValidRunBinding)
+        }
 
         // v3 payload round-trips `runBindingTicket` and rejects whitespace/control-char tickets.
         let v3Request = MCPBootstrapRequest(
@@ -293,6 +415,7 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         )
         let encoded = try JSONEncoder().encode(v3Request)
         let decodedV3 = try JSONDecoder().decode(MCPBootstrapRequest.self, from: encoded)
+        XCTAssertTrue(decodedV3.hasValidRunBinding)
         XCTAssertEqual(decodedV3.protocolVersion, 3)
         XCTAssertEqual(decodedV3.runBindingTicket, "ticket-123")
         XCTAssertNil(MCPBootstrapProtocol.sanitizedRunBindingTicket("bad\nticket"))
@@ -319,6 +442,8 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
 
         // Safe deadline is ingress + 150s.
         XCTAssertEqual(antigravityBudget.safeCompletionDeadline, ingress.advanced(by: .seconds(150)))
+        XCTAssertEqual(antigravityBudget.discoveryDeadline, ingress.advanced(by: .seconds(145)))
+        XCTAssertNil(MCPToolCallBudget(clientHardAbortSeconds: nil).discoveryDeadline)
 
         // Requesting 300s wait after 10s of setup is capped to ingress + 150s with cappedByClientBudget == true.
         let after10s = ingress.advanced(by: .seconds(10))
@@ -350,6 +475,28 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
             antigravityBudget.remainingAdmissionDuration(defaultBudget: .seconds(30), now: after10s),
             .seconds(30)
         )
+    }
+
+    func testExhaustedBudgetDoesNotGrantMoreTimeOrTrapOnExtremeTimeouts() {
+        let ingress = ContinuousClock.now
+        let spent = MCPToolCallBudget(ingressInstant: ingress, clientHardAbortSeconds: 10)
+        XCTAssertEqual(spent.safeCompletionDeadline, ingress)
+        XCTAssertEqual(spent.discoveryDeadline, ingress)
+        XCTAssertEqual(spent.remainingAdmissionDuration(now: ingress), .zero)
+        let capped = spent.effectiveWaitDeadline(
+            requestedWaitSeconds: .greatestFiniteMagnitude, anchorToIngress: true, now: ingress
+        )
+        XCTAssertTrue(capped.cappedByClientBudget)
+        XCTAssertEqual(capped.deadline, ingress)
+        let unlimited = MCPToolCallBudget(ingressInstant: ingress, clientHardAbortSeconds: nil)
+        let huge = unlimited.effectiveWaitDeadline(
+            requestedWaitSeconds: .greatestFiniteMagnitude, anchorToIngress: true, now: ingress
+        )
+        XCTAssertGreaterThan(huge.deadline, ingress)
+        let tiny = unlimited.effectiveWaitDeadline(requestedWaitSeconds: 0.0005, anchorToIngress: true, now: ingress)
+        let submillisecond = ingress.duration(to: tiny.deadline)
+        XCTAssertGreaterThan(submillisecond, .zero)
+        XCTAssertLessThan(submillisecond, .milliseconds(1))
     }
 
     func testHeartbeatBoundedDrainGraceDoesNotHangOnStalledProgressSend() async throws {

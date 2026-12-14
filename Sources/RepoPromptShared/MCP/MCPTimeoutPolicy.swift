@@ -277,8 +277,21 @@ public struct MCPToolCallBudget: Equatable, Sendable {
     /// has no known hard abort ceiling.
     public var safeCompletionDeadline: ContinuousClock.Instant? {
         guard let clientHardAbortSeconds else { return nil }
-        let safeSeconds = max(1, clientHardAbortSeconds - responseDeliveryMarginSeconds)
-        return ingressInstant.advanced(by: .milliseconds(Int64((safeSeconds * 1000).rounded())))
+        let safeSeconds = clientHardAbortSeconds - responseDeliveryMarginSeconds
+        return ingressInstant.advanced(by: Self.boundedDuration(safeSeconds))
+    }
+
+    /// Leave the existing cleanup allowance for joining discovery and committing the
+    /// selection before the response-delivery margin starts.
+    public var discoveryDeadline: ContinuousClock.Instant? {
+        guard let safeCompletionDeadline else { return nil }
+        return max(ingressInstant, safeCompletionDeadline - MCPTimeoutPolicy.boundedToolCancellationCleanupGrace)
+    }
+
+    private static func boundedDuration(_ seconds: TimeInterval) -> Duration {
+        guard seconds.isFinite, seconds > 0 else { return .zero }
+        // Keep even extreme finite inputs representable by the runtime wait timers.
+        return .seconds(min(seconds, Double(UInt64.max) / 1_000_000_000))
     }
 
     /// Remaining seconds until `safeCompletionDeadline`, clamped to `>= 0`.
@@ -303,7 +316,7 @@ public struct MCPToolCallBudget: Equatable, Sendable {
         guard requestedWaitSeconds > 0 else {
             return (now, false)
         }
-        let duration = Duration.milliseconds(max(1, Int64((requestedWaitSeconds * 1000).rounded())))
+        let duration = Self.boundedDuration(requestedWaitSeconds)
         let baseDeadline = (anchorToIngress ? ingressInstant : now).advanced(by: duration)
         if let safeCompletionDeadline, safeCompletionDeadline < baseDeadline {
             return (safeCompletionDeadline, true)

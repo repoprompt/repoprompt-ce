@@ -636,7 +636,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     let promptManager: PromptViewModel
     weak var workspaceManager: WorkspaceManagerViewModel?
     let mcpServer: MCPServerViewModel
-    let providerFactory: ProviderFactory
+    let providerFactory: ProviderFactory?
 
     /// Chat VM used for headless plan generation from discovery.
     /// Weak to avoid accidental strong cycles with the view layer.
@@ -705,14 +705,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         self.codexModelPollingService = codexModelPollingService
         self.automaticModelPollingEnabled = automaticModelPollingEnabled
         self.perfRecorder = perfRecorder
-        self.providerFactory = providerFactory ?? { agent, modelString, workspacePath, modelParameterSelections in
-            AgentRuntimeProviderService.shared.makeProvider(
-                for: agent,
-                modelString: modelString,
-                workspacePath: workspacePath,
-                modelParameterSelections: modelParameterSelections
-            )
-        }
+        self.providerFactory = providerFactory
         refreshAvailableAgents()
 
         handleWorkspaceSwitch(workspaceManager.activeWorkspace)

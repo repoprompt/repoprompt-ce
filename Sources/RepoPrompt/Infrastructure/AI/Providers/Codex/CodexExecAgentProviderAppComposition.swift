@@ -151,21 +151,23 @@ private final class CodexExecAppHost: CodexExecAgentHost {
             started: { await callbacks.register($0, AgentProviderKind.codexMCPClientID, runID) },
             terminated: { await callbacks.clear($0, AgentProviderKind.codexMCPClientID, runID) }
         )
-        let additionalArguments: [String]
-        if let ticket = MCPBootstrapProtocol.sanitizedRunBindingTicket(callbacks.runBindingTicket) {
-            let cliComponent = MCPIntegrationHelper.codexCLIPathComponent(
-                forNormalizedServerName: MCPIntegrationHelper.repoPromptMCPServerName
-            )
-            additionalArguments = [
-                "-c",
-                "mcp_servers.\(cliComponent).env.\(MCPBootstrapProtocol.runBindingTicketEnvironmentKey)=\"\(ticket)\""
-            ]
-        } else {
-            additionalArguments = []
-        }
-        return CodexExecAttemptLaunchBinding(
+        return .discovery(pidCallbacks: pidCallbacks, runBindingTicket: callbacks.runBindingTicket)
+    }
+}
+
+extension CodexExecAttemptLaunchBinding {
+    static func discovery(pidCallbacks: CodexExecPIDCallbacks, runBindingTicket: String?) -> Self {
+        guard let runBindingTicket else { return .init(pidCallbacks: pidCallbacks) }
+        // Only the variable name belongs in argv. The attempt owns its value, so a retry
+        // cannot inherit an earlier process's ticket from a shared runner configuration.
+        let key = MCPBootstrapProtocol.runBindingTicketEnvironmentKey
+        let server = MCPIntegrationHelper.codexCLIPathComponent(
+            forNormalizedServerName: MCPIntegrationHelper.repoPromptMCPServerName
+        )
+        return .init(
             pidCallbacks: pidCallbacks,
-            additionalArguments: additionalArguments
+            additionalArguments: ["-c", "mcp_servers.\(server).env_vars=[\"\(key)\"]"],
+            additionalEnvironment: [key: runBindingTicket]
         )
     }
 }

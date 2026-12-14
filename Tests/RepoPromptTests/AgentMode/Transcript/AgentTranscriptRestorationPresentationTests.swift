@@ -3732,6 +3732,10 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
                 guard workspaceID == incoming.id else { return }
                 try? await switchGate.hold()
             }
+            // The incoming index may finish before switchWorkspace returns. Hold it
+            // until we have observed the new owner's transient restore baseline.
+            let indexGate = PrepareGate()
+            installGatedIndex(indexGate)(fixture.viewModel)
             let switchTask = Task { await fixture.manager.switchWorkspace(to: incoming, saveState: false, reason: "sidebarOwnerPending") }
             await switchGate.waitUntilEntered()
 
@@ -3764,6 +3768,8 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
             XCTAssertFalse(viewModel.isSidebarOwnerPending)
             XCTAssertEqual(viewModel.test_ownerValidatedSidebarRestoreBaseline?.owner.workspaceID, incoming.id)
             XCTAssertNotNil(viewModel.test_ownerValidatedSidebarRestoreBaseline?.entries[incomingTabID])
+            await indexGate.open()
+            await viewModel.test_waitForSessionListCacheRefresh()
         }
     }
 }

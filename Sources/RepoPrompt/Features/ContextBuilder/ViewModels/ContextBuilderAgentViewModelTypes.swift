@@ -421,6 +421,7 @@ extension ContextBuilderAgentViewModel {
         let usedAgentOutputAsPrompt: Bool
         /// Exact workspace/tab value captured by the terminal commit before child cleanup.
         let committedTab: MCPServerViewModel.ContextBuilderCommittedTabSnapshot?
+        var discoveryBudgetReached = false
 
         var runState: AgentRunState {
             terminalDisposition.runState

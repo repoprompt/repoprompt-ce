@@ -836,6 +836,21 @@ package actor BootstrapSocketServer {
 
         guard isActiveHandshake(handshakeSocket, generation: generation) else { return }
 
+        // Validate protocol version (accepts both legacy v2 and run-binding ticket v3).
+        guard MCPBootstrapProtocol.supports(request.protocolVersion) else {
+            logger.warning("BootstrapSocketServer: protocol version mismatch (got \(request.protocolVersion), supported \(MCPBootstrapProtocol.supportedVersions))")
+            _ = await sendResponseAsync(.rejected(reason: "Protocol version mismatch", errorCode: "protocol_version_mismatch"), to: handshakeSocket)
+            return
+        }
+
+        guard request.hasValidRunBinding else {
+            _ = await sendResponseAsync(
+                .rejected(reason: "Invalid run binding", errorCode: "invalid_run_binding_ticket"),
+                to: handshakeSocket
+            )
+            return
+        }
+
         let processIdentity = BootstrapClientProcessIdentity(
             claimedPID: request.clientPid,
             observedKernelPID: peerPIDResolver(clientFD),
@@ -850,13 +865,6 @@ package actor BootstrapSocketServer {
         }
 
         bootstrapSocketServerLog("BootstrapSocketServer: handshake from '\(request.clientName ?? "unknown")' session=\(request.sessionToken.prefix(8))...")
-
-        // Validate protocol version (accepts both legacy v2 and run-binding ticket v3).
-        guard MCPBootstrapProtocol.supports(request.protocolVersion) else {
-            logger.warning("BootstrapSocketServer: protocol version mismatch (got \(request.protocolVersion), supported \(MCPBootstrapProtocol.supportedVersions))")
-            _ = await sendResponseAsync(.rejected(reason: "Protocol version mismatch", errorCode: "protocol_version_mismatch"), to: handshakeSocket)
-            return
-        }
 
         // Invoke callback to let the app connection host decide
         guard let handler = onNewConnection else {

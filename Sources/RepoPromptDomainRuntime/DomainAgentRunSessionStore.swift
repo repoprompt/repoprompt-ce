@@ -131,15 +131,30 @@ private actor DomainAgentCancellationCompletionTracker {
     }
 }
 
+enum DomainAgentWaitTimeout {
+    /// Converts seconds to nanoseconds, saturating at `UInt64.max`.
+    ///
+    /// `Double(UInt64.max)` rounds up to exactly 2^64, so clamping the *seconds* against it and then
+    /// multiplying produces a Double equal to 2^64, and converting that to `UInt64` traps. Clamping
+    /// after the multiplication, against a value that is strictly representable, avoids the trap for
+    /// any finite input including absurdly large caller timeouts.
+    static func nanoseconds(_ timeoutSeconds: TimeInterval) -> UInt64 {
+        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return 0 }
+        let nanoseconds = (timeoutSeconds * 1_000_000_000).rounded(.up)
+        // The multiplication itself can overflow to infinity for an absurdly large caller timeout.
+        // That means "longer than we can represent", so it must saturate rather than collapse to 0 —
+        // a 0 here would fire the timeout task immediately and silently convert a long wait into an
+        // instant timeout.
+        guard nanoseconds.isFinite else { return UInt64.max }
+        guard nanoseconds > 0 else { return 0 }
+        guard nanoseconds < Double(UInt64.max) else { return UInt64.max }
+        return UInt64(nanoseconds)
+    }
+}
+
 package actor DomainAgentRunSessionStore {
     package typealias Registration = DomainAgentSessionRegistration
     package typealias WaitCursor = DomainAgentSessionWaitCursor
-
-    private static func timeoutNanoseconds(_ timeoutSeconds: TimeInterval) -> UInt64 {
-        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return 0 }
-        let maxSeconds = Double(UInt64.max) / 1_000_000_000
-        return UInt64((min(timeoutSeconds, maxSeconds) * 1_000_000_000).rounded(.up))
-    }
 
     package enum EpochBeginResult: Equatable, Sendable {
         case accepted(DomainAgentRunTurnEpoch)
@@ -696,7 +711,11 @@ package actor DomainAgentRunSessionStore {
                 steeringOriginRunID: pending.steeringOriginRunID
             ))
         }
-        if let timeoutSeconds, timeoutSeconds <= 0 {
+        let clock = ContinuousClock()
+        let timeoutDeadline = timeoutSeconds.map {
+            clock.now.advanced(by: .nanoseconds(DomainAgentWaitTimeout.nanoseconds($0)))
+        }
+        if let timeoutDeadline, timeoutDeadline <= clock.now {
             return .timedOut
         }
 
@@ -741,12 +760,10 @@ package actor DomainAgentRunSessionStore {
                     )))
                     return
                 }
-                let timeoutTask: Task<Void, Never>? = timeoutSeconds.map { timeout in
-                    let clock = ContinuousClock()
-                    let duration = Duration.milliseconds(max(1, Int64((timeout * 1000).rounded())))
-                    return Task { [weak self] in
+                let timeoutTask: Task<Void, Never>? = timeoutDeadline.map { deadline in
+                    Task { [weak self] in
                         do {
-                            try await clock.sleep(for: duration, tolerance: .milliseconds(50))
+                            try await clock.sleep(until: deadline, tolerance: .milliseconds(50))
                             await self?.timeoutWaiter(sessionID: cursor.registration.sessionID, waiterID: waiterID)
                         } catch {}
                     }

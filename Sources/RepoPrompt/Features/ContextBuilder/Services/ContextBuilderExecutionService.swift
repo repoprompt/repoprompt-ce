@@ -14,7 +14,8 @@ enum ContextBuilderExecutionService {
 
     static func startDiscovery(
         runID: UUID, agent: AgentProviderKind, routeID: Int, tabID: UUID?, behavior: ContextBuilderRunBehavior,
-        routingOwner: MCPHostRouteResources? = nil, contextSource: MCPHostRouteResources.ProviderContextSource? = nil
+        routingOwner: MCPHostRouteResources? = nil, contextSource: MCPHostRouteResources.ProviderContextSource? = nil,
+        discoveryDeadline: ContinuousClock.Instant? = nil
     ) async throws -> MCPBootstrapLease {
         let spec = AgentRunSpec(
             type: .discover, runID: runID, agentKind: agent, modelString: nil, windowID: routeID,
@@ -23,7 +24,12 @@ enum ContextBuilderExecutionService {
         return try await AgentRunCoordinator.shared.prepareAndInstallPolicy(
             spec, tabID: tabID, additionalTools: behavior.allowClarifyingQuestions ? DiscoverMCPToolPolicy.grantedTools : nil,
             reason: "discover-run", gateID: runID
-        ) { MCPBootstrapLease(spec: $0, perfRecorder: $1, routingOwner: routingOwner, originatingContextSource: contextSource) }
+        ) { spec, recorder in
+            MCPBootstrapLease(
+                spec: spec, perfRecorder: recorder, routingOwner: routingOwner,
+                originatingContextSource: contextSource, acquisitionDeadline: discoveryDeadline
+            )
+        }
     }
 
     static func discoverySelection(availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, settingsManager: GlobalSettingsStore) -> AgentModelCatalog.NormalizedAgentSelection? {

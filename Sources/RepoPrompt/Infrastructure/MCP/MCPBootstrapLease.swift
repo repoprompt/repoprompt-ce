@@ -171,6 +171,7 @@ actor MCPBootstrapLease {
     private let policyInstaller: (MCPBootstrapLeaseSpec) async -> Void
     private let routingOwner: MCPHostRouteResources?
     private let originatingContextSource: MCPHostRouteResources.ProviderContextSource?
+    private let acquisitionDeadline: ContinuousClock.Instant?
     private let processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)?
     private var routingWaitGeneration: UUID?
     private var cleanupReceipts: [MCPRunRoutingCleanupReceipt] = []
@@ -232,6 +233,7 @@ actor MCPBootstrapLease {
         routeAuthorityResolver: ((MCPBootstrapLeaseSpec) async -> MCPRunRouteAuthorityDecision)? = nil,
         routingOwner: MCPHostRouteResources? = nil,
         originatingContextSource: MCPHostRouteResources.ProviderContextSource? = nil,
+        acquisitionDeadline: ContinuousClock.Instant? = nil,
         processRegistrationProvider: (@MainActor @Sendable () async -> MCPRunRoutingProcessRegistration?)? = nil
     ) {
         self.spec = spec
@@ -241,6 +243,7 @@ actor MCPBootstrapLease {
         self.policyInstaller = policyInstaller ?? Self.defaultPolicyInstaller
         self.routingOwner = routingOwner
         self.originatingContextSource = originatingContextSource
+        self.acquisitionDeadline = acquisitionDeadline
         self.processRegistrationProvider = processRegistrationProvider
         self.expectedPIDPolicyArmer = expectedPIDPolicyArmer ?? Self.defaultExpectedPIDPolicyArmer
         self.policyClearer = policyClearer ?? Self.defaultPolicyClearer
@@ -451,7 +454,7 @@ actor MCPBootstrapLease {
                 ]
             )
             acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) waiting to acquire global MCP gate")
-            let gateAcquisition = await HeadlessAgentConnectionGate.acquireWithDiagnostics(spec.gateID)
+            let gateAcquisition = await HeadlessAgentConnectionGate.acquireWithDiagnostics(spec.gateID, until: acquisitionDeadline)
             lastAcquireWasTimeout = gateAcquisition.timedOut
             if gateAcquisition.acquired {
                 ownsGate = true
@@ -626,6 +629,30 @@ actor MCPBootstrapLease {
             selection: .adaptive(waitPolicy),
             progressReporter: progressReporter
         )
+    }
+
+    /// Window discovery consumes the provider stream while waiting for a route. Keep the
+    /// lease available for a provider retry until the stream and its final context settle.
+    /// A replaced generation wakes as cleaned up. Only the new registration may settle it.
+    func observeDiscoveryRoute(
+        progressReporter: @escaping MCPBootstrapRoutingProgressReporter
+    ) async -> MCPRoutingWaitOutcome {
+        guard routingOwner != nil, spec.purpose == .discoverRun else {
+            return await releaseWhenRoutedIndefinitely(progressReporter: progressReporter)
+        }
+        await releaseGateForDeferredRouting()
+        while !Task.isCancelled, !cleanupRequested, let generation = routingWaitGeneration {
+            let progress = MCPBootstrapRoutingProgressLifecycle(reporter: progressReporter)
+            let outcome = await MCPRoutingWaiter.waitForRoutingOutcome(
+                runID: spec.runID, timeoutSeconds: 0, progressLifecycle: progress, expectedGeneration: generation
+            )
+            await policyReinstallOperation?.value
+            guard !Task.isCancelled, !cleanupRequested else { return .cancelled }
+            guard generation == routingWaitGeneration else { continue }
+            await progress.finish(with: outcome)
+            if generation == routingWaitGeneration { return outcome }
+        }
+        return .cancelled
     }
 
     /// Waits until routing commits, ownership is lost, or the caller cancels. Elapsed time is not terminal.

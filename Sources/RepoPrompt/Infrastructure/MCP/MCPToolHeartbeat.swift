@@ -1,5 +1,4 @@
 import Foundation
-import os
 import RepoPromptMCPServer
 
 /// Progress is observational: cancelling a heartbeat must not replace an operation's
@@ -35,7 +34,9 @@ enum MCPToolHeartbeat {
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let clock = ContinuousClock()
+        let (drained, completion) = AsyncStream<Void>.makeStream()
         let heartbeatTask = Task {
+            defer { completion.finish() }
             do {
                 while !Task.isCancelled {
                     try await clock.sleep(for: interval)
@@ -56,31 +57,16 @@ enum MCPToolHeartbeat {
         // Cancellation is cooperative: drain an in-flight progress callback so progress
         // orders before the final response, bounded by `drainGrace` when supplied so a
         // stalled transport cannot block response delivery past client abort deadlines.
-        // Note: `withTaskGroup` cannot bound an uninterruptible `Task.value` wait because
-        // task groups wait for every child task to exit; use a one-shot continuation race.
+        // Finishing the same stream from either side avoids a second unbounded waiter
+        // on heartbeatTask.value when the progress transport never returns.
         if let drainGrace {
-            let settled = OSAllocatedUnfairLock(initialState: false)
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                @Sendable func resumeOnce() {
-                    let shouldResume = settled.withLock { alreadySettled -> Bool in
-                        guard !alreadySettled else { return false }
-                        alreadySettled = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume()
-                    }
-                }
-                let graceTask = Task {
-                    try? await clock.sleep(for: drainGrace)
-                    resumeOnce()
-                }
-                Task {
-                    await heartbeatTask.value
-                    graceTask.cancel()
-                    resumeOnce()
-                }
+            let timeout = Task {
+                try? await clock.sleep(for: drainGrace)
+                completion.finish()
             }
+            var iterator = drained.makeAsyncIterator()
+            _ = await iterator.next()
+            timeout.cancel()
         } else {
             await heartbeatTask.value
         }

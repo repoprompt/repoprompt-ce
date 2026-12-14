@@ -344,7 +344,7 @@ package final class CLIProcessRunner {
                     if index > 0, sensitiveFlags.contains(arguments[index - 1]) {
                         return "<redacted>"
                     }
-                    if arg.contains("<file_map>")
+                    if arg.contains("REPOPROMPT_MCP_RUN_BINDING_TICKET") || arg.contains("<file_map>")
                         || arg.contains("<user_instructions>")
                         || arg.contains("<discover_instructions>")
                         || arg.contains("<metadata>")
@@ -549,7 +549,7 @@ package final class CLIProcessRunner {
                 if index > 0, sensitiveFlags.contains(arguments[index - 1]) {
                     return "<redacted>"
                 }
-                if arg.contains("<file_map>")
+                if arg.contains("REPOPROMPT_MCP_RUN_BINDING_TICKET") || arg.contains("<file_map>")
                     || arg.contains("<user_instructions>")
                     || arg.contains("<discover_instructions>")
                     || arg.contains("<metadata>")

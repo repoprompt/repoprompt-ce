@@ -276,6 +276,7 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
                                         stdin: combinedPrompt,
                                         outputMode: .none,
                                         timeout: 6000,
+                                        additionalEnvironment: attemptBinding.additionalEnvironment,
                                         onProcessStarted: pidCallbacks.started,
                                         onProcessTerminated: pidCallbacks.terminated
                                     )

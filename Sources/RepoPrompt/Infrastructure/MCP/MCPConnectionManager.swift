@@ -1014,6 +1014,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// matching run policy remains live, that token is pinned to the run and may only reconnect
     /// to the same run. A different run must use a fresh helper/token.
     struct LiveRunAffinity {
+        struct TicketOwner {
+            let policyID: UUID
+            let helperPID: Int
+        }
+
+        var ticketOwner: TicketOwner?
         let windowID: Int
         let runID: UUID
         let purpose: MCPRunPurpose

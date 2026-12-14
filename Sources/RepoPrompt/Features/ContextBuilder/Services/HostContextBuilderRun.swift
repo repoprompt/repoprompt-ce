@@ -140,10 +140,13 @@ extension HostContextBuilderRun {
             )
         )
         try await requireCurrent()
+        if let deadline = callBudget?.discoveryDeadline, deadline <= .now {
+            throw MCPError.invalidRequest("Context Builder has no client call budget left for discovery. Retry context_builder.")
+        }
         await progress("discovering", "Starting Context Builder discovery")
         let lease = try await ContextBuilderExecutionService.startDiscovery(
             runID: id, agent: authority.agentKind, routeID: route.identity.routeID, tabID: tab.id,
-            behavior: behavior, routingOwner: route, contextSource: contextSource
+            behavior: behavior, routingOwner: route, contextSource: contextSource, discoveryDeadline: callBudget?.discoveryDeadline
         )
         guard let receipt = await lease.originatingRoutingCleanupReceipts()?.last, receipt.routeOwner === route, receipt.runID == id else {
             await lease.failAndCleanup()
@@ -340,7 +343,10 @@ extension HostContextBuilderRun {
                     try await requireCurrent()
                 }
             }
-            if let safeDeadline = callBudget?.safeCompletionDeadline {
+            if let safeDeadline = callBudget?.discoveryDeadline {
+                guard safeDeadline > .now else {
+                    throw MCPError.invalidRequest("Context Builder has no client call budget left for discovery. Retry context_builder.")
+                }
                 group.addTask {
                     try await ContinuousClock().sleep(until: safeDeadline)
                     return .budgetReached
@@ -348,6 +354,8 @@ extension HostContextBuilderRun {
             }
             group.addTask { @MainActor [self] in
                 do {
+                    try Task.checkCancellation()
+                    if let deadline = callBudget?.discoveryDeadline, deadline <= .now { return .budgetReached }
                     let stream = try await provider.streamAgentMessage(message, runID: id)
                     var output = ContextBuilderAssistantOutputAccumulator()
                     for try await event in stream {

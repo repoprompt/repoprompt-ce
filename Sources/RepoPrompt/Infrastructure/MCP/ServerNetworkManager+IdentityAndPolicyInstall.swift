@@ -396,7 +396,18 @@ extension ServerNetworkManager {
         // Deterministic v3 run-binding ticket proof: if the helper presented a ticket,
         // it must match an unreserved live policy's exact ticket (fail-closed otherwise).
         if let ticket = bootstrapRunBindingTicketByConnectionID[connectionID] {
-            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket),
+            if let token = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID],
+               let policy = ticketReconnectPolicy(for: clientName, connectionID: connectionID, ticket: ticket),
+               let receipt = policy.cleanupReceipt,
+               runIDByConnectionID[connectionID].map({ $0 == receipt.runID }) ?? true
+            {
+                automaticAgentAdmissions[connectionID] = AutomaticAgentAdmission(
+                    runID: receipt.runID, authorityGeneration: receipt.routingAuthorityGeneration,
+                    observedHelperPID: verifiedBundledHelperPID, source: .liveToken(token)
+                )
+                return true
+            }
+            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket, for: clientName),
                   entry.policy.reservationConnectionID == nil,
                   let runID = entry.policy.runID,
                   runPolicyStateByRunID[runID] != nil,
@@ -484,10 +495,14 @@ extension ServerNetworkManager {
                 return false
             }
             guard requiresPendingPolicy else { return true }
-            return pendingPoliciesByClient[key]?.contains {
-                $0.id == id && $0.runID == proof.runID && $0.runBindingTicket == ticket && $0.reservationConnectionID == nil
-            } == true
+            guard let entry = pendingPolicyEntry(matchingRunBindingTicket: ticket, for: clientName) else { return false }
+            return entry.key == key && entry.policy.id == id && entry.policy.runID == proof.runID
+                && entry.policy.reservationConnectionID == nil
         case let .liveToken(token):
+            if let ticket = bootstrapRunBindingTicketByConnectionID[connectionID] {
+                return (connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID]) == token
+                    && ticketReconnectPolicy(for: clientName, connectionID: connectionID, ticket: ticket)?.runID == proof.runID
+            }
             guard isExpectedAgentDescendant(clientName: clientName, clientPid: proof.observedHelperPID, runID: proof.runID) == true else {
                 return false
             }
@@ -975,7 +990,7 @@ extension ServerNetworkManager {
         let storageKey = Self.clientStorageKey(clientName)
         pruneExpiredPolicies(for: clientName)
         let sanitizedRestricted = Self.sanitizedRoutingRestrictedTools(restrictedTools)
-        let issuedRunBindingTicket: String? = if runID != nil, purpose == .discoverRun || purpose == .agentModeRun {
+        let issuedRunBindingTicket: String? = if oneShot, runID != nil, purpose == .discoverRun || purpose == .agentModeRun {
             "\(UUID().uuidString.lowercased())-\(UUID().uuidString.lowercased())"
         } else {
             nil

@@ -243,6 +243,7 @@ enum MCPPhysicalContextBuilderToolService {
                             instructionsOverride: instructions.isEmpty ? nil : instructions,
                             workspaceContext: workspaceContext,
                             mcpControlToken: mcpControlToken,
+                            discoveryDeadline: invocationContext.budget?.discoveryDeadline,
                             progressReporter: progressReporter,
                             activityReporter: activityReporter
                         )
@@ -338,7 +339,7 @@ enum MCPPhysicalContextBuilderToolService {
                             ? overrides.overridePromptText
                             : resultTab.promptText
                         let status = switch snapshot.terminalDisposition {
-                        case .completed: "completed"
+                        case .completed: snapshot.discoveryBudgetReached ? "completed_partial_budget" : "completed"
                         case .cancelled: "cancelled"
                         case let .failed(message): "failed: \(message)"
                         }
@@ -393,7 +394,14 @@ enum MCPPhysicalContextBuilderToolService {
                 )
                 var resultPrompt = effectivePrompt
 
-                switch responseDisposition {
+                if snapshot.discoveryBudgetReached {
+                    followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                        modeLabel: responseType?.generationLabel,
+                        modeName: responseType?.headlessMode?.mcpModeName,
+                        discoveryBudgetReached: true
+                    )
+                }
+                switch snapshot.discoveryBudgetReached ? .contextOnly : responseDisposition {
                 case .contextOnly:
                     break
                 case let .failed(message):
@@ -664,7 +672,10 @@ enum MCPPhysicalContextBuilderToolService {
             return try await operation()
         }
 
-        return try await MCPToolHeartbeat.run(interval: interval) {
+        return try await MCPToolHeartbeat.run(interval: interval, drainGrace: .seconds(2)) {
+            if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(), remainingSafe <= 5 {
+                return
+            }
             let heartbeat: (stage: String, message: String) = if let timeline {
                 await timeline.heartbeat(
                     fallbackStage: stage,

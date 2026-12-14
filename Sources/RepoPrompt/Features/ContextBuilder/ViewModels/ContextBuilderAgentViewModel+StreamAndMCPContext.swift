@@ -54,7 +54,7 @@ extension ContextBuilderAgentViewModel {
                 _ = coordinator.settle(ContextBuilderRouteSettlementCoordinator.Settlement.cancelled)
                 return
             }
-            let outcome = await lease.releaseWhenRoutedIndefinitely(
+            let outcome = await lease.observeDiscoveryRoute(
                 progressReporter: { [weak record] progress in
                     guard let record else { return }
                     let phase: ContextBuilderMCPProgressPhase = switch progress {

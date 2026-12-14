@@ -25,7 +25,7 @@ public enum MCPBootstrapProtocol {
     /// Current protocol version.
     /// - v1: Initial bootstrap socket implementation
     /// - v2: Added client identity caching for reconnects, improved retry logic
-    /// - v3: Added optional one-time runBindingTicket for deterministic app-managed child binding
+    /// - v3: Added one-time runBindingTicket for deterministic app-managed child binding
     public static let currentVersion = runBindingTicketVersion
     /// Environment variable used by app-launched providers to pass a one-time run-binding ticket.
     public static let runBindingTicketEnvironmentKey = "REPOPROMPT_MCP_RUN_BINDING_TICKET"
@@ -83,15 +83,27 @@ public struct MCPBootstrapRequest: Codable, Sendable {
         sessionToken: String,
         clientPid: Int,
         clientName: String?,
-        protocolVersion: Int = MCPBootstrapProtocol.currentVersion,
+        protocolVersion: Int? = nil,
         runBindingTicket: String? = nil
     ) {
         type = "connect"
         self.sessionToken = sessionToken
         self.clientPid = clientPid
         self.clientName = clientName
-        self.protocolVersion = protocolVersion
-        self.runBindingTicket = MCPBootstrapProtocol.sanitizedRunBindingTicket(runBindingTicket)
+        self.protocolVersion = protocolVersion ?? (
+            runBindingTicket == nil
+                ? MCPBootstrapProtocol.legacyCompatibleVersion : MCPBootstrapProtocol.runBindingTicketVersion
+        )
+        // Preserve malformed input until admission so it cannot silently become a legacy request.
+        self.runBindingTicket = MCPBootstrapProtocol.sanitizedRunBindingTicket(runBindingTicket) ?? runBindingTicket
+    }
+
+    public var hasValidRunBinding: Bool {
+        switch protocolVersion {
+        case MCPBootstrapProtocol.legacyCompatibleVersion: runBindingTicket == nil
+        case MCPBootstrapProtocol.runBindingTicketVersion: MCPBootstrapProtocol.sanitizedRunBindingTicket(runBindingTicket) != nil
+        default: false
+        }
     }
 }
 

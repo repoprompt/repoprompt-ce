@@ -41,10 +41,15 @@ package extension CodexExecAgentHost {
 package struct CodexExecAttemptLaunchBinding: Sendable {
     package let pidCallbacks: CodexExecPIDCallbacks
     package let additionalArguments: [String]
+    package let additionalEnvironment: [String: String]
 
-    package init(pidCallbacks: CodexExecPIDCallbacks, additionalArguments: [String] = []) {
+    package init(
+        pidCallbacks: CodexExecPIDCallbacks, additionalArguments: [String] = [],
+        additionalEnvironment: [String: String] = [:]
+    ) {
         self.pidCallbacks = pidCallbacks
         self.additionalArguments = additionalArguments
+        self.additionalEnvironment = additionalEnvironment
     }
 }
 
