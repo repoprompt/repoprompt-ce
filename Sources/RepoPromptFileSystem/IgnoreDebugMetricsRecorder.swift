@@ -253,7 +253,7 @@
             let fd = open(outputURL.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW, S_IRUSR | S_IWUSR)
             guard fd >= 0 else { return }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try? handle.seekToEnd()
+            _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: data)
             try? handle.write(contentsOf: Data([0x0A]))
         }
