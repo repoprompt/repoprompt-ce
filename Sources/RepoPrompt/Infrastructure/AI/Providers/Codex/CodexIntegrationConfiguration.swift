@@ -129,36 +129,7 @@ enum CodexIntegrationConfiguration {
     }
 
     static func cliPathComponent(forNormalizedServerName name: String) -> String {
-        guard !name.isEmpty else { return "\"\"" }
-        if name.unicodeScalars.allSatisfy({ tomlBareKeyCharacters.contains($0) }) {
-            return name
-        }
-
-        var escaped = ""
-        escaped.reserveCapacity(name.count)
-        for scalar in name.unicodeScalars {
-            let character = Character(scalar)
-            switch character {
-            case "\"":
-                escaped.append("\\\"")
-            case "\\":
-                escaped.append("\\\\")
-            case "\n":
-                escaped.append("\\n")
-            case "\r":
-                escaped.append("\\r")
-            case "\t":
-                escaped.append("\\t")
-            default:
-                if scalar.value < 32 || scalar.value == 127 {
-                    escaped.append(String(format: "\\u%04X", scalar.value))
-                } else {
-                    escaped.append(character)
-                }
-            }
-        }
-
-        return "\"\(escaped)\""
+        CodexExecServerEntry.cliPathComponent(forNormalizedServerName: name)
     }
 
     static func mcpServerEntries() -> [ServerEntry] {

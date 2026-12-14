@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared
@@ -538,11 +539,23 @@ enum MCPIntegrationHelper {
     ///
     /// Invoked from the UI when users opt-in to the integration. Ensures our MCP server exists and is
     /// enabled globally so Codex can use it outside of discovery runs.
+    @MainActor
     @discardableResult
     static func installInCodex(
         launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil
-    ) -> (success: Bool, wasAlreadyPresent: Bool, errorMessage: String?) {
-        let result = CodexIntegrationConfiguration.installPersistentMCPConfig(launchSnapshot: launchSnapshot)
+    ) async -> (success: Bool, wasAlreadyPresent: Bool, errorMessage: String?) {
+        let snapshot = launchSnapshot ?? CodexRuntimeAuthority.currentLaunchSnapshot()
+        let permitsFixture = ProviderProcessLaunchPolicy.allowsLaunchForTesting
+        // Probing a local executable can take seconds. Keep the snapshot and the
+        // launch policy, and perform synchronous config I/O off the UI executor.
+        let result: (success: Bool, wasAlreadyPresent: Bool, errorMessage: String?) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let installed = ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(permitsFixture) {
+                    CodexIntegrationConfiguration.installPersistentMCPConfig(launchSnapshot: snapshot)
+                }
+                continuation.resume(returning: installed)
+            }
+        }
         if result.success {
             // Also install Codex slash commands for MCP tool usage.
             installCodexCommands(useCLIVariant: false)

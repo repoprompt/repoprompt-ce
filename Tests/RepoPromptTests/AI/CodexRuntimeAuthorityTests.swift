@@ -622,6 +622,53 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         XCTAssertEqual(resolution.runtime?.version, .init(major: 0, minor: 156, patch: 0))
     }
 
+    func testVersionProbeRefusesOutputWhileAnotherWriterStillOwnsThePipe() throws {
+        let output = Pipe()
+        let reader = output.fileHandleForReading
+        let writer = output.fileHandleForWriting
+        defer { try? writer.close() }
+        try writer.write(contentsOf: Data("codex-cli 0.156.0\n".utf8))
+        let finished = expectation(description: "No wait for inherited writer")
+        DispatchQueue.global().async {
+            XCTAssertNil(CodexExternalVersionProbe.readCompletedOutput(reader))
+            finished.fulfill()
+        }
+        wait(for: [finished], timeout: 5)
+    }
+
+    func testVersionProbeRequiresCompleteBoundedOutput() throws {
+        func read(limit: Int) throws -> String? {
+            let output = Pipe()
+            try output.fileHandleForWriting.write(contentsOf: Data("0.156.0".utf8))
+            try output.fileHandleForWriting.close()
+            return CodexExternalVersionProbe.readCompletedOutput(output.fileHandleForReading, limit: limit)
+        }
+        XCTAssertEqual(try read(limit: 7), "0.156.0")
+        XCTAssertNil(try read(limit: 6))
+    }
+
+    func testVersionProbeRejectsAReportedVersionWhenTheExecutableTimesOut() throws {
+        let executable = temporaryDirectory.appendingPathComponent("codex-timeout")
+        let marker = temporaryDirectory.appendingPathComponent("started")
+        try makeExecutable(at: executable, content: """
+        #!/bin/sh
+        echo $$ > "$STARTED"
+        echo 'codex-cli 0.156.0'
+        exec /bin/sleep 30
+
+        """)
+        let start = ContinuousClock.now
+        let result = ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            CodexExternalVersionProbe.readExternalVersion(
+                executableURL: executable, environment: ["STARTED": marker.path], timeout: 2
+            )
+        }
+        XCTAssertNil(result)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(15))
+        let pid = try XCTUnwrap(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertTrue(ProcessTermination.childIsTerminalOrAlreadyReaped(pid))
+    }
+
     func testVersionProbeCacheSeparatesCapturedPATHForSameExecutableMetadata() throws {
         let firstBin = temporaryDirectory.appendingPathComponent("first-shell-bin", isDirectory: true)
         let secondBin = temporaryDirectory.appendingPathComponent("second-shell-bin", isDirectory: true)

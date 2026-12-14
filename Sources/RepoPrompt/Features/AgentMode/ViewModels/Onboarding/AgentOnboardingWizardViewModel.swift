@@ -354,13 +354,15 @@ final class AgentOnboardingWizardViewModel: ObservableObject {
             MCPIntegrationHelper.installInVSCode()
             showInstallFeedback("VS Code configured")
         case "Codex CLI":
-            let result = MCPIntegrationHelper.installInCodex()
-            showInstallFeedback(
-                result.success
-                    ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
-                    : (result.errorMessage ?? "Codex config failed"),
-                isError: !result.success
-            )
+            Task { @MainActor in
+                let result = await MCPIntegrationHelper.installInCodex()
+                showInstallFeedback(
+                    result.success
+                        ? (result.wasAlreadyPresent ? "Codex already configured" : "Codex configured")
+                        : (result.errorMessage ?? "Codex config failed"),
+                    isError: !result.success
+                )
+            }
         case "OpenCode":
             let result = MCPIntegrationHelper.installInOpenCode()
             showInstallFeedback(result.success ? (result.wasAlreadyPresent ? "OpenCode already configured" : "OpenCode configured") : "OpenCode config failed", isError: !result.success)
