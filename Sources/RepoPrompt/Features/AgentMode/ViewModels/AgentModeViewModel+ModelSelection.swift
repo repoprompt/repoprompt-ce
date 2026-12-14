@@ -400,8 +400,10 @@ extension AgentModeViewModel {
               session.parentSessionID == nil, let sessionID = session.activeAgentSessionID,
               let workspaceID = workspaceManager?.activeWorkspaceID, workspaceID == activation.key.owner.workspaceID,
               session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
-              workspaceManager?.activeAgentSessionID(forTabID: session.tabID) == sessionID,
-              session.qualifiedRestorationReadiness.isAuthoritative else { return }
+              let carrier = workspaceManager?.uniqueSessionCarrier(tabID: session.tabID, workspaceID: workspaceID),
+              carrier.stashedTabID == nil, carrier.tab.activeAgentSessionID == sessionID,
+              session.qualifiedRestorationReadiness.isAuthoritative,
+              (try? host.scope.admit(session: session, expectedWorkspaceID: workspaceID)) != nil else { return }
         attachRunPresentations([session], host: host)
     }
 
@@ -538,7 +540,12 @@ extension AgentModeViewModel {
                     return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
                         && activation.owns(scope: host.scope, route: host.route)
                 },
-                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false },
+                admitsNewWork: { [weak self, weak host, weak session] in
+                    guard let self, let host, let session, !hasPreparedForWindowClose else { return false }
+                    // A draining writer still receives terminal updates. It cannot start new work.
+                    guard let activation = host.workspaceActivation, session.activeAgentSessionID != nil else { return true }
+                    return (try? host.scope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)) != nil
+                },
                 isActivelyPresenting: { [weak self] session in self?.currentTabID == session.tabID },
                 canPublishActiveTranscriptBindings: { [weak self] session in
                     self?.canBuildOrPublishActiveTranscriptBindings(for: session) == true

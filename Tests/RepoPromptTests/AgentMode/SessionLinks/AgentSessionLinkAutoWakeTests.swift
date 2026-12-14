@@ -2109,9 +2109,18 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(host.codexCoordinator.computerUseAdmissionMessage(session: session), CodexComputerUseWorkflow.ineligibleMessage)
             agent.isAgentModeActive = true
             await window.promptManager.switchComposeTab(tab.id, focusIntent: .userInitiated)
-            try await AsyncTestWait.waitUntil("visit the host-installed lane") { agent.currentTabID == tab.id }
-            agent.onTabChanged(tab.id)
+            try await AsyncTestWait.waitUntil("attach the selected host-installed lane") {
+                agent.currentTabID == tab.id && host.scope.presentation.admissionAttachment(for: session) != nil
+            }
             XCTAssertTrue(agent.sessions[tab.id] === session)
+            let retiring = try host.scope.store.makeLaneArchiveAdmission([
+                .init(workspaceID: workspace.id, tabID: tab.id, sessionID: XCTUnwrap(savedID))
+            ])
+            XCTAssertTrue(retiring.acquire())
+            defer { retiring.release() }
+            XCTAssertNotNil(host.scope.presentation.currentAttachment(for: session))
+            XCTAssertNil(host.scope.presentation.admissionAttachment(for: session))
+            XCTAssertEqual(host.codexCoordinator.computerUseAdmissionMessage(session: session), CodexComputerUseWorkflow.ineligibleMessage)
         } else if restored {
             try await AsyncTestWait.waitUntil("select the saved Codex tab") { agent.currentTabID == tab.id }
             session = try XCTUnwrap(agent.session(for: tab.id, createIfNeeded: true))
