@@ -203,7 +203,7 @@ import XCTest
         }
 
         func testTablessSessionOpensClosedWorkspaceWithoutSwitchingExistingWindow() async throws {
-            let original = Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true)
+            let original = Fixture.model(id: Fixture.aardvarkID, name: "Original")
             var destination = Fixture.model(id: Fixture.requestedID, name: "Saved workspace")
             let tab = ComposeTabState(name: "Destination")
             destination.composeTabs = [tab]
