@@ -145,7 +145,7 @@ extension AgentSessionComposerSubmitRuntime {
                     let fileIDs = Set(row.taggedFileAttachments.map(\.id))
                     session.pendingFileAttachments.removeAll { imageIDs.contains($0.id) }
                     session.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
-                    releasedFiles = !imageIDs.isEmpty
+                    releasedFiles = !imageIDs.isEmpty || !fileIDs.isEmpty
                 }
                 recordCanonicalInputAcceptance(request, row: row, session: session, host: host, links: links)
                 // A transcript projection can normalize the published row. Dispatch owns

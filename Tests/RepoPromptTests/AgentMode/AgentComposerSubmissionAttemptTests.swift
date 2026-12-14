@@ -3336,20 +3336,29 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
     /// Host A after a presenter workspace switch A -> B, and a waiting-instruction rollback after
     /// switching A -> B must mutate only Host A without touching Workspace B.
     func testCanonicalHostWaitingInstructionReplyCompletesAndRollsBackAcrossWorkspaceSwitch() async throws {
-        try await assertWaitingReplyRollback(withFile: false)
+        try await assertWaitingReplyRollback(.none)
     }
 
     func testDeniedWaitingReplyRestoresFileAlongsideNewerDraftOnOriginalHost() async throws {
-        try await assertWaitingReplyRollback(withFile: true)
+        try await assertWaitingReplyRollback(.image)
     }
 
-    private func assertWaitingReplyRollback(withFile: Bool) async throws {
+    func testDeniedWaitingReplyRestoresTaggedFileAlongsideNewerDraftOnOriginalHost() async throws {
+        try await assertWaitingReplyRollback(.tagged)
+    }
+
+    private enum WaitingAttachment { case none, image, tagged }
+
+    private func assertWaitingReplyRollback(_ attachment: WaitingAttachment) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalWaitingReplySwitch-\(UUID().uuidString)", isDirectory: true)
         let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
         let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
         try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let path = "WaitingNote.swift"
+        let contents = "let waitingReplyMarker = 417"
+        if attachment == .tagged { try Data(contents.utf8).write(to: repoA.appendingPathComponent(path)) }
         let runtime = MCPDomainRuntime(configuration: .init(
             mode: .app, profileIdentifier: "canonical-waiting-\(UUID().uuidString)", storageDirectory: directory,
             workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
@@ -3461,6 +3470,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             sessionA.instructionWaitID == waitID1 && sessionA.instructionContinuation != nil
         }
 
+        if attachment == .tagged { agent.addPendingTaggedFile(tabID: tabA.id, relativePath: path) }
         var target1: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("submit target 1 ready") {
             target1 = agent.makeComposerSubmitTarget(tabID: tabA.id, session: sessionA)
@@ -3474,7 +3484,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             return XCTFail("Failed to claim waiting reply 1")
         }
         let submit1 = await agent.executePresentedComposerSubmitAttempt(text: "reply for host A", claim: claim1)
-        XCTAssertEqual(submit1, .submitted)
+        guard submit1 == .submitted else {
+            sessionA.codexDispatchSerialGate.finish(gate1)
+            return XCTFail("Waiting reply was not admitted: \(submit1)")
+        }
 
         // Switch presenter A -> B while reply is queued on Host A's serial gate.
         let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "waitingB", silent: true)
@@ -3490,7 +3503,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         sessionA.codexDispatchSerialGate.finish(gate1)
         let response1 = try await waitingTask1.value
         _ = sessionA.endRunAttempt(ifCurrent: waitOwnership1, source: "waiting-reply-1")
-        XCTAssertEqual(response1.text, "reply for host A")
+        if attachment == .tagged {
+            let delivered = try XCTUnwrap(response1.text)
+            XCTAssertTrue(delivered.contains("reply for host A"))
+            XCTAssertTrue(delivered.contains(contents))
+            XCTAssertTrue(sessionA.pendingTaggedFileAttachments.isEmpty)
+        } else {
+            XCTAssertEqual(response1.text, "reply for host A")
+        }
         XCTAssertEqual(sessionB.draftText, "Workspace B draft")
         XCTAssertTrue(sessionB.items.isEmpty)
 
@@ -3517,8 +3537,11 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             sessionA.instructionWaitID == waitID2 && sessionA.instructionContinuation != nil
         }
 
-        let files = withFile ? [AgentFileAttachment(source: .url("https://example.invalid/reply.png"))] : []
+        let files = attachment == .image ? [AgentFileAttachment(source: .url("https://example.invalid/reply.png"))] : []
         sessionA.pendingFileAttachments = files
+        if attachment == .tagged { agent.addPendingTaggedFile(tabID: tabA.id, relativePath: path) }
+        let tags = sessionA.pendingTaggedFileAttachments
+        XCTAssertEqual(tags.map(\.relativePath), attachment == .tagged ? [path] : [])
         let target2 = try XCTUnwrap(agent.makeComposerSubmitTarget(tabID: tabA.id, session: sessionA))
         let attempt2 = AgentComposerSubmitAttempt(
             id: UUID(), target: target2, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "rolled back reply"
@@ -3528,8 +3551,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             return XCTFail("Failed to claim waiting reply 2")
         }
         let submit2 = await agent.executePresentedComposerSubmitAttempt(text: "rolled back reply", claim: claim2)
-        XCTAssertEqual(submit2, .submitted)
-        XCTAssertTrue(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" })
+        guard submit2 == .submitted else {
+            sessionA.codexDispatchSerialGate.finish(gate2)
+            return XCTFail("Second waiting reply was not admitted: \(submit2)")
+        }
+        let row = try XCTUnwrap(sessionA.items.last { $0.kind == .user && $0.text == "rolled back reply" })
+        XCTAssertEqual(row.attachments, files)
+        XCTAssertEqual(row.taggedFileAttachments, tags)
+        XCTAssertTrue(sessionA.pendingTaggedFileAttachments.isEmpty)
 
         // Switch presenter A -> B and invalidate continuation on Host A before releasing gate2.
         let switchedB2 = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "waitingB2", silent: true)
@@ -3540,16 +3569,18 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         _ = try? await waitingTask2.value
 
         XCTAssertTrue(sessionA.pendingFileAttachments.isEmpty)
-        if withFile { sessionA.draftText = "newer typing" }
+        if attachment != .none { sessionA.draftText = "newer typing" }
         sessionA.codexDispatchSerialGate.finish(gate2)
         try await AsyncTestWait.waitUntil("Host A settles rejected waiting reply") {
             !sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }
                 || sessionA.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" }
         }
-        XCTAssertEqual(hostA.scope.drafts.text(for: tabA.id), withFile ? "rolled back reply\nnewer typing" : "rolled back reply")
+        XCTAssertEqual(hostA.scope.drafts.text(for: tabA.id), attachment != .none ? "rolled back reply\nnewer typing" : "rolled back reply")
         XCTAssertEqual(sessionA.pendingFileAttachments, files)
+        XCTAssertEqual(sessionA.pendingTaggedFileAttachments, tags)
         XCTAssertTrue(sessionB.pendingFileAttachments.isEmpty)
-        if !withFile { XCTAssertFalse(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }) }
+        XCTAssertTrue(sessionB.pendingTaggedFileAttachments.isEmpty)
+        if attachment == .none { XCTAssertFalse(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }) }
         XCTAssertEqual(sessionB.draftText, "Workspace B draft", "Host A rollback must never overwrite Workspace B draft")
         XCTAssertTrue(sessionB.items.isEmpty)
         XCTAssertTrue(agent.repromptUIStore.recoveries.isEmpty, "Workspace B presenter must not receive Host A recovery UI")
