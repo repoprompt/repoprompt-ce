@@ -278,7 +278,7 @@ extension AgentSessionPersistenceRuntime.CanonicalStorage {
     init(workspaceID: UUID, contexts: DomainContextStore) {
         self.init(workspaceID: workspaceID) { id in
             guard id == workspaceID, let snapshot = await contexts.workspaceSnapshot(id), snapshot.health != .removed,
-                  let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
                   workspace.id == id else { return nil }
             return workspace
         }

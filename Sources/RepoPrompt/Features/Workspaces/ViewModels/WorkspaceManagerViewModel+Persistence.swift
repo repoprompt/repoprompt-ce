@@ -913,6 +913,13 @@ extension WorkspaceManagerViewModel {
         {
             // Explicit creation owns the first full document. No existing record's CAS is borrowed.
             adoptFullDocumentBaseline(workspaceID: workspaceToSave.id, revisions: revisions, digest: digest, fileURL: targetURL)
+            // The bridge may retain this local descendant instead of the decoded projection.
+            // Registration is runtime-only and does not participate in WorkspaceModel equality.
+            if let document = outcome.workspace?.document, document.workspaceID == workspaceToSave.id,
+               let index = workspaceIndex(for: document.workspaceID), workspaces[index].registeredDocumentURL == nil
+            {
+                workspaces[index] = workspaces[index].registered(at: document.fileURL)
+            }
         }
         updateRecoveryBackupBlock(
             after: outcome,
@@ -1272,7 +1279,7 @@ extension WorkspaceManagerViewModel {
                 droppedComposeTabCount: workspace.composeTabsDroppedDuringDecode
             )
         }
-        return workspace
+        return workspace.registered(at: fileURL)
     }
 
     nonisolated static func loadWorkspaceFromFileResult(
@@ -1326,7 +1333,7 @@ extension WorkspaceManagerViewModel {
         }
 
         return WorkspaceFileLoadResult(
-            workspace: cachedResult.workspace,
+            workspace: cachedResult.workspace.registered(at: fileURL),
             cacheHit: cachedResult.cacheHit,
             composeTabsNormalized: cachedResult.composeTabsNormalized,
             normalizationSaveTask: normalizationSaveTask

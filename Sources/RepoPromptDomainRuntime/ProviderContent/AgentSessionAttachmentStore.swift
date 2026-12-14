@@ -395,7 +395,9 @@ package struct AgentSessionAttachmentStore {
     }
 
     package func removeSessionFolder(sessionID: UUID) {
-        try? FileManager.default.removeItem(at: sessionFolderURL(sessionID: sessionID))
+        let folder = sessionFolderURL(sessionID: sessionID)
+        guard !isSymbolicLink(rootURL), !isSymbolicLink(folder) else { return }
+        try? FileManager.default.removeItem(at: folder)
     }
 
     package static func removeSessionFolder(sessionID: UUID, agentSessionsFolder: URL) {

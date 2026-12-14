@@ -2672,6 +2672,15 @@ actor DomainWorkspaceContextAuthority {
                 )
             }
 
+            if record.document.metadata.name != patchedDocument.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: patchedDocument.metadata.name, document: record.document.fileURL
+               )
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
+            }
             if patchedDocument.contentDigest == record.document.contentDigest,
                record.revisions.dirtyRevision == nil
             {
@@ -2905,6 +2914,15 @@ actor DomainWorkspaceContextAuthority {
                 {
                     return conflictOutcome(envelope, record: record, diagnostic: "context_revision_mismatch")
                 }
+            }
+            if record.document.metadata.name != document.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: document.metadata.name, document: record.document.fileURL
+               )
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
             }
             guard record.document.contentDigest != document.contentDigest else {
                 return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)

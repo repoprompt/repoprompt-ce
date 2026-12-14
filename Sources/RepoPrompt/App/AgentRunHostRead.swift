@@ -202,7 +202,8 @@ extension AgentRunHostAdmission {
             let current = try await captureExpiredRead(sessionID: target.entry.id, operation: operation)
             guard current.tab.id == target.tab.id, current.stashedTabID == target.stashedTabID,
                   current.entry.parentSessionID == target.entry.parentSessionID,
-                  current.workspace.customStoragePath == target.workspace.customStoragePath
+                  current.workspace.customStoragePath == target.workspace.customStoragePath,
+                  current.workspace.registeredDocumentURL == target.workspace.registeredDocumentURL
             else { throw AgentSessionTargetOperationGuard.denialError(sessionID: target.entry.id) }
         }
         // Qualify every carrier against the same final authority snapshot. A prior sidecar
@@ -210,7 +211,7 @@ extension AgentRunHostAdmission {
         let finalSnapshot = try await canonicalSnapshot()
         try validateReadTargets(targets, operation: operation, snapshot: finalSnapshot)
         if !expired.isEmpty {
-            let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: finalSnapshot.document.documentBytes)
+            let workspace = try WorkspaceModel.sessionWorkspace(from: finalSnapshot.document)
             for target in expired {
                 guard target.carrier(in: workspace) != nil else {
                     throw AgentSessionTargetOperationGuard.denialError(sessionID: target.entry.id)

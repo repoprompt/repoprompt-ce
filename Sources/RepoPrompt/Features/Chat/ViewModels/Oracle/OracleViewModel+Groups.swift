@@ -1034,7 +1034,7 @@ extension OracleViewModel {
     @MainActor
     func deleteOracleGroupIfNeeded(containing session: ChatSession) async throws -> Bool {
         guard let rawGroupID = session.oracleGroupID else { return false }
-        let workspace = session.workspaceID.flatMap(workspaceManager.workspace(withID:))
+        let workspace = workspaceForOracleAdmission(session.workspaceID)
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
         guard let tabID = session.composeTabID,
               let owner = try? Self.oracleGroupOwner(workspaceID: session.workspaceID, tabID: tabID)
@@ -1073,10 +1073,12 @@ extension OracleViewModel {
         guard invalidateDeletedSnapshot.isCurrent() else {
             throw ChatToolError.internalError("Workspace storage changed before the Oracle group could be deleted.")
         }
+        guard let workspace else { throw OracleGroupClaimError.conflict }
         try await store.delete(
             groupID: group.group.id,
             owner: owner,
-            expectedRevision: group.revision
+            expectedRevision: group.revision,
+            validateDeletion: chatData.groupDeletionGuard(for: workspace)
         )
         OracleBackgroundInvocationRegistry.shared.removeSettledGroup(group.group.id)
         invalidateDeletedSnapshot.invalidate()
@@ -1095,14 +1097,14 @@ extension OracleViewModel {
             guard invalidateDeletedSnapshot.isCurrent() else { break }
             do {
                 var projection = removed.first { $0.id == id }
-                if projection?.fileURL == nil, let workspace {
+                if projection?.fileURL == nil {
                     // A host may have committed the file before its presenter received the save.
                     projection = try await chatData.oracleSession(id: id, workspace: workspace)
                 }
                 guard invalidateDeletedSnapshot.isCurrent() else { break }
                 if let projection, let fileURL = projection.fileURL {
                     try Self.validateOracleProjectionIdentity(projection, member: member, group: group, workspaceID: session.workspaceID, tabID: tabID)
-                    try await chatData.deleteChatSessionFile(fileURL)
+                    try await chatData.deleteChatSessionFile(fileURL, id: id, for: workspace)
                 }
             } catch { projectionCleanupFailed = true }
             if invalidateDeletedSnapshot.isCurrent() { purgeSessionStorage(id) }

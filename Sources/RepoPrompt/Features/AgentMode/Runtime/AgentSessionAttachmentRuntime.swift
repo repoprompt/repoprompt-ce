@@ -105,7 +105,7 @@ final class AgentSessionAttachmentRuntime {
                   session.currentRestorationBindingToken == restoration
             else { return }
             let result = await AgentSessionDataService.shared.retainConsumedAttachments(
-                attachments, sessionID: sessionID, store: store, workspaceDirectory: location.workspaceDirectory
+                attachments, sessionID: sessionID, store: store, workspaceDirectory: location.workspaceDirectory, location: location.sessionLocation
             )
             let movedPaths = attachments.filter { result.retained[$0.id] != nil }
                 .compactMap(AgentImageAttachmentAvailabilityResolver.path(for:))
@@ -152,7 +152,8 @@ final class AgentSessionAttachmentRuntime {
                   session.currentRestorationBindingToken == restoration
             else { return }
             let repaired = await Task.detached(priority: .utility) {
-                store.repairMissingPaths(attachments, sessionID: sessionID)
+                if let placement = location.sessionLocation, (try? placement.validateAgent(sessionID)) == nil { return [UUID: AgentFileAttachment]() }
+                return store.repairMissingPaths(attachments, sessionID: sessionID)
             }.value
             guard await configuration.locationIsCurrent(location, session),
                   membership.isCurrent,

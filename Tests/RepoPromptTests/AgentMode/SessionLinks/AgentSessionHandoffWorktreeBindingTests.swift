@@ -1412,7 +1412,11 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
             let workspaceIndex = try XCTUnwrap(
                 window.workspaceManager.workspaces.firstIndex(where: { $0.id == activeWorkspace.id })
             )
-            window.workspaceManager.workspaces[workspaceIndex].customStoragePath = git.sandbox.appendingPathComponent("sessions", isDirectory: true)
+            // A durable fixture already has an isolated workspace document. Keep its
+            // session storage beside that document so the registered owner is unchanged.
+            if ephemeral {
+                window.workspaceManager.workspaces[workspaceIndex].customStoragePath = git.sandbox.appendingPathComponent("sessions", isDirectory: true)
+            }
             _ = sidecarStorage.track(window.workspaceManager.workspaces[workspaceIndex])
             let sourceBindings: [AgentSessionWorktreeBinding] = bindSource ? [AgentSessionWorktreeBinding(
                 id: "primary",

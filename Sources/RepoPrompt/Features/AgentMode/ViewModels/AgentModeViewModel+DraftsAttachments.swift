@@ -500,7 +500,10 @@ extension AgentModeViewModel {
         } else {
             workspace = workspaceManager?.activeWorkspace
         }
-        return .init(workspaceDirectory: directory, retainedRoot: sessionAttachmentsRootURL(for: workspace))
+        return .init(
+            workspaceDirectory: directory, retainedRoot: sessionAttachmentsRootURL(for: workspace),
+            sessionLocation: workspace.map { WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL()) }
+        )
     }
 
     // MARK: - Session Attachment Retention

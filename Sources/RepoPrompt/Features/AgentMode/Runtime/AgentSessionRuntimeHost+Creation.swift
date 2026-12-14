@@ -61,7 +61,7 @@ extension AgentSessionRuntimeHost {
               session.runID == nil, session.activeRunOwnership == nil, !session.runState.isActive,
               snapshot.document.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let baselineWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        let baselineWorkspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
         var draftMayBeInserted = !baselineWorkspace.composeTabs.contains { $0.id == session.tabID }
         func insertingDraftIfNeeded(in workspace: WorkspaceModel) throws -> (WorkspaceModel, Int) {
             let matches = workspace.composeTabs.indices.filter { workspace.composeTabs[$0].id == session.tabID }
@@ -148,7 +148,7 @@ extension AgentSessionRuntimeHost {
                       attempt + 1 < maxPublicationAttempts,
                       let latest = await authority.canonicalWorkspaceSnapshot(workspaceID),
                       canRebase(on: latest),
-                      let latestWorkspace = try? JSONDecoder().decode(WorkspaceModel.self, from: latest.document.documentBytes)
+                      let latestWorkspace = try? WorkspaceModel.sessionWorkspace(from: latest.document)
                 else {
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable
                 }

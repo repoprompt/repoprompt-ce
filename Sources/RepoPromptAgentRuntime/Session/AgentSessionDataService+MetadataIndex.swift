@@ -86,6 +86,29 @@ package extension AgentSessionDataService {
         )
     }
 
+    /// A custom folder can be reused for a different workspace while a timer is waiting.
+    func bindMetadataLocation(_ location: WorkspaceSessionLocation, folder: URL) {
+        let key = canonicalMetadataFolderKey(folder)
+        guard metadataLocationsByFolder[key] != location else { return }
+        if metadataLocationsByFolder[key] != nil || metadataIndexCacheByFolder[key] != nil {
+            invalidateMetadataIndexCache(forFolderKey: key)
+            metadataIndexReconciliationTasksByFolder.removeValue(forKey: key)?.task.cancel()
+            metadataIndexReconciledThisProcess.remove(key)
+        }
+        metadataLocationsByFolder[key] = location
+    }
+
+    private func validateMetadataLocation(_ location: WorkspaceSessionLocation?, key: URL) throws {
+        guard metadataLocationsByFolder[key] == location else { throw WorkspaceSessionLocation.Failure.unavailable }
+        do {
+            try location?.validate(folder: "AgentSessions")
+        } catch {
+            invalidateMetadataIndexCache(forFolderKey: key)
+            metadataIndexReconciledThisProcess.remove(key)
+            throw error
+        }
+    }
+
     func invalidateMetadataIndexCache(forFolderKey key: URL) {
         metadataIndexUpdateTasksByFolder.removeValue(forKey: key)?.task.cancel()
         metadataIndexCacheByFolder.removeValue(forKey: key)
@@ -167,24 +190,26 @@ package extension AgentSessionDataService {
     }
 
     /// Do not reset the deadline when another session saves: a busy folder must still flush.
-    /// Capture only the folder and request identity, never a stale index or deleted record.
+    /// Retain the initiating location and request identity, never a stale copy of the index.
     private func scheduleMetadataIndexUpdate(folder: URL) {
         let key = canonicalMetadataFolderKey(folder)
+        let location = metadataLocationsByFolder[key]
         guard metadataIndexUpdateTasksByFolder[key] == nil,
               let delay = metadataIndexUpdateDelay else { return }
         let id = UUID()
         let task = Task(priority: .utility) { [weak self] in
             do { try await delay() } catch { return }
             guard !Task.isCancelled else { return }
-            await self?.flushMetadataIndexUpdate(folder: key, requestID: id)
+            await self?.flushMetadataIndexUpdate(folder: key, location: location, requestID: id)
         }
         metadataIndexUpdateTasksByFolder[key] = MetadataIndexUpdateTask(id: id, task: task)
     }
 
-    private func flushMetadataIndexUpdate(folder: URL, requestID: UUID) async {
+    private func flushMetadataIndexUpdate(folder: URL, location: WorkspaceSessionLocation?, requestID: UUID) async {
         guard metadataIndexUpdateTasksByFolder[folder]?.id == requestID else { return }
         metadataIndexUpdateTasksByFolder.removeValue(forKey: folder)
-        guard let index = metadataIndexCacheByFolder[folder] else { return }
+        guard (try? validateMetadataLocation(location, key: folder)) != nil,
+              let index = metadataIndexCacheByFolder[folder] else { return }
         // A failed derived-index write never invalidates the durable session file. A later
         // update or first-process reconciliation retries it, without an unbounded retry loop.
         try? await writeMetadataIndex(index, folder: folder)
@@ -203,6 +228,7 @@ package extension AgentSessionDataService {
         let data = try encoder.encode(normalized)
         let fileURL = metadataIndexFileURL(forAgentSessionsFolder: folder)
         try AppProfileLocations.current.validateMetadataFile(fileURL)
+        try validateMetadataLocation(metadataLocationsByFolder[key], key: key)
         metadataIndexCacheByFolder[key] = normalized
         try data.write(to: fileURL, options: .atomic)
         #if DEBUG
@@ -421,6 +447,7 @@ package extension AgentSessionDataService {
 
     private func rebuildMetadataIndex(folder: URL) async throws -> AgentSessionMetadataIndex {
         let key = canonicalMetadataFolderKey(folder)
+        let location = metadataLocationsByFolder[key]
         #if DEBUG
             let rebuildStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
@@ -474,6 +501,7 @@ package extension AgentSessionDataService {
             entries: records.sortedForAgentSessionMetadataIndex(),
             quarantinedFiles: quarantinedFiles
         )
+        try validateMetadataLocation(location, key: key)
         try? await writeMetadataIndex(index, folder: folder)
         metadataIndexReconciledThisProcess.insert(key)
         #if DEBUG
@@ -558,7 +586,9 @@ package extension AgentSessionDataService {
                 return
             }
         }
+        guard metadataIndexReconciliationTasksByFolder[key]?.id == taskID else { return }
         do {
+            try validateMetadataLocation(metadataLocationsByFolder[key], key: key)
             _ = try await reconcileMetadataIndex(folder: folder)
         } catch {
             // Best-effort: session files remain authoritative, and explicit force-reconcile can repair later.
@@ -645,6 +675,7 @@ package extension AgentSessionDataService {
     func ownedSubagentHeader(
         sessionID: UUID, ownerID: UUID, workspace: some AgentSessionWorkspaceTarget
     ) async throws -> AgentSession? {
+        try WorkspaceSessionLocation(workspace, root: workspaceRootURL()).validateAgent(sessionID)
         guard sessionID != ownerID, let folder = try existingAgentSessionsFolder(for: workspace),
               let candidate = canonicalAgentSessionFile(agentSessionFileURL(id: sessionID, in: folder), in: folder)
         else { return nil }
@@ -654,6 +685,7 @@ package extension AgentSessionDataService {
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws -> AgentSessionMetadataRecord? {
+        try WorkspaceSessionLocation(workspace, root: workspaceRootURL()).validateAgent(id)
         // Exact metadata lookup is a read, including for a workspace with no sessions directory.
         // Oversight uses it before consent; it must not create folders or normalize saved state.
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
@@ -713,14 +745,19 @@ package extension AgentSessionDataService {
         from sourceWorkspace: some AgentSessionWorkspaceTarget,
         to destinationWorkspace: some AgentSessionWorkspaceTarget
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
-        let sourceWorkspaceDirectory = resolvedWorkspaceFolderURL(for: sourceWorkspace)
-        let destinationWorkspaceDirectory = resolvedWorkspaceFolderURL(for: destinationWorkspace)
+        let source = WorkspaceSessionLocation(sourceWorkspace, root: workspaceRootURL())
+        let destination = WorkspaceSessionLocation(destinationWorkspace, root: workspaceRootURL())
+        try source.validate(folder: "AgentSessions")
+        try destination.validate(folder: "AgentSessions")
+        let sourceWorkspaceDirectory = source.directory
+        let destinationWorkspaceDirectory = destination.directory
         let sourceFolder = sourceWorkspaceDirectory
             .appendingPathComponent("AgentSessions", isDirectory: true)
             .standardizedFileURL
         let destinationFolder = destinationWorkspaceDirectory
             .appendingPathComponent("AgentSessions", isDirectory: true)
             .standardizedFileURL
+        bindMetadataLocation(destination, folder: destinationFolder)
         try WorkspaceSessionSidecarMigration.validateDistinctSessionFolders(
             source: sourceFolder,
             destination: destinationFolder
@@ -748,11 +785,13 @@ package extension AgentSessionDataService {
             canonicalWorkspaceID: destinationWorkspace.id
         )
 
-        return WorkspaceSessionSidecarPreparedBatch(
+        return try WorkspaceSessionSidecarPreparedBatch(
             sourceFolder: sourceFolder,
             destinationFolder: destinationFolder,
             filenamePrefix: "AgentSession-",
-            copies: prepared
+            copies: prepared,
+            sourceLocation: source,
+            destinationLocation: destination
         )
     }
 
@@ -782,17 +821,15 @@ package extension AgentSessionDataService {
                 guard let sessionID = UUID(uuidString: rawID) else {
                     throw WorkspaceSessionSidecarMigrationError.invalidSessionFile(destinationURL)
                 }
-                try await discardSaveIfSessionWasDeleted(
-                    sessionID,
-                    fileURL: destinationURL,
-                    folder: batch.destinationFolder
-                )
+                try batch.validateDestination(for: copy)
+                if committedSessionDeletionFileURLs.contains(destinationURL) {
+                    throw AgentSessionDataError.sessionDeleted(sessionID)
+                }
             }
             _ = try await reconcileMetadataIndex(folder: batch.destinationFolder)
         } catch {
-            // The files are already published here, so failing without withdrawing them would leave
-            // exactly the half-merged canonical workspace that a later family's rejection would.
-            await rollbackWorkspaceSessionRehome(batch)
+            let unresolved = await rollbackWorkspaceSessionRehome(batch)
+            guard unresolved.isEmpty else { throw WorkspaceSessionSidecarMigrationError.rollbackIncomplete(unresolved) }
             throw error
         }
     }
@@ -810,9 +847,15 @@ package extension AgentSessionDataService {
         guard batch.copies.contains(where: \.destinationState.requiresWrite) else {
             return unresolved
         }
-        // The metadata index is derived from the destination folder, so it keeps advertising the
-        // withdrawn sessions until it is rebuilt.
-        _ = try? await reconcileMetadataIndex(folder: batch.destinationFolder)
+        // Refuse to rebuild a replacement owner's index after the disk-writer hop.
+        do {
+            for copy in batch.copies {
+                try batch.validateDestination(for: copy)
+            }
+            _ = try await reconcileMetadataIndex(folder: batch.destinationFolder)
+        } catch {
+            // Resolution is about the files. A missing derived index can be regenerated on read.
+        }
         return unresolved
     }
 }

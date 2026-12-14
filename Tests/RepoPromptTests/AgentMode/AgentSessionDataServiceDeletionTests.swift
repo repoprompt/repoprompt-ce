@@ -208,6 +208,53 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
         XCTAssertTrue(result.deleted.isEmpty)
     }
 
+    func testOwnedCleanupPreservesConflictingTranscriptsAndImagesAtAdmissionAndCommit() async throws {
+        for lateConflict in [false, true] {
+            let fixture = try makeFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+            let root = fixture.storageURL
+            await fixture.service.test_setWorkspaceRootOverride(root)
+            let id = UUID()
+            let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+            let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+            try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(workspace).write(to: document)
+            let owner = UUID()
+            let child = AgentSession(workspaceID: id, ownedSubagentOf: owner)
+            let file = try await fixture.service.saveAgentSession(child, for: workspace)
+            let folder = file.deletingLastPathComponent()
+            let index = folder.appendingPathComponent("AgentSessionIndex.json")
+            let original = try Data(contentsOf: file)
+            let originalIndex = try Data(contentsOf: index)
+            let other = root.appendingPathComponent("Workspace-Renamed-\(id)/AgentSessions")
+            let sibling = other.appendingPathComponent(file.lastPathComponent)
+            let different = try JSONEncoder().encode(AgentSession(id: child.id, workspaceID: id, name: "Other", ownedSubagentOf: owner))
+            let images = [folder, other].map { $0.appendingPathComponent("attachments/\(child.id)/image.png") }
+            let image = Data([1, 2, 3])
+            for url in images {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try image.write(to: url)
+            }
+            if !lateConflict { try different.write(to: sibling) }
+            let result = try await fixture.service.deleteOwnedSubagents(
+                [child.id], ownerID: owner, workspace: workspace,
+                deadline: ContinuousClock().now.advanced(by: .seconds(10)),
+                commitIsCurrent: { _ in
+                    if lateConflict { try different.write(to: sibling) }
+                    return true
+                }, canUnlink: { _ in true }
+            )
+            XCTAssertEqual(result.failedSessionID, child.id)
+            XCTAssertTrue(result.deleted.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertEqual(try Data(contentsOf: index), originalIndex)
+            XCTAssertEqual(try Data(contentsOf: sibling), different)
+            for url in images {
+                XCTAssertEqual(try Data(contentsOf: url), image)
+            }
+        }
+    }
+
     func testOwnedSubagentExpiredDeadlineDoesNotAdmitUnlinkOrIndexWrite() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
@@ -252,6 +299,90 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
 
             XCTAssertTrue(failures.isEmpty, "\(label): \(failures)")
             XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelURL.path), label)
+        }
+    }
+
+    func testLateSiblingRefusesOrdinaryAndTabDeletionWithoutCommittingTombstone() async throws {
+        for byTab in [false, true] {
+            let fixture = try makeFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+            let root = fixture.storageURL
+            await fixture.service.test_setWorkspaceRootOverride(root)
+            let id = UUID()
+            let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+            let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+            try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(workspace).write(to: document)
+            let session = AgentSession(workspaceID: id, composeTabID: fixture.tabID, name: "Keep")
+            let file = try await fixture.service.saveAgentSession(session, for: workspace)
+            let folder = file.deletingLastPathComponent()
+            let index = folder.appendingPathComponent("AgentSessionIndex.json")
+            let image = folder.appendingPathComponent("attachments/\(session.id)/image.png")
+            try FileManager.default.createDirectory(at: image.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data([1]).write(to: image)
+            let original = try Data(contentsOf: file)
+            let previousIndex = try Data(contentsOf: index)
+            let other = root.appendingPathComponent("Workspace-Renamed-\(id)/AgentSessions/\(file.lastPathComponent)")
+            try FileManager.default.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fence: @Sendable () async -> Bool = {
+                (try? original.write(to: other)) != nil
+            }
+            do {
+                try await AgentSessionDataService.destructiveCommitFence.withValue(fence) {
+                    if byTab {
+                        try await fixture.service.deleteAgentSessions(forComposeTabID: fixture.tabID, for: workspace)
+                    } else {
+                        try await fixture.service.deleteAgentSession(id: session.id, for: workspace)
+                    }
+                }
+                XCTFail("Late history conflict was ignored")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertEqual(try Data(contentsOf: other), original)
+            XCTAssertEqual(try Data(contentsOf: index), previousIndex)
+            XCTAssertEqual(try Data(contentsOf: image), Data([1]))
+            try FileManager.default.removeItem(at: other)
+            _ = try await fixture.service.saveAgentSession(session, for: workspace)
+        }
+    }
+
+    func testDeleteRechecksSessionOwnerAndTabAssignmentAfterDraining() async throws {
+        for byTab in [false, true] {
+            let fixture = try makeFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+            let root = fixture.storageURL
+            await fixture.service.test_setWorkspaceRootOverride(root)
+            let id = UUID()
+            let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+            let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+            try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(workspace).write(to: document)
+            let session = AgentSession(workspaceID: id, composeTabID: fixture.tabID, name: "Keep")
+            let file = try await fixture.service.saveAgentSession(session, for: workspace)
+            let folder = file.deletingLastPathComponent()
+            let index = folder.appendingPathComponent("AgentSessionIndex.json")
+            let original = try Data(contentsOf: file)
+            let previousIndex = try Data(contentsOf: index)
+            var reassigned = session
+            if byTab { reassigned.composeTabID = UUID() } else { reassigned.workspaceID = UUID() }
+            let replacement = try JSONEncoder().encode(reassigned)
+            let fence: @Sendable () async -> Bool = {
+                (try? replacement.write(to: file, options: .atomic)) != nil
+            }
+            do {
+                try await AgentSessionDataService.destructiveCommitFence.withValue(fence) {
+                    if byTab {
+                        try await fixture.service.deleteAgentSessions(forComposeTabID: fixture.tabID, for: workspace)
+                    } else {
+                        try await fixture.service.deleteAgentSession(id: session.id, for: workspace)
+                    }
+                }
+                XCTFail("The session changed owners during the drain")
+            } catch is AgentSessionDestructiveCommitRefused {}
+            XCTAssertEqual(try Data(contentsOf: file), replacement)
+            XCTAssertEqual(try Data(contentsOf: index), previousIndex)
+            try original.write(to: file, options: .atomic)
+            _ = try await fixture.service.saveAgentSession(session, for: workspace)
         }
     }
 
@@ -442,6 +573,67 @@ final class AgentSessionDataServiceDeletionTests: XCTestCase {
             let metadata = try await fixture.service.listAgentSessionsMeta(for: fixture.workspace)
             XCTAssertFalse(metadata.contains { $0.id == fixture.sessionID })
         }
+    }
+
+    @MainActor
+    func testLateSaveCannotUnlinkAReplacementAfterDeletion() async throws {
+        let registry = AgentSessionDeletionRegistry.shared
+        registry.test_reset()
+        defer { registry.test_reset() }
+        for changeOwner in [false, true] {
+            let fixture = try makeFixture()
+            let document = fixture.storageURL.appendingPathComponent("workspace.json")
+            let workspace = fixture.workspace.registered(at: document)
+            try JSONEncoder().encode(workspace).write(to: document)
+            let session = AgentSession(id: fixture.sessionID, workspaceID: workspace.id, composeTabID: fixture.tabID)
+            let file = try await fixture.service.saveAgentSession(session, for: workspace)
+            let fence = TestReleaseFence(name: "receipt issued before deletion and replacement")
+            await fixture.service.test_setAfterSessionWriteHook { _ in await fence.enterAndWait() }
+            let save = Task { try await fixture.service.saveAgentSession(session, for: workspace) }
+            addTeardownBlock {
+                fence.release()
+                _ = await save.result
+                await fixture.service.test_setAfterSessionWriteHook(nil)
+                try? FileManager.default.removeItem(at: fixture.storageURL)
+            }
+            guard await fence.waitUntilEntered() else { return }
+            let original = try Data(contentsOf: file)
+            try await fixture.service.deleteAgentSession(id: session.id, for: workspace)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+
+            if changeOwner {
+                try JSONEncoder().encode(["id": UUID()]).write(to: document, options: .atomic)
+            }
+            // The same bytes republished by another writer still have a different file identity.
+            try original.write(to: file, options: .atomic)
+            let index = fixture.agentSessionsFolder.appendingPathComponent("AgentSessionIndex.json")
+            let sentinel = Data("replacement index".utf8)
+            try sentinel.write(to: index, options: .atomic)
+            fence.release()
+            do {
+                _ = try await save.value
+                XCTFail("A late writer must observe the committed deletion")
+            } catch let AgentSessionDataError.sessionDeleted(id) {
+                XCTAssertEqual(id, session.id)
+            }
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertEqual(try Data(contentsOf: index), sentinel)
+        }
+    }
+
+    func testDeletionDoesNotFollowAReplacedAttachmentDirectory() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let session = AgentSession(id: fixture.sessionID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID)
+        _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let store = AgentSessionAttachmentStore(agentSessionsFolder: fixture.agentSessionsFolder)
+        let image = try writeRetainedImage(in: store, sessionID: session.id)
+        let other = fixture.storageURL.appendingPathComponent("unrelated")
+        try FileManager.default.moveItem(at: store.rootURL, to: other)
+        try FileManager.default.createSymbolicLink(at: store.rootURL, withDestinationURL: other)
+        let before = try Data(contentsOf: image)
+        try await fixture.service.deleteAgentSession(id: session.id, for: fixture.workspace)
+        XCTAssertEqual(try Data(contentsOf: image), before)
     }
 
     @MainActor

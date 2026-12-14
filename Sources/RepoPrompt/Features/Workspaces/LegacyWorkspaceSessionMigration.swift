@@ -129,7 +129,8 @@ enum LegacyWorkspaceSessionMigration {
             guard pairs.updateValue(session, forKey: tab.id) == nil else { return nil }
         }
         guard pairs.count == ids.count, Set(pairs.values) == ids else { return nil }
-        return Source(workspace: workspace, bindings: pairs)
+        // Keep the verified source document attached through the serialized copy.
+        return Source(workspace: workspace.registered(at: document), bindings: pairs)
     }
 
     /// Both the durable document and the current projection must still identify

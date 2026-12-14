@@ -1541,7 +1541,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         workspace.activeComposeTabID = tab.id
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         _ = try await authority.create(
-            workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         let savedFile = try await AgentSessionDataService.shared.saveAgentSession(.init(
             id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: "Saved conversation", itemCount: 0
@@ -1687,7 +1687,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
         let savedFile = try await AgentSessionDataService.shared.saveAgentSession(.init(
@@ -2103,7 +2103,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         workspace.activeComposeTabID = hostInstalled ? sibling.id : tab.id
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let creation = try await authority.create(
-            workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(creation.disposition, .applied)
         if let savedID {
@@ -2340,7 +2340,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         for workspace in [workspace, second] {
             let result = try await authority.create(
-                workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+                workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
             )
             XCTAssertEqual(result.disposition, .applied)
         }
@@ -3694,10 +3694,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
             let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
             _ = try await authority.create(
-                originWorkspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(originWorkspace.id.uuidString).json")
+                originWorkspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: originWorkspace)
             )
             _ = try await authority.create(
-                nextWorkspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(nextWorkspace.id.uuidString).json")
+                nextWorkspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: nextWorkspace)
             )
 
             let hookEntered = AsyncStream<Void>.makeStream()

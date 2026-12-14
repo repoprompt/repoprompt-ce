@@ -57,7 +57,7 @@ struct AgentRunHostAdmission {
     /// and roots, rather than requiring the entire pre-publication document to remain unchanged.
     func canonicalWorkspace() async throws -> WorkspaceModel {
         let current = try await canonicalSnapshot()
-        guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: current.document.documentBytes),
+        guard let workspace = try? WorkspaceModel.sessionWorkspace(from: current.document),
               workspace.id == workspaceID, !workspace.isEphemeral
         else { throw MCPFileToolAuthorityFailure.superseded }
         return workspace
@@ -132,7 +132,7 @@ struct AgentRunHostAdmission {
             let origin = try await host.captureHostFileInvocation(invocation)
             guard origin.command.identity == source.identity else { throw MCPFileToolAuthorityFailure.superseded }
             let snapshot = origin.lease.snapshot
-            let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+            let workspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
             return try await .captured(origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: host.route.workspaceStorageDirectory))
         } catch {
             return .unavailable(.init(

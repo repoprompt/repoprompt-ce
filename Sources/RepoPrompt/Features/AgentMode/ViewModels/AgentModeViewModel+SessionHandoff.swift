@@ -245,6 +245,9 @@ extension AgentModeViewModel {
         )
         // Pin attachment authority alongside the transcript before payload/tab preparation can
         // suspend or the window can switch workspaces.
+        let handoffLocation = workspaceManager.activeWorkspace.map {
+            WorkspaceSessionLocation($0, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        }
         let handoffAttachmentStore = sessionAttachmentsRootURL().map {
             AgentSessionAttachmentStore(rootURL: $0, limits: sessionAttachmentLimits)
         }
@@ -352,6 +355,7 @@ extension AgentModeViewModel {
                     destinationSessionID: destinationClaim.sessionID,
                     store: handoffAttachmentStore,
                     temporaryRoot: handoffTemporaryRoot,
+                    location: handoffLocation,
                     missingImagePolicy: missingImagePolicy
                 )
                 guard destinationIsCurrent() else {

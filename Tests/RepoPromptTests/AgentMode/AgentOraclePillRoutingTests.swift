@@ -15,6 +15,118 @@ import XCTest
 
 @MainActor
 final class AgentOraclePillRoutingTests: XCTestCase {
+    func testRenamedWorkspaceRoutesChatAndAttachmentsToRegisteredDocument() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = WorkspaceModel(name: "Renamed", repoPaths: [])
+        let directory = root.appendingPathComponent("Workspace-Original-\(workspace.id)")
+        let document = directory.appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let bytes = try JSONEncoder().encode(workspace)
+        try bytes.write(to: document)
+        let registered = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(documentBytes: bytes, fileURL: document)
+        let chat = ChatSession(workspaceID: workspace.id, composeTabID: UUID(), name: "History", messages: [])
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let file = try await service.saveChatSession(chat, for: registered)
+        XCTAssertEqual(file.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        let read = try await service.oracleSession(id: chat.id, workspace: registered)
+        XCTAssertEqual(read?.id, chat.id)
+        let retained = try XCTUnwrap(AgentSessionStorageInputs.retainedAttachmentsRoot(workspace: registered, isSuppressed: false))
+        XCTAssertEqual(retained.deletingLastPathComponent().deletingLastPathComponent().path, directory.standardizedFileURL.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Workspace-Renamed-\(workspace.id)").path))
+        let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: JSONEncoder().encode(registered))
+        XCTAssertNil(decoded.registeredDocumentURL)
+    }
+
+    func testCachedChatURLAndRankedPruneCannotBypassLateSibling() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+        let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+        try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(workspace).write(to: document)
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let chat = ChatSession(workspaceID: id, composeTabID: UUID(), name: "History", messages: [])
+        let file = try await service.saveChatSession(chat, for: workspace)
+        let files = try await service.chatSessionFiles(for: workspace)
+        let ranked = try XCTUnwrap(files.first)
+        let original = try Data(contentsOf: file)
+        let sibling = root.appendingPathComponent("Workspace-Renamed-\(id)/Chats/\(file.lastPathComponent)")
+        try FileManager.default.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([2]).write(to: sibling)
+        let location = WorkspaceSessionLocation(workspace, root: root)
+        XCTAssertFalse(ChatDataService.pruneInactiveSingle(at: ranked, id: chat.id, location: location))
+        do {
+            _ = try await service.chatSessionFiles(for: workspace, requiringCompleteHistory: true)
+            XCTFail("A split history must block a bulk clear before group deletion")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        do {
+            try await service.deleteChatSessionFile(file, id: chat.id, for: workspace)
+            XCTFail("Cached file bypassed the conflict")
+        } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        try FileManager.default.removeItem(at: sibling)
+        let foreign = root.appendingPathComponent(file.lastPathComponent)
+        try original.write(to: foreign)
+        do {
+            try await service.deleteChatSessionFile(foreign, id: chat.id, for: workspace)
+            XCTFail("A cached path outside this workspace was deleted")
+        } catch WorkspaceSessionLocation.Failure.unavailable {}
+        XCTAssertEqual(try Data(contentsOf: foreign), original)
+        try await service.deleteChatSessionFile(file, id: chat.id, for: workspace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testForeignChatCannotBeLoadedOverwrittenOrRemovedByCachedFileName() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let document = root.appendingPathComponent("Workspace-Original-\(id)/workspace.json")
+        let workspace = WorkspaceModel(id: id, name: "Renamed", repoPaths: []).registered(at: document)
+        try FileManager.default.createDirectory(at: document.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(workspace).write(to: document)
+        let service = ChatDataService(workspaceStorageDirectory: root)
+        let chat = ChatSession(workspaceID: id, composeTabID: UUID(), name: "History", messages: [])
+        let file = try await service.saveChatSession(chat, for: workspace)
+        for wrongWorkspace in [true, false] {
+            var other = ChatSession(workspaceID: id, composeTabID: chat.composeTabID, name: "Foreign", messages: [])
+            if wrongWorkspace {
+                other = chat
+                other.workspaceID = UUID()
+            }
+            let original = try JSONEncoder().encode(other)
+            try original.write(to: file, options: .atomic)
+            let files = try await service.chatSessionFiles(for: workspace)
+            let batch = try await service.listedChatSessionStubs(from: files, for: workspace, maxConcurrent: 2)
+            XCTAssertTrue(batch.sessions.isEmpty)
+            XCTAssertEqual(batch.failedCount, 1)
+            let listed = try await service.listChatSessions(for: workspace)
+            XCTAssertTrue(listed.isEmpty)
+            let recent = try await service.mostRecentSession(for: workspace)
+            XCTAssertNil(recent)
+            let found = try await service.findSession(for: workspace, id: other.id.uuidString)
+            XCTAssertNil(found)
+            do {
+                _ = try await service.oracleSession(id: chat.id, workspace: workspace)
+                XCTFail("Read accepted a foreign chat")
+            } catch let error as ChatToolError { XCTAssertEqual(error.code, .invalidParams) }
+            do {
+                _ = try await service.saveChatSession(chat, for: workspace)
+                XCTFail("Save overwrote a foreign chat")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            do {
+                _ = try await service.chatSessionFiles(for: workspace, requiringCompleteHistory: true)
+                XCTFail("Bulk clear accepted a foreign chat")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            do {
+                try await service.deleteChatSessionFile(file, id: chat.id, for: workspace)
+                XCTFail("Delete accepted a foreign chat")
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {}
+            XCTAssertEqual(try Data(contentsOf: file), original)
+        }
+    }
+
     func testSingleOracleModelNameTracksRequestNotPreviousAnswer() {
         let previous = AIChatMessage(content: "old", isUser: false, modelName: "Previous")
         var reply = AIChatMessage(content: "", isUser: false, modelName: "Recorded Model")

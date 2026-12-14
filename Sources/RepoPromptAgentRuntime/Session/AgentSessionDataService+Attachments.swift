@@ -19,7 +19,8 @@ package extension AgentSessionDataService {
         _ attachments: [AgentFileAttachment],
         sessionID: UUID,
         store: AgentSessionAttachmentStore,
-        workspaceDirectory: URL
+        workspaceDirectory: URL,
+        location: WorkspaceSessionLocation? = nil
     ) async -> AgentSessionAttachmentStore.RetentionResult {
         let fileURL = store.rootURL.deletingLastPathComponent()
             .appendingPathComponent(agentSessionFilename(for: sessionID)).standardizedFileURL
@@ -43,6 +44,7 @@ package extension AgentSessionDataService {
             #if DEBUG
                 await beforeRetention?(fileURL)
             #endif
+            if let location, (try? location.validateAgent(sessionID)) == nil { return empty }
             return store.retain(attachments, sessionID: sessionID, temporaryRoot: temporaryRoot)
         }
         let token = UUID()
@@ -64,6 +66,7 @@ package extension AgentSessionDataService {
         destinationSessionID: UUID,
         store: AgentSessionAttachmentStore,
         temporaryRoot: URL?,
+        location: WorkspaceSessionLocation? = nil,
         missingImagePolicy: AgentSessionAttachmentStore.HandoffMissingImagePolicy = .strict
     ) async throws -> [UUID: AgentFileAttachment] {
         let folder = store.rootURL.deletingLastPathComponent()
@@ -95,6 +98,8 @@ package extension AgentSessionDataService {
             #if DEBUG
                 await beforeCopy?(destinationSessionID)
             #endif
+            try location?.validateAgent(destinationSessionID)
+            if let sourceSessionID { try location?.validateAgent(sourceSessionID) }
             return try store.copyForHandoff(
                 attachments, sourceSessionID: sourceSessionID, destinationSessionID: destinationSessionID,
                 temporaryRoot: temporaryRoot, missingImagePolicy: missingImagePolicy

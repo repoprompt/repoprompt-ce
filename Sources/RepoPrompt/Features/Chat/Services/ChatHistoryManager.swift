@@ -170,13 +170,47 @@ actor ChatDataService {
         return defaultWorkspaceRootURL()
     }
 
-    private nonisolated static func removeItem(at url: URL) async throws {
+    private struct FileOwner: Decodable {
+        let id: UUID
+        let workspaceID: UUID?
+    }
+
+    /// Absent projections can be created or cleaned up by the group store. An existing
+    /// projection must belong to this workspace and its name must match the stored ID.
+    private nonisolated static func validateOwnerIfPresent(_ url: URL, location: WorkspaceSessionLocation) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return }
+            throw WorkspaceSessionLocation.Failure.unavailable
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw WorkspaceSessionLocation.Failure.unavailable }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let owner = try JSONDecoder().decode(FileOwner.self, from: data)
+        guard url.lastPathComponent == "ChatSession-\(owner.id.uuidString).json",
+              owner.workspaceID == nil || owner.workspaceID == location.workspaceID
+        else { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+    }
+
+    private nonisolated static func validateRemoval(
+        _ url: URL, id: UUID?, location: WorkspaceSessionLocation, pruning: Bool
+    ) throws {
+        let folder = location.directory.appendingPathComponent("Chats")
+        guard url.isFileURL, url.deletingLastPathComponent().standardizedFileURL.path == folder.path,
+              id.map({ url.lastPathComponent == "ChatSession-\($0.uuidString).json" }) != false
+        else { throw WorkspaceSessionLocation.Failure.unavailable }
+        try AppProfileLocations.current.validateMetadataFile(url)
+        try location.validate(folder: "Chats", filename: url.lastPathComponent)
+        if pruning, try location.hasSecondaryFolder("Chats") { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+        try validateOwnerIfPresent(url, location: location)
+    }
+
+    private nonisolated static func removeItem(at url: URL, id: UUID?, location: WorkspaceSessionLocation, pruning: Bool) async throws {
         let keys = beginFileMutation(folders: [url.deletingLastPathComponent()])
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             fileSaveQueue.async {
                 let outcome = Result {
-                    try AppProfileLocations.current.validateMetadataFile(url)
+                    try validateRemoval(url, id: id, location: location, pruning: pruning)
                     try FileManager.default.removeItem(at: url)
                 }
                 endFileMutation(keys)
@@ -246,13 +280,17 @@ actor ChatDataService {
         from sourceWorkspace: WorkspaceModel,
         to destinationWorkspace: WorkspaceModel
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
-        let sourceWorkspaceDirectory = resolvedWorkspaceFolderURL(for: sourceWorkspace)
-        let destinationWorkspaceDirectory = resolvedWorkspaceFolderURL(for: destinationWorkspace)
+        let source = WorkspaceSessionLocation(sourceWorkspace, root: workspaceRootURL())
+        let destination = WorkspaceSessionLocation(destinationWorkspace, root: workspaceRootURL())
+        let sourceWorkspaceDirectory = source.directory
+        let destinationWorkspaceDirectory = destination.directory
         let canonicalWorkspaceID = destinationWorkspace.id
         return try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<WorkspaceSessionSidecarPreparedBatch?, Error>) in
             fileSaveQueue.async {
                 do {
+                    try source.validate(folder: "Chats")
+                    try destination.validate(folder: "Chats")
                     let sourceFolder = sourceWorkspaceDirectory
                         .appendingPathComponent("Chats", isDirectory: true)
                         .standardizedFileURL
@@ -280,12 +318,15 @@ actor ChatDataService {
                             throw WorkspaceSessionSidecarMigrationError.oracleGroupOwnerChange(copy.sourceURL)
                         }
                     }
-                    continuation.resume(returning: WorkspaceSessionSidecarPreparedBatch(
+                    let batch = try WorkspaceSessionSidecarPreparedBatch(
                         sourceFolder: sourceFolder,
                         destinationFolder: destinationFolder,
                         filenamePrefix: "ChatSession-",
-                        copies: prepared
-                    ))
+                        copies: prepared,
+                        sourceLocation: source,
+                        destinationLocation: destination
+                    )
+                    continuation.resume(returning: batch)
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -354,7 +395,9 @@ actor ChatDataService {
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
-        let keys = Self.beginFileMutation(folders: [workspaceFolder(for: workspace).appendingPathComponent("Chats")])
+        guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
+        let location = try chatLocation(workspace, id: session.id)
+        let keys = Self.beginFileMutation(folders: [location.directory.appendingPathComponent("Chats")])
         defer { Self.endFileMutation(keys) }
         let folder = try ensureChatsFolder(for: workspace)
         let destination = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
@@ -366,7 +409,9 @@ actor ChatDataService {
             // decoding, then compare again under the queue when installing this version.
             expectedFileNumber = try Self.fileNumber(destination)
             let prior = try Self.loadChatSessionStubFromDisk(from: destination)
-            guard prior.id == session.id, prior.savedAt == session.savedAt else {
+            guard prior.id == session.id, prior.savedAt == session.savedAt,
+                  prior.workspaceID == nil || prior.workspaceID == workspace.id
+            else {
                 throw ChatToolError.invalidParams("Oracle conversation changed during execution")
             }
         } else { expectedFileNumber = nil }
@@ -376,7 +421,7 @@ actor ChatDataService {
         copy.fileURL = destination
         defer { try? FileManager.default.removeItem(at: staged) }
         try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
-        try await Self.publishOracleSession(staged, to: destination, replacing: expectedFileNumber, requireCurrent: requireCurrent, requireHistory: requireHistory)
+        try await Self.publishOracleSession(staged, to: destination, location: location, replacing: expectedFileNumber, requireCurrent: requireCurrent, requireHistory: requireHistory)
         return copy
     }
 
@@ -391,6 +436,7 @@ actor ChatDataService {
     private static func publishOracleSession(
         _ staged: URL,
         to destination: URL,
+        location: WorkspaceSessionLocation,
         replacing number: NSNumber?,
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void
@@ -399,6 +445,7 @@ actor ChatDataService {
         try Task.checkCancellation()
         try requireHistory()
         try fileSaveQueue.sync {
+            try location.validate(folder: "Chats", filename: destination.lastPathComponent)
             try AppProfileLocations.current.validateMetadataFile(destination)
             if let number {
                 guard try fileNumber(destination) == number else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
@@ -415,8 +462,10 @@ actor ChatDataService {
         _ session: ChatSession,
         for workspace: WorkspaceModel
     ) async throws -> URL {
+        guard session.workspaceID == nil || session.workspaceID == workspace.id else { throw WorkspaceSessionLocation.Failure.unavailable }
         // 1) Get "Chats" folder
-        let keys = Self.beginFileMutation(folders: [workspaceFolder(for: workspace).appendingPathComponent("Chats")])
+        let location = try chatLocation(workspace, id: session.id)
+        let keys = Self.beginFileMutation(folders: [location.directory.appendingPathComponent("Chats")])
         defer { Self.endFileMutation(keys) }
         let chatsFolder = try ensureChatsFolder(for: workspace)
 
@@ -437,6 +486,8 @@ actor ChatDataService {
                     let freshEncoder = JSONEncoder()
                     let data = try freshEncoder.encode(sessionCopy)
                     try AppProfileLocations.current.validateMetadataFile(fileURL)
+                    try location.validate(folder: "Chats", filename: filename)
+                    try Self.validateOwnerIfPresent(fileURL, location: location)
                     try data.write(to: fileURL, options: .atomic)
                     return fileURL
                 }
@@ -455,12 +506,14 @@ actor ChatDataService {
         chatID: UUID, turnID: UUID, workspace: WorkspaceModel, tabID: UUID, agentSessionID: UUID
     ) async -> StandaloneRecovery {
         guard OracleBackgroundContract.isStandaloneTurnID(turnID) else { return .notFound }
-        let folder = Self.resolvedWorkspaceFolderURL(for: workspace)
+        guard let location = try? chatLocation(workspace, id: chatID) else { return .notFound }
+        let folder = location.directory
         let workspaceID = workspace.id
         let url = folder.appendingPathComponent("Chats/ChatSession-\(chatID.uuidString).json")
         return await withCheckedContinuation { continuation in
             Self.fileSaveQueue.async {
                 guard (try? AppProfileLocations.current.validateMetadataFile(url)) != nil,
+                      (try? location.validate(folder: "Chats", filename: url.lastPathComponent)) != nil,
                       let data = try? Data(contentsOf: url, options: .mappedIfSafe),
                       let chat = try? JSONDecoder().decode(ChatSession.self, from: data),
                       chat.id == chatID, chat.workspaceID == workspaceID, chat.composeTabID == tabID,
@@ -514,8 +567,10 @@ actor ChatDataService {
     /// Load multiple lightweight `ChatSession` stubs with bounded concurrency, preserving input order.
     nonisolated func loadChatSessionStubs(
         from files: [URL],
+        for workspace: WorkspaceModel? = nil,
         maxConcurrent: Int
     ) async -> ChatSessionStubLoadBatchResult {
+        let location = workspace.map { WorkspaceSessionLocation($0, root: workspaceStorageDirectory ?? Self.workspaceRootURL()) }
         guard !files.isEmpty else {
             return ChatSessionStubLoadBatchResult(sessions: [], failures: [], requestedCount: 0)
         }
@@ -532,7 +587,18 @@ actor ChatDataService {
                         let lease = try await HostResourceBudget.shared.acquire(.io)
                         defer { lease.release() }
                         try Task.checkCancellation()
+                        if let location {
+                            try AppProfileLocations.current.validateMetadataFile(fileURL)
+                            try location.validate(folder: "Chats", filename: fileURL.lastPathComponent)
+                        }
                         let session = try Self.loadChatSessionStubFromDisk(from: fileURL)
+                        if let location {
+                            let directory = location.directory.appendingPathComponent("Chats").standardizedFileURL
+                            guard fileURL.deletingLastPathComponent().standardizedFileURL.path == directory.path,
+                                  fileURL.lastPathComponent == "ChatSession-\(session.id.uuidString).json",
+                                  session.workspaceID == nil || session.workspaceID == location.workspaceID
+                            else { throw WorkspaceSessionLocation.Failure.unavailable }
+                        }
                         return .success(index: index, session: session)
                     } catch {
                         return .failure(index: index, fileURL: fileURL, message: String(describing: error))
@@ -675,7 +741,10 @@ actor ChatDataService {
     }
 
     private nonisolated static func scanSavedChatAbsence(workspace: WorkspaceModel) throws -> SavedChatAbsenceProof? {
-        let root = resolvedWorkspaceFolderURL(for: workspace).standardizedFileURL
+        let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        try location.validate(folder: "Chats")
+        guard try !location.hasSecondaryFolder("Chats") else { return nil }
+        let root = location.directory
         let folder = root.appendingPathComponent("Chats")
         guard let revision = settledFileRevision(folder: folder) else { return nil }
         try AppProfileLocations.current.validateMetadataFile(folder)
@@ -689,8 +758,11 @@ actor ChatDataService {
         if hasFolder {
             for url in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
                 guard url.lastPathComponent.hasPrefix("ChatSession-"), url.pathExtension.lowercased() == "json" else { continue }
+                try location.validate(folder: "Chats", filename: url.lastPathComponent)
                 try AppProfileLocations.current.validateMetadataFile(url)
                 let session = try loadChatSessionStubFromDisk(from: url)
+                guard session.workspaceID == nil || session.workspaceID == workspace.id,
+                      url.lastPathComponent == "ChatSession-\(session.id.uuidString).json" else { return nil }
                 if let tabID = session.composeTabID {
                     tabIDs.insert(tabID)
                 }
@@ -723,8 +795,10 @@ actor ChatDataService {
     }
 
     nonisolated static func isSavedChatAbsenceProofCurrent(_ proof: SavedChatAbsenceProof, workspace: WorkspaceModel) -> Bool {
-        guard proof.workspaceID == workspace.id,
-              resolvedWorkspaceFolderURL(for: workspace).standardizedFileURL == proof.root,
+        let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        guard proof.workspaceID == workspace.id, location.directory == proof.root,
+              (try? location.validate(folder: "Chats")) != nil,
+              (try? location.hasSecondaryFolder("Chats")) == false,
               let currentRoot = try? directoryStamp(proof.root), currentRoot.sameIdentity(as: proof.rootStamp)
         else { return false }
         let folder = proof.root.appendingPathComponent("Chats")
@@ -741,19 +815,26 @@ actor ChatDataService {
 
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let sortedFiles = try await chatSessionFiles(for: workspace)
+        try await listedChatSessionStubs(for: workspace).sessions.compactMap(\.fileURL)
+    }
 
-        // Apply the limit to logical conversations, not projection files. If any
-        // header is unreadable, retain everything: an unreadable projection may
-        // belong to a canonical group and must never be deleted independently.
+    private func listedChatSessionStubs(for workspace: WorkspaceModel) async throws -> ChatSessionStubLoadBatchResult {
+        let files = try await chatSessionFiles(for: workspace)
+        return try await listedChatSessionStubs(from: files, for: workspace, maxConcurrent: 4)
+    }
+
+    /// Only validated stubs enter the catalog. Any unreadable or foreign projection
+    /// prevents pruning a partial conversation, including when its group is missing.
+    func listedChatSessionStubs(from files: [URL], for workspace: WorkspaceModel, maxConcurrent: Int) async throws -> ChatSessionStubLoadBatchResult {
+        let batch = await loadChatSessionStubs(from: files, for: workspace, maxConcurrent: maxConcurrent)
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        try location.validate(folder: "Chats")
         let limit = chatHistoryLimit
-        guard limit != .unlimited else { return sortedFiles }
+        guard batch.failures.isEmpty, limit != .unlimited, try !location.hasSecondaryFolder("Chats") else { return batch }
+        let sortedFiles = batch.sessions.compactMap(\.fileURL)
         var sessionsByURL: [URL: ChatSession] = [:]
-        for url in sortedFiles {
-            guard let session = try? Self.loadChatSessionStubFromDisk(from: url) else {
-                return sortedFiles
-            }
-            sessionsByURL[url] = session
+        for session in batch.sessions {
+            if let url = session.fileURL { sessionsByURL[url] = session }
         }
         enum ConversationKey: Hashable {
             case group(UUID)
@@ -765,7 +846,7 @@ actor ChatDataService {
             let key = session.oracleGroupID.map(ConversationKey.group) ?? .single(session.id)
             if !orderedKeys.contains(key) { orderedKeys.append(key) }
         }
-        guard orderedKeys.count > limit.rawValue else { return sortedFiles }
+        guard orderedKeys.count > limit.rawValue else { return batch }
         let staleKeys = Set(orderedKeys.dropFirst(limit.rawValue))
         var deletedURLs = Set<URL>()
         for key in staleKeys {
@@ -775,7 +856,7 @@ actor ChatDataService {
             }
             switch key {
             case let .single(id):
-                for url in urls where await Self.pruneInactiveSingle(at: url, id: id) {
+                for url in urls where await Self.pruneInactiveSingle(at: url, id: id, location: location) {
                     deletedURLs.insert(url)
                 }
             case let .group(rawGroupID):
@@ -795,27 +876,35 @@ actor ChatDataService {
                     try await store.delete(
                         groupID: group.group.id,
                         owner: owner,
-                        expectedRevision: group.revision
+                        expectedRevision: group.revision,
+                        validateDeletion: groupDeletionGuard(for: workspace, requiringCompleteHistory: true)
                     )
-                    for url in urls where await (try? Self.removeItem(at: url)) != nil {
-                        deletedURLs.insert(url)
+                    for url in urls {
+                        guard let id = sessionsByURL[url]?.id else { continue }
+                        if await (try? Self.removeItem(at: url, id: id, location: location, pruning: true)) != nil {
+                            deletedURLs.insert(url)
+                        }
                     }
                 } catch {
                     continue
                 }
             }
         }
-        return sortedFiles.filter { !deletedURLs.contains($0) }
+        let retained = batch.sessions.filter { session in
+            guard let file = session.fileURL else { return false }
+            return !deletedURLs.contains(file)
+        }
+        return .init(sessions: retained, failures: batch.failures, requestedCount: retained.count)
     }
 
     @MainActor
-    private static func pruneInactiveSingle(at url: URL, id: UUID) -> Bool {
+    static func pruneInactiveSingle(at url: URL, id: UUID, location: WorkspaceSessionLocation) -> Bool {
         guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil,
               OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
         else { return false }
         do {
             return try fileSaveQueue.sync {
-                try AppProfileLocations.current.validateMetadataFile(url)
+                try validateRemoval(url, id: id, location: location, pruning: true)
                 // The listing prefetched the date used for ranking. A turn may have
                 // finished since then and atomically replaced this formerly stale file.
                 let current = URL(fileURLWithPath: url.path)
@@ -836,7 +925,8 @@ actor ChatDataService {
     }
 
     func oracleSession(id: UUID, workspace: WorkspaceModel) async throws -> ChatSession? {
-        let url = workspaceFolder(for: workspace).appendingPathComponent("Chats/ChatSession-\(id.uuidString).json")
+        let location = try chatLocation(workspace, id: id)
+        let url = location.directory.appendingPathComponent("Chats/ChatSession-\(id.uuidString).json")
         try AppProfileLocations.current.validateMetadataFile(url)
         let session: ChatSession
         do {
@@ -844,16 +934,46 @@ actor ChatDataService {
         } catch let ChatDataError.loadFailed(error as CocoaError) where error.code == .fileReadNoSuchFile {
             return nil
         }
-        guard session.id == id else { throw ChatToolError.invalidParams("Chat file identity changed") }
+        try location.validate(folder: "Chats", filename: url.lastPathComponent)
+        guard session.id == id, session.workspaceID == nil || session.workspaceID == workspace.id
+        else { throw ChatToolError.invalidParams("Chat file identity changed") }
         return session
     }
 
     /// Oracle reads must never trigger history-limit deletion.
-    func chatSessionFiles(for workspace: WorkspaceModel) async throws -> [URL] {
-        let folder = workspaceFolder(for: workspace).appendingPathComponent("Chats")
+    func chatSessionFiles(for workspace: WorkspaceModel, requiringCompleteHistory: Bool = false) async throws -> [URL] {
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        try location.validate(folder: "Chats")
+        if requiringCompleteHistory, try location.hasSecondaryFolder("Chats") { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+        let folder = location.directory.appendingPathComponent("Chats")
         try AppProfileLocations.current.validateMetadataFile(folder)
-        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
-        return try await Self.listChatSessionURLs(in: folder)
+        guard FileManager.default.fileExists(atPath: folder.path) else {
+            if requiringCompleteHistory, !Self.confirmsMissingDirectory(folder) { throw WorkspaceSessionLocation.Failure.unavailable }
+            return []
+        }
+        let files = try await Self.listChatSessionURLs(in: folder)
+        try location.validate(folder: "Chats")
+        if requiringCompleteHistory {
+            guard try !location.hasSecondaryFolder("Chats") else { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+            for file in files {
+                try Self.validateRemoval(file, id: nil, location: location, pruning: true)
+            }
+            return files
+        }
+        return try files.filter { file in
+            do {
+                try location.validate(folder: "Chats", filename: file.lastPathComponent)
+                return true
+            } catch WorkspaceSessionLocation.Failure.conflictingHistory {
+                return false
+            }
+        }
+    }
+
+    private func chatLocation(_ workspace: WorkspaceModel, id: UUID) throws -> WorkspaceSessionLocation {
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        try location.validate(folder: "Chats", filename: "ChatSession-\(id.uuidString).json")
+        return location
     }
 
     private func workspaceFolder(for workspace: WorkspaceModel) -> URL {
@@ -866,38 +986,33 @@ actor ChatDataService {
         limit: Int = 10,
         composeTabID: UUID? = nil
     ) async throws -> [ChatSessionMeta] {
-        let files = try await listChatSessions(for: workspace)
+        let stubs = try await listedChatSessionStubs(for: workspace).sessions
         let clampedLimit = max(limit, 0)
         guard clampedLimit > 0 else { return [] }
 
         var metadataList: [ChatSessionMeta] = []
         metadataList.reserveCapacity(clampedLimit)
 
-        for fileURL in files {
-            do {
-                let session = try await loadChatSessionStub(from: fileURL)
-                if let composeTabID, session.composeTabID != composeTabID {
-                    continue
-                }
-
-                let lastModified = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? session.savedAt
-                let meta = ChatSessionMeta(
-                    id: session.id,
-                    shortID: session.shortID,
-                    composeTabID: session.composeTabID,
-                    name: session.name,
-                    lastModified: lastModified,
-                    selectedFilePaths: session.selectedFilePaths,
-                    messageCount: session.effectiveMessageCount
-                )
-                metadataList.append(meta)
-
-                if metadataList.count >= clampedLimit {
-                    break
-                }
-            } catch {
-                // Skip files that can't be loaded
+        for session in stubs {
+            guard let fileURL = session.fileURL else { continue }
+            if let composeTabID, session.composeTabID != composeTabID {
                 continue
+            }
+
+            let lastModified = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? session.savedAt
+            let meta = ChatSessionMeta(
+                id: session.id,
+                shortID: session.shortID,
+                composeTabID: session.composeTabID,
+                name: session.name,
+                lastModified: lastModified,
+                selectedFilePaths: session.selectedFilePaths,
+                messageCount: session.effectiveMessageCount
+            )
+            metadataList.append(meta)
+
+            if metadataList.count >= clampedLimit {
+                break
             }
         }
 
@@ -927,30 +1042,18 @@ actor ChatDataService {
         guard !trimmedID.isEmpty else { return .notFound }
 
         let targetUUID = UUID(uuidString: trimmedID)
-        let files = try await listChatSessions(for: workspace)
-        var matchingFileURL: URL?
-
-        for fileURL in files {
-            do {
-                let stub = try await loadChatSessionStub(from: fileURL)
-                if let composeTabID, stub.composeTabID != composeTabID {
-                    continue
-                }
-                let matchesID = if let targetUUID {
-                    stub.id == targetUUID
-                } else {
-                    stub.shortID == trimmedID
-                }
-                guard matchesID else { continue }
-                guard matchingFileURL == nil else { return .ambiguous }
-                matchingFileURL = fileURL
-            } catch {
-                continue
-            }
+        func matches(_ session: ChatSession) -> Bool {
+            if let composeTabID, session.composeTabID != composeTabID { return false }
+            if let targetUUID { return session.id == targetUUID }
+            return session.shortID == trimmedID
         }
-
-        guard let matchingFileURL else { return .notFound }
-        return try await .unique(loadChatSession(from: matchingFileURL))
+        let sessions = try await listedChatSessionStubs(for: workspace).sessions
+        let candidates = sessions.filter { matches($0) }
+        guard candidates.count <= 1 else { return .ambiguous }
+        guard let candidate = candidates.first,
+              let current = try await oracleSession(id: candidate.id, workspace: workspace),
+              matches(current), current.composeTabID == candidate.composeTabID else { return .notFound }
+        return .unique(current)
     }
 
     /// Load the most recent chat session, optionally restricted to a specific compose tab.
@@ -958,26 +1061,32 @@ actor ChatDataService {
         for workspace: WorkspaceModel,
         composeTabID: UUID? = nil
     ) async throws -> ChatSession? {
-        let files = try await listChatSessions(for: workspace)
-
-        for fileURL in files {
-            do {
-                let stub = try await loadChatSessionStub(from: fileURL)
-                if let composeTabID, stub.composeTabID != composeTabID {
-                    continue
-                }
-                return try await loadChatSession(from: fileURL)
-            } catch {
-                continue
-            }
+        let stubs = try await listedChatSessionStubs(for: workspace).sessions
+        for stub in stubs {
+            if let composeTabID, stub.composeTabID != composeTabID { continue }
+            if let session = try? await oracleSession(id: stub.id, workspace: workspace),
+               session.composeTabID == stub.composeTabID { return session }
         }
-
         return nil
     }
 
-    /// Delete a particular chat session file.
-    func deleteChatSessionFile(_ fileURL: URL) async throws {
-        try await Self.removeItem(at: fileURL)
+    /// Validate every member before the group store journals a destructive transaction.
+    nonisolated func groupDeletionGuard(for workspace: WorkspaceModel, requiringCompleteHistory: Bool = false) -> @Sendable (OracleGroupDocument) throws -> Void {
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        return { group in
+            try location.validate(folder: "Chats")
+            if requiringCompleteHistory, try location.hasSecondaryFolder("Chats") { throw WorkspaceSessionLocation.Failure.conflictingHistory }
+            for member in group.members {
+                let id = member.memberID.rawValue
+                let url = location.directory.appendingPathComponent("Chats/ChatSession-\(id.uuidString).json")
+                try Self.validateRemoval(url, id: id, location: location, pruning: requiringCompleteHistory)
+            }
+        }
+    }
+
+    func deleteChatSessionFile(_ fileURL: URL, id: UUID?, for workspace: WorkspaceModel, requiringCompleteHistory: Bool = false) async throws {
+        let location = WorkspaceSessionLocation(workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
+        try await Self.removeItem(at: fileURL, id: id, location: location, pruning: requiringCompleteHistory)
     }
 
     // MARK: - Folder Helpers
@@ -993,13 +1102,6 @@ actor ChatDataService {
             try FileManager.default.createDirectory(at: chatsFolder, withIntermediateDirectories: true)
         }
         return chatsFolder
-    }
-
-    private nonisolated static func resolvedWorkspaceFolderURL(for workspace: WorkspaceModel) -> URL {
-        WorkspaceSessionSidecarMigration.workspaceDirectory(
-            for: workspace,
-            root: workspaceRootURL()
-        )
     }
 
     /// Return the main folder for the workspace.

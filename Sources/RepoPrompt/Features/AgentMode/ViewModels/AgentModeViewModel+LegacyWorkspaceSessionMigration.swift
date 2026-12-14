@@ -11,10 +11,9 @@ extension AgentModeViewModel {
         guard !missing.isEmpty, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
               !Task.isCancelled else { return }
         let service = AgentSessionDataService.shared
-        let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(
-            for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
-        )
-        let absent = missing.filter { service.confirmsMissingSavedConversation(id: $0.value, directory: directory) }
+        let location = WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
+        let directory = location.directory
+        let absent = missing.filter { service.confirmsMissingSavedConversation(id: $0.value, location: location) }
         guard !absent.isEmpty else { return }
         let imported = await importMergedWorkspaces(workspace, owner: owner, directory: directory, absent: absent)
         if !imported.isEmpty { await refreshImportedSessions(owner) }

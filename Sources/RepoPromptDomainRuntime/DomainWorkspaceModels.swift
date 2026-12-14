@@ -4,11 +4,15 @@ import Foundation
 import RepoPromptWorkspaceCore
 
 package enum DomainWorkspaceStoragePath {
+    package static func rawDirectoryName(name: String, id: UUID) -> String {
+        "Workspace-\(name)-\(id.uuidString)"
+    }
+
     package static func directoryName(name: String, id: UUID) -> String {
         let safeName = name
             .replacingOccurrences(of: "/", with: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return "Workspace-\(safeName)-\(id.uuidString)"
+        return rawDirectoryName(name: safeName, id: id)
     }
 }
 

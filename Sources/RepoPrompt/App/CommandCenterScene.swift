@@ -65,7 +65,8 @@ enum CommandCenterConversationHost {
     /// own catalog; this never substitutes for the canonical live-owner validation below.
     static func load(
         _ row: CommandCenterSessionRow, isEnabled: @escaping @MainActor () -> Bool,
-        workspaceStore: DomainWorkspaceStore? = nil
+        workspaceStore: DomainWorkspaceStore? = nil,
+        sessionData: AgentSessionDataService = .shared
     ) async -> CommandCenterConversationModel.LoadResult {
         let manager = WindowStatesManager.shared
         guard isEnabled(), !Task.isCancelled, !manager.isTerminating else {
@@ -95,11 +96,12 @@ enum CommandCenterConversationHost {
             return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
         }
         // Browsing history must not materialize a runtime, even when its workspace is open.
-        return await loadSaved(row, isEnabled: isEnabled, store: workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore)
+        return await loadSaved(row, isEnabled: isEnabled, store: workspaceStore ?? AppDomainRuntimeComposition.shared.runtime.workspaceStore, sessionData: sessionData)
     }
 
     private static func loadSaved(
-        _ row: CommandCenterSessionRow, isEnabled: @escaping @MainActor () -> Bool, store: DomainWorkspaceStore
+        _ row: CommandCenterSessionRow, isEnabled: @escaping @MainActor () -> Bool, store: DomainWorkspaceStore,
+        sessionData: AgentSessionDataService
     ) async -> CommandCenterConversationModel.LoadResult {
         let catalog = await store.snapshot()
         guard isEnabled(), !Task.isCancelled, !WindowStatesManager.shared.isTerminating,
@@ -107,8 +109,9 @@ enum CommandCenterConversationHost {
               let document = catalog.workspaces.first(where: { $0.document.workspaceID == row.workspaceID })?.document
         else { return .unavailable("This project's saved history is unavailable.") }
         do {
-            guard let session = try await AgentSessionDataService.shared.readSavedConversation(
-                id: row.sessionID, workspaceID: row.workspaceID, directory: document.fileURL.deletingLastPathComponent()
+            let workspace = try WorkspaceModel.sessionWorkspace(from: document)
+            guard let session = try await sessionData.readSavedConversation(
+                id: row.sessionID, for: workspace
             ) else { return .unavailable("This saved conversation no longer exists.") }
             let current = await store.snapshot()
             guard isEnabled(), !Task.isCancelled, !WindowStatesManager.shared.isTerminating,

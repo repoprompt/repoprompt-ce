@@ -1446,10 +1446,10 @@ final class CommandCenterSavedConversationTests: XCTestCase {
             name: saved.name, provider: nil, attention: .saved, detail: nil,
             provenance: .saved(recordedAt: saved.savedAt)
         )
-        let refusal = await CommandCenterConversationHost.load(absentProjectRow, isEnabled: { true }, workspaceStore: runtime.workspaceStore)
+        let refusal = await CommandCenterConversationHost.load(absentProjectRow, isEnabled: { true }, workspaceStore: runtime.workspaceStore, sessionData: service)
         guard case .unavailable = refusal else { return XCTFail("An absent catalog project must not be read or materialized") }
         let model = CommandCenterConversationModel(isEnabled: { true }, load: {
-            await CommandCenterConversationHost.load($0, isEnabled: { true }, workspaceStore: runtime.workspaceStore)
+            await CommandCenterConversationHost.load($0, isEnabled: { true }, workspaceStore: runtime.workspaceStore, sessionData: service)
         })
         defer { model.stop() }
         model.select(row)

@@ -27,7 +27,7 @@ extension AgentSessionRuntimeHost {
         guard let activation = workspaceActivation, let settings = activation.providerSettings, let runID = parent.runID else {
             throw MCPFileToolAuthorityFailure.unavailable
         }
-        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
+        let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
         let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: origin.tab.id)
         let initial = MCPTabContextSnapshot(
             tabID: origin.tab.id,
