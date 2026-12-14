@@ -402,13 +402,12 @@ final class AgentToolTrackingController {
                     }
                 },
                 onOrdinaryActivity: onOrdinaryActivity.map { callback in
-                    { [weak self, eventDeliveryMailbox] in
-                        eventDeliveryMailbox.enqueue { [weak self] in
-                            await MainActor.run { [weak self] in
-                                guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
-                                callback()
-                            }
-                        }
+                    let deliver: @MainActor @Sendable () -> Void = { [weak self] in
+                        guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
+                        callback()
+                    }
+                    return { @Sendable [eventDeliveryMailbox] in
+                        eventDeliveryMailbox.enqueue { await deliver() }
                     }
                 }
             )

@@ -687,6 +687,14 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
     }
 
+    func agentSessionLinkStatusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        agentSessionLinkCommandRuntime(for: endpoint)?.statusWakeLanes(
+            for: endpoint, queueEpoch: queueEpoch, queueRevision: queueRevision
+        ) ?? [:]
+    }
+
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Bool {

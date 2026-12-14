@@ -912,47 +912,17 @@ struct AgentSessionLinkMCPToolService {
             }
         }
 
-        guard let inspections = await bridge.pendingInteractionsForObservation(leases: targets.map(\.lease)) else {
+        let leases = targets.map(\.lease)
+        guard let inspections = await bridge.pendingInteractionsForObservation(leases: leases) else {
             if bridge.isFrozenForShutdown { throw MCPError.internalError("RepoPrompt is shutting down.") }
             throw Self.denialError(targetSessionID: request.isSingle ? request.sessionIDs.first : nil)
         }
-        // `managed` comes from the same final whole-batch fence that released the prompt bodies, so
-        // it always agrees with whether `pending_interaction` could appear for that target.
-        let managed = Set(inspections.keys)
-        bridge.activityRecorder?.record(.watch, links: targets.map(\.lease.activityLink), at: startedAt)
-
-        if request.isSingle, let state = states.first {
-            var payload: [String: Value] = [
-                "notice": .string(Self.untrustedContentNotice),
-                "session_id": .string(state.sessionID.uuidString),
-                "snapshot": AgentSessionLinkResponseRenderer.snapshotValue(state),
-                "wait_cursor": .string(state.waitCursor),
-                "managed": .bool(managed.contains(state.sessionID)),
-                "auto_wake_snooze": AgentSessionLinkResponseRenderer
-                    .autoWakeSnoozeValue(snoozes[state.sessionID])
-            ]
-            if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
-                payload["deep_link"] = .string(url.absoluteString)
-            }
-            payload.merge(AgentSessionLinkResponseRenderer.pendingSendFields(
-                pendingSends[state.sessionID] ?? .empty,
-                targetSessionID: state.sessionID
-            )) { _, new in new }
-            return AgentSessionLinkResponseRenderer.addPendingInteractions(
-                to: .object(payload), inspections: inspections, isSingle: true
-            )
-        }
-        return AgentSessionLinkResponseRenderer.addPendingInteractions(to: .object([
-            "notice": .string(Self.untrustedContentNotice),
-            "targets": .array(states.map { state in
-                AgentSessionLinkResponseRenderer.pollTargetEntryValue(
-                    state,
-                    pendingSend: pendingSends[state.sessionID] ?? .empty,
-                    autoWakeSnooze: snoozes[state.sessionID],
-                    managed: managed.contains(state.sessionID)
-                )
-            })
-        ]), inspections: inspections, isSingle: false)
+        bridge.activityRecorder?.record(.watch, links: leases.map(\.activityLink), at: startedAt)
+        let statusWake = bridge.statusWakeReferences(leases: leases, states: states)
+        return AgentSessionLinkResponseRenderer.pollValue(
+            states, isSingle: request.isSingle, pendingSends: pendingSends, snoozes: snoozes,
+            inspections: inspections, statusWake: statusWake
+        )
     }
 
     // MARK: - wait

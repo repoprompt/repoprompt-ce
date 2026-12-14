@@ -1086,15 +1086,20 @@ extension AgentComposerView {
         guard !prepared.isEmpty else {
             return false
         }
-        attachPreparedAttachments(prepared, attach: attach)
+        attachPreparedAttachments(prepared, tabID: tabID, attach: attach)
         return true
     }
 
-    func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], attach: @escaping ([URL]) async -> Void) {
+    func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID, attach: @escaping ([URL]) async -> Void) {
         let urls = prepared.map(\.url)
         let intake = attachmentIntake
+        let hold = actions.beginAttachmentPaste(tabID)
         Task { @MainActor in
-            defer { intake.cleanupTemporaryFiles(prepared) }
+            defer {
+                intake.cleanupTemporaryFiles(prepared)
+                hold?.cancel()
+            }
+            guard canMutateAttachments(tabID: tabID) else { return }
             await attach(urls)
         }
     }

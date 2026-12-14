@@ -86,6 +86,10 @@ extension AgentComposerActions {
             cancelRouting: { tabID in guard isCurrent() else { return }
                 await agentModeVM.cancelFreshTaskRouting(tabID: tabID)
             },
+            beginAttachmentPaste: { tabID in
+                guard agentModeVM.sessions[tabID] === exactSession, attachmentAdmission(tabID) else { return nil }
+                return exactSession?.beginDraftAttachmentIntake()
+            },
             prepareFileAttachment: { tabID in
                 guard tabID == currentTabID, agentModeVM.sessions[tabID] === exactSession,
                       let intake = agentModeVM.prepareAttachmentIntake(tabID: tabID, allowCreatingSession: active, admission: { attachmentAdmission(tabID) })

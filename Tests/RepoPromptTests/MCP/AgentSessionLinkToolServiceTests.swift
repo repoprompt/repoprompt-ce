@@ -34,6 +34,71 @@ private final class BootstrapCommitTestFence: @unchecked Sendable {
     }
 }
 
+final class AgentSessionLinkStatusWakePollTests: XCTestCase {
+    private func state(running: Bool = true) -> DomainAgentSessionLinkTargetState {
+        let id = UUID()
+        return .init(
+            sessionID: id, linkID: UUID(), linkGeneration: 1,
+            snapshot: .init(
+                sessionID: id, displayName: "Worker", providerDisplayName: "Synthetic",
+                status: running ? .running : .idle, board: .empty, idleForSend: !running,
+                pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+                visibleRowCount: 1, lastActivityAt: Date(timeIntervalSince1970: 10)
+            ), changeSequence: 2, waitCursor: "w"
+        )
+    }
+
+    func testLegacyPollAndWaitDoNotImplyCoverage() throws {
+        let target = state()
+        let row = try XCTUnwrap(AgentSessionLinkResponseRenderer.pollTargetEntryValue(target, autoWakeSnooze: nil, managed: true).objectValue)
+        XCTAssertEqual(Set(row.keys), ["session_id", "snapshot", "wait_cursor", "managed", "auto_wake_snooze", "pending_send", "last_pending_send_result"])
+        XCTAssertEqual(row["auto_wake_snooze"], .null)
+        let result = DomainAgentSessionLinkWaitResult(outcome: .changed(sessionID: target.sessionID), targets: [target])
+        for single in [true, false] {
+            let response = try XCTUnwrap(AgentSessionLinkResponseRenderer.waitValue(result, isSingle: single).objectValue)
+            let entry = try XCTUnwrap(single ? response : response["targets"]?.arrayValue?.first?.objectValue)
+            XCTAssertEqual(entry["snapshot"], row["snapshot"])
+            XCTAssertNil(entry["status_wake"])
+            XCTAssertNil(entry["auto_wake_snooze"])
+        }
+    }
+
+    func testPollOnlyHintsExactRunningRowsWithoutChangingEnvelope() throws {
+        let running = state()
+        let stale = state()
+        let idle = state(running: false)
+        func render(_ states: [DomainAgentSessionLinkTargetState], single: Bool) throws -> [String: Value] {
+            try XCTUnwrap(AgentSessionLinkResponseRenderer.pollValue(
+                states, isSingle: single, pendingSends: [:], snoozes: [:], inspections: [:],
+                statusWake: [
+                    .init(linkID: running.linkID, generation: 1), .init(linkID: stale.linkID, generation: 2),
+                    .init(linkID: idle.linkID, generation: 1)
+                ]
+            ).objectValue)
+        }
+        var expected = try XCTUnwrap(AgentSessionLinkResponseRenderer.pollTargetEntryValue(running, autoWakeSnooze: nil).objectValue)
+        expected["status_wake"] = .bool(true)
+        var single = try render([running], single: true)
+        XCTAssertEqual(single.removeValue(forKey: "notice"), .string(AgentSessionLinkMCPToolService.untrustedContentNotice))
+        XCTAssertEqual(single, expected)
+        XCTAssertEqual(try render([running], single: false)["targets"], .array([.object(expected)]))
+        let multi = try render([stale, running, idle], single: false)
+        XCTAssertEqual(multi["targets"], .array([
+            AgentSessionLinkResponseRenderer.pollTargetEntryValue(stale, autoWakeSnooze: nil),
+            .object(expected), AgentSessionLinkResponseRenderer.pollTargetEntryValue(idle, autoWakeSnooze: nil)
+        ]))
+    }
+
+    func testObserverGuidanceConditionsTurnEndOnCurrentCoverage() throws {
+        let lines = AgentSessionLinkPrompts.autonomyContract.filter { $0.contains("status_wake") }
+        XCTAssertEqual(lines.count, 1)
+        let line = try XCTUnwrap(lines.first)
+        XCTAssertTrue(line.contains("only routine"))
+        XCTAssertTrue(line.contains("latest poll"))
+        XCTAssertTrue(line.contains("explicit waits"))
+    }
+}
+
 /// Wire contract for `agent_session_link`: strict argument validation, opaque paging, and response
 /// shapes that keep prompt bodies out of passive snapshots, inventory, and read results. Only a
 /// freshly fenced managed poll/wait may carry a redacted pending interaction.
@@ -2976,6 +3041,31 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
     }
 
     /// `poll` is where the state is observable, and it is all-or-nothing.
+    func testPollRequiresCurrentRunningObservationAndExactLaneForStatusWake() async throws {
+        let fixture = try await makeReadReleaseFixture(running: true)
+        defer { fixture.tearDown() }
+        let live = await fixture.linkReference()
+        let reference = try XCTUnwrap(live)
+        let target = fixture.target
+        let args: [String: Value] = ["op": .string("poll"), "session_id": .string(target.sessionID.uuidString)]
+        fixture.host.statusWakeLanes = [reference: target.domainEndpoint]
+        let running = try await fixture.call(args)
+        XCTAssertEqual(running["status_wake"], .bool(true))
+        XCTAssertNil(running["snapshot"]?.objectValue?["status_wake"])
+
+        fixture.host.statusWakeLanes = [reference: fixture.observer.domainEndpoint]
+        let wrongLane = try await fixture.call(args)
+        XCTAssertNil(wrongLane["status_wake"])
+
+        fixture.host.statusWakeLanes = [reference: target.domainEndpoint]
+        // Lose the publication proof after the poll refreshes its census.
+        fixture.host.beforeStatusWakeProjection = { [weak bridge = fixture.bridge] in
+            bridge?.lastPublishedSnapshotBySession[target.sessionID] = nil
+        }
+        let unproven = try await fixture.call(args)
+        XCTAssertNil(unproven["status_wake"])
+    }
+
     func testPollCarriesTheObserverLocalSnoozeAndDeniesWhenItCannotBeResolved() async throws {
         let fixture = try await makeReadReleaseFixture()
         defer { fixture.tearDown() }
@@ -4449,6 +4539,19 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             laneCreatorByEndpoint[endpoint]
         }
 
+        var runningTarget: UUID?
+        var beforeStatusWakeProjection: (() -> Void)?
+        var statusWakeLanes: [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] = [:]
+
+        func agentSessionLinkStatusWakeLanes(
+            for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+        ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+            guard let snapshot = publishedPassiveNotices[endpoint], snapshot.queueEpoch == queueEpoch,
+                  snapshot.queueRevision == queueRevision else { return [:] }
+            beforeStatusWakeProjection?()
+            return statusWakeLanes
+        }
+
         func agentSessionLinkObservationSnapshot(
             for candidate: AgentSessionLinkEndpointCandidate
         ) -> DomainAgentSessionObservationSnapshot {
@@ -4456,9 +4559,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 sessionID: candidate.sessionID,
                 displayName: candidate.displayName,
                 providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
+                status: runningTarget == candidate.sessionID ? .running : .idle,
                 board: .empty,
-                idleForSend: true,
+                idleForSend: runningTarget != candidate.sessionID,
                 waitingOn: waitingOn,
                 pendingInteractionKind: nil,
                 latestVisibleAssistantPreview: nil,
@@ -4477,9 +4580,9 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
 
         func agentSessionLinkStatusProjection(
-            for _: AgentSessionLinkEndpointCandidate
+            for candidate: AgentSessionLinkEndpointCandidate
         ) -> AgentSessionLinkStatusProjection? {
-            AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
+            AgentSessionLinkStatusProjection(status: runningTarget == candidate.sessionID ? .running : .idle, pendingInteractionKind: nil)
         }
 
         func agentSessionLinkInstallObservation(
@@ -4799,7 +4902,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
     ///
     /// The `WindowState` is inert routing material: `resolveObserverEndpoint` is stubbed, so the
     /// window is only what `requireTargetWindow` has to hand back before the stub runs.
-    private func makeReadReleaseFixture(restricted: Bool = false) async throws -> ReadReleaseFixture {
+    private func makeReadReleaseFixture(restricted: Bool = false, running: Bool = false) async throws -> ReadReleaseFixture {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
         let window = WindowState()
@@ -4820,6 +4923,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let observer = makeCandidate(windowID: 1, displayName: "Planning")
         let target = makeCandidate(windowID: 2, displayName: "Build API")
         host.candidates = [observer, target]
+        if running { host.runningTarget = target.sessionID }
         host.transcriptPages[target.sessionID] = AgentSessionLinkTranscriptPage(
             items: [
                 AgentSessionLinkTranscriptItem(
