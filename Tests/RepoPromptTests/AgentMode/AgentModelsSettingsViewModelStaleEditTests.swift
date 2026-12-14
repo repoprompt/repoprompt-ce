@@ -65,6 +65,33 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
         )
     }
 
+    func testDeferredProfileRefreshKeepsAcceptedWorkspaceAcrossSwitch() async throws {
+        let fixture = try makeFixture()
+        let source = UUID()
+        fixture.store.setWorkspaceAgentModelsProfile(workspaceID: source, profile: AgentModelsSettingsProfile())
+        fixture.store.setWorkspaceAgentModelsInheritanceMode(workspaceID: source, mode: .useWorkspaceOverrides)
+        let center = NotificationCenter()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: source, notificationCenter: center)
+        let delivered = expectation(description: "Profile edit delivered after workspace switch")
+        var event: Notification?
+        let subscription = center.publisher(for: .recommendationsShouldRefresh)
+            .filter { $0.userInfo?["reason"] as? String == "agent_models.oracle_model" }
+            .sink {
+                event = $0
+                delivered.fulfill()
+            }
+        defer { withExtendedLifetime((viewModel, subscription)) {} }
+
+        viewModel.setOracleModel(raw: AIModel.gpt54.rawValue)
+        viewModel.updateWorkspaceContext(workspaceID: UUID(), workspaceName: "Destination")
+
+        await fulfillment(of: [delivered], timeout: 3)
+        let info = try XCTUnwrap(event?.userInfo)
+        XCTAssertEqual(info[AgentModelsSettingsNotification.scopeKey] as? String, AgentModelsSettingsNotification.Scope.workspace.rawValue)
+        XCTAssertEqual(info[AgentModelsSettingsNotification.workspaceIDKey] as? UUID, source)
+        XCTAssertEqual(info[AgentModelsSettingsNotification.sourceWorkspaceIDKey] as? UUID, source)
+    }
+
     /// An index bounds-checked against the cached roster must never reach a shorter live roster.
     /// This trapped at runtime before the fix.
     func testStaleOracleIndexDoesNotTrapOrWrite() throws {
