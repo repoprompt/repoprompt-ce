@@ -1101,10 +1101,12 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             XCTAssertEqual(f.seal()?.ordinaryThrough, 0)
             session.runState = .completed
             XCTAssertTrue(session.endRunAttempt(ifCurrent: f.owner, source: "W4.fixed-retention"))
-            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
 
+            // Provider selection is part of the sync state captured at attempt entry.
             session.selectedAgent = .antigravity
+            f.window.agentModeViewModel.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
             try f.beginNextAttempt()
+            XCTAssertNotNil(session.quietLedger.baseline(owner: f.owner))
             session.quietLedger.markRoutineWake(owner: f.owner, wakeID: f.wakeID)
             let token = AgentChatItem.assistant("[rp:noop]", sequenceIndex: session.nextSequenceIndex)
             session.noteAcceptedStream(.init(type: "content", text: token.text), owner: f.owner)

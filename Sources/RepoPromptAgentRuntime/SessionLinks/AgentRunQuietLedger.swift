@@ -242,13 +242,11 @@ package struct AgentRunQuietLedger {
     @discardableResult
     package mutating func enterDeclarationBody(owner: AgentRunOwnership, hostInvocationID: UUID) -> Bool {
         guard isOpen(owner: owner) else { return false }
-        guard quietMode(owner: owner) == .selfNoopTool else {
-            noteOccurrence(owner: owner)
-            return false
-        }
+        // Every physical entry counts, including a refused call on an unsupported provider.
         let entries = min(2, (attempt?.declarationBodyEntries ?? 0) + 1)
         attempt?.declarationBodyEntries = entries
-        guard attempt?.declarationBodyEntries == 1 else { noteOccurrence(owner: owner)
+        guard entries == 1, quietMode(owner: owner) == .selfNoopTool else {
+            noteOccurrence(owner: owner)
             return false
         }
         attempt?.declarationHostInvocationID = hostInvocationID

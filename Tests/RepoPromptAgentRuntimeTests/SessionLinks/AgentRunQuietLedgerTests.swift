@@ -117,7 +117,10 @@ final class AgentRunQuietLedgerTests: XCTestCase {
                 if variant == "repeat" {
                     fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner)
                 }
-            case "body": XCTAssertFalse(fixture.ledger.enterDeclarationBody(owner: fixture.owner, hostInvocationID: UUID()))
+            case "body":
+                XCTAssertFalse(fixture.ledger.enterDeclarationBody(owner: fixture.owner, hostInvocationID: UUID()))
+                XCTAssertEqual(fixture.ledger.declarationBodyEntryCardinality(owner: fixture.owner), 1)
+                XCTAssertNil(fixture.ledger.acceptedDeclarationInvocationID(owner: fixture.owner))
             default: break
             }
             XCTAssertEqual(fixture.seal(rows)?.isQuiet, variant == "large" || variant == "first-input", variant)
