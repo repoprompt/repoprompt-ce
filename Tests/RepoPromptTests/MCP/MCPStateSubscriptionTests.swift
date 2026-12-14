@@ -2003,6 +2003,69 @@ private final class ExecutionCounter: @unchecked Sendable {
             XCTAssertEqual(events.decisions, ["first-allowed", "second-allowed"])
         }
 
+        @MainActor
+        func testApprovalAttentionRetriesWhenAppResignsActive() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            var requests = 0
+
+            // No eligible host, but AppKit will ignore attention until the app resigns active.
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { requests += 1 }
+            XCTAssertEqual(requests, 0)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+
+            await service.setPendingApprovalForTesting("external-test-client", generation: 2)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 2)
+        }
+
+        @MainActor
+        func testApprovalAttentionDoesNotDependOnWindowRegistration() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            XCTAssertTrue(manager.allWindows.isEmpty)
+
+            var requests = 0
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+        }
+
+        @MainActor
+        func testDeferredApprovalAttentionDoesNotFireAfterApprovalClears() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { XCTFail("App is active") }
+            await service.clearPendingApproval(generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { XCTFail("Approval already cleared") }
+        }
+
+        @MainActor
+        private func makeApprovalAttentionManager() -> WindowStatesManager {
+            WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        }
+
+        @MainActor
+        func testApprovalPersistenceChoiceIsScopedToItsGeneration() {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            manager.setMCPApprovalAlwaysAllow(false, generation: 1)
+            XCTAssertEqual(manager.mcpApprovalSessionOnlyGeneration, 1)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 2)
+            manager.setMCPApprovalAlwaysAllow(true, generation: 1)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 1)
+            XCTAssertEqual(manager.mcpApprovalSessionOnlyGeneration, 2)
+            manager.setMCPApprovalAlwaysAllow(true, generation: 2)
+            XCTAssertNil(manager.mcpApprovalSessionOnlyGeneration)
+        }
+
         func testTwoWindowServiceResponsesCannotResolveSuccessorGeneration() async throws {
             let controller = ServerController(installNetworkCallbacks: false)
             let service = MCPService(
@@ -2028,6 +2091,19 @@ private final class ExecutionCounter: @unchecked Sendable {
             let nextFirstSnapshot = await iteratorA.next()
             let firstSnapshot = try XCTUnwrap(nextFirstSnapshot)
             let first = try XCTUnwrap(firstSnapshot.pendingApprovalGeneration)
+            let initialHost = await WindowStatesManager.selectMCPApprovalHost(
+                eligibleWindowIDs: [1, 2, 3], keyWindowID: 1, mainWindowID: 2
+            )
+            XCTAssertEqual([1, 2, 3].filter { $0 == initialHost }, [1])
+            let replacementHost = await WindowStatesManager.selectMCPApprovalHost(
+                eligibleWindowIDs: [2, 3], keyWindowID: 1, mainWindowID: nil
+            )
+            XCTAssertEqual([2, 3].filter { $0 == replacementHost }, [3])
+            let (replacement, replacementStream) = await service.subscribeToStateUpdates()
+            var replacementIterator = replacementStream.makeAsyncIterator()
+            let survivingSnapshot = await replacementIterator.next()
+            XCTAssertEqual(survivingSnapshot?.pendingApprovalGeneration, first)
+            await service.unsubscribeFromStateUpdates(id: replacement)
             await service.continuePendingApproval(allow: true, generation: first)
             _ = await iteratorA.next() // clear before successor
             let nextSecondSnapshot = await iteratorA.next()
@@ -2149,7 +2225,7 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
 
         func testBuiltInNamesAreAllowedByDefault() async throws {
-            try await exerciseReconnectAndRestart(strict: false, clientName: "cursor")
+            try await exerciseReconnectAndRestart(strict: false, clientName: "cursor", builtIn: true)
         }
 
         func testStrictModeIgnoresSavedNamesAndResetsOnRestart() async throws {
@@ -2164,14 +2240,23 @@ private final class ExecutionCounter: @unchecked Sendable {
             try await exerciseReconnectAndRestart(strict: true, clientName: "cursor")
         }
 
+        func testAntigravityIsAllowedByDefaultWithoutChangingSavedNames() async throws {
+            try await exerciseReconnectAndRestart(strict: false, clientName: "antigravity-client", builtIn: true)
+        }
+
+        func testAntigravityPromptsInStrictModeEvenWhenSaved() async throws {
+            try await exerciseReconnectAndRestart(strict: true, clientName: "antigravity-client", builtIn: true)
+        }
+
         private func exerciseReconnectAndRestart(
-            strict: Bool, clientName: String, autoApproveAll: Bool = false
+            strict: Bool, clientName: String, autoApproveAll: Bool = false, builtIn: Bool = false
         ) async throws {
             let suite = "MCPConnectionApprovalTransportTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             // Strict runs start with a saved name that default mode would honor.
-            if strict { defaults.set([clientName], forKey: "mcp.alwaysAllowedClients") }
+            let savedNames = strict ? [clientName, "saved-custom-client"] : ["saved-custom-client"]
+            defaults.set(savedNames, forKey: "mcp.alwaysAllowedClients")
             defaults.set(autoApproveAll, forKey: "mcpAutoApproveAllClients")
             let events = ApprovalEvents()
             // New owners model a RepoPrompt restart: only the same defaults survive.
@@ -2200,9 +2285,10 @@ private final class ExecutionCounter: @unchecked Sendable {
                 await controller.setApprovalCallback { _, _, _ in }
                 await network.stop()
             }
-            let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (clientName == "cursor" ? 0 : 1))
+            let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (builtIn ? 0 : 1))
             XCTAssertEqual(events.generations.count, expectedPrompts)
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], clientName == "cursor" && !strict ? [] : [clientName])
+            let expectedSavedNames = !strict && !builtIn && !autoApproveAll ? savedNames + [clientName] : savedNames
+            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients")?.sorted(), expectedSavedNames.sorted())
         }
 
         func testAllowSurvivesSocketCloseBeforeClickAndAdmitsReconnectWithoutPrompt() async throws {

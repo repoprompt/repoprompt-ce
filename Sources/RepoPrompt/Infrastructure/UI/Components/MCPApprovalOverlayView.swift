@@ -13,7 +13,6 @@ import SwiftUI
 struct MCPApprovalOverlayView: View {
     @EnvironmentObject private var server: MCPServerViewModel
     @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    @State private var alwaysAllow = true
     @State private var isAnimating = false
     @State private var isResolving = false
     @State private var pulseScale: CGFloat = 1.0
@@ -21,6 +20,11 @@ struct MCPApprovalOverlayView: View {
     let clientID: String
     let generation: UInt64
     let executablePath: String?
+    @ObservedObject var windowStatesManager: WindowStatesManager
+
+    private var alwaysAllow: Bool {
+        windowStatesManager.mcpApprovalSessionOnlyGeneration != generation
+    }
 
     var body: some View {
         ZStack {
@@ -161,8 +165,11 @@ struct MCPApprovalOverlayView: View {
             clientInfoCard
 
             if offersAlwaysAllow {
-                Toggle("Always allow this client", isOn: $alwaysAllow)
-                    .toggleStyle(.switch)
+                Toggle("Always allow this client", isOn: Binding(
+                    get: { alwaysAllow },
+                    set: { windowStatesManager.setMCPApprovalAlwaysAllow($0, generation: generation) }
+                ))
+                .toggleStyle(.switch)
                 Text("Skip approval for future connections, including after RepoPrompt restarts. This trusts the client's self-reported name.")
                     .font(.caption)
                     .foregroundColor(.secondary)

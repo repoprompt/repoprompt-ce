@@ -85,7 +85,11 @@ struct ContentView: View {
             onShowWizard: { viewModel.presentSetupGuide() },
             onShowMCPPopover: { showMCPServerPopover = true },
             onShowCreatePresetSheet: { showCreatePresetSheet = true },
-            onShowMCPStatusSheet: { showMCPStatusSheet = true },
+            onShowMCPStatusSheet: {
+                if !viewModel.isMCPApprovalPresentedHere {
+                    showMCPStatusSheet = true
+                }
+            },
             onShowRecommendationWizard: {
                 recommendationWizardViewModel?.refresh(navigation: .resetToIntro)
                 showRecommendationsPopover = true
@@ -93,7 +97,7 @@ struct ContentView: View {
             onAppWillRestartForUpdate: { closeAllSheets() }
         ))
         // Close all sheets when a connection approval request comes in
-        .onChange(of: viewModel.state.mcpServer.isApprovalOverlayVisible) { _, isVisible in
+        .onChange(of: viewModel.isMCPApprovalPresentedHere, initial: true) { _, isVisible in
             if isVisible {
                 closeAllSheets()
             }

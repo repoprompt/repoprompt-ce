@@ -58,8 +58,19 @@ class ContentViewModel: ObservableObject {
         state.workspaceManager
     }
 
+    let windowStatesManager: WindowStatesManager
+
+    var isMCPApprovalPresentedHere: Bool {
+        windowStatesManager.mcpApprovalHostWindowID == state.windowID
+            && !state.isClosing
+            && state.mcpServer.pendingClientID != nil
+            && state.mcpServer.pendingApprovalGeneration != nil
+            && state.mcpServer.isApprovalOverlayVisible
+    }
+
     init(state: WindowState) {
         self.state = state
+        windowStatesManager = state.windowStatesManager ?? .shared
 
         // Sync workspace changes to drive routing. The consumer deliberately rereads current
         // manager state after scheduling rather than trusting the emitted ID.
@@ -80,8 +91,13 @@ class ContentViewModel: ObservableObject {
         // presentation changes so a request can appear without unrelated root
         // navigation, without invalidating the root for every MCP dashboard update.
         state.mcpServer.$pendingClientID
-            .combineLatest(state.mcpServer.$isApprovalOverlayVisible)
-            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .combineLatest(
+                state.mcpServer.$pendingApprovalGeneration,
+                state.mcpServer.$pendingApprovalExecutablePath,
+                state.mcpServer.$isApprovalOverlayVisible
+            )
+            .removeDuplicates { $0 == $1 }
+            .combineLatest(windowStatesManager.$mcpApprovalHostWindowID.map { $0 == state.windowID }.removeDuplicates())
             .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
