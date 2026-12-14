@@ -67,7 +67,7 @@ enum LegacyWorkspaceSessionMigration {
     static func sources(
         folders: [UUID: URL], eligible: Set<UUID>, target: WorkspaceModel, missing: Set<UUID>
     ) -> [Source] {
-        guard !target.composeTabsDecodeWasLossy else { return [] }
+        guard !target.composeTabsDecodeWasLossy, !target.discardedOverlappingStashDuringDecode else { return [] }
         let tabs = target.composeTabs + target.stashedTabs.map(\.tab)
         let targetTabs = Set(tabs.map(\.id))
         let bindings = Set(tabs.compactMap(\.activeAgentSessionID))
@@ -113,7 +113,10 @@ enum LegacyWorkspaceSessionMigration {
             try AppProfileLocations.current.validateMetadataFile(file)
         }
         let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: document))
-        guard !workspace.composeTabsDecodeWasLossy, workspace.id == id, workspace.customStoragePath == nil, !workspace.isEphemeral, !workspace.isSystemWorkspace,
+        // Decoding removes stashed copies of live tabs. A normalized document
+        // can therefore look unambiguous after discarding a competing claim.
+        guard !workspace.composeTabsDecodeWasLossy, !workspace.discardedOverlappingStashDuringDecode,
+              workspace.id == id, workspace.customStoragePath == nil, !workspace.isEphemeral, !workspace.isSystemWorkspace,
               workspace.consolidatedIntoWorkspaceID == nil, !workspace.repoPaths.isEmpty, workspace.repoPaths == target.repoPaths,
               WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: folder.deletingLastPathComponent()).standardizedFileURL.path == folder.standardizedFileURL.path
         else { return nil }
@@ -134,7 +137,7 @@ enum LegacyWorkspaceSessionMigration {
     static func acceptsDestination(
         _ target: WorkspaceModel, for source: Source, directory: URL, root: URL
     ) -> Bool {
-        guard !target.composeTabsDecodeWasLossy, !target.isEphemeral, !target.isSystemWorkspace,
+        guard !target.composeTabsDecodeWasLossy, !target.discardedOverlappingStashDuringDecode, !target.isEphemeral, !target.isSystemWorkspace,
               target.consolidatedIntoWorkspaceID == nil, target.id != source.workspace.id,
               target.repoPaths == source.workspace.repoPaths,
               WorkspaceSessionSidecarMigration.workspaceDirectory(for: target, root: root).standardizedFileURL.path == directory.standardizedFileURL.path

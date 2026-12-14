@@ -3032,8 +3032,15 @@ final class LegacyWorkspaceSessionMigrationTests: XCTestCase {
         XCTAssertTrue(sources([origin.id]).isEmpty)
         var ambiguous = origin
         ambiguous.stashedTabs = [StashedTab(tab: extra)]
-        try JSONEncoder().encode(ambiguous).write(to: document)
+        let duplicate = try JSONEncoder().encode(ambiguous)
+        XCTAssertTrue(try JSONDecoder().decode(WorkspaceModel.self, from: duplicate).discardedOverlappingStashDuringDecode)
+        try duplicate.write(to: document)
         XCTAssertTrue(sources([origin.id]).isEmpty)
+        // A missing selection needs normalization, but does not remove a tab claim.
+        var noSelection = origin
+        noSelection.activeComposeTabID = nil
+        try JSONEncoder().encode(noSelection).write(to: document)
+        XCTAssertEqual(sources([origin.id]).first?.bindings, [tab.id: id])
         try intact.write(to: document)
         target.composeTabsDroppedDuringDecode = 1
         XCTAssertTrue(sources([origin.id]).isEmpty)
