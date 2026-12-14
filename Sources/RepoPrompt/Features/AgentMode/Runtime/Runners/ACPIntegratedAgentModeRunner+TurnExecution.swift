@@ -12,6 +12,7 @@ extension ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
@@ -121,8 +122,12 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return .cancelled
             }
+            // Managed rollover authority can change while provider startup or proof suspends.
+            let currentInput = startOutcome?.acpInitialProvenance?.allSatisfy { intent in
+                intent.managed.map { session.admitsManagedACPSteering($0) } != false && intent.runtimeInputAdmission?.isCurrent() != false
+            }
             guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false,
-                  antigravityPermissionIsCurrent()
+                  currentInput != false, antigravityPermissionIsCurrent()
             else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
@@ -175,7 +180,34 @@ extension ACPIntegratedAgentModeRunner {
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
             let dispatchObservation = providerLaunchInput?.dispatchObservation
-            let writeReceipt = dispatchObservation.map { _ in ACPAgentSessionController.PromptWriteReceipt() }
+            let activeLedger = session.acpSteeringAttemptLedger?.ownership.attemptID == runAttemptID
+                ? session.acpSteeringAttemptLedger : nil
+            activeLedger?.markConsumerReady()
+            let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
+                || session.oversight.pendingAutoWakeOwnsTransportBoundary
+            let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
+                if let explicit = startOutcome?.acpInitialProvenance {
+                    explicit
+                } else if !trimmedInitialUserMessage.isEmpty {
+                    [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                        sourceID: UUID(),
+                        providerText: initialUserMessage
+                    )]
+                } else {
+                    []
+                }
+            } else {
+                []
+            }
+            let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger] in
+                Task { @MainActor in
+                    guard let session, let activeLedger,
+                          session.acpSteeringAttemptLedger === activeLedger
+                    else { return }
+                    activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
+                }
+            }
             dispatchObservation?.beginAttempt()
             let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             do {
@@ -189,7 +221,7 @@ extension ACPIntegratedAgentModeRunner {
                 acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
             } catch {
-                if error is ACPAgentSessionController.PromptTextBudgetExceeded || writeReceipt?.mayHaveBeenWritten == false {
+                if error is ACPAgentSessionController.PromptTextBudgetExceeded || !writeReceipt.mayHaveBeenWritten {
                     dispatchObservation?.confirmNotAttempted()
                 } else {
                     dispatchObservation?.finish()
@@ -763,14 +795,6 @@ extension ACPIntegratedAgentModeRunner {
                     }
                 }
             case let .terminal(state, errorText):
-                if session.pendingSupersedingTurnCompletions > 0 {
-                    session.pendingSupersedingTurnCompletions -= 1
-                    if session.runState.isActive {
-                        session.runState = .running
-                        setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
-                    }
-                    continue
-                }
                 switch state {
                 case .completed:
                     return .completed
@@ -807,6 +831,7 @@ extension ACPIntegratedAgentModeRunner {
         ), let ownership = session.activeRunOwnership,
         ownership.attemptID == runAttemptID else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        onACPSteeringTerminalCut?(session, ownership, controller, .failed)
         await hooks.commitAcquireFailure(
             session: session, outcome: outcome, runID: runID, ownership: ownership,
             attachmentReservationID: attachmentReservationID,
@@ -875,6 +900,20 @@ extension ACPIntegratedAgentModeRunner {
             log("finalize ignored; session no longer owns run", runID: runID)
             return
         }
+        // Drain already-enqueued MCP tool result callbacks while this attempt's tracker is still
+        // current so retiring the tracker at terminal commit does not drop final tool results.
+        if terminalState == .completed,
+           let tracker = toolTrackingState.tracker(for: session.tabID, ownership: ownership, runID: runID)
+        {
+            await tracker.waitForPendingEventDeliveries()
+            guard session.activeRunOwnership == ownership else {
+                log("finalize ignored after tracker drain; session no longer owns run", runID: runID)
+                return
+            }
+        }
+        // Synchronously close the ACP steering attempt owner and settle unwritten same-attempt
+        // steering BEFORE terminalCommitBarrier.commit reserves any completed follow-up.
+        onACPSteeringTerminalCut?(session, ownership, controller, terminalState)
         let supportsSessionResume = terminalState == .completed && controller != nil
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
@@ -889,7 +928,6 @@ extension ACPIntegratedAgentModeRunner {
             supportsFollowUp: supportsSessionResume,
             notifyTurnComplete: notifyTurnComplete,
             prepareProviderState: {
-                session.pendingSupersedingTurnCompletions = 0
                 if retainsController {
                     // Nothing reached the provider, or the provider kept its session open after
                     // failing the turn; the session's controller and run identity stand.

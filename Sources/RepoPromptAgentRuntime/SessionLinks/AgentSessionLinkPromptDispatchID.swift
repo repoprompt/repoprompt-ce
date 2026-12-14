@@ -51,8 +51,8 @@ package struct AgentSessionLinkPromptDispatchID: Hashable, CustomStringConvertib
         .init("acp.prompt", runAttemptID.uuidString)
     }
 
-    package static func acpActiveSteering(runAttemptID: UUID) -> Self {
-        .init("acp.steer", runAttemptID.uuidString)
+    package static func acpActiveSteering(batchID: UUID) -> Self {
+        .init("acp.steer", batchID.uuidString)
     }
 
     // MARK: Waiting-instruction continuation

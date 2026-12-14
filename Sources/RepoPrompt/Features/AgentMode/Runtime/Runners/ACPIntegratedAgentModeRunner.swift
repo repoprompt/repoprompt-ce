@@ -28,6 +28,9 @@ final class ACPIntegratedAgentModeRunner {
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
     let toolTrackingState = ToolTrackingState()
+    /// Host-owned callbacks for ACP attempt steering readiness and exact terminal cut.
+    var onACPSteeringAttemptReady: (@MainActor (AgentTabSession) -> Void)?
+    var onACPSteeringTerminalCut: (@MainActor (AgentTabSession, AgentRunOwnership, ACPAgentSessionController?, AgentSessionRunState) -> Void)?
 
     func log(_ message: String, runID: UUID) {
         guard AgentRuntimeProviderService.enableDebugLogging else { return }
@@ -113,6 +116,12 @@ final class ACPIntegratedAgentModeRunner {
         let binding = session.currentRestorationBindingToken
         let ownership = session.beginRunAttempt(source: "acp")
         startOutcome?.recordNewAttempt(ownership)
+        let steeringLedger = AgentACPSteeringAttemptLedger(ownership: ownership)
+        steeringLedger.onReady = { [weak self, weak session] in
+            guard let self, let session else { return }
+            onACPSteeringAttemptReady?(session)
+        }
+        session.acpSteeringAttemptLedger = steeringLedger
         session.acpWorkspaceAdmission = AgentACPWorkspaceAdmission(input: workspace, ownership: ownership, session: session)
         let runAttemptID = ownership.attemptID
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
@@ -211,6 +220,7 @@ final class ACPIntegratedAgentModeRunner {
                     session: session,
                     ownership: ownership,
                     runID: runID,
+                    initialUserMessage: initialUserMessage,
                     initialMessageForRun: initialMessageForRun,
                     dedicatedNoteID: dedicatedNoteID,
                     attachments: attachments,
@@ -338,7 +348,9 @@ final class ACPIntegratedAgentModeRunner {
                                 session.acpController = controller
                                 let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
                                 session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
-                                    let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
+                                    let trackerTeardown = self?.prepareToolTrackingTeardown(
+                                        for: session, matchingOwnership: ownership, matchingRunID: runID
+                                    )
                                     return {
                                         await trackerTeardown?()
                                         switch terminalState {
@@ -370,6 +382,7 @@ final class ACPIntegratedAgentModeRunner {
                                         session: session,
                                         runID: runID,
                                         runAttemptID: runAttemptID,
+                                        initialUserMessage: initialUserMessage,
                                         initialMessageForRun: initialMessageForRun,
                                         attachments: attachments,
                                         controller: controller,
@@ -441,6 +454,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         ownership: AgentRunOwnership,
         runID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         dedicatedNoteID: AgentSelfCompactionDispatchID?,
         attachments: [AgentFileAttachment],
@@ -460,7 +474,9 @@ final class ACPIntegratedAgentModeRunner {
             : makeLease(runID)
         let leaseDisposition = providerControlCommand == nil ? nil : ProviderControlLeaseDisposition()
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
-            let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
+            let trackerTeardown = self?.prepareToolTrackingTeardown(
+                for: session, matchingOwnership: ownership, matchingRunID: runID
+            )
             return {
                 await trackerTeardown?()
                 switch terminalState {
@@ -488,6 +504,7 @@ final class ACPIntegratedAgentModeRunner {
                 session: session,
                 runID: runID,
                 runAttemptID: runAttemptID,
+                initialUserMessage: initialUserMessage,
                 initialMessageForRun: initialMessageForRun,
                 dedicatedNoteID: dedicatedNoteID,
                 attachments: attachments,
@@ -610,6 +627,7 @@ final class ACPIntegratedAgentModeRunner {
               let ownership = session.activeRunOwnership,
               ownership.attemptID == runAttemptID
         else { return }
+        onACPSteeringTerminalCut?(session, ownership, nil, .failed)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -643,12 +661,14 @@ final class ACPIntegratedAgentModeRunner {
         targetRunID: UUID?,
         targetRunAttemptID: UUID?,
         targetController: ACPAgentSessionController,
+        batchID: UUID = UUID(),
+        ledger: AgentACPSteeringAttemptLedger? = nil,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
         inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil
     ) async -> Bool {
         let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
-            guard validateCurrentInput() else { return false }
+            guard validateCurrentInput(), ledger?.canWrite(batchID: batchID) != false else { return false }
             guard runRequest.agentKind == .antigravity, let mode = runRequest.sessionModeID else { return true }
             let current = antigravityPermission(session.permissionProfile)
             return current.acpSessionModeID == mode
@@ -689,12 +709,31 @@ final class ACPIntegratedAgentModeRunner {
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
         let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        var replacementToken: ACPAgentSessionController.SteeringReplacementToken?
+        let abandonReplacementIfNeeded = { [controller] in
+            if let token = replacementToken {
+                replacementToken = nil
+                await controller.abandonSteeringReplacement(token: token)
+            }
+        }
         if !steersWithoutCancel {
             setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
             log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
             do {
-                try await controller.interruptActivePromptForSteering()
-                log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
+                let disposition = try await controller.interruptActivePromptForSteering(replacementBatchID: batchID)
+                switch disposition {
+                case let .interrupted(token):
+                    replacementToken = token
+                    ledger?.recordActualCancel(batchID: batchID)
+                    log("active steering interrupt settled attempt=\(runAttemptID) token=\(token.replacementBatchID)", runID: runID)
+                case .predecessorCompleted:
+                    // Predecessor settled naturally; route this batch to warm typed follow-up
+                    // instead of writing into a finished attempt.
+                    log("active steering skipped; predecessor already completed attempt=\(runAttemptID)", runID: runID)
+                    return false
+                case .readyWithoutPredecessor:
+                    log("active steering continuing without active predecessor attempt=\(runAttemptID)", runID: runID)
+                }
             } catch {
                 let normalized = await controller.normalizeError(error)
                 let normalizedText = displayText(for: normalized)
@@ -708,6 +747,7 @@ final class ACPIntegratedAgentModeRunner {
               session.activeRunAttemptID == runAttemptID,
               session.acpController === controller
         else {
+            await abandonReplacementIfNeeded()
             log("active steering became stale after interrupt state=\(session.runState.rawValue) currentRunID=\(String(describing: session.runID)) currentAttempt=\(String(describing: session.activeRunAttemptID))", runID: runID)
             return false
         }
@@ -718,7 +758,10 @@ final class ACPIntegratedAgentModeRunner {
         if let dispatchID = carry.dispatchID,
            !session.selfCompactNoteDispatchIsCurrent(dispatchID)
         {
-            if carry.exactNote { return false }
+            if carry.exactNote {
+                await abandonReplacementIfNeeded()
+                return false
+            }
             carry = .init(text: messageForRun, dispatchID: nil)
         }
         let agentMessage = carry.exactNote
@@ -729,10 +772,10 @@ final class ACPIntegratedAgentModeRunner {
                 runID,
                 attachments
             )
-        // Active ACP steering is its own logical dispatch. A false return proves only that
-        // completion was not observed. The caller must consult its write receipt before
-        // requeueing: a written prompt with a lost response must never be replayed.
-        let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: runAttemptID)
+        // Active ACP steering is its own logical dispatch keyed by immutable batch UUID.
+        // A false return proves only that completion was not observed. The caller must consult
+        // its write receipt before requeueing: a written prompt with a lost response must never be replayed.
+        let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(batchID: batchID)
         var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
         defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var inputProof: AgentSessionLinkProviderInputRelease.Proof?
@@ -747,21 +790,29 @@ final class ACPIntegratedAgentModeRunner {
                     session,
                     oversightDispatch
                 )
+                await abandonReplacementIfNeeded()
                 return false
             }
-            guard inputResourcesAreCurrent(), await validateInputResources?() ?? true, inputResourcesAreCurrent() else {
+            guard inputResourcesAreCurrent(), await validateInputResources?() ?? true,
+                  inputResourcesAreCurrent()
+            else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                await abandonReplacementIfNeeded()
                 return false
             }
             guard retainPhysicalDispatchAfterProof(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, dispatch: oversightDispatch
-            ) else { return false }
+            ) else {
+                await abandonReplacementIfNeeded()
+                return false
+            }
             inputProof = await hooks.providerInput.proveAgentSessionLinkProviderInput(session, decorated.claim)
             guard inputResourcesAreCurrent(), retainPhysicalDispatchAfterProof(
                 session: session, runID: runID, runAttemptID: runAttemptID,
                 controller: controller, dispatch: oversightDispatch
             ) else {
+                await abandonReplacementIfNeeded()
                 return false
             }
             guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
@@ -772,6 +823,7 @@ final class ACPIntegratedAgentModeRunner {
                     session,
                     oversightDispatch
                 )
+                await abandonReplacementIfNeeded()
                 return false
             }
             monitoring = decorated
@@ -784,16 +836,26 @@ final class ACPIntegratedAgentModeRunner {
                 if !carry.exactNote {
                     hooks.providerInput.recordAgentSessionLinkPhysicalDispatchFailure(session, oversightDispatch)
                 }
+                await abandonReplacementIfNeeded()
                 return false
             }
             hooks.persistence.scheduleSave(session)
         }
 
         do {
-            guard inputResourcesAreCurrent() else { return false }
+            guard inputResourcesAreCurrent() else {
+                if !carry.exactNote {
+                    hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
+                }
+                await abandonReplacementIfNeeded()
+                return false
+            }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
-            guard released?.mustAbortDispatch != true else { return false }
+            guard released?.mustAbortDispatch != true else {
+                await abandonReplacementIfNeeded()
+                return false
+            }
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
@@ -801,19 +863,25 @@ final class ACPIntegratedAgentModeRunner {
             try await controller.prompt(
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
                 writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel,
+                replacementToken: replacementToken,
                 acknowledgeBeforeTerminal: acknowledge
             )
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
-            let identity = await controller.currentProviderSessionIdentity()
-            applyProviderSessionIdentity(identity, session: session)
+            if ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) {
+                let identity = await controller.currentProviderSessionIdentity()
+                if ownsOriginalAttemptOrTerminal(session, runID: runID, runAttemptID: runAttemptID) {
+                    applyProviderSessionIdentity(identity, session: session)
+                }
+            }
             // A successful prompt return means the steering prompt was delivered and
             // completed at the ACP layer. The event consumer may already have handled
             // the terminal and finalized the run, so do not require the original
             // activeRunAttemptID to still be present here.
             return true
         } catch {
+            await abandonReplacementIfNeeded()
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalized = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalized)
@@ -859,11 +927,13 @@ final class ACPIntegratedAgentModeRunner {
               ownership.attemptID == runAttemptID
         else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        let terminalState: AgentSessionRunState = errorText == nil ? .cancelled : .failed
+        onACPSteeringTerminalCut?(session, ownership, nil, terminalState)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
-            terminalState: errorText == nil ? .cancelled : .failed,
+            terminalState: terminalState,
             source: errorText == nil ? "acp.startupCancelled" : "acp.startupFailure",
             errorText: errorText,
             attachmentReservationID: attachmentReservationID,
@@ -889,6 +959,7 @@ final class ACPIntegratedAgentModeRunner {
         guard isStartupStillCurrent(session: session, runAttemptID: ownership.attemptID),
               session.activeRunOwnership == ownership else { return }
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        onACPSteeringTerminalCut?(session, ownership, nil, .cancelled)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session), ownership: ownership,
             expectedRunID: session.runID, terminalState: .cancelled,
@@ -964,6 +1035,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         attachments: [AgentFileAttachment],
         controller: ACPAgentSessionController,
@@ -1114,6 +1186,7 @@ final class ACPIntegratedAgentModeRunner {
                     session: session,
                     runID: runID,
                     runAttemptID: runAttemptID,
+                    initialUserMessage: initialUserMessage,
                     initialMessageForRun: initialMessageForPromptTurn,
                     attachments: attachments,
                     controller: controller,
@@ -1177,6 +1250,7 @@ final class ACPIntegratedAgentModeRunner {
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
+        initialUserMessage: String = "",
         initialMessageForRun: String,
         dedicatedNoteID: AgentSelfCompactionDispatchID?,
         attachments: [AgentFileAttachment],
@@ -1320,6 +1394,7 @@ final class ACPIntegratedAgentModeRunner {
                     session: session,
                     runID: runID,
                     runAttemptID: runAttemptID,
+                    initialUserMessage: initialUserMessage,
                     initialMessageForRun: initialMessageForRun,
                     attachments: attachments,
                     controller: controller,

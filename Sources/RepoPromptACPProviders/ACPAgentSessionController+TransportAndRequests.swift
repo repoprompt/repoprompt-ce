@@ -749,6 +749,7 @@ extension ACPAgentSessionController {
         let turnID: UUID
         let overlaps: Bool
         let receipt: PromptWriteReceipt?
+        let replacementToken: SteeringReplacementToken?
     }
 
     func sendRequest(
@@ -782,10 +783,19 @@ extension ACPAgentSessionController {
                     "id": requestID.jsonValue,
                     "method": method,
                     "params": params
-                ]) { [self] in
+                ], onWriteAttempt: { [self] in
                     if let promptDispatch {
                         try preparePromptWrite(promptDispatch, requestKey: requestID.storageKey)
                     }
+                }, onFirstPositiveWrite: promptDispatch?.receipt.map { receipt in
+                    { receipt.noteWriteAttempted() }
+                })
+                // Commit replacement suppression synchronously inside the actor right after
+                // frame write, before awaiting the RPC response or firing receipt notifications.
+                if let token = promptDispatch?.replacementToken,
+                   heldSteeringReplacement?.token == token
+                {
+                    heldSteeringReplacement = nil
                 }
                 promptDispatch?.receipt?.noteWritten()
             } catch {
@@ -797,6 +807,14 @@ extension ACPAgentSessionController {
     }
 
     func preparePromptWrite(_ dispatch: PromptDispatch, requestKey: String) throws {
+        if let token = dispatch.replacementToken {
+            guard heldSteeringReplacement?.token == token else {
+                throw ControllerError.invalidState(expected: "active steering replacement token", actual: state)
+            }
+        }
+        if let receipt = dispatch.receipt, !receipt.tryClaimWriteAdmission() {
+            throw ControllerError.invalidState(expected: "unrevoked prompt write receipt", actual: state)
+        }
         if steersWithoutCancellingPrompt {
             if dispatch.overlaps {
                 try Task.checkCancellation()
@@ -810,8 +828,6 @@ extension ACPAgentSessionController {
                 supersededPromptRequestKey = activePromptRequestKey
                 supersededPromptTurnID = activePromptTurnID
                 self.activePromptTurnID = dispatch.turnID
-                // The pipe writer reports errno, not whether a prefix was written.
-                dispatch.receipt?.noteWriteAttempted()
             } else if activePromptTurnID != dispatch.turnID {
                 throw ControllerError.invalidState(expected: "current Antigravity prompt", actual: state)
             }
@@ -819,7 +835,11 @@ extension ACPAgentSessionController {
         }
     }
 
-    func sendJSONLine(_ payload: [String: Any], onWriteAttempt: (() throws -> Void)? = nil) throws {
+    func sendJSONLine(
+        _ payload: [String: Any],
+        onWriteAttempt: (() throws -> Void)? = nil,
+        onFirstPositiveWrite: (() -> Void)? = nil
+    ) throws {
         guard let stdinDescriptor = process?.stdinDescriptor else {
             throw ControllerError.processNotRunning
         }
@@ -841,7 +861,7 @@ extension ACPAgentSessionController {
             throw CancellationError()
         }
         try onWriteAttempt?()
-        try FDWriteSupport.writeAll(frame, to: stdinDescriptor)
+        try FDWriteSupport.writeAll(frame, to: stdinDescriptor, onFirstPositiveWrite: onFirstPositiveWrite)
     }
 
     func failPendingRequests(with error: Error) {

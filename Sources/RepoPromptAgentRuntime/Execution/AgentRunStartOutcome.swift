@@ -307,6 +307,7 @@ package final class AgentRunStartOutcomeRecorder {
     package var claudeWakeCompactionTask: Task<Void, Never>?
     package var claudeWakeCompactionVerified = false
 
+    package var acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]?
     package var dispatchObservation: AgentRunDispatchObservation?
 
     package private(set) var hasRecordedOutcome = false

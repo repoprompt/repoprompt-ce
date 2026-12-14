@@ -563,6 +563,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.contains("ACP-REUSE-CORRECTION"))
         try input.assertConsumed()
         await input.correction("ACP-STEER-CORRECTION")
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         fixture.session.runState = .running
         _ = AgentModeProcessRunIdentity.ensureProcessRunID(for: fixture.session)
         fixture.session.beginRunAttempt(source: "test.localInput.acp.steer")
@@ -722,6 +724,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         // Steering owes a fresh supplement only when membership moved.
         fixture.harness.publishInventory(revision: 2, targetCount: 2)
         let controller = try XCTUnwrap(fixture.session.acpController)
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         fixture.session.runState = .running
         // Run identity is installed through the process-identity owner; `ensureProcessRunID` is the
         // reuse-or-create operation that replaced direct `runID` assignment.
@@ -802,6 +806,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         }
 
         let before = fixture.provider.promptedMessages.count
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         await controller.test_holdNextSteeringInterrupt()
         let steering = Task {
             await fixture.harness.service.test_submitACPActivePrompt(
@@ -844,6 +850,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
 
         fixture.harness.publishInventory(revision: 2, targetCount: 2)
         let controller = try XCTUnwrap(fixture.session.acpController)
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         fixture.session.runState = .running
         fixture.session.beginRunAttempt(source: "test.acp.failed-steer")
 
@@ -854,6 +862,14 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             controller: controller
         )
         XCTAssertFalse(sent, "the rejected steer must report failure so the batch requeues")
+        XCTAssertEqual(
+            fixture.provider.promptedMessages.count,
+            2,
+            "the rejected steer must actually reach the scripted server rather than short-circuiting before write"
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.contains("acp steering")
+        )
         XCTAssertEqual(
             fixture.harness.acceptedClaims.count,
             1,

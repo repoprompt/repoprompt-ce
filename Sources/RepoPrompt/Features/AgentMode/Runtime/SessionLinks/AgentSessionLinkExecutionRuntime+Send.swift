@@ -569,6 +569,8 @@ extension AgentSessionLinkExecutionRuntime {
             providerMessage: providerMessage,
             workflow: request.workflow,
             attribution: request.attribution,
+            managedCandidate: candidate,
+            managedLiveness: liveness,
             stopFence: stopFence,
             providerSwitchPreparation: switchPreparation,
             linkReference: .init(linkID: request.linkID, generation: request.linkGeneration)
@@ -605,6 +607,8 @@ extension AgentSessionLinkExecutionRuntime {
         providerMessage: String,
         workflow: AgentWorkflowDefinition?,
         attribution: AgentCrossSessionAttribution?,
+        managedCandidate: AgentSessionLinkEndpointCandidate? = nil,
+        managedLiveness: AgentSessionLinkSendLivenessProbe? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
         delegationDecisionBatch: AgentDelegationDecisionBatch? = nil,
         stopFence: AgentRunStartStopFence,
@@ -741,6 +745,22 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.persistenceFailed)
         }
 
+        let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = if let managedCandidate, let attribution {
+            [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
+                sourceID: userItem.id,
+                providerText: providerMessage,
+                managed: .init(
+                    sink: AgentSessionLinkManagedSteerSink(),
+                    attributedItemID: userItem.id,
+                    endpoint: managedCandidate.domainEndpoint,
+                    attribution: attribution,
+                    liveness: managedLiveness
+                )
+            )]
+        } else {
+            nil
+        }
+
         return await startPersistedNoncomposerTurn(
             session: liveSession, tabID: tabID, claim: claim, savedItemID: userItem.id,
             acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence, workflow: workflow,
@@ -748,7 +768,9 @@ extension AgentSessionLinkExecutionRuntime {
             managedStart: managedStart, directStartOptions: directStartOptions,
             revalidateBeforeDispatch: revalidateBeforeDispatch,
             externalInputFence: prePersistIsCurrent.map { AgentProviderLaunchInput.DispatchFence($0) },
-            startupIsCurrent: startupIsCurrent, dispatchIsCurrent: dispatchIsCurrent
+            acpInitialProvenance: initialProvenance,
+            startupIsCurrent: startupIsCurrent,
+            dispatchIsCurrent: dispatchIsCurrent
         )
     }
 
@@ -763,6 +785,7 @@ extension AgentSessionLinkExecutionRuntime {
         directStartOptions: AgentDirectRunStartOptions? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
         externalInputFence: AgentProviderLaunchInput.DispatchFence? = nil,
+        acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]? = nil,
         startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
@@ -857,6 +880,7 @@ extension AgentSessionLinkExecutionRuntime {
         options.stopFence = stopFence
         if let externalInputFence { options.externalInputFence = externalInputFence }
         if directStartOptions != nil || !attachments.isEmpty { options.initialUserItemID = savedItemID }
+        startRecorder.acpInitialProvenance = acpInitialProvenance
         let nativeOutcome = await startAgentRun(
             command: command,
             initialMessage: dispatchedProviderMessage,

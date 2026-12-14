@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -92,6 +93,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             testPromptManager: prompt,
             testWorkspaceManager: manager
         )
+        viewModel.test_initializeRunService(
+            mcpServerEnabler: { true },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            expectedPIDPolicyArmer: { _ in true }
+        )
         viewModel.test_setCurrentTabIDOverride(tabID)
         viewModel.test_setAgentSessionSaver { _, _, _ in
             directory.appendingPathComponent("\(UUID().uuidString).json")
@@ -118,6 +124,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         session.runState = .running
         session.installRunID(UUID())
         let ownership = session.beginRunAttempt(source: "managed-acp-steer-test")
+        session.acpSteeringAttemptLedger = AgentACPSteeringAttemptLedger(
+            ownership: ownership,
+            initiallyReady: true
+        )
         session.acpWorkspaceAdmission = .init(
             input: .init(fallbackWorkspacePath: directory.path), ownership: ownership,
             session: session
@@ -162,7 +172,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "local provider text", interruptedPromptProviderText: nil,
+            providerText: "local provider text",
             attachments: [], taggedFileAttachments: [], draftText: localDraft,
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -181,7 +191,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let managed = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: envelope, interruptedPromptProviderText: nil,
+            providerText: envelope,
             attachments: [], taggedFileAttachments: [], draftText: "",
             optimisticUserItemID: row.id, createdAt: Date(),
             managed: .init(
@@ -198,7 +208,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         return .init(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: providerText ?? "provider: " + draft, interruptedPromptProviderText: nil,
+            providerText: providerText ?? "provider: " + draft,
             attachments: [], taggedFileAttachments: [], draftText: draft,
             optimisticUserItemID: row.id, createdAt: Date()
         )
@@ -284,7 +294,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         session.acpWorkspaceAdmission = nil
         session.pendingACPSteeringInstructions.append(.init(
             id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
-            providerText: "local provider direction", interruptedPromptProviderText: nil,
+            providerText: "local provider direction",
             attachments: [], taggedFileAttachments: [], draftText: "local draft",
             optimisticUserItemID: nil, createdAt: Date()
         ))
@@ -349,7 +359,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "local direction", interruptedPromptProviderText: nil,
+            providerText: "local direction",
             attachments: [], taggedFileAttachments: [], draftText: "local direction",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -395,7 +405,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "local provider text", interruptedPromptProviderText: nil,
+            providerText: "local provider text",
             attachments: [], taggedFileAttachments: [], draftText: "local draft",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -414,7 +424,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let managed = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: envelope, interruptedPromptProviderText: nil,
+            providerText: envelope,
             attachments: [], taggedFileAttachments: [], draftText: "",
             optimisticUserItemID: row.id, createdAt: Date(),
             managed: .init(
@@ -464,7 +474,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "local provider text", interruptedPromptProviderText: nil,
+            providerText: "local provider text",
             attachments: [], taggedFileAttachments: [], draftText: "typed local draft",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -483,7 +493,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let managed = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: envelope, interruptedPromptProviderText: nil,
+            providerText: envelope,
             attachments: [], taggedFileAttachments: [], draftText: "",
             optimisticUserItemID: row.id, createdAt: Date(),
             managed: .init(
@@ -663,7 +673,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             AgentModeViewModel.TabSession.ACPSteeringInstruction(
                 id: UUID(), targetRunID: fixture.session.runID,
                 targetRunAttemptID: fixture.session.activeRunAttemptID,
-                providerText: "pre-Stop payload \(index)", interruptedPromptProviderText: nil,
+                providerText: "pre-Stop payload \(index)",
                 attachments: [], taggedFileAttachments: [], draftText: "typed draft \(index)",
                 optimisticUserItemID: nil, createdAt: Date()
             )
@@ -746,7 +756,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let secondLocal = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "second pre-Stop provider payload", interruptedPromptProviderText: nil,
+            providerText: "second pre-Stop provider payload",
             attachments: [], taggedFileAttachments: [], draftText: "second typed draft",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -822,7 +832,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.session.stopState.invalidateScheduledStarts()
         let successor = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: UUID(), targetRunAttemptID: UUID(),
-            providerText: "successor direction", interruptedPromptProviderText: nil,
+            providerText: "successor direction",
             attachments: [], taggedFileAttachments: [], draftText: "successor direction",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -841,7 +851,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "local direction", interruptedPromptProviderText: nil,
+            providerText: "local direction",
             attachments: [], taggedFileAttachments: [], draftText: "local direction",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -850,7 +860,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let managed = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "managed direction", interruptedPromptProviderText: nil,
+            providerText: "managed direction",
             attachments: [], taggedFileAttachments: [], draftText: "",
             optimisticUserItemID: nil, createdAt: Date(),
             managed: .init(
@@ -919,7 +929,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.session.pendingACPSteeringInstructions.append(.init(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: envelope, interruptedPromptProviderText: nil,
+            providerText: envelope,
             attachments: [], taggedFileAttachments: [], draftText: "",
             optimisticUserItemID: row.id, createdAt: Date(),
             managed: .init(
@@ -1061,7 +1071,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let second = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "second provider text", interruptedPromptProviderText: nil,
+            providerText: "second provider text",
             attachments: [], taggedFileAttachments: [], draftText: "second local draft",
             optimisticUserItemID: nil, createdAt: Date()
         )
@@ -1251,48 +1261,67 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     }
 
     func testInterruptedManagedSteerRedispatchReplaysFullProviderEnvelope() async throws {
-        let fixture = try await makeFixture()
-        let first = request("First overseer direction & keep <>\"' literal")
-        let firstOutcome = await steer(fixture, request: first)
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+
+        // First managed message starts turn A via the real send transaction so A is genuinely
+        // dispatched on wire with its full management envelope.
+        var first = request("First overseer direction & keep <>\"' literal")
+        first.framing = .management
+        let firstOutcome = await vm.linkExecutionRuntime.agentSessionLinkPerformSend(
+            to: fixture.candidate, request: first,
+            liveness: { Self.liveness }, commitAuthorization: { .committed }
+        )
         guard case let .delivered(firstDelivery) = firstOutcome else {
-            return XCTFail("Expected first managed steer delivery: \(firstOutcome)")
+            return XCTFail("Expected first managed send delivery: \(firstOutcome)")
         }
-        XCTAssertEqual(firstDelivery.deliveryState, .providerPromptWritten)
+        XCTAssertEqual(firstDelivery.deliveryState, .runStarted)
+        let promptFirst = try await fixture.scheduler.waitForPrompt(1)
         let firstEnvelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: first.observerSessionID, sourceName: first.observerDisplayName,
             linkID: first.linkID, linkGeneration: first.linkGeneration,
             message: first.message, framing: .management
         )
+        XCTAssertTrue(promptFirst.text.contains(firstEnvelope))
         let firstRow = try XCTUnwrap(
-            fixture.session.items.first(where: { $0.id == firstDelivery.targetItemID })
+            session.items.first(where: { $0.id == firstDelivery.targetItemID })
         )
         XCTAssertEqual(firstRow.text, first.message)
         XCTAssertEqual(firstRow.dispatchedProviderText, firstEnvelope)
 
-        // The second managed steer interrupts the still-running turn. The serialized ACP
-        // flush re-dispatches the interrupted prompt inside <interrupted_user_messages>;
-        // the replayed bytes must be the exact provider envelope, framing included.
+        // Second managed steer interrupts the genuinely dispatched first managed turn A.
+        // The replayed bytes must be the exact provider envelope, framing included.
         let second = request("Second overseer direction")
-        let secondOutcome = await steer(fixture, request: second)
-        guard case let .delivered(secondDelivery) = secondOutcome else {
-            return XCTFail("Expected second managed steer delivery: \(secondOutcome)")
+        let secondTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate, request: second,
+                liveness: { Self.liveness }, commitAuthorization: { .committed }
+            )
         }
-        XCTAssertEqual(secondDelivery.deliveryState, .providerPromptWritten)
+        let promptSecond = try await fixture.scheduler.waitForPrompt(2)
         let secondEnvelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: second.observerSessionID, sourceName: second.observerDisplayName,
             linkID: second.linkID, linkGeneration: second.linkGeneration,
             message: second.message, framing: .management
         )
-        let sent = try XCTUnwrap(fixture.provider.promptedMessages.last?.userMessage)
-        XCTAssertTrue(sent.contains("<interrupted_user_messages>"))
-        XCTAssertTrue(sent.contains(firstEnvelope))
-        XCTAssertTrue(sent.contains("delegation=\"user_delegated_management\""))
-        XCTAssertTrue(sent.contains("source_session_id=\"\(first.observerSessionID.uuidString)\""))
-        XCTAssertTrue(sent.contains("<steering_messages>"))
-        XCTAssertTrue(sent.contains(secondEnvelope))
+        XCTAssertTrue(promptSecond.text.contains("<interrupted_user_messages>"))
+        XCTAssertTrue(promptSecond.text.contains(firstEnvelope))
+        XCTAssertTrue(promptSecond.text.contains("delegation=\"user_delegated_management\""))
+        XCTAssertTrue(promptSecond.text.contains("source_session_id=\"\(first.observerSessionID.uuidString)\""))
+        XCTAssertTrue(promptSecond.text.contains("<steering_messages>"))
+        XCTAssertTrue(promptSecond.text.contains(secondEnvelope))
+
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        let secondOutcome = await secondTask.value
+        guard case let .delivered(secondDelivery) = secondOutcome else {
+            return XCTFail("Expected second managed steer delivery: \(secondOutcome)")
+        }
+        XCTAssertEqual(secondDelivery.deliveryState, .providerPromptWritten)
         let secondRow = try XCTUnwrap(
-            fixture.session.items.first(where: { $0.id == secondDelivery.targetItemID })
+            session.items.first(where: { $0.id == secondDelivery.targetItemID })
         )
+        XCTAssertEqual(secondRow.text, second.message)
         XCTAssertEqual(secondRow.dispatchedProviderText, secondEnvelope)
         XCTAssertEqual(secondRow.crossSessionAttribution, second.attribution)
     }
@@ -1565,6 +1594,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         sessionA.acpController = controller
         sessionA.installRunID(UUID())
         let ownership = sessionA.beginRunAttempt(source: "canonical-acp-steer-switch-test")
+        sessionA.acpSteeringAttemptLedger = .init(ownership: ownership, initiallyReady: true)
         sessionA.acpWorkspaceAdmission = .init(
             input: .init(fallbackWorkspacePath: repoA.path),
             ownership: ownership,
@@ -1635,5 +1665,1187 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             "prompted=\(provider.promptedMessages.map(\.userMessage)) pendingACP=\(sessionA.pendingACPSteeringInstructions.count) followUps=\(sessionA.pendingInstructions.count) runState=\(sessionA.runState) sameController=\(sessionA.acpController === controller) activationCurrent=\(hostA.workspaceActivation?.isCurrent == true) items=\(sessionA.items.map { "\($0.kind.rawValue):\($0.text.prefix(40))" })"
         )
         XCTAssertTrue(sessionB.items.isEmpty, "Workspace B must remain completely untouched")
+    }
+
+    // MARK: - Consecutive steering and rollover
+
+    private struct RealFixture {
+        let viewModel: AgentModeViewModel
+        let manager: WorkspaceManagerViewModel
+        let session: AgentModeViewModel.TabSession
+        let candidate: AgentSessionLinkEndpointCandidate
+        let controller: ACPAgentSessionController
+        let provider: AgentSessionLinkCapturingACPProvider
+        let scheduler: AgentSessionLinkACPPromptScheduler
+        let directory: URL
+        let rpcLogURL: URL
+        let promptLogURL: URL
+    }
+
+    private func makeRealFixture(
+        providerID: ACPProviderID = .openCode,
+        extraEnv: [String: String] = [:]
+    ) async throws -> RealFixture {
+        GlobalSettingsStore.installApplicationModelIdentityPolicy()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RealACPSteer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let scheduler = try AgentSessionLinkACPPromptScheduler(directory: directory)
+        let rpcLogURL = directory.appendingPathComponent("rpc.jsonl")
+        let promptLogURL = directory.appendingPathComponent("prompts.jsonl")
+
+        var environment: [String: String] = [
+            "ACP_DEFER_PROMPTS": "1",
+            "ACP_CONTROL_FIFO": scheduler.fifoPath,
+            "ACP_RPC_LOG": rpcLogURL.path,
+            "ACP_PROMPT_LOG": promptLogURL.path
+        ]
+        if providerID == .antigravity {
+            environment["ACP_TEST_ANTIGRAVITY_PROMPT"] = "1"
+        }
+        for (key, value) in extraEnv {
+            environment[key] = value
+        }
+
+        let agentKind: AgentProviderKind = switch providerID {
+        case .antigravity: .antigravity
+        case .openCode: .openCode
+        case .cursor: .cursor
+        case .devin: .devin
+        case .grokBuild: .grokBuild
+        }
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: providerID, commandPath: script.path, environment: environment
+        )
+        provider.usesDefaultNormalizer = true
+        let request = ACPRunRequest(
+            agentKind: agentKind, modelString: nil, workspacePath: directory.path,
+            resumeSessionID: nil, attachments: [], taskLabelKind: nil
+        )
+        let controller = try ACPAgentSessionController(
+            provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true
+        )
+        _ = try await controller.bootstrap()
+
+        let tabID = UUID()
+        let files = WorkspaceFilesViewModel()
+        let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let api = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys),
+            keyManager: keys,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { true }
+        )
+        let prompt = PromptViewModel(
+            fileManager: files, apiSettingsViewModel: api, windowID: -1,
+            settingsManager: WindowSettingsManager(windowID: -1)
+        )
+        await prompt.awaitInitialModelRefreshCompletion()
+        api.isOpenCodeConnected = true
+        let manager = WorkspaceManagerViewModel(
+            fileManager: files, promptViewModel: prompt,
+            performInitialWorkspaceActivation: false
+        )
+        let workspace = WorkspaceModel(
+            name: "Real ACP steer target", repoPaths: [directory.path], ephemeralFlag: true,
+            composeTabs: [ComposeTabState(id: tabID)], activeComposeTabID: tabID
+        )
+        manager.workspaces = [workspace]
+        manager.activeWorkspace = workspace
+        let viewModel = AgentModeViewModel(
+            testWindowID: 1,
+            testWorkspacePath: directory.path,
+            codexControllerFactory: { _, _, _, _, _, _ in
+                LifecycleNoopCodexController(recorder: LifecycleRecorder())
+            },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            mcpServerEnabler: { true },
+            testPromptManager: prompt,
+            testWorkspaceManager: manager
+        )
+        viewModel.test_initializeRunService(
+            mcpServerEnabler: { true },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            expectedPIDPolicyArmer: { _ in true }
+        )
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        viewModel.test_setAgentSessionSaver { _, _, _ in
+            directory.appendingPathComponent("\(UUID().uuidString).json")
+        }
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = agentKind
+        session.selectedModelRaw = "model-a"
+        session.hasLoadedPersistedState = true
+        let sessionID = UUID()
+        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(
+            sessionID: sessionID, on: session, updateWorkspaceMetadata: true
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let candidate = try XCTUnwrap(viewModel.agentSessionLinkCandidate(
+            tabID: tabID, sessionID: sessionID, tabName: "Real ACP steer target", isWindowClosing: false
+        ))
+        // Pre-attach the bootstrapped controller and process runID so the real runner reuses
+        // this scripted ACP process without spawning an external CLI binary.
+        session.providerSessionID = "monitor-acp-session"
+        session.acpController = controller
+        session.installRunID(UUID())
+
+        let cleanupFixture = Fixture(
+            viewModel: viewModel, manager: manager, session: session, candidate: candidate,
+            controller: controller, provider: provider, directory: directory, promptGate: nil
+        )
+        fixtures.append(cleanupFixture)
+        return RealFixture(
+            viewModel: viewModel, manager: manager, session: session, candidate: candidate,
+            controller: controller, provider: provider, scheduler: scheduler,
+            directory: directory, rpcLogURL: rpcLogURL, promptLogURL: promptLogURL
+        )
+    }
+
+    private func readRPCMethods(from url: URL) -> [String] {
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return raw.split(separator: "\n").compactMap { line in
+            guard let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["direction"] as? String == "request",
+                  let payload = obj["payload"] as? [String: Any],
+                  let method = payload["method"] as? String else { return nil }
+            return method
+        }
+    }
+
+    func testRefusalAfterInterruptReleasesHeldTerminal() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Prompt A initial", tabID: tabID)
+        let promptA = try await fixture.scheduler.waitForPrompt(1)
+        XCTAssertTrue(promptA.text.contains("Prompt A initial"))
+
+        // Inject a staged provider-switch handoff without proof while B waits at the idle gate,
+        // so after session/cancel settles A, B is refused at physical dispatch proof/acquire.
+        vm.test_beforeACPToolIdleWait = {
+            session.pendingHandoff.providerSwitchDelivery = .sending
+            session.pendingHandoff.isStagedForSend = true
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        vm.submitUserTurn(text: "Steer B refused after cancel", tabID: tabID)
+        try await fixture.scheduler.waitForCancel(1)
+
+        // F1: Without controller-owned publication deferral, the early count mask swallowed A's
+        // cancelled terminal and B's refusal leaves the run stuck in .running forever.
+        try await AsyncTestWait.waitUntil("run to settle to terminal after B refusal", timeout: 4.0) {
+            !session.runState.isActive
+        }
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2), "Refused B must never be written to wire")
+    }
+
+    func testNaturalCompletionDuringIdleWaitThenRefusalCompletesRun() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Prompt A natural", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        let idleEntered = expectation(description: "idle gate entered")
+        var releaseIdle: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            idleEntered.fulfill()
+            await withCheckedContinuation { releaseIdle = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        vm.submitUserTurn(text: "Steer B during natural completion", tabID: tabID)
+        await fulfillment(of: [idleEntered], timeout: 3.0)
+
+        // Complete A naturally while B is paused at the idle gate.
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+
+        // F1/F4: With the early count mask, A's natural terminal was swallowed and the run
+        // never transitions to .completed while idle gate is held.
+        try await AsyncTestWait.waitUntil("A natural completion reaches terminal", timeout: 4.0) {
+            !session.runState.isActive || fixture.scheduler.hasPrompt(2)
+        }
+        releaseIdle?.resume()
+
+        let promptB = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(promptB.text.contains("Steer B during natural completion"))
+        XCTAssertFalse(
+            promptB.text.contains("<interrupted_user_messages>"),
+            "Naturally completed A must not be framed as interrupted"
+        )
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("follow-up B settles to completed", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testConsecutiveComposerSteersRolloverWhileBOutstanding() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        try await AsyncTestWait.waitUntil("Antigravity prompt 1 or failure", timeout: 3.0) {
+            fixture.scheduler.hasPrompt(1) || session.runState == .failed
+        }
+        if session.runState == .failed {
+            let errorText = session.items.last(where: { $0.kind == .error })?.text ?? "unknown"
+            XCTFail("Antigravity prompt A failed before wire: \(errorText)")
+            return
+        }
+        let promptA = try await fixture.scheduler.waitForPrompt(1)
+        XCTAssertTrue(promptA.text.contains("Antigravity Prompt A"))
+        let originalRunID = try XCTUnwrap(session.runID)
+        let attemptA = try XCTUnwrap(session.activeRunAttemptID)
+
+        // B overlaps A without cancelling.
+        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        let promptB = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(promptB.text.contains("Antigravity Steer B"))
+
+        // C arrives while B is still outstanding.
+        vm.submitUserTurn(text: "Antigravity Follow-up C", tabID: tabID)
+
+        // Complete A late (superseded), then complete B.
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+
+        // C must roll over cleanly into a new attempt on the same process.
+        let promptC = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(promptC.text.contains("Antigravity Follow-up C"))
+        XCTAssertEqual(session.runID, originalRunID, "Rollover must reuse healthy process runID")
+        XCTAssertNotEqual(session.activeRunAttemptID, attemptA, "Rollover must start a distinct attempt")
+
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("C completes cleanly", timeout: 4.0) {
+            session.runState == .completed
+        }
+
+        let methods = readRPCMethods(from: fixture.rpcLogURL)
+        XCTAssertFalse(methods.contains("session/cancel"), "Antigravity must never send session/cancel")
+    }
+
+    func testWithdrawnManagedPredecessorNeverFramedIntoSuccessor() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Real Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        // Pause flush before dequeue so managed B is appended as an optimistic user row,
+        // then withdrawn/revoked before C is submitted.
+        let gateEntered = expectation(description: "idle wait entered")
+        var releaseGate: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            gateEntered.fulfill()
+            await withCheckedContinuation { releaseGate = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        let managedB = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Withdrawn Managed B"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        await fulfillment(of: [gateEntered], timeout: 3.0)
+
+        // Submit local C while B is still pending in queue (never written to wire).
+        vm.submitUserTurn(text: "Local Steer C", tabID: tabID)
+
+        // Revoke/withdraw B before releasing the flush.
+        if let managedBInstruction = session.pendingACPSteeringInstructions.first(where: { $0.managed != nil }) {
+            vm.runService.withdrawQueuedManagedACPSteering(
+                id: managedBInstruction.id,
+                session: session,
+                stopFence: AgentRunStartStopFence(session: session)
+            )
+        }
+        releaseGate?.resume()
+
+        let managedOutcome = await managedB.value
+        if case .delivered = managedOutcome {
+            XCTFail("Withdrawn managed B must not report delivered")
+        }
+
+        let promptC = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(promptC.text.contains("Local Steer C"))
+        XCTAssertTrue(promptC.text.contains("Real Prompt A"), "A was actually interrupted and should be framed")
+        XCTAssertFalse(
+            promptC.text.contains("Withdrawn Managed B"),
+            "F2: Withdrawn B must never be framed into successor C"
+        )
+
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("C completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testProviderErrorAfterWritingBWithdrawsQueuedCWithoutReplayingB() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        // Managed B is written to wire and held.
+        let managedB = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Uncertain Managed B"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        let promptB = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(promptB.text.contains("Uncertain Managed B"))
+
+        // Managed C arrives while B is outstanding.
+        let managedC = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Pending Managed C"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("C is queued while B is outstanding", timeout: 3.0) {
+            !session.pendingACPSteeringInstructions.isEmpty || !session.pendingInstructions.isEmpty
+        }
+
+        // B fails on transport (uncertain write B + failed terminal).
+        fixture.scheduler.fail(2, message: "transport failure during B")
+
+        let outcomeB = await managedB.value
+        let outcomeC = await managedC.value
+        guard case let .delivered(deliveryB) = outcomeB else {
+            return XCTFail("The write receipt must survive a later provider error: \(outcomeB)")
+        }
+        XCTAssertEqual(deliveryB.deliveryState, .providerPromptWritten)
+        if case .blocked(.steerNotAccepted) = outcomeC {
+            // Expected: C was never written and failed terminal must withdraw C cleanly without waiting 30s.
+        } else {
+            XCTFail("Expected C to be withdrawn (.blocked(.steerNotAccepted)) on B failure, got \(outcomeC)")
+        }
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3), "C must not auto-launch after failure and B must never replay")
+    }
+
+    func testConsecutiveComposerSteersCoalesceBeforeWrite() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        let idleEntered = expectation(description: "idle gate entered")
+        var releaseIdle: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            idleEntered.fulfill()
+            await withCheckedContinuation { releaseIdle = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        vm.submitUserTurn(text: "Coalesced Steer B", tabID: tabID)
+        await fulfillment(of: [idleEntered], timeout: 3.0)
+        vm.submitUserTurn(text: "Coalesced Steer C", tabID: tabID)
+        releaseIdle?.resume()
+
+        let promptBC = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(promptBC.text.contains("Coalesced Steer B"))
+        XCTAssertTrue(promptBC.text.contains("Coalesced Steer C"))
+        XCTAssertFalse(promptBC.text.contains("<interrupted_user_messages>"))
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("coalesced B+C completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+        XCTAssertFalse(readRPCMethods(from: fixture.rpcLogURL).contains("session/cancel"))
+    }
+
+    func testIdenticalDeliberateSteersNotDeduplicatedByText() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "continue", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        vm.submitUserTurn(text: "continue", tabID: tabID)
+        let promptB = try await fixture.scheduler.waitForPrompt(2)
+        XCTAssertTrue(
+            promptB.text.contains("<interrupted_user_messages>"),
+            "Identical deliberate text must still frame interrupted A by distinct source identity"
+        )
+        XCTAssertTrue(promptB.text.contains("<steering_messages>"))
+
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("identical steer completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testReplacementApprovalDoesNotWaitForPromptResponse() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Prompt A before approval", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        vm.submitUserTurn(text: "Steer B requesting approval", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        // While B's prompt RPC response is held, B issues a session/request_permission.
+        // Because replacement commit happens synchronously at frame write (no consumer suspension),
+        // the approval must surface and settle without deadlocking.
+        fixture.scheduler.requestPermission(2, requestID: 9001, title: "Run build check")
+        try await AsyncTestWait.waitUntil("approval presented while B response held", timeout: 4.0) {
+            session.pendingApproval != nil && session.runState == .waitingForApproval
+        }
+        let approval = try XCTUnwrap(session.pendingApproval)
+        guard case let .acp(approvalID) = approval.requestID else {
+            return XCTFail("Expected ACP approval request ID, got \(approval.requestID)")
+        }
+        await fixture.controller.respondToPermissionRequest(id: approvalID, decision: .accept)
+        try await fixture.scheduler.waitForPermissionResponse(9001)
+
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("B completes after approval", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testManagedCRetainedAcrossLongBResponse() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let originalRunID = try XCTUnwrap(session.runID)
+        let attemptA = try XCTUnwrap(session.activeRunAttemptID)
+
+        // Managed B is written and held.
+        let managedB = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Long running B"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        // Managed C arrives while B is still outstanding.
+        let managedC = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Managed C rollover"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("C queued during B", timeout: 3.0) {
+            !session.pendingACPSteeringInstructions.isEmpty || !session.pendingInstructions.isEmpty
+        }
+
+        // Complete A and B cleanly; C must roll over onto the same healthy process with a new attempt.
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        let promptC = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(promptC.text.contains("Managed C rollover"))
+        XCTAssertEqual(session.runID, originalRunID)
+        XCTAssertNotEqual(session.activeRunAttemptID, attemptA)
+
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("C completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+        let outcomeB = await managedB.value
+        let outcomeC = await managedC.value
+        guard case let .delivered(deliveryB) = outcomeB else {
+            return XCTFail("Expected B delivered, got \(outcomeB)")
+        }
+        XCTAssertEqual(deliveryB.deliveryState, .providerPromptWritten)
+        guard case let .delivered(deliveryC) = outcomeC else {
+            return XCTFail("Expected C delivered as queuedFollowUp, got \(outcomeC)")
+        }
+        XCTAssertEqual(deliveryC.deliveryState, .queuedFollowUp)
+    }
+
+    func testRevokingOneManagedRolloverSiblingPreservesHealthySiblings() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        // Hold B on wire so C1 (managed, later revoked) and C2 (managed, stays live) roll over together.
+        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        var c1Live = true
+        let c1Task = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Revoked Managed C1"),
+                liveness: {
+                    AgentSessionLinkSendLiveness(
+                        observerEndpointIsLive: c1Live,
+                        targetEndpointIsLive: true,
+                        targetWindowIsClosing: false
+                    )
+                },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("C1 queued", timeout: 3.0) {
+            session.pendingACPSteeringInstructions.count == 1
+        }
+        let c2Task = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Healthy Managed C2"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("C1 and C2 both queued", timeout: 3.0) {
+            session.pendingACPSteeringInstructions.count == 2
+        }
+
+        // Pause scheduled follow-up launch right before execution so we can revoke C1 after
+        // both C1 and C2 have already rolled over into the coalesced continuation instruction.
+        let followUpEntered = expectation(description: "scheduled follow-up entered")
+        var releaseFollowUp: CheckedContinuation<Void, Never>?
+        vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = {
+            vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil
+            followUpEntered.fulfill()
+            await withCheckedContinuation { releaseFollowUp = $0 }
+        }
+        defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        await fulfillment(of: [followUpEntered], timeout: 4.0)
+
+        // Revoke ONLY C1 before releasing the scheduled follow-up launch.
+        c1Live = false
+        releaseFollowUp?.resume()
+
+        // P2 #2: C2 must still be dispatched on wire without C1, and C1's attributed row must be withdrawn.
+        let promptC2 = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(promptC2.text.contains("Healthy Managed C2"), "Healthy sibling C2 must survive C1 revocation")
+        XCTAssertFalse(promptC2.text.contains("Revoked Managed C1"), "Revoked sibling C1 must not be sent")
+        XCTAssertFalse(session.items.contains { $0.text == "Revoked Managed C1" }, "Revoked C1 row must be withdrawn")
+        XCTAssertTrue(session.items.contains { $0.text == "Healthy Managed C2" }, "Healthy C2 row must remain")
+
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("C2 completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+        _ = await c1Task.value
+        _ = await c2Task.value
+    }
+
+    func testStopWithdrawsManagedEntriesOwnedByScheduledACPFollowUp() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        let managedC = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Scheduled Managed C"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("C queued", timeout: 3.0) {
+            session.pendingACPSteeringInstructions.count == 1
+        }
+
+        let followUpEntered = expectation(description: "scheduled follow-up entered")
+        var releaseFollowUp: CheckedContinuation<Void, Never>?
+        vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = {
+            vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil
+            followUpEntered.fulfill()
+            await withCheckedContinuation { releaseFollowUp = $0 }
+        }
+        defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        await fulfillment(of: [followUpEntered], timeout: 4.0)
+
+        // Explicit Stop while C is owned by `session.scheduledACPFollowUp`.
+        await vm.cancelAgentRun(tabID: tabID)
+        releaseFollowUp?.resume()
+        _ = await managedC.value
+
+        // P2 #3: Stop must withdraw the scheduled managed row and leave no scheduled follow-up or wire prompt 3.
+        XCTAssertFalse(
+            session.items.contains { $0.text == "Scheduled Managed C" },
+            "P2 #3: Stop must withdraw managed row owned by scheduledACPFollowUp"
+        )
+        XCTAssertNil(session.scheduledACPFollowUp)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(3))
+    }
+
+    func testRefusalAfterActualCancelRestoresLocalAndWithdrawsManagedWithoutStranding() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Prompt A to be cancelled", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        // Stage an unproved provider-switch handoff during idle wait so B cancels A,
+        // then is refused at physical dispatch acquire before writing B.
+        vm.test_beforeACPToolIdleWait = {
+            session.pendingHandoff.providerSwitchDelivery = .sending
+            session.pendingHandoff.isStagedForSend = true
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        vm.submitUserTurn(text: "Local replacement B refused after cancel", tabID: tabID)
+        try await fixture.scheduler.waitForCancel(1)
+
+        try await AsyncTestWait.waitUntil("run settles to cancelled", timeout: 4.0) {
+            session.runState == .cancelled
+        }
+
+        // P2 #4: Local replacement B must be restored to composer draft, NOT stranded in pendingInstructions!
+        XCTAssertTrue(
+            session.pendingInstructions.isEmpty,
+            "P2 #4: Refused post-cancel replacement must not be stranded in pendingInstructions"
+        )
+        XCTAssertTrue(
+            vm.draftRuntime.text(for: tabID).contains("Local replacement B refused after cancel"),
+            "P2 #4: Refused post-cancel local replacement must be restored to composer draft"
+        )
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2))
+    }
+
+    func testFullyRevokedManagedScheduledHeadAdvancesToHealthyNextInstruction() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        var headLive = true
+        let headTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Fully Revoked Head"),
+                liveness: {
+                    AgentSessionLinkSendLiveness(
+                        observerEndpointIsLive: headLive,
+                        targetEndpointIsLive: true,
+                        targetWindowIsClosing: false
+                    )
+                },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("Head queued", timeout: 3.0) {
+            session.pendingACPSteeringInstructions.count == 1
+        }
+
+        let followUpEntered = expectation(description: "scheduled follow-up entered")
+        var releaseFollowUp: CheckedContinuation<Void, Never>?
+        vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = {
+            vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil
+            followUpEntered.fulfill()
+            await withCheckedContinuation { releaseFollowUp = $0 }
+        }
+        defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        await fulfillment(of: [followUpEntered], timeout: 4.0)
+
+        // Append a healthy second instruction behind the scheduled managed head, then revoke the head.
+        let healthyInstruction = AgentRunPendingInstruction(
+            providerText: "Healthy FIFO Successor",
+            localDraftText: "Healthy FIFO Successor",
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        vm.runtimeSessionStore.continuation.scheduleTypedACPFollowUp(
+            session: session,
+            instruction: healthyInstruction,
+            launch: nil
+        )
+        headLive = false
+        releaseFollowUp?.resume()
+
+        // A2: Revoking the entire head must withdraw the head and advance cleanly to the healthy FIFO successor.
+        let promptSuccessor = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(promptSuccessor.text.contains("Healthy FIFO Successor"), "Healthy FIFO successor must launch when revoked head is skipped")
+        XCTAssertFalse(promptSuccessor.text.contains("Fully Revoked Head"), "Revoked head must not be sent")
+        XCTAssertFalse(session.items.contains { $0.text == "Fully Revoked Head" }, "Revoked head row must be withdrawn")
+
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Successor completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+        _ = await headTask.value
+    }
+
+    func testTypedRolloverPreservesManagedProvenanceForSubsequentInterrupt() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let attempt1 = try XCTUnwrap(session.activeRunAttemptID)
+
+        // Hold active steering before MCP idle wait so Prompt A deterministically completes naturally
+        // and Managed C rolls over into a successor typed ACP run attempt (not active steering).
+        let steeringHeld = expectation(description: "active steering held before idle wait")
+        var releaseSteering: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            vm.test_beforeACPToolIdleWait = nil
+            steeringHeld.fulfill()
+            await withCheckedContinuation { releaseSteering = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        var managedLive = true
+        let managedTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Rolled-over Managed C"),
+                liveness: {
+                    AgentSessionLinkSendLiveness(
+                        observerEndpointIsLive: managedLive,
+                        targetEndpointIsLive: true,
+                        targetWindowIsClosing: false
+                    )
+                },
+                commitAuthorization: { .committed }
+            )
+        }
+        await fulfillment(of: [steeringHeld], timeout: 4.0)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2), "Managed C must not active-steer Prompt A")
+
+        // Complete prompt 1 naturally and wait until Managed C launches in a successor typed ACP
+        // attempt BEFORE releasing the paused attempt-1 steering gate so active cancellation can
+        // never race ahead of prompt 1's completion.
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let prompt2 = try await fixture.scheduler.waitForPrompt(2)
+        let attempt2 = try XCTUnwrap(session.activeRunAttemptID)
+        XCTAssertNotEqual(attempt2, attempt1, "A4: Managed C must launch in a successor run attempt via typed rollover")
+        releaseSteering?.resume()
+        XCTAssertTrue(prompt2.text.contains("Rolled-over Managed C"))
+        let outcomeC = await managedTask.value
+        guard case let .delivered(deliveryC) = outcomeC else {
+            return XCTFail("Expected Managed C delivered, got \(outcomeC)")
+        }
+        XCTAssertEqual(deliveryC.deliveryState, .queuedFollowUp)
+
+        // Revoke the managed link BEFORE interrupting prompt 2 with local steer D.
+        // B1: Prompt 2's ledger must have preserved Managed C's managed provenance so revoking its
+        // link excludes Managed C from D's <interrupted_user_messages> replay!
+        managedLive = false
+        vm.submitUserTurn(text: "Local Steer D", tabID: tabID)
+        try await fixture.scheduler.waitForCancel(1)
+        let prompt3 = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(prompt3.text.contains("Local Steer D"))
+        XCTAssertFalse(
+            prompt3.text.contains("Rolled-over Managed C"),
+            "B1: Typed rollover must preserve managed provenance so revoked managed turn is not replayed"
+        )
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("D completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testTypedRolloverPreservesLiveManagedProvenanceForSubsequentInterrupt() async throws {
+        let fixture = try await makeRealFixture(providerID: .openCode)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "OpenCode Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+        let attempt1 = try XCTUnwrap(session.activeRunAttemptID)
+
+        let steeringHeld = expectation(description: "active steering held before idle wait")
+        var releaseSteering: CheckedContinuation<Void, Never>?
+        vm.test_beforeACPToolIdleWait = {
+            vm.test_beforeACPToolIdleWait = nil
+            steeringHeld.fulfill()
+            await withCheckedContinuation { releaseSteering = $0 }
+        }
+        defer { vm.test_beforeACPToolIdleWait = nil }
+
+        let managedTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Live Rolled-over Managed C"),
+                liveness: { Self.liveness },
+                commitAuthorization: { .committed }
+            )
+        }
+        await fulfillment(of: [steeringHeld], timeout: 4.0)
+        XCTAssertFalse(fixture.scheduler.hasPrompt(2), "Managed C must not active-steer Prompt A")
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        let prompt2 = try await fixture.scheduler.waitForPrompt(2)
+        let attempt2 = try XCTUnwrap(session.activeRunAttemptID)
+        XCTAssertNotEqual(attempt2, attempt1, "Managed C must launch in a successor run attempt via typed rollover")
+        releaseSteering?.resume()
+        XCTAssertTrue(prompt2.text.contains("Live Rolled-over Managed C"))
+        let outcomeC = await managedTask.value
+        guard case let .delivered(deliveryC) = outcomeC else {
+            return XCTFail("Expected Managed C delivered, got \(outcomeC)")
+        }
+        XCTAssertEqual(deliveryC.deliveryState, .queuedFollowUp)
+
+        // Positive control: when the rolled-over managed link remains live, interrupting prompt 2
+        // with local steer D MUST replay Managed C in <interrupted_user_messages>.
+        vm.submitUserTurn(text: "Local Steer D", tabID: tabID)
+        try await fixture.scheduler.waitForCancel(1)
+        let prompt3 = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(prompt3.text.contains("Local Steer D"))
+        XCTAssertTrue(
+            prompt3.text.contains("Live Rolled-over Managed C"),
+            "Live rolled-over managed turn provenance must be replayed on subsequent interrupt"
+        )
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("D completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+    }
+
+    func testTokenQueueRemainsAlignedOnRejectedACPSteeringSettlement() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        session.runState = .running
+        let s1 = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            providerText: "Steer 1", attachments: [], taggedFileAttachments: [],
+            draftText: "Steer 1", optimisticUserItemID: nil, createdAt: Date()
+        )
+        let s2 = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            providerText: "Steer 2", attachments: [], taggedFileAttachments: [],
+            draftText: "Steer 2", optimisticUserItemID: nil, createdAt: Date()
+        )
+        session.pendingACPSteeringInstructions = [s1, s2]
+        session.pendingNonCodexUserInputTokenQueue = [11, 22]
+
+        fixture.viewModel.runService.settleRejectedACPSteeringSubmission(
+            id: s1.id, session: session, stopFence: AgentRunStartStopFence(session: session)
+        )
+        XCTAssertEqual(session.pendingACPSteeringInstructions.map(\.id), [s2.id])
+        XCTAssertEqual(
+            session.pendingNonCodexUserInputTokenQueue, [22],
+            "B7/B11: settleRejectedACPSteeringSubmission must remove aligned token queue entry"
+        )
+    }
+
+    func testScheduledStopWithdrawalMarksSessionDirtyBeforeScheduleSave() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let tabID = session.tabID
+        let attribution = request("Scheduled Managed Row").attribution
+        let row = AgentChatItem.user(
+            "Scheduled Managed Row",
+            sequenceIndex: 1,
+            crossSessionAttribution: attribution
+        )
+        session.appendItem(row)
+        session.isDirty = false
+
+        let managed = AgentTabSession.ACPSteeringManagedContext(
+            sink: AgentSessionLinkManagedSteerSink(),
+            attributedItemID: row.id,
+            endpoint: fixture.candidate.domainEndpoint,
+            attribution: attribution,
+            liveness: { Self.liveness }
+        )
+        let instruction = AgentRunPendingInstruction(
+            providerText: "Scheduled Managed Row",
+            localDraftText: nil,
+            stopFence: AgentRunStartStopFence(session: session),
+            acpManagedContext: .init(
+                segments: [.init(
+                    id: UUID(), targetRunID: nil, targetRunAttemptID: nil, providerText: "Scheduled Managed Row",
+                    attachments: [], taggedFileAttachments: [],
+                    draftText: "", optimisticUserItemID: row.id, createdAt: Date(), managed: managed
+                )]
+            )
+        )
+        session.scheduledACPFollowUp = .init(
+            id: UUID(), instruction: instruction, stopFence: AgentRunStartStopFence(session: session)
+        )
+
+        final class DirtySaveScheduleRecorder: AgentModePerfRecording, @unchecked Sendable {
+            private let fallback = NoopAgentModePerfRecorder()
+            let expectedTabID: UUID
+            var dirtyValuesOnScheduleSave: [String] = []
+            init(expectedTabID: UUID) {
+                self.expectedTabID = expectedTabID
+            }
+
+            var isEnabled: Bool {
+                true
+            }
+
+            func timestampMSIfEnabled() -> Double? {
+                1
+            }
+
+            func timestampMS() -> Double {
+                fallback.timestampMS()
+            }
+
+            func elapsedMS(since startMS: Double) -> Double {
+                fallback.elapsedMS(since: startMS)
+            }
+
+            func formatMS(_ value: Double) -> String {
+                fallback.formatMS(value)
+            }
+
+            func formatElapsedMS(since startMS: Double) -> String {
+                fallback.formatElapsedMS(since: startMS)
+            }
+
+            func shortID(_ id: UUID?) -> String {
+                fallback.shortID(id)
+            }
+
+            func counterKey(_ base: String, source: String?) -> String {
+                fallback.counterKey(base, source: source)
+            }
+
+            func increment(_: String, tabID _: UUID?, by _: Int) {}
+            func event(_ name: String, tabID: UUID?, fields: [String: String]) {
+                if name == "save.schedule", tabID == expectedTabID, let dirty = fields["dirty"] {
+                    dirtyValuesOnScheduleSave.append(dirty)
+                }
+            }
+
+            func durationEvent(_: String, startMS _: Double?, tabID _: UUID?, fields _: [String: String]) {}
+            func recordStoreUpdate(_: String, published _: Bool, details _: [String: String]) {}
+            func recordConversationReplay(_: AgentPerfConversationReplayEvent, startMS _: Double?) {}
+            func beginSidebarDelete(_: AgentPerfSidebarDeleteBeginContext) -> UUID {
+                UUID()
+            }
+
+            func markSidebarDeleteVisibleRemoved(tabID _: UUID, source _: String, fields _: [String: String]) {}
+            func markSidebarDeleteAgentCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
+            func markSidebarDeleteFullCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
+            func cancelSidebarDeleteTracking(tabID _: UUID, source _: String, fields _: [String: String]) {}
+            func recordSessionSnapshot(tabID _: UUID, fields _: [String: AgentPerfSnapshotValue]) {}
+            func recordCodexLifecyclePhase(_: AgentPerfCodexLifecyclePhase, outcome _: AgentPerfCodexLifecycleOutcome, startMS _: Double?, tabID _: UUID, transportGeneration _: UInt64?) {}
+        }
+        let recorder = DirtySaveScheduleRecorder(expectedTabID: tabID)
+        let previousRecorder = fixture.viewModel.runtimeSessionStore.persistence.perfRecorder
+        fixture.viewModel.runtimeSessionStore.persistence.perfRecorder = recorder
+        defer { fixture.viewModel.runtimeSessionStore.persistence.perfRecorder = previousRecorder }
+
+        fixture.viewModel.runService.withdrawQueuedWorkForManagedStop(tabID: tabID, session: session)
+        XCTAssertFalse(recorder.dirtyValuesOnScheduleSave.isEmpty, "Expected scheduleSave to be called on managed row removal")
+        XCTAssertTrue(
+            recorder.dirtyValuesOnScheduleSave.allSatisfy { $0 == "true" },
+            "B8: session.isDirty must be true BEFORE every scheduleSave during scheduled Stop withdrawal; got \(recorder.dirtyValuesOnScheduleSave)"
+        )
+    }
+
+    func testFullyRevokedManagedScheduledHeadAdvancesToCanonicalPendingInstruction() async throws {
+        let fixture = try await makeRealFixture(providerID: .antigravity)
+        let vm = fixture.viewModel
+        let session = fixture.session
+        let tabID = session.tabID
+
+        vm.submitUserTurn(text: "Antigravity Prompt A", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(1)
+
+        vm.submitUserTurn(text: "Antigravity Steer B", tabID: tabID)
+        _ = try await fixture.scheduler.waitForPrompt(2)
+
+        var headLive = true
+        let headTask = Task {
+            await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: fixture.candidate,
+                request: self.request("Revoked Scheduled Head"),
+                liveness: {
+                    AgentSessionLinkSendLiveness(
+                        observerEndpointIsLive: headLive,
+                        targetEndpointIsLive: true,
+                        targetWindowIsClosing: false
+                    )
+                },
+                commitAuthorization: { .committed }
+            )
+        }
+        try await AsyncTestWait.waitUntil("Head queued", timeout: 3.0) {
+            session.pendingACPSteeringInstructions.count == 1
+        }
+
+        let followUpEntered = expectation(description: "scheduled follow-up entered")
+        var releaseFollowUp: CheckedContinuation<Void, Never>?
+        vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = {
+            vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil
+            followUpEntered.fulfill()
+            await withCheckedContinuation { releaseFollowUp = $0 }
+        }
+        defer { vm.runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = nil }
+
+        fixture.scheduler.complete(1, stopReason: "end_turn")
+        fixture.scheduler.complete(2, stopReason: "end_turn")
+        await fulfillment(of: [followUpEntered], timeout: 4.0)
+
+        // Place a healthy successor in canonical `session.pendingInstructions` (NOT `scheduled.queuedInstructions`),
+        // then revoke the scheduled head so zero segments survive.
+        let canonicalSuccessor = AgentRunPendingInstruction(
+            providerText: "Canonical Pending Successor",
+            localDraftText: "Canonical Pending Successor",
+            stopFence: AgentRunStartStopFence(session: session)
+        )
+        session.pendingInstructions.append(canonicalSuccessor)
+        headLive = false
+        releaseFollowUp?.resume()
+
+        // A1: Revoked scheduled head must advance cleanly to the canonical `session.pendingInstructions` successor.
+        let promptSuccessor = try await fixture.scheduler.waitForPrompt(3)
+        XCTAssertTrue(promptSuccessor.text.contains("Canonical Pending Successor"), "Canonical pending successor must not be stranded")
+        XCTAssertFalse(promptSuccessor.text.contains("Revoked Scheduled Head"))
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+        fixture.scheduler.complete(3, stopReason: "end_turn")
+        try await AsyncTestWait.waitUntil("Canonical successor completes", timeout: 4.0) {
+            session.runState == .completed
+        }
+        _ = await headTask.value
+    }
+
+    func testFailBeforeProviderStartupSettlesQueuedACPSteeringAndClosesLedger() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let tabID = session.tabID
+        let ownership = try XCTUnwrap(session.activeRunOwnership)
+        let ledger = try XCTUnwrap(session.acpSteeringAttemptLedger)
+        let controller = try XCTUnwrap(session.acpController)
+
+        // Force workspace resolution to throw inside `submitActiveACPPromptIfSupported` -> `failBeforeProviderStartup`.
+        session.worktreeBindings = [
+            AgentSessionWorktreeBinding(
+                id: UUID().uuidString,
+                repositoryID: "repo",
+                repoKey: "repo",
+                logicalRootPath: fixture.directory.path,
+                worktreeID: "missing",
+                worktreeRootPath: "/var/empty/repoprompt-missing-worktree-\(UUID().uuidString)",
+                source: "test"
+            )
+        ]
+        let queuedLocal = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: ownership.attemptID,
+            providerText: "Local steer stranded on startup failure",
+            attachments: [], taggedFileAttachments: [],
+            draftText: "Local steer stranded on startup failure",
+            optimisticUserItemID: nil, createdAt: Date()
+        )
+        session.pendingACPSteeringInstructions = [queuedLocal]
+
+        let sent = await fixture.viewModel.runService.submitActiveACPPromptIfSupported(
+            session: session,
+            messageForRun: "Trigger workspace error",
+            attachments: [],
+            targetRunID: session.runID,
+            targetRunAttemptID: ownership.attemptID,
+            targetController: controller
+        )
+        XCTAssertFalse(sent)
+        XCTAssertEqual(session.runState, .failed)
+        XCTAssertTrue(ledger.isClosed, "A2: failBeforeProviderStartup must close ACP steering attempt ledger")
+        XCTAssertNil(session.acpSteeringAttemptLedger)
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty, "A2: failBeforeProviderStartup must settle queued ACP steering")
+        XCTAssertTrue(
+            fixture.viewModel.draftRuntime.text(for: tabID).contains("Local steer stranded on startup failure"),
+            "A2: failBeforeProviderStartup must restore local queued steering draft"
+        )
+    }
+
+    func testMultiGroupACPSteeringRolloverPreservesIntraBatchFIFOOrder() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let runID = try XCTUnwrap(session.runID)
+        let attemptID = try XCTUnwrap(session.activeRunAttemptID)
+        let stopFence = AgentRunStartStopFence(session: session)
+        session.pendingInstructions = ["Existing follow-up"]
+
+        // Two distinct groups (different `skipsSlashExpansion`) rolled over in one batch must
+        // preserve FIFO order ahead of existing existing follow-ups.
+        let firstSteer = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: runID, targetRunAttemptID: attemptID,
+            providerText: "Rollover 1", attachments: [], taggedFileAttachments: [],
+            draftText: "Rollover 1", optimisticUserItemID: nil, createdAt: Date(),
+            skipsSlashExpansion: false
+        )
+        let secondSteer = AgentTabSession.ACPSteeringInstruction(
+            id: UUID(), targetRunID: runID, targetRunAttemptID: attemptID,
+            providerText: "Rollover 2", attachments: [], taggedFileAttachments: [],
+            draftText: "Rollover 2", optimisticUserItemID: nil, createdAt: Date(),
+            skipsSlashExpansion: true
+        )
+        session.pendingACPSteeringInstructions = [firstSteer, secondSteer]
+
+        fixture.viewModel.test_resumeStaleACPFlush(
+            session: session, runID: runID, runAttemptID: attemptID, stopFence: stopFence
+        )
+
+        XCTAssertEqual(
+            session.pendingInstructions.map(\.providerText),
+            ["Rollover 1", "Rollover 2", "Existing follow-up"],
+            "Multi-group ACP steering rollover must preserve intra-batch FIFO order ahead of existing follow-ups"
+        )
     }
 }

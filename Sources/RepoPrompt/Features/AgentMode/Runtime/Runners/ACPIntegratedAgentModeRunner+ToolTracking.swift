@@ -13,6 +13,13 @@ extension ACPIntegratedAgentModeRunner {
     @MainActor
     final class ToolTrackingState {
         fileprivate var controllerByTabID: [UUID: AgentToolTrackingController] = [:]
+        fileprivate var ownerByTabID: [UUID: AgentRunOwnership] = [:]
+
+        func tracker(for tabID: UUID, ownership: AgentRunOwnership, runID: UUID) -> AgentToolTrackingController? {
+            guard ownerByTabID[tabID] == ownership, runIDByTabID[tabID] == runID else { return nil }
+            return controllerByTabID[tabID]
+        }
+
         fileprivate var runIDByTabID: [UUID: UUID] = [:]
         fileprivate let correlation = ACPToolCorrelationState()
     }
@@ -82,38 +89,57 @@ extension ACPIntegratedAgentModeRunner {
         runID: UUID,
         clientNameHint: String
     ) async {
-        guard session.runID == runID, session.runState.isActive else { return }
+        guard let owner = session.activeRunOwnership,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+              session.runState.isActive
+        else { return }
         #if DEBUG
             print("[ACPAgentRunToolTracking] ACP startToolTracking session=\(session.activeAgentSessionID?.uuidString ?? "nil") tab=\(session.tabID.uuidString) agent=\(session.selectedAgent.rawValue) runID=\(runID.uuidString) clientHint=\(clientNameHint)")
         #endif
+        let previousController = toolTrackingState.controllerByTabID[session.tabID]
         resetACPToolCorrelation(for: session.tabID)
         toolTrackingState.runIDByTabID[session.tabID] = runID
-        let controller = toolTrackingState.controllerByTabID[session.tabID] ?? {
-            let c = AgentToolTrackingController()
-            toolTrackingState.controllerByTabID[session.tabID] = c
-            return c
-        }()
+        toolTrackingState.ownerByTabID[session.tabID] = owner
+        let controller = AgentToolTrackingController()
+        toolTrackingState.controllerByTabID[session.tabID] = controller
+        let isTrackerCurrent = { [weak self, weak session, weak controller] () -> Bool in
+            guard let self, let session, let controller else { return false }
+            return session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                && toolTrackingState.controllerByTabID[session.tabID] === controller
+                && toolTrackingState.ownerByTabID[session.tabID] == owner
+        }
+        if let previousController {
+            await previousController.stopTracking()
+            guard isTrackerCurrent() else { return }
+        }
         await controller.startTracking(
             runID: runID,
+            attemptID: owner.attemptID,
             clientNameHint: clientNameHint,
             onCalled: { [weak self, weak session] invocationID, toolName, args in
-                guard let self, let session else { return }
+                guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
             },
             onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
-                guard let self, let session else { return }
+                guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
             }
         )
+        if !isTrackerCurrent() {
+            await controller.stopTracking()
+        }
     }
 
     func prepareToolTrackingTeardown(
         for session: AgentTabSession,
+        matchingOwnership: AgentRunOwnership? = nil,
         matchingRunID: UUID? = nil
     ) -> AgentRunAttemptTerminalResources.Teardown? {
         if let matchingRunID, toolTrackingState.runIDByTabID[session.tabID] != matchingRunID {
             return nil
         }
+        if let matchingOwnership, toolTrackingState.ownerByTabID[session.tabID] != matchingOwnership { return nil }
+        toolTrackingState.ownerByTabID.removeValue(forKey: session.tabID)
         toolTrackingState.runIDByTabID.removeValue(forKey: session.tabID)
         guard let controller = toolTrackingState.controllerByTabID.removeValue(forKey: session.tabID) else { return nil }
         resetACPToolCorrelation(for: session.tabID)
