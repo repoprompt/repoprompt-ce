@@ -12,12 +12,16 @@ final class AgentRepromptSubmissionTests: XCTestCase {
     func testHiddenRepromptPublishesConfigurationAndKeepsEnabledUnavailableIntentReachable() async throws {
         let files = WorkspaceFilesViewModel()
         let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let api = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+        let api = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
+        )
         let prompt = PromptViewModel(
             fileManager: files, apiSettingsViewModel: api, windowID: -1,
-            settingsManager: WindowSettingsManager(windowID: -1)
+            settingsManager: WindowSettingsManager(windowID: -1), refreshAvailableModelsOnInit: false
         )
-        await prompt.awaitInitialModelRefreshCompletion()
         let fixture = try await AgentRepromptTestFixture(promptManager: prompt)
         defer { fixture.cleanUp() }
         let viewModel = fixture.viewModel
@@ -32,7 +36,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         viewModel.setRepromptModelRaw(AIModel.gpt61SolLow.rawValue)
         XCTAssertNil(viewModel.ui.statusPills.snapshot.reprompt.resolvedModel)
         modelAvailable = true
-        prompt.refreshModelSelectionState()
+        prompt.setAvailableModels([.gpt61SolLow])
         try await AsyncTestWait.waitUntil("hidden Re-prompt resolves updated catalog", timeout: 5) {
             viewModel.ui.statusPills.snapshot.reprompt.resolvedModel == .gpt61SolLow
         }
@@ -46,7 +50,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
 
         fixture.store.setOptionalToolbarButton(button, shown: false)
         modelAvailable = false
-        prompt.refreshModelSelectionState()
+        prompt.setAvailableModels([])
         try await AsyncTestWait.waitUntil("enabled Re-prompt observes lost model", timeout: 5) {
             !viewModel.ui.statusPills.snapshot.reprompt.isAvailable
         }
