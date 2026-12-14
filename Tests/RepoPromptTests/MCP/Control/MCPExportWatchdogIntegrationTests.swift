@@ -1515,7 +1515,7 @@ import XCTest
         }
 
         private func withReadyRunCatalogAgent(
-            prepareInitialList: (@MainActor @Sendable (ServerNetworkManager, UUID) async throws -> Void)? = nil,
+            prepareInitialList: (@MainActor @Sendable (ServerNetworkManager, UUID, PersistentMCPTestSocketClient) async throws -> Void)? = nil,
             _ body: (ServerNetworkManager, QueuedSessionAdminAgent, MCPRunRoutingCleanupReceipt, AgentSessionLinkRunCatalogRouteToken) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -1561,10 +1561,10 @@ import XCTest
                     )
                     let receipt = try XCTUnwrap(installedReceipt)
                     preparedReceipt = receipt
-                    let beforeInitialToolList: (@Sendable () async throws -> Void)?
+                    let beforeInitialToolList: (@Sendable (PersistentMCPTestSocketClient) async throws -> Void)?
                     var requiredToolNames: Set<String> = [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
                     if let prepareInitialList {
-                        beforeInitialToolList = { try await prepareInitialList(manager, runID) }
+                        beforeInitialToolList = { try await prepareInitialList(manager, runID, $0) }
                         requiredToolNames.insert(MCPWindowToolName.agentSessionLink)
                     } else {
                         beforeInitialToolList = nil
@@ -1754,9 +1754,59 @@ import XCTest
             }
         }
 
+        func testSlowFirstCatalogListResamplesInvalidatedResponse() async throws {
+            try await checkSlowFirstCatalogList(invalidateAgain: false)
+        }
+
+        func testSlowFirstCatalogListRejectsTwoInvalidatedResponses() async throws {
+            try await checkSlowFirstCatalogList(invalidateAgain: true)
+        }
+
+        private func checkSlowFirstCatalogList(invalidateAgain: Bool) async throws {
+            let invalidations = OSAllocatedUnfairLock(initialState: 0)
+            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID, client in
+                let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                let route = try XCTUnwrap(liveRoute)
+                await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                    anyActive: [route.observerEndpoint], outbound: [route.observerEndpoint]
+                )
+                await manager.notifyToolListChangedForAgentSession(route.observerEndpoint.sessionID, forceRelist: true)
+                let before = await manager.debugRunCatalogProjection(for: runID)
+                await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                    // The elapsed time is the input. Cross the 400 ms retry window at the commit fence.
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if invalidateAgain {
+                        await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                            await manager.advanceRunCatalogCausalWatermark(for: runID)
+                            invalidations.withLock { $0 += 1 }
+                        }
+                    }
+                    await manager.advanceRunCatalogCausalWatermark(for: runID)
+                    invalidations.withLock { $0 += 1 }
+                }
+                if invalidateAgain {
+                    let response = try await client.request(method: "tools/list", params: [:])
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any])
+                    XCTAssertTrue((error["message"] as? String)?.contains("Tool catalog not ready. Please retry.") == true)
+                    XCTAssertEqual(invalidations.withLock { $0 }, 2)
+                    let rejected = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(rejected, before)
+                    // The fixture's normal list now verifies recovery on a separate request.
+                }
+            }) { manager, agent, _, route in
+                XCTAssertEqual(invalidations.withLock { $0 }, invalidateAgain ? 2 : 1)
+                let latest = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertEqual(latest?.routeToken, route)
+                XCTAssertEqual(latest?.returnedCatalog?[MCPWindowToolName.agentSessionLink]?.count, 1)
+            }
+        }
+
         func testFirstCatalogListResamplesAfterPreexistingInvalidation() async throws {
             let invalidatedInitialSamples = OSAllocatedUnfairLock(initialState: 0)
-            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID in
+            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID, _ in
                 let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
                 let route = try XCTUnwrap(liveRoute)
                 await manager.debugSetSessionLinkCatalogEndpointsForTesting(
@@ -6547,7 +6597,7 @@ import XCTest
                 "bind_context"
             ],
             retryCatalogDiscoveryForRunID: UUID? = nil,
-            beforeInitialToolList: (@Sendable () async throws -> Void)? = nil
+            beforeInitialToolList: (@Sendable (PersistentMCPTestSocketClient) async throws -> Void)? = nil
         ) async throws -> PersistentMCPTestEndpoint {
             let connectionID = UUID()
             let sessionToken = overrideSessionToken ?? "persistent-mcp-distinct-\(label)-\(UUID().uuidString)"
@@ -6641,7 +6691,7 @@ import XCTest
                 _ = try MCPExportWatchdogIntegrationTests.responseObject(from: initialize)
                 try await startTask.value
                 try client.sendNotification(method: "notifications/initialized", params: [:])
-                try await beforeInitialToolList?()
+                try await beforeInitialToolList?(client)
                 let initialNames = try await endpoint.requestToolNames(
                     ordinal: 1, trigger: .initial, retryRunID: retryCatalogDiscoveryForRunID, networkManager: networkManager
                 )
