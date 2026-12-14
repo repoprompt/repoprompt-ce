@@ -43,7 +43,7 @@ final class AgentSessionHostWorkspaceActivation {
         _ = await files.releaseSessionWorktreeOwnership(ifOwnedBy: token)
     }
 
-    private var savedTitle: String?
+    private(set) var savedTitle: String?
     private var savedPrompt: (text: String, clearsOverride: Bool)?
     private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
@@ -387,6 +387,77 @@ final class AgentSessionHostWorkspaceActivation {
         guard outcome.errorCode == nil, let after = outcome.workspace,
               after.document.contentDigest == document.contentDigest else { throw AgentHostWorkspaceResources.Failure.contextChanged }
         return after
+    }
+
+    enum HostTabNameCommitResult: Equatable {
+        case unchanged
+        case applied(snapshot: DomainWorkspaceSnapshot?, name: String)
+    }
+
+    /// Automatic session naming via `set_status` applies only while the target tab still carries
+    /// a default placeholder title, never overwriting manual or already-assigned names.
+    func commitHostTabNameIfDefault(
+        _ name: String,
+        command: AgentSessionRuntimeStore.Command,
+        connectionID: UUID,
+        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+    ) async throws -> HostTabNameCommitResult {
+        for _ in 0 ..< 4 {
+            guard await validatesOrigin() else {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
+            try command.requireCurrent()
+            guard !Task.isCancelled, isCurrent, hostBinding?.scope === command.writer.scope,
+                  let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
+                  snapshot.health != .removed,
+                  let original = executionTab(in: snapshot, command: command)
+            else {
+                throw AgentHostWorkspaceResources.Failure.contextChanged
+            }
+            if let savedTarget {
+                guard original.hasDefaultName, ComposeTabState.isDefaultName(savedTarget.entry.name), original.name != name else {
+                    return .unchanged
+                }
+                savedTitle = name
+                return .applied(snapshot: nil, name: name)
+            }
+            guard original.hasDefaultName, original.name != name else {
+                return .unchanged
+            }
+            let tabID = command.writer.session.tabID
+            guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
+                  var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
+            else {
+                throw AgentHostWorkspaceResources.Failure.contextChanged
+            }
+            guard workspace.composeTabs[index].hasDefaultName, workspace.composeTabs[index].name != name else {
+                return .unchanged
+            }
+            workspace.composeTabs[index].name = name
+            workspace.composeTabs[index].lastModified = Date()
+            let document = try DomainWorkspaceDocument.decode(
+                documentBytes: JSONEncoder().encode(workspace),
+                fileURL: snapshot.document.fileURL
+            )
+            let outcome = await authority.store.replaceWorkingContext(
+                document: document,
+                workspaceRevision: snapshot.revisions.workingRevision,
+                contextRevision: context.revisions.workingRevision,
+                connectionID: connectionID,
+                validatesOrigin: validatesOrigin
+            )
+            if outcome.errorCode == nil, let after = outcome.workspace,
+               after.document.contentDigest == document.contentDigest
+            {
+                return .applied(snapshot: after, name: name)
+            }
+            if outcome.errorCode == .stateConflict {
+                continue
+            }
+            throw AgentHostWorkspaceResources.Failure.contextChanged
+        }
+        throw AgentHostWorkspaceResources.Failure.contextChanged
     }
 
     var modelAvailability: AgentModelCatalog.AvailabilityContext? {

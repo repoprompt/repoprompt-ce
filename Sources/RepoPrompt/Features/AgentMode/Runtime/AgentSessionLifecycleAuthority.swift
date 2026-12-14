@@ -462,6 +462,7 @@ final class AgentSessionLifecycleAuthority {
                 }
             }
             indexTabs()
+            var preservedTabsByID: [UUID: ComposeTabState] = [:]
             for claim in workspaceClaims {
                 let tabID = claim.identity.tabID
                 if let sessionID = claim.identity.sessionID {
@@ -478,11 +479,23 @@ final class AgentSessionLifecycleAuthority {
                     if let previousSessionID = next.composeTabs[index].activeAgentSessionID {
                         sessionCarriers[previousSessionID]?.remove(index)
                     }
-                    next.composeTabs[index] = claim.tab
-                    if let sessionID = claim.tab.activeAgentSessionID {
+                    var preserved = claim.tab
+                    // A canonical rename from a default placeholder title on the same live carrier
+                    // (e.g. independent-host `set_status`) must project through rather than being
+                    // reverted to the stale default name.
+                    if preserved.hasDefaultName,
+                       !next.composeTabs[index].hasDefaultName,
+                       next.composeTabs[index].activeAgentSessionID == claim.identity.sessionID
+                    {
+                        preserved.name = next.composeTabs[index].name
+                        preserved.lastModified = max(preserved.lastModified, next.composeTabs[index].lastModified)
+                    }
+                    preservedTabsByID[tabID] = preserved
+                    next.composeTabs[index] = preserved
+                    if let sessionID = preserved.activeAgentSessionID {
                         sessionCarriers[sessionID, default: []].insert(index)
                     }
-                    if claim.tab.id != tabID { indexTabs() }
+                    if preserved.id != tabID { indexTabs() }
                 } else if let localIndex = currentIndicesByID[tabID] {
                     next.composeTabs.insert(claim.tab, at: min(localIndex, next.composeTabs.count))
                     // Structural repair shifts positions; ordinary overlays never rebuild.
@@ -502,7 +515,8 @@ final class AgentSessionLifecycleAuthority {
             protectedWorkspaceIDs.insert(workspaceID)
             let changedClaims = workspaceClaims.filter { claim in
                 let previousTab = previousTabsByID[claim.identity.tabID]
-                return previousTab != claim.tab
+                let expectedTab = preservedTabsByID[claim.identity.tabID] ?? claim.tab
+                return previousTab != expectedTab
                     || previousStashedTabIDs.contains(claim.identity.tabID)
             }
             protectedClaimCount += changedClaims.count

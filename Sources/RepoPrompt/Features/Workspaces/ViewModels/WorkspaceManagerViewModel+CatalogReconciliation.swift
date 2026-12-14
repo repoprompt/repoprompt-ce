@@ -730,6 +730,27 @@ extension WorkspaceManagerViewModel {
         reconcileProjectedWorkspaceSelection(
             preferredActiveWorkspaceID: preferredActiveWorkspaceID
         )
+        if !isSwitchingWorkspace,
+           let active = activeWorkspace,
+           promptViewModel.sidebarWorkspaceSnapshot?.workspaceID == active.id
+        {
+            let previousNamesByID = Dictionary(
+                promptViewModel.currentComposeTabs.map { ($0.id, $0.name) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            if promptViewModel.currentComposeTabs != active.composeTabs
+                || promptViewModel.currentStashedTabs != active.stashedTabs
+            {
+                promptViewModel.refreshComposeTabsFromWorkspace(active)
+                for tab in active.composeTabs where previousNamesByID[tab.id] != nil && previousNamesByID[tab.id] != tab.name {
+                    NotificationCenter.default.post(
+                        name: .composeTabNameChanged,
+                        object: nil,
+                        userInfo: ["tabID": tab.id, "windowID": promptViewModel.windowID, "name": tab.name]
+                    )
+                }
+            }
+        }
         if let protectedWorkspaceIDs = lifecycleProjection?.newlyRequiredRepairWorkspaceIDs {
             for workspaceID in protectedWorkspaceIDs {
                 bumpStateVersion(for: workspaceID)

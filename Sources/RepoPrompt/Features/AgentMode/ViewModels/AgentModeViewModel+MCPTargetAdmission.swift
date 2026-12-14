@@ -494,6 +494,13 @@ extension AgentModeViewModel {
                 #endif
                 try Task.checkCancellation()
                 try requireCurrentAgentSessionLifecycleAdmission(provisionalTarget)
+                if let trimmedSessionName = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trimmedSessionName.isEmpty,
+                   let tab = workspaceManager.composeTab(with: tabID),
+                   tab.hasDefaultName
+                {
+                    promptManager?.renameComposeTab(tabID, to: AgentSession.validatedName(trimmedSessionName))
+                }
                 if parentSessionID != nil {
                     applySpawnParentSessionID(
                         parentSessionID,

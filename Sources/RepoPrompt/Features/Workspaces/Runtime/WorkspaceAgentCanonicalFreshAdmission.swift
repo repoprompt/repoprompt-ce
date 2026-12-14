@@ -22,8 +22,14 @@ final class WorkspaceAgentCanonicalFreshAdmission {
     private let origin: DomainCommandOrigin
     private let coordinator: WorkspaceAgentAdmissionCoordinator
     private let bindingEmptyTabID: UUID?
+    private let bindingEmptyTabName: String?
+    private var bindingEmptyTabNameRestore: (appliedName: String, originalName: String)?
     private var recoveryMutation: WorkspaceAgentAdmissionDocument.RecoveryMutation {
-        bindingEmptyTabID == nil ? .removeTab : .clearBinding
+        guard bindingEmptyTabID != nil else { return .removeTab }
+        if let restore = bindingEmptyTabNameRestore {
+            return .clearBindingRestoringName(appliedName: restore.appliedName, originalName: restore.originalName)
+        }
+        return .clearBinding
     }
 
     private let lifecycleAuthority = AgentSessionLifecycleAuthority()
@@ -35,12 +41,18 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         authority: DomainWorkspaceAuthorityClient,
         connectionID: UUID?,
         bindingEmptyTabID: UUID? = nil,
+        bindingEmptyTabName: String? = nil,
         coordinator: WorkspaceAgentAdmissionCoordinator = .shared
     ) {
         self.authority = authority
         origin = .appMCP(connectionID: connectionID)
         self.coordinator = coordinator
         self.bindingEmptyTabID = bindingEmptyTabID
+        if let trimmed = bindingEmptyTabName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            self.bindingEmptyTabName = AgentSession.validatedName(trimmed)
+        } else {
+            self.bindingEmptyTabName = nil
+        }
     }
 
     func publish(
@@ -62,6 +74,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
             else { return WorkspaceAgentFreshAdmission.rejected("workspace_changed", reason: .workspaceChanged) }
             let preparation = WorkspaceAgentFreshAdmission.prepare(
                 workspace: workspace, sessionID: sessionID, bindingEmptyTabID: bindingEmptyTabID,
+                bindingEmptyTabName: bindingEmptyTabName,
                 makeTab: { adapters.makeTab(workspace) }
             )
             switch preparation {
@@ -206,8 +219,13 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         defer { timing.end() }
         for _ in 0 ..< 4 {
             guard adapters.provesSourceInSnapshot(current),
-                  let proposed = Self.inserting(tab, bindingEmptyTabID: bindingEmptyTabID, in: model) else { break }
-            let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: current.document.fileURL)
+                  let insertion = Self.inserting(
+                      tab, bindingEmptyTabID: bindingEmptyTabID, bindingEmptyTabName: bindingEmptyTabName, in: model
+                  ) else { break }
+            bindingEmptyTabNameRestore = insertion.renamedFrom.flatMap { originalName in
+                bindingEmptyTabName.map { (appliedName: $0, originalName: originalName) }
+            }
+            let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: insertion.workspace, fileURL: current.document.fileURL)
             guard await validateOrigin() else { break }
             timing.recordSaveAttempt()
             let working = await authority.store.replaceWorkingAgentCarrier(
@@ -240,11 +258,14 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         return last
     }
 
-    private static func inserting(_ tab: ComposeTabState, bindingEmptyTabID: UUID?, in workspace: WorkspaceModel) -> WorkspaceModel? {
+    private static func inserting(
+        _ tab: ComposeTabState, bindingEmptyTabID: UUID?, bindingEmptyTabName: String?, in workspace: WorkspaceModel
+    ) -> (workspace: WorkspaceModel, renamedFrom: String?)? {
         let carriers = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
         guard let sessionID = tab.activeAgentSessionID, !carriers.contains(where: { $0.activeAgentSessionID == sessionID }) else { return nil }
         var proposed = workspace
         var carrier = tab
+        var renamedFrom: String?
         if let bindingEmptyTabID {
             guard tab.id == bindingEmptyTabID,
                   carriers.count(where: { $0.id == tab.id }) == 1,
@@ -252,6 +273,10 @@ final class WorkspaceAgentCanonicalFreshAdmission {
             else { return nil }
             // Rebase the binding onto the latest tab; the prepared tab only identifies the writer.
             carrier = workspace.composeTabs[index]
+            if carrier.hasDefaultName, let bindingEmptyTabName, carrier.name != bindingEmptyTabName {
+                renamedFrom = carrier.name
+                carrier.name = bindingEmptyTabName
+            }
             carrier.activeAgentSessionID = sessionID
             carrier.lastModified = max(carrier.lastModified, tab.lastModified)
             proposed.composeTabs[index] = carrier
@@ -260,7 +285,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
             proposed.composeTabs.append(tab)
         }
         proposed.dateModified = max(workspace.dateModified, carrier.lastModified)
-        return proposed
+        return (proposed, renamedFrom)
     }
 
     private static func acceptedRevision(

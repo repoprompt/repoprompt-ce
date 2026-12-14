@@ -73,8 +73,15 @@ final class AgentHostSessionCreation {
         }
         let workspaceID = allocation.workspaceID
         let pending = PendingWriter()
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validatedName: String? = if let trimmedName, !trimmedName.isEmpty {
+            AgentSession.validatedName(trimmedName)
+        } else {
+            nil
+        }
         let publisher = WorkspaceAgentCanonicalFreshAdmission(
-            authority: activation.authority, connectionID: connectionID, bindingEmptyTabID: bindingEmptyTabID
+            authority: activation.authority, connectionID: connectionID,
+            bindingEmptyTabID: bindingEmptyTabID, bindingEmptyTabName: validatedName
         )
         let cleanup: @MainActor (AgentSessionRuntimeStore.Writer?) async -> Void = { writer in
             await removeUnpublishedWriter(writer, host: host, retireHost: kind.usesDedicatedHost)
@@ -90,7 +97,7 @@ final class AgentHostSessionCreation {
             let result = try await publisher.publish(workspaceID: workspaceID, sessionID: allocation.sessionID, adapters: .init(
                 makeTab: { workspace in
                     ComposeTabState(
-                        name: name ?? ComposeTabState.nextDefaultName(in: workspace.composeTabs), activeAgentSessionID: allocation.sessionID
+                        name: validatedName ?? ComposeTabState.nextDefaultName(in: workspace.composeTabs), activeAgentSessionID: allocation.sessionID
                     )
                 }, prepareWriter: { tab in
                     let scope = host.scope

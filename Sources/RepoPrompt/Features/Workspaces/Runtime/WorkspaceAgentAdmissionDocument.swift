@@ -7,6 +7,14 @@ enum WorkspaceAgentAdmissionDocument {
     enum RecoveryMutation: Hashable {
         case removeTab
         case clearBinding
+        case clearBindingRestoringName(appliedName: String, originalName: String)
+
+        var isClearBinding: Bool {
+            switch self {
+            case .removeTab: false
+            case .clearBinding, .clearBindingRestoringName: true
+            }
+        }
     }
 
     enum RecoveryProjection {
@@ -43,7 +51,7 @@ enum WorkspaceAgentAdmissionDocument {
             }) else { return .conflict }
             return mutation == .removeTab ? .absent(workspace) : .conflict
         }
-        if mutation == .clearBinding,
+        if mutation.isClearBinding,
            workspace.composeTabs[tabIndex].activeAgentSessionID == nil,
            !workspace.composeTabs.enumerated().contains(where: { index, tab in
                index != tabIndex && tab.activeAgentSessionID == identity.sessionID
@@ -72,6 +80,12 @@ enum WorkspaceAgentAdmissionDocument {
             }
         case .clearBinding:
             recovered.composeTabs[tabIndex].activeAgentSessionID = nil
+            recovered.composeTabs[tabIndex].lastModified = modificationDate
+        case let .clearBindingRestoringName(appliedName, originalName):
+            recovered.composeTabs[tabIndex].activeAgentSessionID = nil
+            if recovered.composeTabs[tabIndex].name == appliedName {
+                recovered.composeTabs[tabIndex].name = originalName
+            }
             recovered.composeTabs[tabIndex].lastModified = modificationDate
         }
         recovered.dateModified = modificationDate

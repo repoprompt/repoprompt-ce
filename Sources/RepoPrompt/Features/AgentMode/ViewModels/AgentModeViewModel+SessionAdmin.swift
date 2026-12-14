@@ -88,19 +88,33 @@ extension AgentModeViewModel {
     /// Agent-mode sidebar rows are session-first, but the user-facing title is also
     /// mirrored through the compose tab so window/tab UI and persisted workspace
     /// state stay in sync.
+    @discardableResult
     func renameSession(
         target: AgentSessionLifecycleAuthority.MutationTarget,
-        to newName: String
-    ) throws {
+        to newName: String,
+        onlyIfDefaultName: Bool = false
+    ) throws -> Bool {
         let validatedName = AgentSession.validatedName(newName)
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let session = try requireCurrentAgentSessionLifecycleTarget(target, intent: .setStatus)
         if session?.subscriptionAccountBinding.blocksProviderOperations == true {
             throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
         }
+        if onlyIfDefaultName {
+            let currentTabName = workspaceManager?.composeTab(with: target.tabID)?.name
+                ?? promptManager?.currentComposeTabs.first(where: { $0.id == target.tabID })?.name
+            if let currentTabName {
+                guard ComposeTabState.isDefaultName(currentTabName), currentTabName != validatedName else { return false }
+            } else if let identitySessionID = target.identity?.sessionID,
+                      let entry = ownerValidatedSessionIndex[identitySessionID],
+                      !ComposeTabState.isDefaultName(entry.name) || entry.name == validatedName
+            {
+                return false
+            }
+        }
         guard let identitySessionID = target.identity?.sessionID else {
             promptManager?.renameComposeTab(target.tabID, to: validatedName)
-            return
+            return true
         }
         guard let session, session.activeAgentSessionID == identitySessionID else {
             throw MCPError.invalidParams(
@@ -121,6 +135,7 @@ extension AgentModeViewModel {
             source: "renameSession.lifecycleAuthority"
         )
         promptManager?.renameComposeTab(target.tabID, to: validatedName)
+        return true
     }
 
     func renameSession(tabID: UUID, to newName: String) {
