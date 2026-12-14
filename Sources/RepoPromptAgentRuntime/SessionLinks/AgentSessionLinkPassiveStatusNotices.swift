@@ -841,6 +841,11 @@ package struct AgentSessionLinkPassiveStatusNotices {
         pendingAttentionByReference.count
     }
 
+    package func hasRunningBaseline(_ reference: DomainAgentSessionLinkReference, target: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard let sample = lastObservedStatus[reference]?.sample else { return false }
+        return isEnabled && isDeliverable && sample.targetEndpoint == target && sample.status == .running && !sample.needsUser
+    }
+
     package var pendingOverseerMessageCount: Int {
         pendingOverseerMessagesByReference.count
     }

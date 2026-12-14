@@ -310,6 +310,10 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection?
 
+    func agentSessionLinkStatusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity]
+
     /// The exact observer session's persisted **Auto-wake on updates** setting.
     ///
     /// Session configuration, not runtime state: it survives relaunch with the session, and it is
@@ -761,6 +765,12 @@ extension AgentSessionLinkEndpointHost {
     ) {}
 
     func agentSessionLinkRequestRestorationHydration(sessionIDs _: Set<UUID>) {}
+
+    func agentSessionLinkStatusWakeLanes(
+        for _: DomainAgentSessionLinkEndpointIdentity, queueEpoch _: UUID, queueRevision _: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        [:]
+    }
 
     /// Fail-closed defaults for the auto-wake setting.
     ///

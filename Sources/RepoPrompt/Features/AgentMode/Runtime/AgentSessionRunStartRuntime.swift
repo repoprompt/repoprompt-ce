@@ -125,7 +125,10 @@ final class AgentSessionRunStartRuntime {
             startOutcome?.recordStartFailure(message: "This scheduled run was cancelled by Stop.")
             return nil
         }
-        func periodicStartIsCurrent() -> Bool {
+        func wakeStartIsCurrent() -> Bool {
+            if let wakeID = directStartOptions.laneUpdateWakeID {
+                return directStartOptions.periodicWakeID == nil && links.linkedWakeStartIsCurrent(session, wakeID: wakeID)
+            }
             guard let wakeID = directStartOptions.periodicWakeID else { return true }
             guard directStartOptions.laneUpdateWakeID == nil,
                   let attempt = session.oversight.pendingAutoWake,
@@ -136,15 +139,15 @@ final class AgentSessionRunStartRuntime {
                   links.agentSessionLinkPeriodicPreparationIsUnblocked(session) else { return false }
             return true
         }
-        guard periodicStartIsCurrent() else { return nil }
+        guard wakeStartIsCurrent() else { return nil }
         let originalStopFence = directStartOptions.stopFence ?? AgentRunStartStopFence(session: session)
         /// One async host-resource admission boundary. Resource currency does not authorize a
         /// writer or scheduled turn: recheck all originating facts after the authority hop.
         func admitHostResources(_ fence: AgentRunStartStopFence) async -> Bool {
             guard let resources = environment.hostResources else { return true }
-            guard !Task.isCancelled, isCurrent(), periodicStartIsCurrent(), fence.permitsStart(of: session) else { return false }
+            guard !Task.isCancelled, isCurrent(), wakeStartIsCurrent(), fence.permitsStart(of: session) else { return false }
             guard await resources.validate() else { return false }
-            return !Task.isCancelled && isCurrent() && periodicStartIsCurrent() && fence.permitsStart(of: session)
+            return !Task.isCancelled && isCurrent() && wakeStartIsCurrent() && fence.permitsStart(of: session)
         }
         guard await admitHostResources(originalStopFence) else { return nil }
         var preparedClaudeEvents: ClaudeAttemptEventReservation?
@@ -278,7 +281,7 @@ final class AgentSessionRunStartRuntime {
             return nil
         }
         await environment.prepareSession(session)
-        guard periodicStartIsCurrent(), stopFence.permitsStart(of: session), isCurrent(),
+        guard wakeStartIsCurrent(), stopFence.permitsStart(of: session), isCurrent(),
               session.operationAdmissionFailureMessage == nil,
               case let .success(command) = writer.admitCommand() else { return nil }
         // The one provider-neutral fence for an automatic lane-update turn, placed here because this
@@ -321,14 +324,14 @@ final class AgentSessionRunStartRuntime {
         var inputSources = providerSwitchPreparation?.inputSources ?? []
         func inputIsCurrent() -> Bool {
             startOutcome?.allowsStartup() != false && command.isCurrent && resourcesAreCurrent()
-                && stopFence.permitsStart(of: session) && periodicStartIsCurrent()
+                && stopFence.permitsStart(of: session) && wakeStartIsCurrent()
                 && directStartOptions.externalInputFence?.isCurrent() != false && visualLaunchInput?.isCurrent(for: session) != false
                 && inputSources.allSatisfy { $0.isCurrent() }
         }
         func runInputIsCurrent() -> Bool {
             startOutcome?.allowsStartup() != false
                 && directStartOptions.providerControlCommand?.claudeWakeCompaction?.isCurrent(for: session) != false
-                && periodicStartIsCurrent() && stopFence.permitsStart(of: session) && command.isCurrent && resourcesAreCurrent()
+                && wakeStartIsCurrent() && stopFence.permitsStart(of: session) && command.isCurrent && resourcesAreCurrent()
                 && directStartOptions.externalInputFence?.isCurrent() != false && visualLaunchInput?.isCurrent(for: session) != false
                 && session.operationAdmissionFailureMessage == nil && inputSources.allSatisfy { $0.isCurrent() }
         }
