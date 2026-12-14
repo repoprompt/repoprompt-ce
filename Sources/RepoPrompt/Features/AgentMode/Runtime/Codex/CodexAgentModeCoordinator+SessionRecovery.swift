@@ -165,8 +165,13 @@ extension CodexAgentModeCoordinator {
 
     static func codexResumeCandidate(
         for session: AgentTabSession,
-        skipResumeWhenNoPriorCodexHistory: Bool
+        skipResumeWhenNoPriorCodexHistory: Bool,
+        isLocalHandover: Bool = false
     ) -> CodexNativeSessionController.SessionRef? {
+        // A rejected fresh handover can require transport reconnection without a thread to resume.
+        // A saved rollout still needs the controller's normal reference validation.
+        if isLocalHandover, session.codexRolloutPath == nil,
+           (session.codexConversationID ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
         // A failed pre-turn start deliberately clears the transient reconnect flag,
         // but its previously committed reference remains the next send's candidate.
         guard session.codexNeedsReconnect

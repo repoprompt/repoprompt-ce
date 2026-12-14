@@ -288,6 +288,22 @@ extension AgentSessionComposerSubmitRuntime {
               ),
               session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
         else { return false }
+        let savedHandover = turn.providerSwitchPreparation?.agent == .codexExec && session.pendingHandoff.providerSwitchDelivery == .sending
+        let handoffRevision = session.pendingHandoffRevision
+        func ownsUnsentTail() -> Bool {
+            guard let proof = session.pendingHandoff.providerSwitchDispatch, proof.acceptedInputID == turn.userItemID,
+                  proof.dispatchID == nil, proof.runID == nil, proof.stopFence.permitsStart(of: session),
+                  session.pendingHandoffRevision == handoffRevision, receipt.command.isCurrent,
+                  receipt.item.kind == .user, session.items.last == receipt.item,
+                  let tail = session.transcript.turns.last, tail.retentionTier == .full,
+                  tail.conclusionActivityID == nil, tail.quietLocal == nil,
+                  tail.request == AgentTranscriptRequestAnchor(from: receipt.item) else { return false }
+            // Import creates one empty span with the request, before any provider activity.
+            guard let span = tail.responseSpans.first else { return true }
+            return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
+                && span.quietLocal == nil && span.collapsedSummary == nil
+        }
+        guard !savedHandover || ownsUnsentTail() else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.
         let originalDraftIsStillPresent = session.draftMutationGeneration == receipt.draftGeneration
             && session.draftText == turn.draftText
@@ -304,8 +320,14 @@ extension AgentSessionComposerSubmitRuntime {
         owner.turnTiming.rollbackAgentTurnUserAnchor(turn.anchorRollback, session: session)
         guard owner.membership(of: session)?.identity == receipt.membership.identity,
               session.sourceItemsRevision == receipt.expectedSourceRevision,
-              session.items.indices.contains(index), session.items[index] == receipt.item,
-              session.removeItem(at: index) != nil else { return false }
+              session.items.indices.contains(index), session.items[index] == receipt.item else { return false }
+        // The sending save already captured this optimistic request. Drop its full-detail
+        // seed before source removal triggers a rebuild that would restore it on reload.
+        if savedHandover {
+            guard ownsUnsentTail() else { return false }
+            session.transcript.turns.removeLast()
+        }
+        guard session.removeItem(at: index) != nil else { return false }
         guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
         owner.presentation.requestUIRefresh(for: session, urgent: true)
         if owner.membership(of: session)?.identity == receipt.membership.identity { owner.persistence.scheduleSave(for: session) }
@@ -422,6 +444,18 @@ extension AgentSessionComposerSubmitRuntime {
                     session: turn.publication.command.writer.session, dispatchID: dispatchID, inputID: turn.userItemID
                 ) {
                     receipt.settle(.notDispatched(AgentProviderHandover.antigravityBudgetRefusalMessage))
+                }
+            }
+        }
+        if turn.providerSwitchPreparation?.agent == .codexExec, fallback?.isLocalUserInput == true,
+           let links = host.scope.linkExecution
+        {
+            startup.recoverRejectedCodexStart = { ownership, message in
+                guard turn.publication.command.isCurrent else { return }
+                await links.providerSwitchRecoverRejectedCodexStart(
+                    session: turn.publication.command.writer.session, ownership: ownership, inputID: turn.userItemID
+                ) {
+                    receipt.settle(.notDispatched(message))
                 }
             }
         }

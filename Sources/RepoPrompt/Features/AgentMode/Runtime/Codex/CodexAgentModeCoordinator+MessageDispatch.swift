@@ -15,6 +15,20 @@ import RepoPromptShared
 
 @MainActor
 extension CodexAgentModeCoordinator {
+    /// One local handover can span a transport restart. A successor's active thread cannot
+    /// serve as evidence that this request completed startup.
+    @MainActor
+    final class HandoverStartup {
+        let isCurrent: () -> Bool
+        let reject: (String) async -> Void
+        var failed = false
+
+        init(isCurrent: @escaping () -> Bool, reject: @escaping (String) async -> Void) {
+            self.isCurrent = isCurrent
+            self.reject = reject
+        }
+    }
+
     private enum CodexTurnDispatchPlan {
         case start
         case steer(AgentTabSession.CodexAuthoritativeTurnIdentity)
@@ -88,6 +102,7 @@ extension CodexAgentModeCoordinator {
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
+        recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)? = nil,
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
@@ -286,14 +301,26 @@ extension CodexAgentModeCoordinator {
             externalInputFence: fallbackContext?.externalInputFence ?? providerLaunchInput?.dispatchFence
         ) }
 
+        let handoffRevision = session.pendingHandoffRevision
+        let handoverStartup = recoverRejectedCodexStart.map { recover in
+            HandoverStartup(isCurrent: {
+                writerReceipt.disposition(for: session) == .current && session.activeRunOwnership == ownership
+                    && session.pendingHandoffRevision == handoffRevision && effectiveStopFence.permitsStart(of: session)
+                    && inputResourcesAreCurrent()
+            }, reject: { message in await recover(ownership, message) })
+        }
         await ensureCodexNativeSession(
             session: session,
             policyAlreadyInstalled: policyAlreadyInstalled,
             allowMissingRolloutFallback: !isSelfNote,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
             skipResumeWhenNoPriorCodexHistory: !isSelfNote && !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
-            providerLaunchInput: providerLaunchInput
+            providerLaunchInput: providerLaunchInput,
+            handoverStartup: handoverStartup
         )
+        if handoverStartup != nil, writerReceipt.disposition(for: session) == .claimLost || session.activeRunOwnership != ownership {
+            return .stale(reason: "Codex startup was superseded before turn dispatch.")
+        }
         if Task.isCancelled {
             // The run was cancelled during startup — e.g. while the MCP routing wait was suspended. The
             // controller may still report an active thread before the run's cancellation machinery
@@ -326,7 +353,7 @@ extension CodexAgentModeCoordinator {
             )
             return .preDispatchRejected(message: "Codex did not send because thread routing is still being confirmed.")
         }
-        guard let controller = session.codexController,
+        guard handoverStartup?.failed != true, let controller = session.codexController,
               controller.hasActiveThread
         else {
             logCodex("[AgentModeVM] sendCodexNativeMessage: no active thread after ensure, failing run")
@@ -339,7 +366,7 @@ extension CodexAgentModeCoordinator {
             }
             let message = reportedFailure?.text ?? "Codex native send failed: session not ready"
             let alreadyReportedStartFailure = reportedFailure != nil
-            if !alreadyReportedStartFailure {
+            if !alreadyReportedStartFailure, handoverStartup?.failed != true {
                 markCodexReconnectNeeded(for: session, source: "send-no-active-thread")
             }
             if terminalizeRejectedSend {
