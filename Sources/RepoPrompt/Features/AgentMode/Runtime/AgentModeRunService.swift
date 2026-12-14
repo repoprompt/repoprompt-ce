@@ -1493,7 +1493,10 @@ final class AgentModeRunService {
                         if dequeuedUserInputTokens != nil, !session.pendingNonCodexUserInputTokenQueue.isEmpty { session.pendingNonCodexUserInputTokenQueue.removeFirst() }
                         continue
                     }
-                    restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
+                    restoreQueuedClaudeSteeringDrafts(
+                        tabID: tabID, session: session, strategy: .prependAlways,
+                        attemptedID: inputWasAttempted ? steering.id : nil, matching: { _ in true }
+                    )
                     return
                 case .superseded:
                     return
@@ -1516,21 +1519,17 @@ final class AgentModeRunService {
             && session.activeRunAttemptID == runAttemptID
     }
 
-    /// Concatenates queued Claude steering draft texts and restores them to the composer.
+    /// Withdraw before publishing recovery so reentrant Stop cannot restore the same instruction twice.
     private func restoreQueuedClaudeSteeringDrafts(
         tabID: UUID,
         session: AgentTabSession,
         strategy: DraftRestorationStrategy,
+        attemptedID: UUID? = nil,
         matching shouldRestore: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
     ) {
         let instructions = session.pendingClaudeSteeringInstructions.filter(shouldRestore)
-        let drafts = instructions
-            .map(\.draftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
         session.pendingClaudeSteeringInstructions.removeAll(where: shouldRestore)
-        restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
+        restoreClaudeSteeringDrafts(instructions, session: session, strategy: strategy, attemptedID: attemptedID)
     }
 
     /// Restores only the leading stale instructions so newer queued work remains eligible for a new flush task.
@@ -1543,19 +1542,31 @@ final class AgentModeRunService {
         let instructions = Array(session.pendingClaudeSteeringInstructions.prefix(while: shouldRestore))
         guard !instructions.isEmpty else { return }
         session.pendingClaudeSteeringInstructions.removeFirst(instructions.count)
+        restoreClaudeSteeringDrafts(instructions, session: session, strategy: strategy)
+    }
+
+    private func restoreClaudeSteeringDrafts(
+        _ instructions: [AgentTabSession.ClaudeSteeringInstruction],
+        session: AgentTabSession,
+        strategy: DraftRestorationStrategy,
+        attemptedID: UUID? = nil
+    ) {
+        guard !instructions.isEmpty else { return }
+        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
+        // A failed write can still have reached Claude. Restore files only for instructions
+        // that never crossed that boundary and whose original writer still owns cleanup.
+        let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
+        if AgentSessionDraftRuntime.restoreAttachments(
+            session: session, attachments: unsent.flatMap(\.attachments), taggedFiles: unsent.flatMap(\.taggedFileAttachments)
+        ) {
+            session.isDirty = true
+            hooks.presentation.requestUIRefresh(session, true)
+            hooks.persistence.scheduleSave(session)
+        }
         let drafts = instructions
             .map(\.draftText)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
-        restoreClaudeSteeringDrafts(drafts, session: session, strategy: strategy)
-    }
-
-    private func restoreClaudeSteeringDrafts(
-        _ drafts: [String],
-        session: AgentTabSession,
-        strategy: DraftRestorationStrategy
-    ) {
         guard !drafts.isEmpty else { return }
         let combined = drafts.joined(separator: "\n")
         hooks.queuedWorkRecovery.restoreDraftText(session, combined, "Restored queued steering messages", strategy)

@@ -202,11 +202,15 @@ extension CodexAgentModeCoordinator {
     ) -> Bool {
         guard !entry.attachments.isEmpty else { return true }
         guard let reservationID = entry.attachmentReservationID else { return false }
-        guard case .idle = session.attachmentTurnState else { return false }
-        session.attachmentTurnState = .reserved(
-            reservationID: reservationID,
-            attachments: entry.attachments
-        )
+        // The idle pump can prove the old turn ended before its terminal event arrives.
+        // Finish only consumed files. A live, unwritten reservation still blocks activation.
+        if case let .consumed(previousID, _) = session.attachmentTurnState,
+           case .noActiveTurn = entry.fallbackReason, session.codexAuthoritativeActiveTurn == nil
+        {
+            attachmentRuntime?.finalizeAttachmentsForTurn(for: session, reservationID: previousID, disposition: .deleteFiles)
+        }
+        guard case .idle = session.attachmentTurnState, let attachmentRuntime else { return false }
+        attachmentRuntime.reserveAttachmentsForTurn(entry.attachments, session: session, reservationID: reservationID)
         return true
     }
 

@@ -257,12 +257,12 @@ final class AgentSessionAttachmentRuntime {
     }
 
     @discardableResult
-    func reserveAttachmentsForTurn(_ attachments: [AgentFileAttachment], session: AgentTabSession) -> UUID? {
+    func reserveAttachmentsForTurn(_ attachments: [AgentFileAttachment], session: AgentTabSession, reservationID: UUID? = nil) -> UUID? {
         guard !attachments.isEmpty else {
             session.attachmentTurnState = .idle
             return nil
         }
-        let reservationID = UUID()
+        let reservationID = reservationID ?? UUID()
         session.attachmentTurnState = .reserved(reservationID: reservationID, attachments: attachments)
         session.attachmentRetentionPlacement = configuration.flatMap { configuration in
             configuration.location(session).map { location in

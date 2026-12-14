@@ -1699,6 +1699,45 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
     // MARK: Queued fallback
 
+    func testCodexIdleFallbackActivatesManagedFileAfterPriorReservation() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.fallback.files")
+        let original = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+        let id = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let start = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "first", attachments: [original], attachmentReservationID: id
+        )
+        XCTAssertEqual(start, .sent)
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller
+        )
+        fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        fixture.controller.steerFailure = .noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+        try png.write(to: image)
+        defer { try? FileManager.default.removeItem(at: image) }
+        await fixture.viewModel.attachFiles(tabID: session.tabID, urls: [image]).value
+        let file = try XCTUnwrap(session.pendingFileAttachments.first)
+        guard case let .localFile(path) = file.source else { return XCTFail("Expected managed image") }
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertNotEqual(path, image.path)
+        XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "second", tabID: session.tabID), .submitted)
+        try await AsyncTestWait.waitUntil("file enters fallback") { !session.codexFallbackQueue.isEmpty }
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(entry.attachments, [file])
+        XCTAssertEqual(session.attachmentTurnState, .consumed(reservationID: id, attachments: [original]))
+        let pump = try XCTUnwrap(session.codexFallbackPumpTask)
+        fixture.controller.threadRuntimeStatus = .idle
+        await pump.value
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertEqual(session.attachmentTurnState, try .consumed(reservationID: XCTUnwrap(entry.attachmentReservationID), attachments: [file]))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), png)
+    }
+
     func testQueuedFallbackComposesAtDrainTimeWithCurrentMembership() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)

@@ -2427,9 +2427,12 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         return try (harness, session, controller, XCTUnwrap(installed))
     }
 
-    private func queueSteer(_ text: String, in session: AgentTabSession, service: AgentModeRunService) throws {
+    private func queueSteer(
+        _ text: String, in session: AgentTabSession, service: AgentModeRunService,
+        files: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment] = []
+    ) throws {
         let owner = try XCTUnwrap(session.activeRunOwnership)
-        let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
+        let row = AgentChatItem.user(text, attachments: files, taggedFileAttachments: tags, sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
         let id = UUID()
         session.pendingClaudeSteeringInstructions.append(.init(
@@ -2437,8 +2440,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             targetRunID: session.runID,
             targetRunAttemptID: owner.attemptID,
             providerText: text,
-            attachments: [],
-            taggedFileAttachments: [],
+            attachments: files,
+            taggedFileAttachments: tags,
             draftText: text,
             optimisticUserItemID: row.id,
             createdAt: Date()
@@ -3278,6 +3281,47 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
+    func testStopRestoresHeldClaudeFilesAndTagsOnceWithoutSending() async throws {
+        try await assertHeldClaudeStop(includeTaggedMessage: false)
+        try await assertHeldClaudeStop(includeTaggedMessage: true)
+    }
+
+    private func assertHeldClaudeStop(includeTaggedMessage: Bool) async throws {
+        let (h, session, controller, _) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("provider starts") { session.runState == .running }
+        let image = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        let tag = AgentTaggedFileAttachment(relativePath: "Note.swift", displayName: "Note.swift")
+        session.isMCPInstructionDispatchInProgress = true
+        session.pendingFileAttachments = [image]
+        XCTAssertEqual(h.host.submitUserTurn(text: "", tabID: session.tabID), .submitted)
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.attachments, [image])
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        if includeTaggedMessage { try queueSteer("tagged", in: session, service: service, tags: [tag]) }
+        let expectedTags = includeTaggedMessage ? [tag] : []
+        let expectedDraft = includeTaggedMessage ? "tagged\nnewer typing" : "newer typing"
+        session.draftText = "newer typing"
+        session.pendingFileAttachments = [newer]
+
+        await service.cancelRun(tabID: session.tabID, session: session, intent: .userStop, completion: .terminalTeardownCompleted)
+        session.isMCPInstructionDispatchInProgress = false
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertEqual(session.pendingFileAttachments, [image, newer])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, expectedTags)
+        XCTAssertEqual(session.draftText, expectedDraft)
+        session.pendingFileAttachments = [newer]
+        service.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        XCTAssertEqual(session.pendingFileAttachments, [newer])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, expectedTags)
+        XCTAssertEqual(session.draftText, expectedDraft)
+        let sends = await controller.sentCount
+        XCTAssertEqual(sends, 0)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testDefinitivelyUnsentSteerReleasesCompletedProviderWork() async throws {
         let (h, session, controller, _) = try await spyFixture()
         let providerID = UUID()
@@ -3618,7 +3662,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await controller.emit(.providerTurnStarted(turnID: providerID))
         await until("provider starts") { session.runState == .running }
         let owner = try XCTUnwrap(session.activeRunOwnership)
-        try queueSteer("replacement instruction", in: session, service: h.service)
+        let image = AgentFileAttachment(source: .url("https://example.invalid/attempted.png"))
+        try queueSteer("replacement instruction", in: session, service: h.service, files: [image])
         let gate = Gate()
         await controller.setFailSendAfterRecord(true)
         await controller.setSendSuspension { await gate.wait() }
@@ -3629,6 +3674,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(session.activeRunOwnership, owner)
         gate.open()
         await until("uncertain write fails and retires instead of replaying success") { session.runState == .failed && session.claudeController == nil && session.agentTask == nil }
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, owner)
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
         try await AsyncTestWait.waitUntil("retired controller cleanup finishes", timeout: 2) { await controller.shutdownCount == 1 }
