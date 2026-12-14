@@ -27,6 +27,9 @@ struct RemoteSettingsView: View {
             VStack(alignment: .leading, spacing: 24) {
                 header
                 gatewaySection
+                if !gateway.pairedDevices.isEmpty {
+                    pairedDevicesSection
+                }
                 pairingSection
                 authorizationSection
                 workspaceVoiceSection
@@ -43,7 +46,7 @@ struct RemoteSettingsView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Connect your phone")
+            Text("Connect your devices")
                 .font(.largeTitle.weight(.semibold))
             Text("Connect RepoPrompt Remote to this Mac. Your Mac remains in control of its projects and agents.")
                 .foregroundStyle(.secondary)
@@ -63,21 +66,17 @@ struct RemoteSettingsView: View {
                 if gateway.isEnabled {
                     LabeledContent("Listener", value: listenerStatus)
                 }
-                if gateway.isPhoneConnected, gateway.irohDiagnostics.path != .unknown {
+                if gateway.pairedDevices.count == 1, let device = gateway.pairedDevices.first,
+                   let peer = gateway.irohDiagnostics.peers[device.id], peer.readiness == .connected, peer.path != .unknown
+                {
                     LabeledContent("Iroh path") {
-                        Text(gateway.irohDiagnostics.path.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
+                        Text(peer.path.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
                     }
                 }
 
                 LabeledContent("Status") {
                     Text(gatewayStatus)
                         .foregroundStyle(gateway.isPhoneConnected ? Color.green : Color.secondary)
-                }
-                if case let .paired(expiresAt) = gateway.pairingStatus {
-                    LabeledContent("Paired phone", value: gateway.pairedDeviceName ?? "Paired device")
-                    LabeledContent("Credential expires") {
-                        Text(expiresAt.formatted(date: .abbreviated, time: .shortened))
-                    }
                 }
                 if gateway.isEnabled, !gateway.isRunning {
                     Button("Retry starting Remote") {
@@ -105,20 +104,18 @@ struct RemoteSettingsView: View {
     }
 
     private var gatewayStatus: String {
-        switch gateway.pairingStatus {
+        if gateway.isPaired {
+            let count = gateway.irohDiagnostics.peers.values.count(where: { $0.readiness == .connected })
+            return count == 0 ? "Paired" : "\(count) connected"
+        }
+        return switch gateway.pairingStatus {
         case .storageUnavailable: "Pairing storage unavailable"
         case .storageUnreadable: "Pairing storage unreadable"
         case .attemptExpired: "Pairing attempt expired"
         case .codeExpired: "Pairing code expired"
-        case .credentialExpired: "Paired credential expired"
+        case .credentialExpired: "Pairing expired"
         case .pending: "Pairing pending"
-        case .paired:
-            switch gateway.phoneReadiness {
-            case .offline: "Paired · Offline"
-            case .syncing: "Paired · Syncing"
-            case .legacyActive: "Paired · Phone active"
-            case .connected: "Paired · Connected"
-            }
+        case .paired: "Paired"
         case .idle, .codeReady:
             if gateway.isRunning {
                 "Ready for pairing"
@@ -130,90 +127,97 @@ struct RemoteSettingsView: View {
         }
     }
 
-    @ViewBuilder
-    private var pairingSection: some View {
-        if gateway.isPaired {
-            GroupBox("Paired phone") {
-                VStack(alignment: .leading, spacing: 14) {
-                    if gateway.isRunning, gateway.phoneReadiness == .offline {
-                        Text("Open RepoPrompt Remote on your phone to reconnect and finish syncing.")
-                            .foregroundStyle(.secondary)
-                    } else if gateway.phoneReadiness == .legacyActive {
-                        Text("This phone is active. Sync confirmation turns on automatically when both apps support it.")
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("Unpair phone", role: .destructive) {
-                        gateway.revokePairedDevice()
-                    }
+    private var pairedDevicesSection: some View {
+        GroupBox("Paired devices") {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(gateway.pairedDevices) { device in
+                    if device.id != gateway.pairedDevices.first?.id { Divider() }
+                    RemoteDeviceRow(device: device, gateway: gateway)
                 }
-                .padding(8)
+                if gateway.isRunning, gateway.isPaired, gateway.phoneReadiness == .offline {
+                    Text("Open RepoPrompt Remote on a paired device to reconnect and finish syncing.")
+                        .foregroundStyle(.secondary)
+                }
             }
-        } else {
-            GroupBox("Pair your phone") {
-                VStack(alignment: .leading, spacing: 14) {
-                    if case .storageUnavailable = gateway.pairingStatus {
-                        Text("Unlock this Mac’s Keychain and retry loading pairing.")
-                            .foregroundStyle(.secondary)
-                        Button("Retry Keychain") { gateway.retryPairingStorage() }
-                    } else if case .storageUnreadable = gateway.pairingStatus {
-                        Text("This Mac can’t read its saved pairing. Reset it to generate a new code.")
-                            .foregroundStyle(.secondary)
-                        Button("Reset pairing storage", role: .destructive) { showingStorageReset = true }
-                            .confirmationDialog("Reset Remote pairing storage?", isPresented: $showingStorageReset) {
-                                Button("Reset pairing storage", role: .destructive) {
-                                    gateway.resetUnreadablePairingStorage()
-                                }
-                            } message: {
-                                Text("The saved phone pairing will be removed. Any previously paired phone will need a new code.")
-                            }
-                    } else if case let .pending(deviceName, expiresAt) = gateway.pairingStatus {
-                        Text("Waiting for \(deviceName) to save and confirm pairing. Reopen RepoPrompt Remote on that phone to resume.")
-                            .foregroundStyle(.secondary)
-                        LabeledContent("Attempt expires") { Text(expiresAt, style: .timer).monospacedDigit() }
-                        Button("Cancel attempt and generate new code") {
-                            gateway.refreshPairingAdvertisement()
-                        }
-                        .disabled(!gateway.isRunning)
-                    } else if let pairingCode = gateway.pairingCode {
-                        HStack(alignment: .top, spacing: 20) {
-                            PairingQRCodeView(payload: pairingCode)
-                                .frame(width: 220, height: 220)
-                                .padding(10)
-                                .background(.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(8)
+        }
+    }
 
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Scan this code with RepoPrompt Remote")
-                                    .font(.headline)
-                                Text("Use the current RepoPrompt Remote app to scan this single-use code.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if case let .codeReady(expiresAt) = gateway.pairingStatus {
-                                    LabeledContent("Code expires") { Text(expiresAt, style: .timer).monospacedDigit() }
-                                }
-                                HStack {
-                                    Button("Generate new code") {
-                                        gateway.refreshPairingAdvertisement()
-                                    }
-                                    Button("Copy pairing link") {
-                                        copyPairingLink()
-                                    }
-                                    .disabled(gateway.pairingCode == nil)
-                                }
+    private var pairingSection: some View {
+        GroupBox("Pair a device") {
+            VStack(alignment: .leading, spacing: 14) {
+                if case .storageUnavailable = gateway.pairingStatus {
+                    Text("Unlock this Mac’s Keychain and retry loading pairing.")
+                        .foregroundStyle(.secondary)
+                    Button("Retry Keychain") { gateway.retryPairingStorage() }
+                } else if case .storageUnreadable = gateway.pairingStatus {
+                    Text("This Mac can’t read its saved pairings. Reset pairing storage to generate a new code.")
+                        .foregroundStyle(.secondary)
+                    Button("Reset pairing storage", role: .destructive) { showingStorageReset = true }
+                        .confirmationDialog("Reset Remote pairing storage?", isPresented: $showingStorageReset) {
+                            Button("Reset pairing storage", role: .destructive) {
+                                gateway.resetUnreadablePairingStorage()
                             }
+                        } message: {
+                            Text("All saved pairings will be removed. Each device will need a new code.")
                         }
-                    } else {
-                        Text(gateway.isEnabled ? "Start pairing to generate a code." : "Enable Remote to generate a code.")
-                            .foregroundStyle(.secondary)
-                        Button("Generate pairing code") {
-                            gateway.refreshPairingAdvertisement()
-                        }
-                        .disabled(!gateway.isRunning)
+                } else if case let .pending(deviceName, expiresAt) = gateway.pairingStatus {
+                    Text("Waiting for \(deviceName) to save and confirm pairing. Reopen RepoPrompt Remote on that device to resume.")
+                        .foregroundStyle(.secondary)
+                    LabeledContent("Attempt expires") { Text(expiresAt, style: .timer).monospacedDigit() }
+                    Button("Cancel pairing") { gateway.cancelPairing() }
+                    Button("Generate new code") {
+                        gateway.refreshPairingAdvertisement()
                     }
+                    .disabled(!gateway.isRunning)
+                } else if let pairingCode = gateway.pairingCode {
+                    HStack(alignment: .top, spacing: 20) {
+                        PairingQRCodeView(payload: pairingCode)
+                            .frame(width: 220, height: 220)
+                            .padding(10)
+                            .background(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Scan this code with RepoPrompt Remote")
+                                .font(.headline)
+                            Text("Use the current RepoPrompt Remote app to scan this single-use code.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if case let .codeReady(expiresAt) = gateway.pairingStatus {
+                                LabeledContent("Code expires") { Text(expiresAt, style: .timer).monospacedDigit() }
+                            }
+                            HStack {
+                                Button("Generate new code") {
+                                    gateway.refreshPairingAdvertisement()
+                                }
+                                Button("Copy pairing link") {
+                                    copyPairingLink()
+                                }
+                                .disabled(gateway.pairingCode == nil)
+                            }
+                            Button("Cancel pairing") { gateway.cancelPairing() }
+                        }
+                    }
+                } else {
+                    Group {
+                        if gateway.pairingStatus == .codeExpired || gateway.pairingStatus == .attemptExpired {
+                            Text("Pairing expired. Generate a new code to try again.")
+                        } else if !gateway.isEnabled {
+                            Text("Enable Remote to generate a code.")
+                        } else {
+                            Text("Generate a single-use code for each device you want to add.")
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    Button(gateway.isPaired ? "Add another device" : "Generate pairing code") {
+                        gateway.refreshPairingAdvertisement()
+                    }
+                    .disabled(!gateway.isRunning)
                 }
-                .padding(8)
             }
+            .padding(8)
         }
     }
 
@@ -230,7 +234,7 @@ struct RemoteSettingsView: View {
                 }
                 .pickerStyle(.menu)
 
-                Text("Observe is read-only. Respond adds answers and one-time approvals, and Control adds run commands. Danger also permits changes to Codex tool settings for the entire Mac. Worktree merges, permission grants, and persistent approvals stay on the Mac. Push notifications are currently unavailable.")
+                Text("All paired devices use this setting. Observe is read-only. Respond adds answers and one-time approvals, and Control adds run commands. Danger also permits changes to Codex tool settings for the entire Mac. Worktree merges, permission grants, and persistent approvals stay on the Mac. Push notifications are currently unavailable.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -242,13 +246,24 @@ struct RemoteSettingsView: View {
     private var workspaceVoiceSection: some View {
         GroupBox("Workspace Voice") {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Workspace Voice sends microphone audio from your paired phone to OpenAI through Codex. It can also send workspace tool results to OpenAI, including file contents, chat transcripts, and settings.")
+                Text("Workspace Voice sends microphone audio from a paired device to OpenAI through Codex. It can also send workspace tool results to OpenAI, including file contents, chat transcripts, and settings.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Toggle("Allow OpenAI data sharing for Workspace Voice", isOn: $gateway.allowsWorkspaceVoiceDataSharing)
-                    .disabled(!gateway.isPaired)
+                if gateway.isPaired {
+                    Text("Allow OpenAI data sharing for")
+                        .font(.headline)
+                    ForEach(gateway.pairedDevices.filter { !$0.isExpired }) { device in
+                        Toggle(device.nickname, isOn: Binding(
+                            get: { gateway.allowsWorkspaceVoiceDataSharing(deviceID: device.id) },
+                            set: { gateway.setWorkspaceVoiceDataSharing($0, deviceID: device.id) }
+                        ))
+                    }
+                } else {
+                    Text("Pair a device to allow OpenAI data sharing for Workspace Voice.")
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(8)
         }
@@ -295,6 +310,75 @@ struct RemoteSettingsView: View {
         case .respond: "Respond"
         case .control: "Control"
         case .danger: "Danger"
+        }
+    }
+}
+
+private struct RemoteDeviceRow: View {
+    let device: RemotePairedDevice
+    @ObservedObject var gateway: RemoteGatewayController
+    @State private var editing = false
+    @State private var nickname = ""
+    @State private var renameError: String?
+    @State private var confirmingRemoval = false
+    @FocusState private var focused: Bool
+
+    private var status: String {
+        if device.isExpired { return "Expired" }
+        return switch gateway.irohDiagnostics.peers[device.id]?.readiness ?? .offline {
+        case .offline: "Offline"
+        case .syncing: "Syncing"
+        case .connected: "Connected"
+        case .legacyActive: "Active (legacy)"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if editing {
+                    TextField("Device nickname", text: $nickname)
+                        .focused($focused)
+                        .onSubmit(save)
+                        .onAppear { focused = true }
+                    Button("Save", action: save)
+                    Button("Cancel") { editing = false }
+                } else {
+                    Text(device.nickname).font(.headline).lineLimit(2)
+                    Spacer()
+                    Button("Rename") {
+                        nickname = device.nickname
+                        renameError = nil
+                        editing = true
+                    }
+                    Button("Unpair", role: .destructive) { confirmingRemoval = true }
+                        .confirmationDialog("Unpair \(device.nickname)?", isPresented: $confirmingRemoval, titleVisibility: .visible) {
+                            Button("Unpair", role: .destructive) { gateway.revokePairedDevice(id: device.id) }
+                        } message: {
+                            Text("This device will need a new code to reconnect.")
+                        }
+                }
+            }
+            if editing, let renameError {
+                Text(renameError).foregroundStyle(.red)
+            }
+            HStack {
+                Text(status)
+                if !device.isExpired {
+                    Text("· Expires \(device.expiresAt.formatted(date: .abbreviated, time: .shortened))")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func save() {
+        do {
+            try gateway.renameDevice(id: device.id, nickname: nickname)
+            editing = false
+        } catch {
+            renameError = error.localizedDescription
         }
     }
 }

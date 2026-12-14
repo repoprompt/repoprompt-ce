@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
@@ -1838,22 +1839,15 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testMergeReviewDoesNotHoldDrainAndBindingDriftPreventsApply() async throws {
-        let fixture = try await durableFixture()
+        let fixture = try await durableMergeReviewFixture()
         defer { fixture.git.cleanup() }
-        let dataService = AgentSessionDataService()
-        await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
-        fixture.viewModel.test_setAgentSessionSaver { payload, workspace, count in
-            try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
-        }
-        let preview = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+        let preview = try await previewForMergeReview(fixture)
         let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
         let runtime = command.writer.scope.worktrees
         let admission = try runtime.admit(command)
-        let applying = Task { @MainActor in
+        let applying = try await beginMergeReview(command: command) {
             try await runtime.applyMerge(admission: admission, operationID: preview.operationID, review: true, timeoutSeconds: 5)
         }
-        defer { applying.cancel() }
-        try await AsyncTestWait.waitUntil("merge review shown") { fixture.session.pendingWorktreeMergeReview != nil }
         XCTAssertEqual(runtime.pendingTransitions, 0, "Human review is not a drain dependency")
         await runtime.waitForTransitions()
         do {
@@ -1861,10 +1855,15 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             XCTFail("A concurrent binding transition must not race the pending review")
         } catch {}
         fixture.session.worktreeBindings = []
-        let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
-        XCTAssertTrue(try XCTUnwrap(command.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(
-            command: command, reviewID: review.id, decision: .accept
-        ))
+        do {
+            let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
+            let interactions = try XCTUnwrap(command.writer.scope.installedInteractions)
+            XCTAssertTrue(interactions.submitWorktreeMergeReviewDecision(command: command, reviewID: review.id, decision: .accept))
+        } catch {
+            applying.cancel()
+            _ = await applying.result
+            throw error
+        }
         do {
             _ = try await applying.value
             XCTFail("The accepted review cannot follow changed bindings")
@@ -1916,24 +1915,28 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testCancelledUnlimitedMergeReviewSettlesItsOwnerAndReleasesExclusion() async throws {
-        let fixture = try await durableFixture()
+        let fixture = try await durableMergeReviewFixture()
         defer { fixture.git.cleanup() }
-        let dataService = AgentSessionDataService()
-        await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
-        fixture.viewModel.test_setAgentSessionSaver { payload, workspace, count in
-            try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
-        }
-        let preview = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+        let preview = try await previewForMergeReview(fixture)
         let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
         let runtime = command.writer.scope.worktrees
         let admission = try runtime.admit(command)
-        let applying = Task { @MainActor in
+        let applying = try await beginMergeReview(command: command) {
             try await runtime.applyMerge(admission: admission, operationID: preview.operationID, review: true, timeoutSeconds: 0)
         }
-        try await AsyncTestWait.waitUntil("unlimited review shown") { fixture.session.pendingWorktreeMergeReview != nil }
-        XCTAssertEqual(fixture.session.runState, .waitingForApproval)
-        applying.cancel()
-        try await AsyncTestWait.waitUntil("cancelled review settled") { runtime.mergeOwners.isEmpty }
+        do {
+            XCTAssertEqual(fixture.session.runState, .waitingForApproval)
+            applying.cancel()
+            try await AsyncTestWait.waitUntil("cancelled review settled") { runtime.mergeOwners.isEmpty }
+        } catch {
+            // Settle the unlimited owner before cleanup can remove the two worktrees.
+            applying.cancel()
+            command.writer.scope.installedInteractions?.cancelPendingWorktreeMergeReview(
+                for: fixture.session, reason: "Review fixture teardown after a failed wait"
+            )
+            _ = await applying.result
+            throw error
+        }
         do { _ = try await applying.value
             XCTFail("Cancelled review must not apply")
         } catch {}
@@ -1944,24 +1947,14 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testAcceptedReviewFailureBeforeIntentRestoresActionablePreview() async throws {
-        let gitParent: URL? = if ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"] != nil {
-            try WorkspaceTestProcessSandbox.validate().appendingPathComponent("tmp", isDirectory: true)
-        } else {
-            nil
-        }
-        let fixture = try await durableFixture(gitParentDirectory: gitParent)
+        let fixture = try await durableMergeReviewFixture()
         defer { fixture.git.cleanup() }
-        let dataService = AgentSessionDataService()
-        await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
-        fixture.viewModel.test_setAgentSessionSaver { payload, workspace, count in
-            try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
-        }
-        let preview = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+        let preview = try await previewForMergeReview(fixture)
         let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
         let runtime = command.writer.scope.worktrees
         let admission = try runtime.admit(command)
         var afterAcceptanceChecks = 0
-        let applying = Task { @MainActor in
+        let applying = try await beginMergeReview(command: command) {
             try await runtime.applyMerge(admission: admission, operationID: preview.operationID, review: true, revalidateAuthority: {
                 if fixture.session.pendingWorktreeMergeReview == nil,
                    fixture.session.worktreeMergeOperations.first?.status == .awaitingApproval
@@ -1973,7 +1966,6 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             })
         }
         do {
-            try await AsyncTestWait.waitUntil("merge review shown") { fixture.session.pendingWorktreeMergeReview != nil }
             let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
             XCTAssertTrue(try XCTUnwrap(command.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(command: command, reviewID: review.id, decision: .accept))
             _ = try await applying.value
@@ -2047,7 +2039,71 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         }
     }
 
-    private func durableFixture(windowID: Int = -991, gitParentDirectory: URL? = nil) async throws -> DurableFixture {
+    private enum ReviewFixtureError: Error {
+        case completedWithoutPendingReview
+    }
+
+    /// The review follows a second full Git inspection. Observe publication or an early
+    /// failure directly so that inspection time is separate from cancellation settlement.
+    private func beginMergeReview(
+        command: AgentSessionRuntimeStore.Command,
+        request: @escaping @MainActor () async throws -> GitWorktreeMergeApplyResult
+    ) async throws -> Task<GitWorktreeMergeApplyResult, Error> {
+        let session = command.writer.session
+        XCTAssertNil(session.pendingWorktreeMergeReview)
+        let ready = XCTestExpectation(description: "Review published or request finished")
+        var published = false
+        let observation = session.$pendingWorktreeMergeReview.first { $0 != nil }.sink { _ in
+            published = true
+            ready.fulfill()
+        }
+        defer { observation.cancel() }
+        let applying = Task { @MainActor in
+            defer {
+                if !published { ready.fulfill() }
+            }
+            return try await request()
+        }
+        let result = await XCTWaiter.fulfillment(of: [ready], timeout: 30)
+        guard result == .completed, published, session.pendingWorktreeMergeReview != nil else {
+            applying.cancel()
+            command.writer.scope.installedInteractions?.cancelPendingWorktreeMergeReview(
+                for: session, reason: "Merge review did not reach the expected wait"
+            )
+            let outcome = await applying.result
+            XCTFail("Expected a pending review after Git inspection, waiter \(result), caller cancelled \(Task.isCancelled)")
+            _ = try outcome.get()
+            throw ReviewFixtureError.completedWithoutPendingReview
+        }
+        return applying
+    }
+
+    private func previewForMergeReview(_ fixture: DurableFixture) async throws -> GitWorktreeMergePreview {
+        let dataService = AgentSessionDataService()
+        await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
+        fixture.viewModel.test_setAgentSessionSaver { payload, workspace, count in
+            try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+        }
+        do {
+            return try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+        } catch is CancellationError {
+            XCTFail("Initial Git preview cancelled, caller cancelled \(Task.isCancelled)")
+            throw CancellationError()
+        }
+    }
+
+    private func durableMergeReviewFixture() async throws -> DurableFixture {
+        let gitParent: URL? = if ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"] != nil {
+            try WorkspaceTestProcessSandbox.validate().appendingPathComponent("tmp", isDirectory: true)
+        } else {
+            nil
+        }
+        return try await durableFixture(gitParentDirectory: gitParent, runsGitRefresh: false)
+    }
+
+    private func durableFixture(
+        windowID: Int = -991, gitParentDirectory: URL? = nil, runsGitRefresh: Bool = true
+    ) async throws -> DurableFixture {
         let git = try ReviewGitRepositoryFixture(name: "DurableWorktreeSwitch", parentDirectory: gitParentDirectory)
         let logical = try git.makeRepository(named: "logical", files: ["README.md": "fixture\n"])
         let physical = git.sandbox.appendingPathComponent("physical")
@@ -2063,6 +2119,9 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             fileManager: files, apiSettingsViewModel: apiSettings,
             windowID: -991, settingsManager: WindowSettingsManager(windowID: -991)
         )
+        // These reviews use the real VCS service directly. A background status poll
+        // on the same repository is unrelated to the review and outlives its fixture.
+        if !runsGitRefresh { await prompt.gitViewModel.shutdownForWindowClose() }
         let manager = WorkspaceManagerViewModel(
             fileManager: files, promptViewModel: prompt, performInitialWorkspaceActivation: false
         )
@@ -2098,10 +2157,20 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             worktreeRootPath: physical.path, commonGitDir: identity.repository.commonGitDir,
             isMainWorktree: false, source: "test"
         )]
-        _ = try await prompt.workspaceFileContextStore.loadRoot(path: logical.path)
-        let materializer = WorkspaceRootBindingProjectionMaterializer(store: prompt.workspaceFileContextStore)
-        let preparation = try await materializer.prepare(sessionID: sessionID, bindings: session.worktreeBindings)
-        _ = try await materializer.commit(preparation)
+        // Activation already owns the logical root load. Join it before projecting the worktree.
+        let ticket = try XCTUnwrap(manager.requestRootReconciliation(workspaceID: workspace.id))
+        var phase = "logical root reconciliation"
+        do {
+            _ = try await manager.awaitRootReconciliationCompletion(ticket: ticket)
+            let materializer = WorkspaceRootBindingProjectionMaterializer(store: prompt.workspaceFileContextStore)
+            phase = "physical root preparation"
+            let preparation = try await materializer.prepare(sessionID: sessionID, bindings: session.worktreeBindings)
+            phase = "physical root commit"
+            _ = try await materializer.commit(preparation)
+        } catch is CancellationError {
+            XCTFail("Worktree fixture cancelled during \(phase), caller cancelled \(Task.isCancelled)")
+            throw CancellationError()
+        }
         // This fixture explicitly owns an empty MCP execution set.
         viewModel.linkExecutionRuntime.activeMCPToolProbe = { _ in false }
         return DurableFixture(git: git, prompt: prompt, manager: manager, viewModel: viewModel, session: session, sessionID: sessionID)

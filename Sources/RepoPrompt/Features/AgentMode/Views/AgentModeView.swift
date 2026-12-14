@@ -18,6 +18,7 @@ struct AgentModeView: View {
     @ObservedObject var promptManager: PromptViewModel
     @ObservedObject private var workspaceManager: WorkspaceManagerViewModel
 
+    @ObservedObject private var sharedSession: AgentWindowSessionStore
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -27,8 +28,8 @@ struct AgentModeView: View {
         promptManager.activeComposeTabID
     }
 
-    private var isSystemWorkspaceMode: Bool {
-        workspaceManager.activeWorkspace?.isSystemWorkspace ?? true
+    private var hasNoActiveWorkspace: Bool {
+        workspaceManager.activeWorkspace == nil
     }
 
     init(
@@ -41,8 +42,8 @@ struct AgentModeView: View {
         self.promptManager = promptManager
         _workspaceManager = ObservedObject(wrappedValue: windowState.workspaceManager)
 
-        let isSystem = windowState.workspaceManager.activeWorkspace?.isSystemWorkspace ?? true
-        _navigationController = StateObject(wrappedValue: AgentModeNavigationController(isSystemWorkspaceMode: isSystem))
+        _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
+        _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
             rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
             rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
@@ -66,6 +67,7 @@ struct AgentModeView: View {
 
     var body: some View {
         content
+            .environment(\.agentSessionLinkPresentationVM, agentModeVM)
             .environment(\.handoffOmittedImageCount, $omittedHandoffImageCount)
             .alert("Handoff completed", isPresented: Binding(
                 get: { omittedHandoffImageCount > 0 },
@@ -105,55 +107,71 @@ struct AgentModeView: View {
                     },
                     onNewSession: {
                         navigationController.requestNewSession(agentModeVM: agentModeVM)
-                    },
-                    workspaceSticker: windowState.workspaceSticker
+                    }
                 )
+                .overlay(alignment: .top) {
+                    if navigationController.columnVisibility != .detailOnly {
+                        WorkspaceAccentLine(model: windowState.workspaceAccent)
+                    }
+                }
                 .navigationSplitViewColumnWidth(
                     min: sidebarMinWidth,
                     ideal: sidebarIdealWidth,
                     max: sidebarMaxWidth
                 )
             } detail: {
-                #if DEBUG
-                    AgentModeDetailWithSidebarView(
-                        agentModeVM: agentModeVM,
-                        runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
-                        statusPillsUI: agentModeVM.ui.statusPills,
-                        contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
-                        oracleViewModel: windowState.oracleViewModel,
-                        promptManager: promptManager,
-                        workspaceSearchService: windowState.workspaceSearchService,
-                        selectionCoordinator: windowState.selectionCoordinator,
-                        stressHarness: windowState.agentChatStressHarness,
-                        windowID: windowState.windowID,
-                        currentTabID: currentTabID,
-                        codexManagedLoginAction: codexManagedLoginAction
+                if let projection = sharedSession.current, projection.tabID == currentTabID {
+                    AgentSharedSessionView(
+                        projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
                     )
-                    .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                #else
-                    AgentModeDetailWithSidebarView(
-                        agentModeVM: agentModeVM,
-                        runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
-                        statusPillsUI: agentModeVM.ui.statusPills,
-                        contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
-                        oracleViewModel: windowState.oracleViewModel,
-                        promptManager: promptManager,
-                        workspaceSearchService: windowState.workspaceSearchService,
-                        selectionCoordinator: windowState.selectionCoordinator,
-                        windowID: windowState.windowID,
-                        currentTabID: currentTabID,
-                        codexManagedLoginAction: codexManagedLoginAction
-                    )
-                    .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                #endif
+                    .id(projection.id)
+                } else {
+                    #if DEBUG
+                        AgentModeDetailWithSidebarView(
+                            agentModeVM: agentModeVM,
+                            runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
+                            statusPillsUI: agentModeVM.ui.statusPills,
+                            contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
+                            oracleViewModel: windowState.oracleViewModel,
+                            promptManager: promptManager,
+                            workspaceSearchService: windowState.workspaceSearchService,
+                            selectionCoordinator: windowState.selectionCoordinator,
+                            stressHarness: windowState.agentChatStressHarness,
+                            windowID: windowState.windowID,
+                            currentTabID: currentTabID,
+                            codexManagedLoginAction: codexManagedLoginAction
+                        )
+                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #else
+                        AgentModeDetailWithSidebarView(
+                            agentModeVM: agentModeVM,
+                            runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
+                            statusPillsUI: agentModeVM.ui.statusPills,
+                            contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
+                            oracleViewModel: windowState.oracleViewModel,
+                            promptManager: promptManager,
+                            workspaceSearchService: windowState.workspaceSearchService,
+                            selectionCoordinator: windowState.selectionCoordinator,
+                            windowID: windowState.windowID,
+                            currentTabID: currentTabID,
+                            codexManagedLoginAction: codexManagedLoginAction
+                        )
+                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #endif
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                if navigationController.columnVisibility == .detailOnly {
+                    WorkspaceAccentLine(model: windowState.workspaceAccent)
+                }
+            }
         }
         .onAppear {
             navigationController.onAppear(
-                isSystem: isSystemWorkspaceMode,
+                isEmptyWorkspace: hasNoActiveWorkspace,
                 windowState: windowState,
                 agentModeVM: agentModeVM
             )
@@ -164,9 +182,9 @@ struct AgentModeView: View {
         .onChange(of: navigationController.columnVisibility, initial: true) { _, visibility in
             windowState.setAgentSidebarCollapsed(visibility == .detailOnly)
         }
-        .onChange(of: isSystemWorkspaceMode) { _, isSystem in
+        .onChange(of: hasNoActiveWorkspace) { _, isEmpty in
             navigationController.onWorkspaceModeChanged(
-                isSystem: isSystem,
+                isEmptyWorkspace: isEmpty,
                 windowState: windowState,
                 agentModeVM: agentModeVM
             )
@@ -176,7 +194,7 @@ struct AgentModeView: View {
         ) { note in
             if let id = note.userInfo?["windowID"] as? Int,
                id == windowState.windowID,
-               !isSystemWorkspaceMode
+               !hasNoActiveWorkspace
             {
                 toggleAgentSessionSidebar()
             }

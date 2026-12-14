@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptShared
 import SwiftUI
@@ -126,6 +127,7 @@ enum ToolCardRouter {
         "agent_explore",
         "agent_run",
         "agent_manage",
+        "agent_session_link",
         "app_settings"
     ]
 
@@ -138,6 +140,13 @@ enum ToolCardRouter {
     ) -> AnyView {
         let normalized = normalizedToolCardName(item.toolName)
         let key = normalized?.lowercased()
+        if key == "agent_session_link" {
+            return AnyView(AgentSessionLinkToolCard(
+                item: item,
+                showRunScopedToolCancel: showRunScopedToolCancel,
+                cancelActiveToolsAction: cancelActiveToolsAction
+            ))
+        }
         let presentation = callPresentation(for: item)
         let subtitle = presentation?.subtitle ?? callSubtitle(for: key, argsJSON: item.toolArgsJSON)
         return AnyView(
@@ -221,6 +230,8 @@ enum ToolCardRouter {
             return AnyView(AgentRunResultCard(item: item))
         case "agent_manage":
             return AnyView(AgentManageResultCard(item: item))
+        case "agent_session_link":
+            return AnyView(AgentSessionLinkToolCard(item: item))
         case "app_settings":
             return AnyView(AppSettingsResultCard(item: item))
         default:
@@ -276,6 +287,8 @@ enum ToolCardRouter {
 private enum ToolCardSubtitleBuilder {
     static func subtitle(for toolName: String?, argsJSON: String?) -> String? {
         switch toolName {
+        case "agent_session_link":
+            return AgentSessionLinkCardPresentation.build(argsJSON: argsJSON)?.subtitle()
         case "read":
             if let args = ToolJSON.decodeArgs(ToolArgsDTOs.NativeReadArgs.self, from: argsJSON),
                let path = args.filePath ?? args.path,
@@ -773,6 +786,7 @@ struct ToolCallCard: View {
     let oracleOpenContext: AgentOracleOpenContext?
     let showRunScopedToolCancel: Bool
     let cancelActiveToolsAction: (() -> Void)?
+    let sessionLinkTarget: UUID?
 
     init(
         item: AgentChatItem,
@@ -780,7 +794,8 @@ struct ToolCallCard: View {
         subtitle: String?,
         oracleOpenContext: AgentOracleOpenContext?,
         showRunScopedToolCancel: Bool = false,
-        cancelActiveToolsAction: (() -> Void)? = nil
+        cancelActiveToolsAction: (() -> Void)? = nil,
+        sessionLinkTarget: UUID? = nil
     ) {
         self.item = item
         self.title = title
@@ -788,6 +803,7 @@ struct ToolCallCard: View {
         self.oracleOpenContext = oracleOpenContext
         self.showRunScopedToolCancel = showRunScopedToolCancel
         self.cancelActiveToolsAction = cancelActiveToolsAction
+        self.sessionLinkTarget = sessionLinkTarget
     }
 
     private var status: ToolCardStatus {
@@ -803,6 +819,22 @@ struct ToolCallCard: View {
             && MCPIntegrationHelper.isRepoPromptToolNameAfterNormalization(item.toolName)
     }
 
+    private var headerTrailingView: AnyView? {
+        if let sessionLinkTarget {
+            return AnyView(HStack(spacing: 6) {
+                AgentSessionLinkJumpButton(sessionID: sessionLinkTarget)
+                if showsCancelButton, let cancelActiveToolsAction {
+                    ToolCardCancelButton(action: cancelActiveToolsAction)
+                } else {
+                    MessageTimestampText(date: item.timestamp)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.7))
+                }
+            })
+        }
+        return showsCancelButton ? AnyView(ToolCardCancelButton(action: cancelActiveToolsAction!)) : nil
+    }
+
     var body: some View {
         StaticToolCardContainer(
             iconName: toolIcon(for: item.toolName),
@@ -811,8 +843,8 @@ struct ToolCallCard: View {
             subtitle: subtitle,
             status: status,
             timestamp: item.timestamp,
-            showsTimestamp: !showsCancelButton,
-            headerTrailingView: showsCancelButton ? AnyView(ToolCardCancelButton(action: cancelActiveToolsAction!)) : nil,
+            showsTimestamp: !showsCancelButton && sessionLinkTarget == nil,
+            headerTrailingView: headerTrailingView,
             onTap: agentOraclePopoverAction(userInfo: oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext))
         ) {
             // Tool calls in progress don't show args by default

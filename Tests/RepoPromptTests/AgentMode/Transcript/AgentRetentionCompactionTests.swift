@@ -1412,7 +1412,6 @@ import RepoPromptAgentRuntime
             nextWindowID += 1
             let composition = WindowStateCompositionFactory.make(
                 windowID: windowID,
-                deferredInitialAgentSystemWorkspaceRefresh: true,
                 sharedMCPService: MCPService(),
                 domainRuntime: nil,
                 keyManager: keyManager,
@@ -1462,9 +1461,6 @@ import RepoPromptAgentRuntime
                 activeComposeTabID: tabIDs[0]
             )
             if persistSeeds {
-                // Join Default workspace startup outside any timed window so it cannot race
-                // with the seeded workspace switch and cancel initial persisted hydration.
-                await manager.awaitInitialWorkspaceActivationCompletion()
                 for seed in seedSessions {
                     _ = try await AgentSessionDataService.shared.saveAgentSession(
                         seed,

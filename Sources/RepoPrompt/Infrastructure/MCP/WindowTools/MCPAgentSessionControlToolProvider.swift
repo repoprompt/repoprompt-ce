@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptShared
@@ -78,28 +79,33 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
         let connectionID = try await dependencies.requireAgentModeConnection(invocationContext, MCPWindowToolName.setStatus)
         let trimmedSessionName = args["session_name"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let sessionNameToApply = (trimmedSessionName?.isEmpty == false) ? trimmedSessionName : nil
+        let sessionNameToApply: String? = if let trimmedSessionName, !trimmedSessionName.isEmpty {
+            AgentSession.validatedName(trimmedSessionName)
+        } else {
+            nil
+        }
 
         let targetWindow = try dependencies.requireTargetWindow()
         let target = try await dependencies.resolveAgentModeTabID(args, connectionID, .setStatus)
 
         // Invariant: background status updates are tab-scoped and must not steal tab focus.
-        try await MainActor.run {
-            if let sessionNameToApply {
-                try targetWindow.agentModeViewModel.renameSession(
-                    target: target,
-                    to: sessionNameToApply
-                )
-            }
+        let appliedName: String? = try await MainActor.run {
+            guard let sessionNameToApply else { return nil }
+            let didRename = try targetWindow.agentModeViewModel.renameSession(
+                target: target,
+                to: sessionNameToApply,
+                onlyIfDefaultName: true
+            )
+            return didRename ? sessionNameToApply : nil
         }
 
         var result: [String: Value] = [
             "ok": .bool(true),
             "context_id": .string(target.tabID.uuidString),
-            "session_name_applied": .bool(sessionNameToApply != nil)
+            "session_name_applied": .bool(appliedName != nil)
         ]
-        if let sessionNameToApply {
-            result["session_name"] = .string(sessionNameToApply)
+        if let appliedName {
+            result["session_name"] = .string(appliedName)
         }
         return .object(result)
     }

@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -34,14 +33,23 @@ extension WorkspaceFileContextStore {
     /// It can then assemble a multi-root lease without another host pruning this root underneath it.
     package func loadOrJoinAndRetainPrimaryRoot(
         path: String,
-        fileSystemSettings: FileSystemSettingsSnapshot
+        fileSystemSettings: FileSystemSettingsSnapshot,
+        restorePresentation: Bool = false
     ) async throws -> (root: WorkspaceRootRecord, retention: RootRetention) {
         try await loadOrJoinPrimaryRoot(
             path: path,
             fileSystemSettings: fileSystemSettings,
             cancelUnderlyingLoadOnCallerCancellation: false
         ) { root in
-            try (root, retainRoots(ids: [root.id]))
+            let retention = try retainRoots(ids: [root.id])
+            if restorePresentation {
+                // Runtime roots remain visible to headless readers after the last GUI presentation leaves.
+                for lifetime in rootRetentions[retention.id] ?? [] {
+                    rootPresentations[lifetime, default: .init()].runtimePresentationRetentions.insert(retention.id)
+                }
+                deliverRootPresentation(root)
+            }
+            return (root, retention)
         }
     }
 
@@ -224,7 +232,7 @@ extension WorkspaceFileContextStore {
             let id = UUID()
             let generation = rootPresentations[lifetime, default: .init()].attachmentGeneration
             rootPresentations[lifetime, default: .init()].pendingHandoffs.insert(id)
-            return RootPresentationHandoff(root: root, id: id, lifetimeID: state.lifetimeID, attachmentGeneration: generation)
+            return RootPresentationHandoff(store: self, root: root, id: id, lifetimeID: state.lifetimeID, attachmentGeneration: generation)
         }
     }
 
@@ -437,7 +445,8 @@ extension WorkspaceFileContextStore {
     package func settleRootPresentation(
         _ handoff: RootPresentationHandoff,
         attached: Bool,
-        detachIfUnowned: Bool
+        detachIfUnowned: Bool,
+        viewportID: DomainWorkspaceViewportID? = nil
     ) async {
         let lifetime = RetainedRootLifetime(rootID: handoff.root.id, lifetimeID: handoff.lifetimeID)
         guard rootStatesByID[lifetime.rootID]?.lifetimeID == lifetime.lifetimeID,
@@ -445,6 +454,7 @@ extension WorkspaceFileContextStore {
               presentation.pendingHandoffs.remove(handoff.id) != nil
         else { return }
         if attached {
+            if let viewportID { presentation.attachedViewports.insert(viewportID) }
             presentation.attachmentGeneration &+= 1
             deferredRootUnloads.remove(lifetime)
         }
@@ -1047,6 +1057,7 @@ extension WorkspaceFileContextStore {
         guard let lifetimes = rootRetentions.removeValue(forKey: token.id) else { return }
         var ready: [UUID] = []
         for lifetime in lifetimes {
+            rootPresentations[lifetime]?.runtimePresentationRetentions.remove(token.id)
             let remaining = (rootRetentionCounts[lifetime] ?? 1) - 1
             if remaining > 0 {
                 rootRetentionCounts[lifetime] = remaining
@@ -1080,8 +1091,32 @@ extension WorkspaceFileContextStore {
     }
 
     /// Ordinary presentation loss leaves only exact retained lifetimes loaded.
-    package func detachRootPresentations(ids rootIDs: [UUID]) async {
+    package func detachRootPresentations(
+        ids rootIDs: [UUID],
+        viewportID: DomainWorkspaceViewportID? = nil,
+        clearAllViewports: Bool = false
+    ) async {
+        if clearAllViewports {
+            for rootID in rootIDs {
+                guard let state = rootStatesByID[rootID] else { continue }
+                let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+                rootPresentations[lifetime]?.attachedViewports.removeAll()
+            }
+        } else if let viewportID {
+            for rootID in rootIDs {
+                guard let state = rootStatesByID[rootID] else { continue }
+                let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+                rootPresentations[lifetime]?.attachedViewports.remove(viewportID)
+            }
+        }
         await unloadRoots(ids: rootIDs, preservingRetainedLifetimes: true)
+    }
+
+    package func detachAllRootPresentations(viewportID: DomainWorkspaceViewportID) async {
+        let ids = rootPresentations.compactMap { lifetime, presentation in
+            presentation.attachedViewports.contains(viewportID) ? lifetime.rootID : nil
+        }
+        await detachRootPresentations(ids: ids, viewportID: viewportID)
     }
 
     /// Prune only deferred-unload roots that currently have zero active retentions.
@@ -1107,6 +1142,10 @@ extension WorkspaceFileContextStore {
             guard seenRootIDs.insert(rootID).inserted else { return false }
             guard let state = rootStatesByID[rootID] else { return true }
             let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+            if preservingRetainedLifetimes, let presentation = rootPresentations[lifetime], presentation.isPresented {
+                // A peer still displays this root. Marking it detached here would hide it from that peer's searches.
+                return false
+            }
             if preservingRetainedLifetimes,
                rootRetentionCounts[lifetime, default: 0] > 0 || rootPresentations[lifetime]?.blocksRemoval == true
             {
@@ -1178,7 +1217,7 @@ extension WorkspaceFileContextStore {
             if let state = rootStatesByID[rootID] {
                 let watcherKey = WatcherInfrastructureKey(rootID: rootID, lifetimeID: state.lifetimeID)
                 state.service.fseventRecoverySignal.clear()
-                watcherPublisherAttachmentsByKey.removeValue(forKey: watcherKey)?.cancellable.cancel()
+                watcherPublisherAttachmentsByKey.removeValue(forKey: watcherKey)?.cancel()
                 watcherInfrastructureFlightsByKey.removeValue(forKey: watcherKey)?.task.cancel()
             }
             publisherIngressCoordinator.closePublisherIngress(rootID: rootID)

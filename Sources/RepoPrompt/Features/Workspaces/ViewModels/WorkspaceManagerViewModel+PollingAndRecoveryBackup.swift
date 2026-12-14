@@ -261,16 +261,6 @@ extension WorkspaceManagerViewModel {
         return canonical
     }
 
-    func runtimeOwnedDefaultWorkspaceCandidate() -> WorkspaceModel? {
-        if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
-            return existing
-        }
-        var workspace = WorkspaceModel(name: "Default", repoPaths: [])
-        workspace.isSystemWorkspace = true
-        workspaces.append(workspace)
-        return workspace
-    }
-
     /// Cache reuse requires model lineage, not merely a revision learned from a read or error.
     func hasAdoptedFullDocumentBaseline(workspaceID: UUID, contentDigest: String) -> Bool {
         adoptedFullDocumentGeneration(workspaceID: workspaceID, contentDigest: contentDigest) != nil
@@ -409,6 +399,23 @@ extension WorkspaceManagerViewModel {
                   current.workingRevision == workingRevision && current.contentDigest == digest
                       && current.adoptionGeneration == pending.baseline.adoptionGeneration
               )
+        else { return false }
+        return true
+    }
+
+    func pendingMetadataPatchWriteMatches(
+        operationID: UUID?, workspaceID: UUID, workingRevision: UInt64
+    ) -> Bool {
+        guard let operationID, let pending = pendingMetadataPatchWrites[operationID],
+              pending.workspaceID == workspaceID,
+              fullDocumentAdoptionGenerations[workspaceID, default: 0] == pending.baseline.adoptionGeneration,
+              let current = fullDocumentWriteBaselines[workspaceID],
+              let local = workspace(withID: workspaceID),
+              workspaceFileURL(for: local) == pending.baseline.fileURL,
+              current.fileURL == pending.baseline.fileURL,
+              current.adoptionGeneration == pending.baseline.adoptionGeneration,
+              workingRevision == current.workingRevision &+ 1
+              || workingRevision == current.workingRevision
         else { return false }
         return true
     }
@@ -1296,24 +1303,7 @@ extension WorkspaceManagerViewModel {
     /// lifecycle transition. Authority-backed activation therefore proceeds only from a fresh,
     /// clear classification, followed by one final local projection check.
     func canActivateWorkspaceAfterAuthorityCheck(workspaceID: UUID) async -> Bool {
-        guard let target = workspace(withID: workspaceID) else { return false }
-        // The empty system workspace is the window shell, not a saved project activation.
-        // Its initialization must be independent of catalog migration and recovery.
-        if target.isSystemWorkspace, target.repoPaths.isEmpty,
-           target.consolidatedIntoWorkspaceID == nil,
-           !pendingConsolidatedRestoreIDs.contains(workspaceID)
-        {
-            guard let client = domainWorkspaceAuthorityClient else { return true }
-            guard let snapshot = try? await systemWorkspaceActivationSnapshot(for: target, using: client),
-                  let metadata = snapshot.workspace?.document.metadata,
-                  metadata.isSystemWorkspace, metadata.repoPaths.isEmpty, metadata.consolidatedIntoWorkspaceID == nil,
-                  let current = workspace(withID: workspaceID)
-            else { return false }
-            return current.isSystemWorkspace && current.repoPaths.isEmpty
-                && current.consolidatedIntoWorkspaceID == nil
-                && !pendingConsolidatedRestoreIDs.contains(workspaceID)
-                && !isPreparingForWindowClose
-        }
+        guard let target = workspace(withID: workspaceID), !target.isSystemWorkspace else { return false }
         if domainWorkspaceAuthorityClient != nil, !target.isEphemeral {
             switch await refreshAuthorityConsolidatedRestoreClassification(workspaceID: workspaceID) {
             case .clear:

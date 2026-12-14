@@ -119,7 +119,7 @@ import XCTest
                 loadStoredAPISettingsDataOnInit: false
             )
             WindowStatesManager.shared.registerWindowState(window)
-            await manager.awaitInitialized()
+            await window.awaitWorkspaceRoutingReadiness(for: fixture.workspace.id)
             let workspace = try XCTUnwrap(manager.workspace(withID: fixture.workspace.id))
             _ = await manager.switchWorkspace(to: workspace, saveState: false, reason: "isolated discovery fixture")
             XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
@@ -151,6 +151,14 @@ import XCTest
                     await self?.afterCommittedTabSnapshotCaptured?(runID, snapshot)
                 }
             ))
+        }
+
+        /// A window can detach its shell while an Agent retains the root. Replacement cases
+        /// must revoke the existing lifetime before they can install another at the same path.
+        func removePrimaryRootForReplacement(at path: String) async throws {
+            let primary = await files.workspaceFileContextStore.exactRootRef(path: path, kind: .primaryWorkspace)
+            let outcome = try await files.unloadRootFolder(XCTUnwrap(primary), kind: .primaryWorkspace)
+            XCTAssertEqual(outcome, .unloaded)
         }
 
         func resolve(
@@ -699,6 +707,8 @@ import XCTest
                 return try XCTUnwrap(activation.executionTab(in: XCTUnwrap(snapshot), command: command))
             }
             let initialCarrier = try await carrier()
+            let initialTitle = activation.savedTitle
+            XCTAssertEqual(initialCarrier.name, "Saved target")
             let savedDiscoveryInstructions = initialCarrier.contextBuilder.instructions
             XCTAssertTrue(savedDiscoveryInstructions.contains("code review"))
             let explicitDiscoveryInstructions = "Inspect Witness.swift"
@@ -986,7 +996,8 @@ import XCTest
                 XCTAssertEqual(fields["prompt"], .string(promptOverride))
                 let committedTab = try await carrier()
                 XCTAssertEqual(committedTab.promptText, prompt)
-                XCTAssertEqual(committedTab.name, "Saved discovery")
+                XCTAssertEqual(committedTab.name, "Saved target")
+                XCTAssertEqual(activation.savedTitle, initialTitle, "A prompt cannot rename a custom historical session")
                 XCTAssertTrue(committedTab.contextOverrides.useOverridePrompt)
                 XCTAssertEqual(committedTab.contextBuilder.instructions, savedDiscoveryInstructions)
                 XCTAssertEqual(fields["total_tokens"]?.intValue, stagedFileTokens)

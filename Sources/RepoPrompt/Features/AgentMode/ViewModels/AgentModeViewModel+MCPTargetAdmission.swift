@@ -456,7 +456,7 @@ extension AgentModeViewModel {
                 discardAuthorityID: discardAuthorityID,
                 creationHandle: creation?.creationHandle
             )
-            bindingOnlyMCPSessionTargetRecoveryIDs.insert(identity.recoveryID)
+            claim.retainExistingTabBinding()
             registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
             do {
                 let hydrated = await ensureSessionReady(tabID: tabID)
@@ -494,6 +494,17 @@ extension AgentModeViewModel {
                 #endif
                 try Task.checkCancellation()
                 try requireCurrentAgentSessionLifecycleAdmission(provisionalTarget)
+                if let trimmedSessionName = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trimmedSessionName.isEmpty,
+                   let promptManager,
+                   let workspace = workspaceManager.activeWorkspace, workspace.id == expectedWorkspaceID,
+                   let tab = workspace.composeTabs.first(where: { $0.id == tabID }),
+                   tab.activeAgentSessionID == intendedSessionID, tab.hasDefaultName
+                {
+                    let name = AgentSession.validatedName(trimmedSessionName)
+                    claim.retainExistingTabBinding(restoring: (name, tab.name))
+                    promptManager.renameComposeTab(tabID, to: name)
+                }
                 if parentSessionID != nil {
                     applySpawnParentSessionID(
                         parentSessionID,
@@ -905,12 +916,21 @@ extension AgentModeViewModel {
             }
             return existingSessionID
         }
-        guard let workspaceManager,
-              let owningWorkspaceID = workspaceManager.workspaces.first(where: {
-                  $0.composeTabs.contains(where: { $0.id == session.tabID })
-              })?.id,
-              owningWorkspaceID == expectedWorkspaceID
-        else {
+        guard let workspaceManager else {
+            throw MCPError.invalidParams("Workspace unavailable during Agent session admission.")
+        }
+        /// The canonical refresh and save can each replace the carrier set. Match the
+        /// physical row, including conflicting stash and same-ID copies, on both sides.
+        func ownsTarget(boundTo sessionID: UUID?) -> Bool {
+            let claims = workspaceManager.sessionCarriers(sessionIDs: [intendedSessionID], tabIDs: [session.tabID])
+            guard claims.count == 1, let owner = claims.first,
+                  owner.workspaceID == expectedWorkspaceID, owner.stashedTabID == nil,
+                  owner.tab.id == session.tabID, owner.tab.activeAgentSessionID == sessionID,
+                  workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: session.tabID) != nil
+            else { return false }
+            return sessions[session.tabID] === session && session.activeAgentSessionID == sessionID
+        }
+        guard ownsTarget(boundTo: nil) else {
             throw MCPError.invalidParams(
                 "The target tab is not owned by the expected workspace."
             )
@@ -918,22 +938,14 @@ extension AgentModeViewModel {
 
         let timing = workspaceManager.makeAgentAdmissionTiming()
         return try await workspaceManager.withAgentSessionAdmission(
-            workspaceID: owningWorkspaceID,
+            workspaceID: expectedWorkspaceID,
             admissionID: UUID(),
             refreshCanonicalState: true,
             kind: .existingTab,
             classifyError: { $0 is MCPError ? .rejected : .threw },
             timing: timing
         ) {
-            let admissionWorkspace = workspaceManager.workspaces.first { $0.id == expectedWorkspaceID }
-            let hasUnboundTargetTab: Bool = admissionWorkspace?.composeTabs.contains {
-                $0.id == session.tabID && $0.activeAgentSessionID == nil
-            } ?? false
-            guard workspaceManager.activeWorkspaceID == expectedWorkspaceID,
-                  hasUnboundTargetTab,
-                  sessions[session.tabID] === session,
-                  session.activeAgentSessionID == nil
-            else {
+            guard ownsTarget(boundTo: nil) else {
                 throw MCPError.invalidParams(
                     "The target tab changed before Agent session admission completed."
                 )
@@ -981,16 +993,10 @@ extension AgentModeViewModel {
                 await test_afterProvisionalExistingTabBindingInstalled?()
             #endif
             try Task.checkCancellation()
-            let bindingStillCurrent = sessions[session.tabID] === session
-                && workspaceManager.activeWorkspaceID == expectedWorkspaceID
+            let bindingStillCurrent = ownsTarget(boundTo: installedBinding.sessionID)
                 && session.persistentSessionBindingIdentity == installedBinding
                 && session.bindingTransitionGeneration == installedTransitionGeneration
                 && freshCreation.creationHandle.map { session.creationHandleIsCurrent($0) } == true
-                && workspaceManager.workspaces.first(where: {
-                    $0.id == expectedWorkspaceID
-                })?.composeTabs.contains(where: {
-                    $0.id == session.tabID && $0.activeAgentSessionID == installedBinding.sessionID
-                }) == true
             let admissionDecision = sessionLifecycleAuthority.decideAdmission(
                 persistence: persistence,
                 targetWorkspaceID: expectedWorkspaceID,
@@ -1033,10 +1039,9 @@ extension AgentModeViewModel {
         guard sessions[session.tabID] === session,
               session.persistentSessionBindingIdentity == installedBinding,
               session.bindingTransitionGeneration == transitionGeneration,
-              workspaceManager.activeAgentSessionID(
-                  forTabID: session.tabID,
-                  inWorkspaceID: workspaceID
-              ) == installedBinding.sessionID,
+              workspaceManager.composeTabCarrierWorkspace(workspaceID: workspaceID) != nil,
+              let owner = workspaceManager.uniqueSessionCarrier(tabID: session.tabID, workspaceID: workspaceID),
+              owner.tab.activeAgentSessionID == installedBinding.sessionID,
               workspaceManager.compareAndSetActiveAgentSessionID(
                   expected: installedBinding.sessionID,
                   replacement: nil,
@@ -1056,9 +1061,6 @@ extension AgentModeViewModel {
     /// Closes the provisional recovery claim once a target becomes externally real.
     func mcpAcceptSessionTarget(_ target: MCPSessionTarget) {
         target.recoveryClaim?.markAccepted()
-        if let recoveryID = target.recoveryClaim?.identity.recoveryID {
-            bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
-        }
         releaseOutstandingProvisionalMCPSessionTarget(target)
     }
 
@@ -1149,7 +1151,6 @@ extension AgentModeViewModel {
         if result == .complete {
             pendingMCPSessionTargetDiscards.removeValue(forKey: recoveryID)
             retiringMCPSessionTargetDiscardSessionIDByRecoveryID.removeValue(forKey: recoveryID)
-            bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
             releaseOutstandingProvisionalMCPSessionTarget(pending.target)
             return
         }
@@ -1229,11 +1230,9 @@ extension AgentModeViewModel {
                     }
                 }
 
-                let outcome = if bindingOnlyMCPSessionTargetRecoveryIDs.contains(recoveryID) {
-                    await workspaceManager.recoverProvisionalAgentSessionBinding(identity)
-                } else {
-                    await workspaceManager.recoverProvisionalAgentAdmission(identity)
-                }
+                let outcome = await workspaceManager.recoverProvisionalAgentAdmission(
+                    identity, mutation: claim.recoveryMutation
+                )
                 guard pendingMCPSessionTargetDiscardIsCurrent(
                     recoveryID: recoveryID,
                     target: target,
@@ -1421,7 +1420,6 @@ extension AgentModeViewModel {
             mcpRuntime.outstandingProvisionalTargets.removeValue(forKey: recoveryID)
             provisionalRuntimeTargetIdentityByRecoveryID.removeValue(forKey: recoveryID)
         }
-        bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
         guard let sessionID = target.sessionID,
               let discardAuthorityID = target.discardAuthorityID
         else { return }
@@ -1585,7 +1583,7 @@ extension AgentModeViewModel {
             return true
         }
 
-        if bindingOnlyMCPSessionTargetRecoveryIDs.contains(recoveryID) {
+        if claim.recoveryMutation.isClearBinding {
             do {
                 try await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.automaticDiscard) {
                     try await agentSessionDeleter(sessionID, workspace)

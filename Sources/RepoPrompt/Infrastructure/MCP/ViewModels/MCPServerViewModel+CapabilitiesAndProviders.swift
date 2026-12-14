@@ -1249,7 +1249,7 @@ extension MCPServerViewModel {
                 guard let self else { throw MCPError.internalError("Window deallocated while building file tree") }
                 return try await buildStoreBackedFileTreeResult(route: routeResources, mode: mode, maxDepth: maxDepth, startPath: startPath, lookupContext: lookupContext)
             },
-            readSelectedAuthorizedGitArtifact: { [weak self] requestedPath, translatedLookupPath, startLine1Based, lineCount, metadata, lookupContext in
+            readSelectedAuthorizedGitArtifact: { [weak self] requestedPath, translatedLookupPath, startLine1Based, lineCount, metadata, lookupContext, worktreeScope in
                 guard let self else { throw MCPError.internalError("Window deallocated while reading selected Git artifact") }
                 return try await readSelectedAuthorizedGitArtifact(
                     route: routeResources,
@@ -1258,16 +1258,18 @@ extension MCPServerViewModel {
                     startLine1Based: startLine1Based,
                     lineCount: lineCount,
                     metadata: metadata,
-                    lookupContext: lookupContext
+                    lookupContext: lookupContext,
+                    worktreeScope: worktreeScope
                 )
             },
-            readFile: { [weak self] input, startLine1Based, lineCount, lookupContext in
+            readFile: { [weak self] input, startLine1Based, lineCount, lookupContext, worktreeScope in
                 guard let self else { throw MCPError.internalError("Window deallocated while reading file") }
                 return try await readFile(
                     input: input,
                     startLine1Based: startLine1Based,
                     lineCount: lineCount,
-                    lookupContext: lookupContext
+                    lookupContext: lookupContext,
+                    worktreeScope: worktreeScope
                 )
             },
             enqueueReadFileAutoSelection: { [weak self] reply, requestedPath, absolutePhysicalPath, metadata, authority in

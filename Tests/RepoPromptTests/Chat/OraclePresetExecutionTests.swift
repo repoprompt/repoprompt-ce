@@ -324,8 +324,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testSchema1ReviewPresetOverridesConflictingAgentRosterAndUsesMappedPrompt() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9321,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -338,16 +339,16 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Preset Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
+        await composition.oracleViewModel.loadSessionsFromWorkspace()
+        composition.oracleViewModel.sessions = []
+        composition.oracleViewModel.currentSessionID = nil
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
         composition.promptManager.preferredModel = AIModel.gpt54.rawValue
@@ -531,8 +532,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testUnmarkedLegacySingleSessionUpgradesAndFreezesResolvedExecutionAuthority() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9324,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -545,14 +547,11 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Legacy Preset Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -681,8 +680,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testTwoLanePresetPreservesRosterPromptAndContinuationAuthority() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9322,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -695,14 +695,11 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Two Lane Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -935,8 +932,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testFiveLanePresetExecutesMaximumOrderedRosterWithMappedPrompt() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9323,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -949,14 +947,11 @@ final class OraclePresetExecutionTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Five Lane Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -1056,8 +1051,9 @@ final class OraclePresetExecutionTests: XCTestCase {
     func testTerminalOnlyUsageSurvivesPreviouslySavedLiveProjection() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9324,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1068,16 +1064,17 @@ final class OraclePresetExecutionTests: XCTestCase {
             composition.oracleViewModel.sessions = []
             try? FileManager.default.removeItem(at: root)
         }
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Terminal Usage Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
+        await composition.oracleViewModel.loadSessionsFromWorkspace()
+        composition.oracleViewModel.sessions = []
+        composition.oracleViewModel.currentSessionID = nil
+        composition.workspaceManager.setActiveChatSessionID(nil, forTabID: tab.id)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
         composition.promptManager.preferredModel = AIModel.gpt54Mini.rawValue
@@ -1091,7 +1088,7 @@ final class OraclePresetExecutionTests: XCTestCase {
             try await composition.oracleViewModel.tool_chatSendWithConfiguredRoster(
                 args: ["message": .string("usage"), "new_chat": .bool(true)],
                 promptVM: composition.promptManager,
-                tabContext: makeTabContext(workspaceID: workspace.id, tabID: tab.id),
+                tabContext: makeTabContext(workspaceID: workspace.id, tabID: tab.id, activationPolicy: .foregroundWhenActive),
                 capturedProfile: AgentModelsSettingsProfile(planningModelRaw: AIModel.gpt54Mini.rawValue)
             )
         }
@@ -1157,11 +1154,15 @@ final class OraclePresetExecutionTests: XCTestCase {
         return try XCTUnwrap(store.loadModelPresets().modelPresets.first)
     }
 
-    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleSendTabContext {
+    private func makeTabContext(
+        workspaceID: UUID,
+        tabID: UUID,
+        activationPolicy: OracleSendActivationPolicy = .background
+    ) -> OracleSendTabContext {
         OracleSendTabContext(
             tabID: tabID,
             workspaceID: workspaceID,
-            activationPolicy: .background,
+            activationPolicy: activationPolicy,
             packaging: OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: workspaceID,
@@ -1306,8 +1307,9 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
     private func makeFixture(windowID: Int) async throws -> Fixture {
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let baseURL = FileManager.default.temporaryDirectory
@@ -1318,16 +1320,17 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
         try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
         try Data("PRESENT_MARKER".utf8).write(to: repoURL.appendingPathComponent("present.md"))
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Selected File Content Test", repoPaths: [repoURL.path], customStoragePath: storageURL)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = storageURL
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
+        await composition.oracleViewModel.loadSessionsFromWorkspace()
+        composition.oracleViewModel.sessions = []
+        composition.oracleViewModel.currentSessionID = nil
+        composition.workspaceManager.setActiveChatSessionID(nil, forTabID: tab.id)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
         composition.promptManager.preferredModel = AIModel.gpt54.rawValue

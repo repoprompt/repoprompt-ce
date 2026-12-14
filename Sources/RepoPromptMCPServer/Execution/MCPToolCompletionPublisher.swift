@@ -5,6 +5,8 @@ import MCP
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
+package typealias MCPToolPublicationHandoff = OracleBackgroundPublicationHandoff
+
 /// Owns provider-return -> format -> observer -> handler-result order. App callbacks
 /// supply presentation and live observer routing, not a second execution pipeline.
 package struct MCPToolCompletionPublisher: Sendable {
@@ -48,6 +50,21 @@ package struct MCPToolCompletionPublisher: Sendable {
     package func dispatchAndComplete(
         operation: @escaping @Sendable () async throws -> Value,
         windowScoped: Bool,
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
+        release: @Sendable () -> Void
+    ) async throws -> CallTool.Result {
+        defer { publicationHandoff?.abort() }
+        return try await withTaskCancellationHandler {
+            try await complete(operation: operation, windowScoped: windowScoped, publicationHandoff: publicationHandoff, release: release)
+        } onCancel: {
+            publicationHandoff?.abort()
+        }
+    }
+
+    private func complete(
+        operation: @escaping @Sendable () async throws -> Value,
+        windowScoped: Bool,
+        publicationHandoff: MCPToolPublicationHandoff?,
         release: @Sendable () -> Void
     ) async throws -> CallTool.Result {
         let value = try await EditFlowPerf.measure(
@@ -78,6 +95,9 @@ package struct MCPToolCompletionPublisher: Sendable {
         }
         await beforeObservers()
         if windowScoped { try await gate.validate() }
+        // A standalone receipt must not reach success observers if its start fence lost.
+        // This commits at MCP publication, not socket delivery; a lost receipt can be listed by the same session.
+        try await publicationHandoff?.publish()
         await EditFlowPerf.measure(
             EditFlowPerf.Stage.MCPToolCall.completionObservers,
             EditFlowPerf.Dimensions(toolName: toolName)

@@ -343,7 +343,18 @@ extension ServerNetworkManager {
                                 )
                         )
                     }
-                    return Self.toolErrorResult(rawJSON: capturedRawJSON, message: error.localizedDescription)
+                    // The chooser is a valid presentation target before it owns its first tab
+                    // for workspace-catalog actions (list, switch, create, hide, unhide, delete).
+                    guard Self.allowsEmptyChooserTargetWindow(toolName: toolName, args: cleanedArguments),
+                          routePolicy.purpose == .unknown, extractedContextID == nil, extractedTabID == nil,
+                          let windowID = extractedWindowID, await MainActor.run(body: {
+                              guard let window = WindowStatesManager.shared.mcpEnabledWindow(withID: windowID) else { return false }
+                              return window.workspaceManager.activeWorkspaceID == nil
+                          })
+                    else {
+                        return Self.toolErrorResult(rawJSON: capturedRawJSON, message: error.localizedDescription)
+                    }
+                    preResolvedWindowID = windowID
                 }
             }
         }
@@ -1141,6 +1152,7 @@ extension ServerNetworkManager {
                             }
                             defer { toolCardOwnershipLease?.release() }
 
+                            let publicationHandoff = toolName == MCPWindowToolName.askOracle ? MCPToolPublicationHandoff() : nil
                             let networkInvocationContext = await ToolInvocationContext(
                                 origin: .network,
                                 invocationID: invocationID,
@@ -1160,7 +1172,8 @@ extension ServerNetworkManager {
                                 dispatchAuthorization: nil,
                                 claudeToolUseID: candidateClaudeToolUseID,
                                 codexCallID: candidateCodexCallID,
-                                codexThreadID: candidateCodexThreadID
+                                codexThreadID: candidateCodexThreadID,
+                                publicationHandoff: publicationHandoff
                             )
                             if let runID = observerRunIDForCallbacksFinal {
                                 let observerState = EditFlowPerf.begin(
@@ -1649,7 +1662,7 @@ extension ServerNetworkManager {
                                                     try await Self.currentExplicitWindowRoutingHintTaskLocal.withValue(explicitWindowRoutingHint) {
                                                         try await executionSupervisor.dispatch(resolvedOperation, invocationContext: dispatchInvocationContext)
                                                     }
-                                                }, windowScoped: true, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
+                                                }, windowScoped: true, publicationHandoff: publicationHandoff, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
                                             }
                                         }
                                     } catch is PromptExportPublicationAuthorityLost {

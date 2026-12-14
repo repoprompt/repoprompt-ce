@@ -132,6 +132,8 @@ extension MCPHostRouteResources {
                     return await host.executeHostSelfNoop(args, invocation: invocation)
                 case .selfConfigureWake:
                     return try await host.executeHostSelfConfigureWake(args, invocation: invocation)
+                case .setStatus:
+                    return try await host.executeHostSetStatus(args, invocation: invocation)
                 case .agentSessionLink:
                     return try await host.executeHostSessionLink(args, invocation: invocation)
                 case .becomeOverseer:
@@ -306,6 +308,86 @@ extension AgentSessionRuntimeHost {
             },
             authority: AgentSessionLinkRuntimeBridge.sharedLinkAuthority
         )
+    }
+
+    func executeHostSetStatus(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
+        guard let connectionID = invocation.metadata.connectionID,
+              await ServerNetworkManager.shared.runPurpose(for: connectionID) == .agentModeRun,
+              let connection = try? route.fileReadConnection(metadata: invocation.metadata),
+              let command = hostFileCommand(connection),
+              let activation = workspaceActivation
+        else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        let session = command.writer.session
+        if session.subscriptionAccountBinding.blocksProviderOperations {
+            throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
+        }
+        let rawName = args["session_name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedName: String? = if let rawName, !rawName.isEmpty {
+            AgentSession.validatedName(rawName)
+        } else {
+            nil
+        }
+        let tabID = session.tabID
+        let validatesOrigin: @MainActor @Sendable () async -> Bool = { [weak self] in
+            guard let self,
+                  await ServerNetworkManager.shared.validateToolInvocationContext(
+                      invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
+                  )
+            else { return false }
+            return !Task.isCancelled && hostFileCommand(connection)?.identity == command.identity
+                && command.isCurrent && workspaceActivation === activation
+                && activation.owns(scope: scope, route: route)
+        }
+        guard await validatesOrigin() else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+
+        var appliedName: String?
+        if let requestedName {
+            let outcome = try await activation.commitHostTabNameIfDefault(
+                requestedName,
+                command: command,
+                connectionID: connectionID,
+                validatesOrigin: validatesOrigin
+            )
+            switch outcome {
+            case .unchanged:
+                break
+            case let .applied(snapshot, name):
+                appliedName = name
+                if let snapshot {
+                    WindowStatesManager.shared.publishCanonicalOversightMetadata([snapshot])
+                } else if let endpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) {
+                    AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged([endpoint])
+                }
+                // A committed rename survives a rebind. Do not enqueue side effects on a successor.
+                guard command.isCurrent, workspaceActivation === activation,
+                      activation.owns(scope: scope, route: route),
+                      hostFileCommand(connection)?.identity == command.identity
+                else { throw MCPFileToolAuthorityFailure.superseded }
+                session.isDirty = true
+                scope.persistence.scheduleSave(for: tabID)
+                scope.mcp.handleObservedMCPStateChange(for: session)
+                codexCoordinator.scheduleCodexThreadNameSyncIfPossible(
+                    for: session,
+                    name: name,
+                    explicitThreadID: session.codexConversationID,
+                    source: "executeHostSetStatus"
+                )
+            }
+        }
+
+        var result: [String: Value] = [
+            "ok": .bool(true),
+            "context_id": .string(tabID.uuidString),
+            "session_name_applied": .bool(appliedName != nil)
+        ]
+        if let appliedName {
+            result["session_name"] = .string(appliedName)
+        }
+        return .object(result)
     }
 
     func executeHostSelf(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

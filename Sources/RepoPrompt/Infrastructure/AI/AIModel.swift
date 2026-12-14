@@ -88,6 +88,11 @@ extension AIModel {
         ModelInfo(model: .gpt54MiniXHigh, rawValue: "gpt-5.4-mini-xhigh", actualName: "gpt-5.4-mini", displayName: "GPT-5.4 Mini XHigh", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt54Nano, rawValue: "gpt-5.4-nano", actualName: nil, displayName: "GPT-5.4 Nano", provider: ProviderIndex.openAI),
 
+        ModelInfo(model: .gpt63Astra, rawValue: "gpt-6.3-astra", actualName: nil, displayName: "GPT-6.3 Astra Med", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraLow, rawValue: "gpt-6.3-astra-low", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra Low", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraHigh, rawValue: "gpt-6.3-astra-high", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra High", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraXHigh, rawValue: "gpt-6.3-astra-xhigh", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra XHigh", provider: ProviderIndex.openAI),
+        ModelInfo(model: .gpt63AstraMax, rawValue: "gpt-6.3-astra-max", actualName: "gpt-6.3-astra", displayName: "GPT-6.3 Astra Max", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt62Sol, rawValue: "gpt-6.2-sol", actualName: nil, displayName: "GPT-6.2 Sol Med", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt62SolLow, rawValue: "gpt-6.2-sol-low", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol Low", provider: ProviderIndex.openAI),
         ModelInfo(model: .gpt62SolHigh, rawValue: "gpt-6.2-sol-high", actualName: "gpt-6.2-sol", displayName: "GPT-6.2 Sol High", provider: ProviderIndex.openAI),
@@ -893,6 +898,11 @@ extension AIModel {
             .gpt54MiniHigh,
             .gpt54MiniXHigh,
             .gpt54Nano,
+            .gpt63Astra,
+            .gpt63AstraLow,
+            .gpt63AstraHigh,
+            .gpt63AstraXHigh,
+            .gpt63AstraMax,
             .gpt62Sol,
             .gpt62SolLow,
             .gpt62SolHigh,
@@ -1108,15 +1118,15 @@ extension AIModel {
         case .gpt5Low, .gpt54Low, .gpt5CodexLow, .o3Low: return "low"
         // GPT-6 family (API)
         case .gpt61TerraNone: return "none"
-        case .gpt62SolMax, .gpt62AstraMax: return "max"
+        case .gpt63AstraMax, .gpt62SolMax, .gpt62AstraMax: return "max"
         case .gpt6AstraProMax, .gpt61TerraMax, .gpt61SolMax, .gpt6AstraMax: return "max"
-        case .gpt62SolXHigh, .gpt62AstraXHigh: return "xhigh"
+        case .gpt63AstraXHigh, .gpt62SolXHigh, .gpt62AstraXHigh: return "xhigh"
         case .gpt6AstraProXHigh, .gpt61TerraXHigh, .gpt61SolXHigh, .gpt6AstraXHigh, .gpt6LunaXHigh: return "xhigh"
-        case .gpt62SolHigh, .gpt62AstraHigh: return "high"
+        case .gpt63AstraHigh, .gpt62SolHigh, .gpt62AstraHigh: return "high"
         case .gpt6AstraProHigh, .gpt61TerraHigh, .gpt61SolHigh, .gpt6AstraHigh, .gpt6LunaHigh: return "high"
-        case .gpt62Sol, .gpt62Astra: return "medium"
+        case .gpt63Astra, .gpt62Sol, .gpt62Astra: return "medium"
         case .gpt6AstraPro, .gpt61Terra, .gpt61Sol, .gpt6Astra, .gpt6Luna, .gpt6Sol: return "medium"
-        case .gpt62SolLow, .gpt62AstraLow: return "low"
+        case .gpt63AstraLow, .gpt62SolLow, .gpt62AstraLow: return "low"
         case .gpt6AstraProLow, .gpt61TerraLow, .gpt61SolLow, .gpt6AstraLow, .gpt6LunaLow: return "low"
         // Codex CLI models
         case .codexCliGpt61SolUltra, .codexCliGpt56SolUltra, .codexCliGpt56TerraUltra: return "ultra"
@@ -1294,7 +1304,7 @@ extension AIModel {
             let rest = String(normalizedRawValue.dropFirst("openai_custom_reasoning_".count))
             let parts = rest.components(separatedBy: "__")
             if parts.count >= 2,
-               let effort = CodexReasoningEffort.parse(parts[0])
+               let effort = CodexReasoningEffort.parse(parts[0]), effort != .persistent
             {
                 let name = parts.dropFirst().joined(separator: "__")
                 guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }

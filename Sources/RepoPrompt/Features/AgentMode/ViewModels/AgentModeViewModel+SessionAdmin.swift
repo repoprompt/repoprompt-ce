@@ -88,25 +88,33 @@ extension AgentModeViewModel {
     /// Agent-mode sidebar rows are session-first, but the user-facing title is also
     /// mirrored through the compose tab so window/tab UI and persisted workspace
     /// state stay in sync.
+    @discardableResult
     func renameSession(
         target: AgentSessionLifecycleAuthority.MutationTarget,
-        to newName: String
-    ) throws {
+        to newName: String,
+        onlyIfDefaultName: Bool = false
+    ) throws -> Bool {
         let validatedName = AgentSession.validatedName(newName)
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let session = try requireCurrentAgentSessionLifecycleTarget(target, intent: .setStatus)
         if session?.subscriptionAccountBinding.blocksProviderOperations == true {
             throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
         }
-        guard let identitySessionID = target.identity?.sessionID else {
-            promptManager?.renameComposeTab(target.tabID, to: validatedName)
-            return
-        }
-        guard let session, session.activeAgentSessionID == identitySessionID else {
-            throw MCPError.invalidParams(
-                "The Agent session identity changed before its title could be persisted."
-            )
-        }
+        // The presenter writes to the active workspace. Validate the same record here, including
+        // a nil binding, instead of looking up the first matching UUID across workspaces.
+        guard let workspaceManager, let promptManager, promptManager.workspaceManager === workspaceManager,
+              let workspace = workspaceManager.activeWorkspace, workspace.id == target.workspaceID,
+              !workspaceManager.isPreparingForWindowClose, workspace.consolidatedIntoWorkspaceID == nil,
+              !workspace.composeTabsDecodeWasLossy
+        else { return false }
+        let matches = workspace.composeTabs.filter { $0.id == target.tabID }
+        guard matches.count == 1, let tab = matches.first,
+              tab.activeAgentSessionID == target.identity?.sessionID,
+              session?.activeAgentSessionID == target.identity?.sessionID,
+              !onlyIfDefaultName || (tab.hasDefaultName && tab.name != validatedName),
+              promptManager.renameComposeTab(target.tabID, to: validatedName)
+        else { return false }
+        guard let identitySessionID = target.identity?.sessionID, let session else { return true }
         if var entry = ownerValidatedSessionIndex[identitySessionID] {
             entry.name = validatedName
             applyLocalSessionIndexUpsert(entry)
@@ -120,7 +128,7 @@ extension AgentModeViewModel {
             explicitThreadID: session.codexConversationID,
             source: "renameSession.lifecycleAuthority"
         )
-        promptManager?.renameComposeTab(target.tabID, to: validatedName)
+        return true
     }
 
     func renameSession(tabID: UUID, to newName: String) {
@@ -387,29 +395,19 @@ extension AgentModeViewModel {
         var clearedComposeTabIDs = Set<UUID>()
         var clearedStashedTabIDs = Set<UUID>()
         if let workspaceManager {
-            for workspace in workspaceManager.workspaces where workspaceID == nil || workspace.id == workspaceID {
-                for tab in workspace.composeTabs where tab.activeAgentSessionID == sessionID {
-                    if workspaceManager.compareAndSetActiveAgentSessionID(
-                        expected: sessionID,
-                        replacement: nil,
-                        forTabID: tab.id,
-                        inWorkspaceID: workspace.id
-                    ) {
-                        clearedComposeTabIDs.insert(tab.id)
-                        affectedTabIDs.insert(tab.id)
-                    }
+            for carrier in workspaceManager.sessionCarriers(sessionIDs: [sessionID])
+                where workspaceID == nil || carrier.workspaceID == workspaceID
+            {
+                let tabID = carrier.tab.id
+                guard workspaceManager.compareAndSetActiveAgentSessionID(
+                    expected: sessionID, replacement: nil, forTabID: tabID, inWorkspaceID: carrier.workspaceID
+                ) else { continue }
+                if carrier.stashedTabID == nil {
+                    clearedComposeTabIDs.insert(tabID)
+                } else {
+                    clearedStashedTabIDs.insert(tabID)
                 }
-                for stashed in workspace.stashedTabs where stashed.tab.activeAgentSessionID == sessionID {
-                    if workspaceManager.compareAndSetActiveAgentSessionID(
-                        expected: sessionID,
-                        replacement: nil,
-                        forTabID: stashed.tab.id,
-                        inWorkspaceID: workspace.id
-                    ) {
-                        clearedStashedTabIDs.insert(stashed.tab.id)
-                        affectedTabIDs.insert(stashed.tab.id)
-                    }
-                }
+                affectedTabIDs.insert(tabID)
             }
         }
         if var snapshot = lastKnownWorkspaceSnapshot,

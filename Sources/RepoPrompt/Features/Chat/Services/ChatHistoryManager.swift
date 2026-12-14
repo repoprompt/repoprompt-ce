@@ -331,6 +331,7 @@ actor ChatDataService {
         let preferredAIModel: String?
         let selectedChatPresetID: UUID?
         let oracleExecutionAuthority: OracleExecutionAuthority?
+        let pendingStandaloneOracleTurnIDs: [UUID]?
         let messageCount: Int?
         let messages: [StoredMessageHeader]?
     }
@@ -440,6 +441,42 @@ actor ChatDataService {
                     return fileURL
                 }
                 continuation.resume(with: outcome)
+            }
+        }
+    }
+
+    enum StandaloneRecovery {
+        case notFound
+        case interrupted
+        case saved(String)
+    }
+
+    func recoverStandaloneTurn(
+        chatID: UUID, turnID: UUID, workspace: WorkspaceModel, tabID: UUID, agentSessionID: UUID
+    ) async -> StandaloneRecovery {
+        guard OracleBackgroundContract.isStandaloneTurnID(turnID) else { return .notFound }
+        let folder = Self.resolvedWorkspaceFolderURL(for: workspace)
+        let workspaceID = workspace.id
+        let url = folder.appendingPathComponent("Chats/ChatSession-\(chatID.uuidString).json")
+        return await withCheckedContinuation { continuation in
+            Self.fileSaveQueue.async {
+                guard (try? AppProfileLocations.current.validateMetadataFile(url)) != nil,
+                      let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      let chat = try? JSONDecoder().decode(ChatSession.self, from: data),
+                      chat.id == chatID, chat.workspaceID == workspaceID, chat.composeTabID == tabID,
+                      chat.agentModeSessionID == agentSessionID, chat.oracleGroupID == nil
+                else {
+                    continuation.resume(returning: .notFound)
+                    return
+                }
+                guard let row = chat.messages.first(where: { $0.id == turnID }) else {
+                    let recorded = chat.pendingStandaloneOracleTurnIDs?.contains(turnID) == true
+                    continuation.resume(returning: recorded ? .interrupted : .notFound)
+                    return
+                }
+                if row.isUser { continuation.resume(returning: .notFound) }
+                else if row.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continuation.resume(returning: .interrupted) }
+                else { continuation.resume(returning: .saved(row.rawText)) }
             }
         }
     }
@@ -576,6 +613,7 @@ actor ChatDataService {
                 preferredAIModel: header.preferredAIModel,
                 selectedChatPresetID: header.selectedChatPresetID,
                 oracleExecutionAuthority: header.oracleExecutionAuthority,
+                pendingStandaloneOracleTurnIDs: header.pendingStandaloneOracleTurnIDs,
                 messageCount: count,
                 shortID: shortID
             )
@@ -772,7 +810,9 @@ actor ChatDataService {
 
     @MainActor
     private static func pruneInactiveSingle(at url: URL, id: UUID) -> Bool {
-        guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil else { return false }
+        guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil,
+              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil
+        else { return false }
         do {
             return try fileSaveQueue.sync {
                 try AppProfileLocations.current.validateMetadataFile(url)

@@ -58,15 +58,58 @@ extension AgentModeViewModel {
         guard !sessionIDs.isEmpty else { return [:] }
         let snapshot = makePersistentBindingResolutionSnapshot()
         return Dictionary(uniqueKeysWithValues: sessionIDs.map { sessionID in
-            (
-                sessionID,
-                worktreeBindingState(
-                    forAgentSessionID: sessionID,
-                    tabID: nil,
-                    resolutionSnapshot: snapshot
-                )
-            )
+            guard case let .unique(tabID) = persistentBindingResolution(for: sessionID, using: snapshot) else {
+                return (sessionID, AgentSessionWorktreeBindingState.unavailable)
+            }
+            let state = sharedLiveOwnerWorktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
+                ?? worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID, resolutionSnapshot: snapshot)
+            return (sessionID, state)
         })
+    }
+
+    /// A workspace can have a peer writer even after successful adoption. Only nil permits
+    /// local lookup or hydration. An ambiguous or stale writer must fail closed.
+    func sharedLiveOwnerWorktreeBindingState(
+        forAgentSessionID sessionID: UUID,
+        tabID: UUID?
+    ) -> AgentSessionWorktreeBindingState? {
+        let refused = refusedWorkspaceActivationOwner
+        guard refused != nil || canonicalWorkspaceHostPreparation != nil else { return nil }
+        let resolution = runtimeSessionStore.resolveWriter(sessionID: sessionID)
+        if refused == nil {
+            switch resolution {
+            case .unavailable(.absent): return nil
+            case let .unique(writer) where writer.scope === runtimeSessionStore: return nil
+            case .unique: break
+            case .unavailable, .conflicting: return .unavailable
+            }
+        }
+        guard case let .unique(writer) = resolution,
+              let workspaceID = (refused ?? sessionIndexOwner)?.workspaceID,
+              writer.binding.workspaceID == workspaceID,
+              let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
+              tabID == writer.binding.tabID,
+              manager.composeTab(for: .init(workspaceID: workspaceID, tabID: writer.binding.tabID))?.activeAgentSessionID == sessionID,
+              let query = writer.query(), query.commandRejection == nil,
+              !writer.session.worktreeBindingTransitionInProgress,
+              let host = writer.scope.executableHost,
+              let activation = host.workspaceActivation,
+              activation.owns(scope: writer.scope, route: host.route),
+              let lease = activation.catalogFileLease,
+              lease.rootsAreCurrent,
+              lease.resources.files === promptManager?.workspaceFileContextStore
+        else { return .unavailable }
+        return .hydrated(writer.session.worktreeBindings)
+    }
+
+    func mcpWorktreeBindingState(sessionID: UUID, tabID: UUID?) -> AgentSessionWorktreeBindingState {
+        if let shared = sharedLiveOwnerWorktreeBindingState(
+            forAgentSessionID: sessionID,
+            tabID: tabID
+        ) {
+            return shared
+        }
+        return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
     }
 
     func worktreeBindings(forAgentSessionID sessionID: UUID, tabID: UUID? = nil) -> [AgentSessionWorktreeBinding] {
@@ -82,6 +125,28 @@ extension AgentModeViewModel {
         sessionID: UUID,
         tabID: UUID?
     ) async -> AgentSessionWorktreeBindingState {
+        if let shared = sharedLiveOwnerWorktreeBindingState(
+            forAgentSessionID: sessionID,
+            tabID: tabID
+        ) {
+            // A replica can verify the writer's ownership, but must never replace or release it.
+            guard case let .hydrated(bindings) = shared, !bindings.isEmpty else { return shared }
+            do {
+                try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(bindings)
+            } catch {
+                return .unavailable
+            }
+            guard let store = promptManager?.workspaceFileContextStore,
+                  await store.sessionWorktreeOwnershipCovers(
+                      ownerID: sessionID,
+                      bindingFingerprint: AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings),
+                      physicalRootPaths: Set(bindings.map(\.worktreeRootPath))
+                  ),
+                  store === promptManager?.workspaceFileContextStore,
+                  sharedLiveOwnerWorktreeBindingState(forAgentSessionID: sessionID, tabID: tabID) == shared
+            else { return .unavailable }
+            return shared
+        }
         guard let tabID else { return .unavailable }
         let session = await ensureSessionReady(tabID: tabID)
         guard session.activeAgentSessionID == sessionID,
@@ -375,7 +440,7 @@ extension AgentModeViewModel {
             primaryRoot = root
             visibleRoots = try await admission.resources.logicalRoots()
         } else {
-            guard let workspace = workspaceManager?.activeWorkspace, !workspace.isSystemWorkspace,
+            guard let workspace = workspaceManager?.activeWorkspace,
                   let root = workspace.repoPaths.first, let promptManager
             else {
                 throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")

@@ -6,16 +6,6 @@ import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct WorkspaceDuplicateCleanupBackup: Codable {
-    struct BackupGroup: Codable {
-        let canonicalBeforeMerge: WorkspaceModel
-        let duplicatesBeforeDelete: [WorkspaceModel]
-    }
-
-    let createdAt: Date
-    let groups: [BackupGroup]
-}
-
 /// A single preset capturing which files/folders/prompts are included.
 struct WorkspacePreset: Codable, Identifiable, Equatable {
     let id: UUID
@@ -168,14 +158,20 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         return title.isEmpty ? nil : String(title.prefix(80))
     }
 
-    /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
-    var hasDefaultName: Bool {
+    /// Matches empty, placeholder, and T-number titles eligible for automatic naming.
+    static func isDefaultName(_ name: String) -> Bool {
         if ChatSession.isPlaceholderName(name) { return true }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowered = trimmed.lowercased()
+        if lowered == "agent session" || lowered == "new session" { return true }
         guard trimmed.count >= 2 else { return false }
         let prefix = trimmed.prefix(1)
         guard prefix == "T" || prefix == "t" else { return false }
         return Int(trimmed.dropFirst()) != nil
+    }
+
+    var hasDefaultName: Bool {
+        Self.isDefaultName(name)
     }
 
     init(
@@ -309,6 +305,10 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 
     var workspaceColor: WorkspaceColor? {
         WorkspaceColor.resolve(color)
+    }
+
+    var acceptsWorkspaceColor: Bool {
+        !isSystemWorkspace && consolidatedIntoWorkspaceID == nil
     }
 
     var presets: [WorkspacePreset]
@@ -600,10 +600,19 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 }
 
 extension WorkspaceModel {
+    /// Canonical collapsed lifecycle kind (`.saved` vs `.scratch`).
+    var lifecycleKind: WorkspaceLifecycleKind {
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        )
+    }
+
     /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
     /// or deleted from this heuristic, and an explicit library choice always takes precedence.
     var isTemporaryWorkspace: Bool {
-        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+        lifecycleKind == .scratch
     }
 
     /// Indicates whether this workspace should not be persisted to disk

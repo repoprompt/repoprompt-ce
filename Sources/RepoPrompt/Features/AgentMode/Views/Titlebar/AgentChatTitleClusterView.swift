@@ -46,6 +46,7 @@ final class AgentChatTitleClusterModel: ObservableObject {
 
 struct AgentChatTitleClusterView: View {
     @ObservedObject var model: AgentChatTitleClusterModel
+    let workspaceAccent: WorkspaceAccentModel
     let menuSnapshot: () -> AgentChatOptionsMenuSnapshot?
     let menuActions: AgentChatOptionsMenuActions
 
@@ -57,6 +58,7 @@ struct AgentChatTitleClusterView: View {
                 .truncationMode(.tail)
                 .frame(maxWidth: 520)
                 .accessibilityIdentifier("AgentChatTitle")
+                .modifier(WorkspaceTitleColorMenu(model: workspaceAccent))
 
             if model.state.showsChatOptions {
                 AgentChatOptionsMenuButton(

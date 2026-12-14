@@ -20,7 +20,6 @@ final class AppDeepLinkRouter {
     static let shared = AppDeepLinkRouter()
 
     private let windowStatesManager: WindowStatesManager
-    private var workspaceRoutesInFlight: Set<UUID> = []
     private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
     private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
@@ -359,8 +358,10 @@ final class AppDeepLinkRouter {
             windowStatesManager.pendingURLs.append(sourceURL)
             return
         }
-        guard workspaceRoutesInFlight.insert(id).inserted else { return }
-        defer { workspaceRoutesInFlight.remove(id) }
+        guard await windowStatesManager.workspaceNavigation.begin(id) else { return }
+        defer { windowStatesManager.workspaceNavigation.end(id) }
+        await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: id)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
 
         func isShowing(_ window: WindowState) -> Bool {
             !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
@@ -373,6 +374,16 @@ final class AppDeepLinkRouter {
             for (index, window) in ordered.enumerated() {
                 let key = ObjectIdentifier(window.sheetParent ?? window)
                 if positions[key] == nil { positions[key] = index }
+            }
+            if let sessionID = route.sessionID, let tabID = route.tabID {
+                let census = AgentSessionCarrierResolver.capture(
+                    windows: windowStatesManager.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                )
+                if let owner = census.presenter(sessionID: sessionID, workspaceID: id, tabID: tabID),
+                   isShowing(owner.location.window), !owner.location.window.hasUnfinishedRestoreExecution
+                {
+                    return owner.location.window
+                }
             }
             return Self.preferredWorkspaceWindow(windowStatesManager.allWindows) { window in
                 guard isShowing(window), !window.hasUnfinishedRestoreExecution, let native = window.nsWindow else { return nil }
@@ -398,22 +409,27 @@ final class AppDeepLinkRouter {
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
         }, open: { (workspace: WorkspaceModel) -> WindowState? in
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
+                matchingRestoreWorkspaceID: id
             ) else { return nil }
-            defer { opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-            await opened.workspaceManager.awaitInitialized()
+            var claimed = false
+            defer { if !claimed { opened.discardUnusedNavigationWindow() } }
+            await opened.awaitWorkspaceRoutingReadiness()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
                   windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
-            if let existing = matchingWindow() { return existing }
+            if let existing = matchingWindow() {
+                claimed = existing === opened
+                return existing
+            }
             if !isShowing(opened) {
-                if let current = opened.workspaceManager.activeWorkspace, !current.isSystemWorkspace || !current.repoPaths.isEmpty {
+                if opened.workspaceManager.activeWorkspace != nil {
                     return nil
                 }
                 guard await (opened.workspaceManager.requestWorkspaceSwitch(
                     to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true
                 )).didSwitch else { return nil }
             }
+            claimed = true
             return opened
         }, show: { target in
             guard isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }
@@ -464,6 +480,8 @@ final class AppDeepLinkRouter {
     private func routeAgentSession(
         _ route: AgentSessionDeepLinkRoute, sourceURL: URL?, canReadRunningTranscript: Bool = false
     ) async -> AgentSessionRouteResult {
+        guard await windowStatesManager.workspaceNavigation.begin(route.workspaceID) else { return .workspaceUnavailable }
+        defer { windowStatesManager.workspaceNavigation.end(route.workspaceID) }
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
         guard !liveWindows.isEmpty else {
             if let sourceURL {
@@ -478,9 +496,29 @@ final class AppDeepLinkRouter {
             await window.workspaceManager.awaitInitialized()
         }
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: route.workspaceID)
+        await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: route.workspaceID)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return .workspaceUnavailable }
         return await Self.routeAgentSessionTarget(route, candidates: { () -> [AgentSessionCandidate<WindowState>] in
             guard !self.windowStatesManager.isTerminating else { return [] }
             let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }
+            // A notification's window is a hint. Resolve the exact live binding
+            // before focusing or switching anything, including after a catalog await.
+            if let sessionID = route.sessionID {
+                let evidence = AgentSessionCarrierResolver.capture(
+                    windows: windows, sessionIDs: [sessionID], includeRuntimeOwners: true
+                )
+                guard evidence.agrees(sessionID: sessionID, workspaceID: route.workspaceID) else { return [] }
+                if let owner = evidence.presenter(
+                    sessionID: sessionID, workspaceID: route.workspaceID, tabID: route.tabID
+                ) {
+                    let window = owner.location.window
+                    let manager = window.workspaceManager
+                    guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
+                          !window.hasUnfinishedRestoreExecution, let workspace = manager.activeWorkspace
+                    else { return [.unready] }
+                    return [.showing(window, workspace)]
+                }
+            }
             let preferred = windows.first { $0.windowID == route.windowID }
             let ordered = preferred.map { [$0] } ?? []
             return (ordered + windows.filter { $0 !== preferred }).compactMap { window in

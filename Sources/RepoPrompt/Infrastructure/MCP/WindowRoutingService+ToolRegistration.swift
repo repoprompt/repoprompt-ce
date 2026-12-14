@@ -576,21 +576,16 @@ extension WindowRoutingService {
                         // Open a new window
                         let newWindow: WindowState
                         do {
-                            newWindow = try await routingService.openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+                            newWindow = try await routingService.openRoutingWindow()
                         } catch let error as WindowOpenError {
                             throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
                         } catch {
                             throw MCPError.internalError("Failed to open new window: \(error)")
                         }
 
-                        defer {
-                            Task { @MainActor [newWindow] in
-                                newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-                            }
-                        }
-
-                        // Wait for initial workspace setup before switching
-                        await newWindow.workspaceManager.awaitInitialized()
+                        // Wait for the target's catalog projection before switching.
+                        await newWindow.awaitWorkspaceRoutingReadiness()
+                        try Task.checkCancellation()
 
                         // Switch the new window to the target workspace
                         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
@@ -640,7 +635,8 @@ extension WindowRoutingService {
                     // Resolve the target workspace model using hidden-aware UUID-or-name logic.
                     let targetModel = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
 
-                    // Perform the switch on the target window
+                    await targetWindow.awaitWorkspaceRoutingReadiness(for: targetModel.id)
+                    try Task.checkCancellation()
                     let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: targetModel, saveState: true)
                     if !switchResult.didSwitch {
                         throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
@@ -730,16 +726,11 @@ extension WindowRoutingService {
                         // Open a new window for the workspace
                         let newWindow: WindowState
                         do {
-                            newWindow = try await routingService.openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: switchToCreated)
+                            newWindow = try await routingService.openRoutingWindow()
                         } catch let error as WindowOpenError {
                             throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
                         } catch {
                             throw MCPError.internalError("Failed to open new window: \(error)")
-                        }
-                        defer {
-                            Task { @MainActor [newWindow] in
-                                newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-                            }
                         }
 
                         // Wait for initial workspace setup before creating
@@ -921,24 +912,37 @@ extension WindowRoutingService {
                         throw MCPError.invalidRequest("Workspace deletion was denied by the user.")
                     }
 
+                    // Approval can outlive the original window or its workspace selection.
+                    let stillEligible = await MainActor.run {
+                        let windows = routingService.windowStates.allWindows
+                        guard windows.contains(where: { $0 === targetWindow }), !targetWindow.isClosing else { return false }
+                        let showing = windows.filter { $0.workspaceManager.activeWorkspaceID == workspace.id }
+                        return closeWindow ? showing.only === targetWindow : showing.isEmpty
+                    }
+                    guard stillEligible else {
+                        throw MCPError.invalidRequest("Workspace or window activity changed. Switch away and retry deletion.")
+                    }
                     if closeWindow {
-                        let fallback = await MainActor.run {
-                            targetWindow.workspaceManager.getOrCreateSystemWorkspace()
-                        }
-                        let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: fallback, saveState: false)
+                        let switchResult = await targetWindow.workspaceManager.requestExitToEmptyWorkspace(
+                            saveState: false,
+                            reason: "mcpDeleteCloseWindow",
+                            silent: true
+                        )
                         if !switchResult.didSwitch {
                             throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
                         }
                     }
 
-                    // Delete the workspace
-                    await MainActor.run {
-                        targetWindow.workspaceManager.deleteWorkspace(workspace)
+                    guard await targetWindow.workspaceManager.deleteWorkspaceAsync(workspace) else {
+                        throw MCPError.invalidRequest("Workspace deletion did not complete. Refresh the workspace list and retry.")
                     }
 
                     if closeWindow {
                         let authorization = Self.workspaceDeleteCloseAuthorization()
                         try await MainActor.run {
+                            guard targetWindow.workspaceManager.activeWorkspaceID == nil else {
+                                throw MCPError.invalidRequest("Workspace deleted. The target window changed and was left open.")
+                            }
                             try routingService.windowStates.requestCloseWindow(
                                 windowID: targetWindow.windowID,
                                 authorization: authorization

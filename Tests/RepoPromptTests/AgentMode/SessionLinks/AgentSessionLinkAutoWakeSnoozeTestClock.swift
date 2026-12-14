@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+import RepoPromptAgentRuntime
 
 /// Deterministic replacement for the Auto-wake snooze clock.
 ///

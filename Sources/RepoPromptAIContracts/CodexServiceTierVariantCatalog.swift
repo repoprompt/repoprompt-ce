@@ -96,7 +96,7 @@ package enum CodexServiceTierVariantCatalog {
         if let reasoningEffort {
             let variantID = "\(baseModelID)-\(fastServiceTier)-\(reasoningEffort.rawValue)"
             // Exact discovered model IDs take precedence during extended-effort parsing.
-            if [CodexReasoningEffort.max, .ultra].contains(reasoningEffort),
+            if reasoningEffort.requiresKnownFamilySupport,
                catalogRecords().contains(where: { CodexModelIdentity.key($0.id) == CodexModelIdentity.key(variantID) })
             {
                 return nil

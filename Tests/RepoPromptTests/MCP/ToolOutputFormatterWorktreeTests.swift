@@ -1,6 +1,7 @@
 import MCP
 @testable import RepoPromptApp
 import RepoPromptFileSystem
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -480,6 +481,22 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
             for snippet in expectedSnippets {
                 XCTAssertTrue(text.contains(snippet), "\(name): missing \(snippet)\n\(text)")
             }
+        }
+    }
+
+    func testScopedReadProjectionPreservesLogicalPathRangeAndArtifactAlias() async throws {
+        let prepared = await WorkspaceInteractiveReadProcessor.prepareOffActor("first\nsecond\nthird")
+        for path in ["Project/file.swift", "git:HEAD:Project/file.swift"] {
+            let scoped = try await MCPReadFileToolProjection.makeReply(
+                preparedContent: prepared, startLine1Based: 2, lineCount: 1, displayPath: path, worktreeScope: Self.scope()
+            )
+            XCTAssertEqual(scoped.reply.worktreeScope, Self.scope())
+            XCTAssertEqual(scoped.reply.displayPath, path)
+            XCTAssertEqual(scoped.reply.firstLine, 2)
+            XCTAssertEqual(scoped.reply.lastLine, 2)
+            XCTAssertEqual(scoped.reply.totalLines, 3)
+            XCTAssertEqual(scoped.returnedLineCount, 1)
+            XCTAssertEqual(scoped.reply.content, "second\n")
         }
     }
 

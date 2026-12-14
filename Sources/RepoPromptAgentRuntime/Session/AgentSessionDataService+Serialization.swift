@@ -217,10 +217,8 @@ package extension AgentSessionDataService {
         return stored
     }
 
-    func normalizeLoadedSession(
-        _ session: AgentSession,
-        fileURL: URL
-    ) -> NormalizedLoadedSession {
+    /// Pure cold-restore projection shared by read-only exports and runtime hydration.
+    func normalizedRuntimeSession(_ session: AgentSession, fileURL: URL) -> AgentSession {
         let policy = AgentTranscriptImportPolicy.canonical
         let persistedLastRunState = session.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))
         let restoredLastRunStateRaw = AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(session.lastRunState)
@@ -300,6 +298,14 @@ package extension AgentSessionDataService {
             )
             runtimeSession.lastUserMessageAt = computeLastUserMessageAt(in: runtimeSession.items)
         }
+        return runtimeSession
+    }
+
+    func normalizeLoadedSession(
+        _ session: AgentSession,
+        fileURL: URL
+    ) -> NormalizedLoadedSession {
+        let runtimeSession = normalizedRuntimeSession(session, fileURL: fileURL)
         let persistedSession = sessionPreparedForStorage(
             runtimeSession,
             fileURL: fileURL,

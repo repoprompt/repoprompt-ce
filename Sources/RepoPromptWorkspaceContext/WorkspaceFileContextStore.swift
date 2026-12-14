@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -154,6 +153,7 @@ package actor WorkspaceFileContextStore {
     var deferredRootUnloads: Set<RetainedRootLifetime> = []
 
     package struct RootPresentationHandoff {
+        package let store: WorkspaceFileContextStore
         package let root: WorkspaceRootRecord
         let id: UUID
         let lifetimeID: UUID
@@ -164,10 +164,17 @@ package actor WorkspaceFileContextStore {
         var deliveryGeneration: UInt64 = 0
         var attachmentGeneration: UInt64 = 0
         var pendingHandoffs = Set<UUID>()
+        var attachedViewports = Set<DomainWorkspaceViewportID>()
+        var runtimePresentationRetentions = Set<UUID>()
+
+        var isPresented: Bool {
+            !attachedViewports.isEmpty || !runtimePresentationRetentions.isEmpty
+        }
+
         var deliveryWaiters: RootLoadFlightWaiterTracker?
 
         var blocksRemoval: Bool {
-            !pendingHandoffs.isEmpty || deliveryWaiters?.hasActiveWaiters() == true
+            isPresented || !pendingHandoffs.isEmpty || deliveryWaiters?.hasActiveWaiters() == true
         }
     }
 
@@ -240,18 +247,15 @@ package actor WorkspaceFileContextStore {
     // Patch exactly one logical catalog record—the common single-file watcher case—and rebuild for
     // every broader batch until measured evidence supports increasing this deliberately conservative cap.
     static let maxRootCatalogShardPatchLogicalMutationCount = 1
-    static let defaultMaxPendingDeltasPerRoot = 10000
     let pathMatchWorker = PathMatchWorker()
-    let deferredReplayBuffer = DeferredReplayBufferActor(
-        maxPendingDeltasPerRoot: WorkspaceFileContextStore.defaultMaxPendingDeltasPerRoot
-    )
     let codemapRuntimeProvider: CodeMapArtifactRuntimeProvider.Factory
     let codemapLocalGitClassificationProbe: WorkspaceCodemapLocalGitClassificationProbe
     let codemapGitEligibilityProbe: WorkspaceCodemapGitEligibilityProbe
     let codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy
-    var nonGitCodeMapsEnabled: Bool
-    var codeMapsGloballyDisabled: Bool
+    package var nonGitCodeMapsEnabled: Bool
+    package var codeMapsGloballyDisabled: Bool
     var codeMapsGlobalSettingRevision: UInt64 = 0
+    var nonGitSettingRevision: UInt64 = 0
     var codeMapsGlobalTransitionID = UUID()
     let selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory
     let selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy
@@ -490,6 +494,8 @@ package actor WorkspaceFileContextStore {
             codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
             nonGitCodeMapsEnabled: Bool = true,
             codeMapsGloballyDisabled: Bool = false,
+            nonGitSettingRevision: UInt64 = 0,
+            codeMapsGlobalSettingRevision: UInt64 = 0,
             codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
             codemapGraphIndexBuildLaunchPolicyForTesting: CodemapGraphIndexBuildLaunchPolicyForTesting = .enabled,
             selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
@@ -535,6 +541,8 @@ package actor WorkspaceFileContextStore {
             self.codemapGraphIndexBuildRetryPolicy = codemapGraphIndexBuildRetryPolicy
             self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
             self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
+            self.nonGitSettingRevision = nonGitSettingRevision
+            self.codeMapsGlobalSettingRevision = codeMapsGlobalSettingRevision
             self.codemapRootPausePolicy = codemapRootPausePolicy
             self.codemapGraphIndexBuildLaunchPolicyForTesting = codemapGraphIndexBuildLaunchPolicyForTesting
             self.selectionGraphFactory = selectionGraphFactory
@@ -576,6 +584,8 @@ package actor WorkspaceFileContextStore {
             codemapGraphIndexBuildRetryPolicy: CodemapGraphIndexBuildRetryPolicy = .production,
             nonGitCodeMapsEnabled: Bool = false,
             codeMapsGloballyDisabled: Bool = false,
+            nonGitSettingRevision: UInt64 = 0,
+            codeMapsGlobalSettingRevision: UInt64 = 0,
             codemapRootPausePolicy: WorkspaceCodemapRootPausePolicy = WorkspaceCodemapRootPausePolicy(),
             selectionGraphFactory: WorkspaceCodemapSelectionGraphFactory = .production,
             selectionGraphQueryBudgetPolicy: WorkspaceCodemapAutomaticSelectionBudgetPolicy = .initial,
@@ -619,6 +629,8 @@ package actor WorkspaceFileContextStore {
             self.codemapGraphIndexBuildRetryPolicy = codemapGraphIndexBuildRetryPolicy
             self.nonGitCodeMapsEnabled = nonGitCodeMapsEnabled
             self.codeMapsGloballyDisabled = codeMapsGloballyDisabled
+            self.nonGitSettingRevision = nonGitSettingRevision
+            self.codeMapsGlobalSettingRevision = codeMapsGlobalSettingRevision
             self.codemapRootPausePolicy = codemapRootPausePolicy
             self.selectionGraphFactory = selectionGraphFactory
             self.selectionGraphQueryBudgetPolicy = selectionGraphQueryBudgetPolicy
@@ -681,7 +693,7 @@ package actor WorkspaceFileContextStore {
             flight.task.cancel()
         }
         for attachment in watcherPublisherAttachmentsByKey.values {
-            attachment.cancellable.cancel()
+            attachment.cancel()
         }
         for flight in watcherInfrastructureFlightsByKey.values {
             flight.task.cancel()

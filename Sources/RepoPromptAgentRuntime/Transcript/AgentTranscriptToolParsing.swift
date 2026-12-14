@@ -142,8 +142,10 @@ package enum AgentTranscriptToolStatusSemantics {
         if object["scope"] as? String == "current_process", object["turns"] is [Any] {
             return true
         }
-        guard let group = object["oracle_group_id"] as? String, let turn = object["oracle_turn_id"] as? String else { return false }
-        return UUID(uuidString: group) != nil && UUID(uuidString: turn) != nil
+        guard let turn = object["oracle_turn_id"] as? String, let turnID = UUID(uuidString: turn) else { return false }
+        if let group = object["oracle_group_id"] as? String { return UUID(uuidString: group) != nil }
+        guard let chat = object["chat_id"] as? String else { return false }
+        return UUID(uuidString: chat) != nil && OracleBackgroundContract.isStandaloneTurnID(turnID)
     }
 
     package static func normalizedStatusWord(_ raw: String?) -> String? {
@@ -1208,6 +1210,10 @@ final class AgentTranscriptProjectionBuildContext {
     let processingContext: AgentToolResultProcessingContext
     let excludingQuiet: Bool
     let replyPresentation: Bool
+    var isLocalReplyPresentation: Bool {
+        replyPresentation && excludingQuiet
+    }
+
     var replyState: AgentTranscriptReplyClassifier.State = .inactive
     var spanReplyIDs = Set<UUID>()
     var spanReplyIndices: [Int] = []

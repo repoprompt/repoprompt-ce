@@ -28,6 +28,7 @@ extension OracleViewModel {
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
+        await OracleBackgroundInvocationRegistry.shared.drainSingle(chatID: session.id)
         let admission = OracleHistoryAdmission.shared
         guard admission.close(.session(session.workspaceID, session.id), workspace: workspaceForOracleAdmission(session.workspaceID)) else { return }
         defer { admission.reopen(.session(session.workspaceID, session.id)) }
@@ -59,6 +60,7 @@ extension OracleViewModel {
             return
         }
 
+        OracleBackgroundInvocationRegistry.shared.removeSettledSingles(chatID: session.id)
         // 2) Remove from in-memory list with animation on the main actor
         #if DEBUG
             await workspaceChatSessionDeletionBeforeCommitForTesting?(session.id)
@@ -178,21 +180,6 @@ extension OracleViewModel {
         guard createIfMissing else { return nil }
         await startNewChatSession(tabID: tabID, fromPresentation: fromPresentation)
         return currentSessionID
-    }
-
-    @MainActor
-    func isUnusedImplicitDefaultChat(_ id: UUID) -> Bool {
-        guard let original = implicitDefaultChat, original.id == id,
-              let workspaceID = original.workspaceID, workspaceManager.activeWorkspaceID == workspaceID,
-              currentSessionID == id, sessions.count == 1, let current = sessions.first,
-              current.id == id, current.fileURL == nil, current.effectiveMessageCount == 0,
-              messages.isEmpty, messageStore[id]?.isEmpty != false, inputText.isEmpty, retrieveDraftText(for: id).isEmpty,
-              !isSessionStreaming(id), autosaveTasksByWorkspaceID[workspaceID]?.isEmpty != false
-        else { return false }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        guard let originalBytes = try? encoder.encode(original) else { return false }
-        return (try? encoder.encode(current)) == originalBytes
     }
 
     @MainActor
@@ -572,7 +559,7 @@ extension OracleViewModel {
         reuseBlankSession: Bool = true,
         fromPresentation: Bool = false
     ) async -> UUID? {
-        implicitDefaultChat = nil
+        _ = fromPresentation
         if let activeWorkspace = workspaceManager.activeWorkspace,
            workspaceID == nil || workspaceID == activeWorkspace.id
         {
@@ -586,7 +573,8 @@ extension OracleViewModel {
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
                 $0.agentModeSessionID == agentModeSessionID &&
-                $0.agentModeRunID == agentModeRunID
+                $0.agentModeRunID == agentModeRunID &&
+                OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: $0.id) == nil
         }) {
             let existingID = sessions[existingIndex].id
             if setActiveForTab, let resolvedTabID {
@@ -646,12 +634,6 @@ extension OracleViewModel {
             preferredAIModel: preferredModelName,
             selectedChatPresetID: selectedChatPresetId
         )
-        if fromPresentation, let active = workspaceManager.activeWorkspace,
-           WorkspaceManagerViewModel.isSyntheticFallbackWorkspace(active),
-           newSession.workspaceID == active.id, resolvedTabID == promptViewModel.activeComposeTabID
-        {
-            implicitDefaultChat = newSession
-        }
         sessions.append(newSession)
         if setActiveForTab, let resolvedTabID {
             workspaceManager.setActiveChatSessionID(newSession.id, forTabID: resolvedTabID)
@@ -855,7 +837,6 @@ extension OracleViewModel {
 
     @MainActor
     func switchToSession(_ id: UUID, setActiveForTab: Bool = true) async {
-        if setActiveForTab { implicitDefaultChat = nil }
         guard currentSessionID != id else {
             return
         }

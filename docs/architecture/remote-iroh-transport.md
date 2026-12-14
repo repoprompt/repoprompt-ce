@@ -15,6 +15,20 @@ gateway lifecycle, session state, permissions, and command execution.
 
 Swift Keychain stores a separate 32-byte Iroh endpoint secret and passes it to Rust only when starting the endpoint. The desktop instance ID, bearer credential, and Iroh endpoint identity have separate purposes.
 
+A Mac can hold multiple confirmed device credentials and one outstanding
+code or confirmation attempt. The version 2 Keychain record keeps them in one
+transaction. The Mac also reads the original single credential and version 1
+record, including an unfinished confirmation. A single credential with no
+pending exchange is still written in the original format. Older builds cannot
+read the multi-device record. Nicknames stay on the Mac and never participate
+in authentication.
+
+Each request must match one unexpired record by device ID, bearer and
+authenticated peer endpoint. Pairing another device leaves existing sessions
+intact. Only an expired credential can be replaced for the same endpoint
+without first unpairing. Replacement retains its nickname and requires new
+Workspace Voice consent. The Mac still hosts one voice call at a time.
+
 The QR advertises `requiresPairingConfirmation` and includes a five-minute
 single-use secret, desktop instance ID, and pinned Mac Iroh endpoint. The
 phone saves its attempt ID and endpoint binding before sending
@@ -51,7 +65,7 @@ server-generated sync ticket. The phone decodes the snapshot and echoes the
 ticket in `sync_confirm`. The Mac shows Connected once it validates that
 ticket for the current session. The status expires after 25 seconds without
 authenticated application activity. An earlier client continues to use its
-existing credential, and Settings shows Phone active for that connection. The
+existing credential, and Settings shows Active (legacy) for that connection. The
 next authenticated connection negotiates first-sync confirmation as soon as both
 apps support it. A snapshot is compressed only when the phone requests that
 capability.

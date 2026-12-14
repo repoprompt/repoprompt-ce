@@ -698,12 +698,11 @@ final class WindowRoutingService: Service {
     }
 
     static func bindContextWorkspaceDisplayName(_ workspace: WorkspaceModel?) -> String? {
-        guard let workspace else { return nil }
-        return workspace.isSystemWorkspace ? "Default (no workspace loaded)" : workspace.name
+        workspace?.name
     }
 
     private static func bindContextWorkspaceNote(windowID: Int, workspace: WorkspaceModel?) -> String? {
-        guard let workspace, workspace.isSystemWorkspace else { return nil }
+        guard workspace == nil else { return nil }
         return "Bound to window \(windowID) but no workspace is loaded. Use manage_workspaces action='switch' to load a workspace."
     }
 
@@ -1086,11 +1085,9 @@ final class WindowRoutingService: Service {
         )
     }
 
-    func openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: Bool = false) async throws -> WindowState {
+    func openRoutingWindow() async throws -> WindowState {
         do {
-            return try await windowStates.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: deferringInitialAgentSystemWorkspaceRefresh
-            )
+            return try await windowStates.openNewMainWindow()
         } catch let error as WindowOpenError {
             throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
         } catch is CancellationError {
@@ -1107,9 +1104,9 @@ final class WindowRoutingService: Service {
     }
 
     private func openNewWindowShowingWorkspace(_ workspace: WorkspaceModel) async throws -> WindowState {
-        let newWindow = try await openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-        defer { newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-        await newWindow.workspaceManager.awaitInitialized()
+        let newWindow = try await openRoutingWindow()
+        await newWindow.awaitWorkspaceRoutingReadiness()
+        try Task.checkCancellation()
         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
         if !switchResult.didSwitch {
             throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
@@ -1287,6 +1284,8 @@ final class WindowRoutingService: Service {
             }
 
             if let targetWindow = windowStates.allWindows.first(where: { $0.windowID == preferredWindowID }) {
+                await targetWindow.awaitWorkspaceRoutingReadiness(for: match.workspace.id)
+                try Task.checkCancellation()
                 if targetWindow.workspaceManager.activeWorkspace?.id != match.workspace.id {
                     let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: match.workspace, saveState: true)
                     if !switchResult.didSwitch {
@@ -1336,6 +1335,8 @@ final class WindowRoutingService: Service {
                     createdWorkspace: createdWorkspace
                 )
             }
+            await requestedWindow.awaitWorkspaceRoutingReadiness(for: match.workspace.id)
+            try Task.checkCancellation()
             if requestedWindow.workspaceManager.activeWorkspace?.id != match.workspace.id {
                 let switchResult = await requestedWindow.workspaceManager.requestWorkspaceSwitch(to: match.workspace, saveState: true)
                 if !switchResult.didSwitch {
@@ -1590,8 +1591,7 @@ final class WindowRoutingService: Service {
             return resolution
         }
 
-        let newWindow = try await openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-        defer { newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+        let newWindow = try await openRoutingWindow()
         await newWindow.workspaceManager.awaitInitialized()
         let newWorkspace = try await createWorkspace(
             in: newWindow,

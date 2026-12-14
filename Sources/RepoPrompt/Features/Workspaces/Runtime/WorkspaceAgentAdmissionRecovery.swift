@@ -48,7 +48,7 @@ enum WorkspaceAgentAdmissionRecovery {
 
     static func recover<Removal>(
         identity: AgentProvisionalAdmissionIdentity,
-        mutation: WorkspaceAgentAdmissionDocument.RecoveryMutation,
+        mutation: AgentProvisionalAdmissionClaim.RecoveryMutation,
         store: DomainWorkspaceStore,
         origin: DomainCommandOrigin,
         preservePendingWorkingChanges: Bool = false,

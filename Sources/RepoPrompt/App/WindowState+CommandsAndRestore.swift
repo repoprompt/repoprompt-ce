@@ -69,7 +69,7 @@ extension WindowState {
             completion?()
             return
         }
-        guard !entry.isEphemeral else {
+        guard !entry.isEphemeral, !entry.isSystemWorkspace else {
             completion?()
             return
         }
@@ -104,6 +104,14 @@ extension WindowState {
         let completion = restoreLifetime.retirePending()
         windowStatesManager?.windowRestoreExecutionDidChange()
         completion?()
+    }
+
+    func awaitWorkspaceRoutingReadiness(for workspaceID: UUID? = nil) async {
+        guard !isClosing, !Task.isCancelled else { return }
+        if let workspaceID, workspaceManager.workspace(withID: workspaceID) != nil { return }
+        await workspaceManager.awaitInitialized()
+        guard !isClosing, !Task.isCancelled, !workspaceManager.hasAcceptedDomainCatalogForRestoration else { return }
+        await domainWorkspacePresentationBridge?.awaitInitialProjection()
     }
 
     var canDispatchPendingRestoreEntry: Bool {
@@ -144,8 +152,14 @@ extension WindowState {
     /// A failed catalog may never be accepted, so it must not hold the run-wide restore
     /// persistence gate. The entry stays pending and protected: session capture keeps the saved
     /// identity, and a later accepted catalog still dispatches it.
+    ///
+    /// An *accepted* incomplete catalog still carries a non-nil warning failure for unrelated
+    /// unavailable members; when `hasAcceptedDomainCatalogForRestoration` is already true, we are
+    /// only waiting on `isInitialized` and must not release the restore completion early.
     func releasePendingRestoreCompletionIfCatalogFailed() {
-        guard workspaceManager.workspaceChooserPresentation.failure != nil else { return }
+        guard !workspaceManager.hasAcceptedDomainCatalogForRestoration,
+              workspaceManager.workspaceChooserPresentation.failure != nil
+        else { return }
         let previouslyAbandoned = restoreLifetime.abandonedRestoreCount
         let completion = restoreLifetime.releasePendingCompletion()
         if restoreLifetime.abandonedRestoreCount != previouslyAbandoned {
@@ -179,21 +193,10 @@ extension WindowState {
                     "restore.window workspaceResolved windowID=\(windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(target.id)) workspaceName=\(target.name) entryWorkspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID))"
                 )
             #endif
-            if target.isSystemWorkspace, workspaceManager.activeWorkspaceID == target.id,
-               !workspaceManager.isSwitchingWorkspace
-            {
-                // Startup may already have selected this exact accepted System identity.
-                // The switch API reports an already-active target as blocked, not switched.
-                restoreLifetime.releaseProtection(forDispatchedAcceptance: acceptanceSequence)
-                return
-            }
             let result = await workspaceManager.requestWorkspaceSwitch(
                 to: target, saveState: true, reason: "restore"
             )
             switchOutcome = StartupPhaseLog.SwitchOutcome(result)
-            if result.didSwitch, target.isSystemWorkspace {
-                restoreLifetime.releaseProtection(forDispatchedAcceptance: acceptanceSequence)
-            }
             #if DEBUG
                 if let restoreStartMS {
                     WorkspaceRestorePerfLog.log(
@@ -226,31 +229,34 @@ extension WindowState {
         workspaceManager.reportWindowRestoreFailure(error, workspaceID: entry.workspaceID)
     }
 
-    /// Clear on an actual published departure, not a later capture/switch-flag observation. A
-    /// System/ephemeral/unloaded stop must not resurrect an older persistent identity on return.
+    /// Clear on an actual published departure, not a later capture/switch-flag observation. An
+    /// ephemeral/unloaded stop must not resurrect an older persistent identity on return.
     func noteActiveWorkspacePublishedForCapture(_ workspaceID: UUID?) {
         guard let workspaceID else {
             lastCoherentSessionEntry = nil
             return
         }
         if let workspace = workspaceManager.workspaces.first(where: { $0.id == workspaceID }),
-           workspace.isSystemWorkspace || workspace.isEphemeral
+           workspace.isEphemeral
         {
             lastCoherentSessionEntry = nil
         }
     }
 
     func makeLiveSessionEntry(for workspace: WorkspaceModel) -> WindowSessionEntry {
-        WindowSessionEntry(
+        let manager = windowStatesManager ?? WindowStatesManager.shared
+        return WindowSessionEntry(
             windowKind: kind,
             workspaceID: workspace.id,
             workspaceName: workspace.name,
-            isSystemWorkspace: workspace.isSystemWorkspace,
+            isSystemWorkspace: false,
             isEphemeral: workspace.isEphemeral,
             primaryRepoPath: workspace.repoPaths.first.map { ($0 as NSString).expandingTildeInPath },
-            lastFocused: isCurrentlyFocused,
+            lastFocused: manager.isWindowDurablyLastFocused(windowID) ?? isCurrentlyFocused,
             workspaceInstanceNumber: workspaceInstanceNumber(for: workspace.id),
-            mcpToolsEnabled: terminationMCPToolsPreference ?? mcpServer.windowToolsAreRequested
+            mcpToolsEnabled: terminationMCPToolsPreference ?? mcpServer.windowToolsAreRequested,
+            frame: frameDescriptor,
+            lastFocusedAt: manager.lastUserFocusedAt(forWindowID: windowID)
         )
     }
 
@@ -274,7 +280,7 @@ extension WindowState {
     /// the next switch. Nil during termination leaves the last complete persistent entry intact.
     func refreshCoherentSessionEntry() {
         guard let workspace = workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace, !workspace.isEphemeral
+              !workspace.isEphemeral
         else {
             lastCoherentSessionEntry = nil
             return
@@ -291,20 +297,20 @@ extension WindowState {
         let selection: WindowRestoreLifetime.LiveSelection = switch workspace {
         case nil: .none
         case let workspace? where workspace.isEphemeral: .ephemeral
-        case let workspace? where workspace.isSystemWorkspace: .system
         case .some: .persistent
         }
 
         switch restoreLifetime.captureDisposition(for: selection) {
         case .omit:
             return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
-        case let .preserve(entry):
+        case var .preserve(entry):
+            entry.frame = frameDescriptor ?? entry.frame
             return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
         case .captureLive:
             guard let workspace else {
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
             }
-            if !workspace.isSystemWorkspace, !workspace.isEphemeral,
+            if !workspace.isEphemeral,
                workspaceInstanceNumber(for: workspace.id) == nil
             {
                 guard var retained = lastCoherentSessionEntry else {
@@ -322,16 +328,20 @@ extension WindowState {
                     return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
                 }
                 // Only a proven switch gap retains outgoing metadata. Live MCP stays unassigned.
-                retained.lastFocused = isCurrentlyFocused
+                let manager = windowStatesManager ?? WindowStatesManager.shared
+                retained.lastFocused = manager.isWindowDurablyLastFocused(windowID) ?? isCurrentlyFocused
+                retained.lastFocusedAt = manager.lastUserFocusedAt(forWindowID: windowID) ?? retained.lastFocusedAt
+                retained.frame = frameDescriptor ?? retained.frame
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: retained)
             }
             let entry = makeLiveSessionEntry(for: workspace)
-            lastCoherentSessionEntry = workspace.isSystemWorkspace || workspace.isEphemeral ? nil : entry
+            lastCoherentSessionEntry = workspace.isEphemeral ? nil : entry
             return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
         }
     }
 
     func resolveWorkspace(for entry: WindowSessionEntry) -> WorkspaceModel? {
+        guard !entry.isSystemWorkspace else { return nil }
         // A saved UUID is authoritative. Paths and names are legacy hints, never substitutes
         // for a missing identity (especially when a same-named recovery copy survives).
         if let id = entry.workspaceID {
@@ -339,15 +349,9 @@ extension WindowState {
             return workspaceManager.workspace(withID: id)
         }
 
-        let workspaces = workspaceManager.workspaces.filter {
+        let candidates = workspaceManager.workspaces.filter {
             workspaceManager.isWorkspaceAvailableForWindowRestoration($0.id)
         }
-        if entry.isSystemWorkspace {
-            let matches = workspaces.filter(\.isSystemWorkspace)
-            return matches.count == 1 ? matches.first : nil
-        }
-
-        let candidates = workspaces.filter { !$0.isSystemWorkspace }
         if let path = entry.primaryRepoPath {
             let expanded = (path as NSString).expandingTildeInPath
             let matches = candidates.filter { workspace in
@@ -1197,6 +1201,20 @@ extension WindowState {
         _ queuedCommand: AppCommandLifetime
     ) async -> CommandHandlingOutcome {
         let command = queuedCommand.command
+        if let name = command.workspaceName, !name.isEmpty,
+           !workspaceManager.hasAcceptedDomainCatalogForRestoration,
+           !workspaceManager.workspaces.contains(where: { $0.name == name })
+        {
+            await awaitWorkspaceRoutingReadiness()
+            if let interruption = commandInterruptionResult() {
+                return .terminal(interruption)
+            }
+            // An unsettled catalog cannot prove the name is free for creation.
+            guard workspaceManager.hasAcceptedDomainCatalogForRestoration else {
+                return .terminal(.failed(.authorityFailure))
+            }
+        }
+
         guard applyStoredPromptIfNeeded(command) else {
             return .terminal(.failed(.payloadApplicationFailed))
         }

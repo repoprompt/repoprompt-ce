@@ -194,8 +194,13 @@ package actor WorkspaceSearchService {
     package func startKeepingFresh(
         with store: WorkspaceFileContextStore,
         rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        debounceNanoseconds: UInt64 = 50_000_000
+        debounceNanoseconds: UInt64 = 50_000_000,
+        scheduleInitialRebuild: Bool = true,
+        reuseActiveBinding: Bool = false
     ) async {
+        if reuseActiveBinding, isFreshnessListenerRunning, boundStore === store, boundRootScope == rootScope {
+            return
+        }
         freshnessListenerSerial &+= 1
         let listenerSerial = freshnessListenerSerial
         catalogChangeListenerTask?.cancel()
@@ -242,7 +247,8 @@ package actor WorkspaceSearchService {
               isFreshnessListenerRunning
         else { return }
         latestObservedCatalogGeneration = catalogGeneration
-        if catalogGeneration != currentIndexedGeneration,
+        if scheduleInitialRebuild,
+           catalogGeneration != currentIndexedGeneration,
            catalogGeneration != pendingRebuildGeneration,
            catalogGeneration != activeRebuildGeneration
         {

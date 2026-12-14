@@ -27,11 +27,38 @@ extension WindowState {
         update(window)
     }
 
+    /// Only the exact request which provisioned an empty navigation window can
+    /// discard it. An explicit New Window or a claimed restore slot never qualifies.
+    func discardUnusedNavigationWindow() {
+        guard case let .mcp(requestID) = openIntent else { return }
+        unusedNavigationRequest = requestID
+        finishNavigationCleanup()
+    }
+
+    func finishNavigationCleanup() {
+        if takeNavigationCloseIfReady(attached: nsWindow != nil) { requestClose() }
+    }
+
+    func takeNavigationCloseIfReady(attached: Bool) -> Bool {
+        guard let request = unusedNavigationRequest else { return false }
+        guard openIntent == .mcp(requestID: request), !isClosing,
+              !restoreLifetime.hasAcceptedRestore, !workspaceManager.isSwitchingWorkspace,
+              workspaceManager.activeWorkspaceSwitch == nil, workspaceManager.activeWorkspaceID == nil,
+              commandQueue.isEmpty, !isProcessingCommandQueue, pendingRestorePlacement == nil,
+              nsWindow?.attachedSheet == nil
+        else {
+            unusedNavigationRequest = nil
+            return false
+        }
+        guard attached else { return false }
+        unusedNavigationRequest = nil
+        return true
+    }
+
     func updateAttachedWindow(_ window: NSWindow?) {
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
             let oldWindow = nsWindow
-            dismissStickerPickerBeforeLosingAnchor()
             detachTitlebarAccessoryControllers(from: oldWindow)
             nsWindow = nil
             removeFocusObservers()
@@ -57,7 +84,6 @@ extension WindowState {
         }
 
         if let oldWindow = nsWindow, oldWindow !== window {
-            dismissStickerPickerBeforeLosingAnchor()
             detachTitlebarAccessoryControllers(from: oldWindow)
         }
         nsWindow = window
@@ -68,6 +94,8 @@ extension WindowState {
             }
         }
         configureWindowChrome(for: window)
+        applyPendingRestorePlacementIfPossible()
+        windowStatesManager?.reconcilePendingTabAttachments()
         installFocusObservers(for: window)
         scheduleFocusUpdate(from: window)
         installPresentationVisibilityObservers(for: window)
@@ -77,17 +105,15 @@ extension WindowState {
         requestWindowTitleUpdate(reason: .windowAttached)
         // Install Agent mode titlebar accessory if requested before window was attached
         applyAgentTitlebarAccessoryIfPossible()
+        if unusedNavigationRequest != nil {
+            Task { @MainActor [weak self] in self?.finishNavigationCleanup() }
+        }
         StartupPhaseLog.mark(.windowAttached, window: windowID)
     }
 
-    /// A live detach or window replacement removes the sticker's anchors, and the next window's
-    /// hosts must not inherit an open picker. A true close publishes nothing.
-    func dismissStickerPickerBeforeLosingAnchor() {
-        guard !shouldSuppressObservationSideEffects else { return }
-        workspaceSticker.dismissPicker()
-    }
-
     func configureWindowChrome(for window: NSWindow) {
+        // RepoPrompt's own window session is the single source of truth for launch restoration.
+        window.isRestorable = false
         // Give independently created SwiftUI scenes one explicit main-window tabbing group so
         // AppKit keeps Merge All Windows available from whichever main window is active.
         window.tabbingIdentifier = Self.mainWindowTabbingIdentifier
@@ -104,6 +130,83 @@ extension WindowState {
             if #unavailable(macOS 15.0) {
                 window?.titleVisibility = .hidden
             }
+        }
+    }
+
+    var frameDescriptor: String? {
+        nsWindow.map { NSStringFromRect($0.frame) }
+    }
+
+    var tabGroupPosition: (group: ObjectIdentifier, index: Int)? {
+        guard let window = nsWindow,
+              let group = window.tabGroup,
+              group.windows.count > 1,
+              let index = group.windows.firstIndex(of: window)
+        else { return nil }
+        return (ObjectIdentifier(group), index)
+    }
+
+    func applyRestorePlacement(_ placement: WindowRestorePlacementPlanner.Placement) {
+        restoredTabOrderIndex = placement.tabOrderIndex
+        pendingRestorePlacement = placement
+        applyPendingRestorePlacementIfPossible()
+    }
+
+    func applyPendingRestorePlacementIfPossible() {
+        guard !isClosing, let placement = pendingRestorePlacement, let window = nsWindow else { return }
+        let manager = windowStatesManager ?? WindowStatesManager.shared
+        if let hostID = placement.tabHostWindowID {
+            if let hostState = manager.window(withID: hostID), !hostState.isClosing {
+                guard let hostWindow = hostState.nsWindow else {
+                    // Host is registered but its NSWindow has not attached yet; wait for reconcile.
+                    return
+                }
+                if hostWindow !== window, hostWindow.tabGroup?.windows.contains(window) != true {
+                    Self.attachRestoredTab(
+                        window,
+                        orderIndex: restoredTabOrderIndex,
+                        toHost: hostWindow,
+                        manager: manager
+                    )
+                }
+                pendingRestorePlacement = nil
+                return
+            }
+            // Host already closed: fall back to the cascaded frame.
+        }
+        if let frame = placement.frame {
+            window.setFrame(frame, display: true)
+        }
+        pendingRestorePlacement = nil
+    }
+
+    /// Inserts a restored tab into `hostWindow`'s tab group while preserving snapshot order even
+    /// when the preferred (last-active) tab restored first in the launch window.
+    private static func attachRestoredTab(
+        _ child: NSWindow,
+        orderIndex: Int?,
+        toHost hostWindow: NSWindow,
+        manager: WindowStatesManager
+    ) {
+        guard let orderIndex,
+              let groupWindows = hostWindow.tabGroup?.windows,
+              !groupWindows.isEmpty
+        else {
+            hostWindow.addTabbedWindow(child, ordered: .above)
+            return
+        }
+        let existingIndices: [(window: NSWindow, orderIndex: Int)] = groupWindows.compactMap { tabWindow in
+            guard let state = manager.allWindows.first(where: { $0.nsWindow === tabWindow }),
+                  let index = state.restoredTabOrderIndex
+            else { return nil }
+            return (tabWindow, index)
+        }
+        if let successor = existingIndices.first(where: { $0.orderIndex > orderIndex }) {
+            successor.window.addTabbedWindow(child, ordered: .below)
+        } else if let predecessor = existingIndices.last(where: { $0.orderIndex < orderIndex }) {
+            predecessor.window.addTabbedWindow(child, ordered: .above)
+        } else {
+            hostWindow.addTabbedWindow(child, ordered: .above)
         }
     }
 
@@ -326,7 +429,7 @@ extension WindowState {
 
     /// Starts a new Agent session tab (mirrors the titlebar "New Session" control).
     func startNewAgentSessionFromGlobalShortcut() {
-        guard workspaceManager.activeWorkspace?.isSystemWorkspace == false else { return }
+        guard workspaceManager.activeWorkspace != nil else { return }
 
         Task {
             let activeTabID = await MainActor.run { agentModeViewModel.currentTabID }
@@ -363,7 +466,7 @@ extension WindowState {
 
     /// Restores the most recently stashed session, like reopening the last closed tab.
     func reopenLastStashedAgentSessionFromShortcut() {
-        guard let workspace = workspaceManager.activeWorkspace, !workspace.isSystemWorkspace,
+        guard let workspace = workspaceManager.activeWorkspace,
               agentModeViewModel.canPerformDirectSidebarCommand(workspaceID: workspace.id),
               let stashed = workspace.stashedTabs.max(by: { $0.stashedAt < $1.stashedAt })
         else { return }
@@ -372,7 +475,7 @@ extension WindowState {
 
     /// Switches to the next session in sidebar order with an unseen attention badge.
     func focusNextAttentionAgentSessionFromShortcut() {
-        guard workspaceManager.activeWorkspace?.isSystemWorkspace == false,
+        guard workspaceManager.activeWorkspace != nil,
               let tabID = agentModeViewModel.nextAttentionSidebarSessionTabID(
                   from: promptManager.activeComposeTabID,
                   in: promptManager.currentComposeTabs
@@ -576,35 +679,27 @@ extension WindowState {
             title: displayedWindowTitle,
             showsChatOptions: currentAgentTitlebarChatOptionsTarget() != nil
         )
-        let stickerVisibilityChanged = workspaceSticker.update(
-            workspaceID: titleColorableWorkspace()?.id,
-            color: coherentTitlePresentation.workspaceColor
+        let workspaceID = titleColorableWorkspace()?.id
+        workspaceAccent.update(
+            workspaceID: workspaceID,
+            color: coherentTitlePresentation.workspaceColor,
+            activation: workspaceManager.workspaceColorMenuGeneration,
+            menuAction: workspaceID.flatMap { titleWorkspaceColorAction(for: $0) }
         )
-        // The collapsed accessory's width depends on whether it shows the sticker.
-        if stickerVisibilityChanged, isAgentSidebarCollapsed {
-            applyAgentTitlebarAccessoryIfPossible()
-        }
     }
 
-    /// The workspace the installed title shows, when it can be coloured (not System).
+    /// The workspace the installed title shows, when it can be coloured.
     func titleColorableWorkspace() -> WorkspaceModel? {
-        guard let workspaceID = coherentTitlePresentation.workspaceID,
-              let workspace = workspaceManager.workspace(withID: workspaceID),
-              !workspace.isSystemWorkspace
-        else { return nil }
-        return workspace
+        workspaceManager.colorableWorkspace(withID: coherentTitlePresentation.workspaceID)
     }
 
-    /// Sticker picker action: colours the workspace whose name the title shows, only while it is
-    /// still the workspace the picker was opened for. Once the title shows another workspace the
-    /// click writes nothing; while a switch is still pending the title still shows the original
-    /// workspace, so the click colours that one.
-    func setTitleWorkspaceColor(_ color: WorkspaceColor?, expectedWorkspaceID: UUID) {
-        guard !isClosing,
-              let workspace = titleColorableWorkspace(),
-              workspace.id == expectedWorkspaceID
-        else { return }
-        workspaceManager.setWorkspaceColor(workspace, color: color)
+    /// Apply a menu choice only while the title still represents the same workspace.
+    private func titleWorkspaceColorAction(for workspaceID: UUID) -> ((WorkspaceColor?) -> Void)? {
+        guard let select = workspaceManager.activeWorkspaceColorAction(for: workspaceID) else { return nil }
+        return { [weak self] color in
+            guard let self, !isClosing, coherentTitlePresentation.workspaceID == workspaceID else { return }
+            select(color)
+        }
     }
 
     func toggleAgentChatPinFromTitlebar(target: AgentChatOptionsMenuTarget) {
@@ -774,8 +869,6 @@ extension WindowState {
         } else {
             wantsAgentTitlebarAccessory = false
             agentNewSessionAction = nil
-            // Leaving Agent mode hides both sticker hosts; an open picker must not survive the return.
-            workspaceSticker.dismissPicker()
             removeAgentTitlebarAccessory()
             refreshAgentChatTitleCluster()
         }
@@ -785,8 +878,6 @@ extension WindowState {
     func setAgentSidebarCollapsed(_ collapsed: Bool) {
         guard isAgentSidebarCollapsed != collapsed else { return }
         isAgentSidebarCollapsed = collapsed
-        // The sticker moves to the other host, so an open picker would lose its anchor.
-        workspaceSticker.dismissPicker()
         applyAgentTitlebarAccessoryIfPossible()
     }
 
@@ -811,7 +902,6 @@ extension WindowState {
         if let existing = agentTitlebarAccessory {
             existing.update(
                 isSidebarCollapsed: isAgentSidebarCollapsed,
-                workspaceSticker: workspaceSticker,
                 onToggleSidebar: toggleSidebar,
                 onNewSession: action
             )
@@ -821,7 +911,6 @@ extension WindowState {
         } else {
             let accessory = AgentModeTitlebarAccessoryViewController(
                 isSidebarCollapsed: isAgentSidebarCollapsed,
-                workspaceSticker: workspaceSticker,
                 onToggleSidebar: toggleSidebar,
                 onNewSession: action
             )

@@ -90,10 +90,17 @@ uses `RemoteSnapshotBuilder`, `WindowRemoteReadService`, and
 The command boundary rechecks authorization before dispatching Agent Mode
 start, follow-up, steer, response, cancel, and resume operations.
 
-Enabling Remote starts the Iroh gateway. Generate a pairing code explicitly on
-an unpaired Mac. Codes are short-lived and single-use. The Mac stores the Iroh endpoint secret and the paired-device
-credential in its signed secure-storage domain. Unpairing revokes the stored
-credential before clearing the live connection.
+Enabling Remote starts the Iroh gateway. In Settings → Remote, generate a
+single-use code for the first device. Choose **Add another device** for each
+additional device. The Mac lists each device’s connection status and expiration.
+Choose **Rename** to give a device a unique nickname on this Mac. Nicknames
+ignore case and surrounding whitespace when checking for duplicates. The Mac
+numbers duplicate default names automatically, for example “iPhone (2)”.
+
+All paired devices share the Mac’s default authority. Workspace Voice data
+sharing requires a separate opt-in for each pairing. Unpairing from a device
+revokes only that device. On the Mac, use **Unpair** next to the device’s name.
+The Mac saves the revocation before clearing that device’s session and drafts.
 
 ## Local development integration
 
@@ -143,9 +150,10 @@ and record the CLI start/wait result that the phone observes.
 Run acceptance in sequence: pair Simulator through the Debug manual field with
 the copied short-lived `rpremote://pair?...` value, then test a registered
 physical iPhone by camera on the same non-isolated LAN. On the device, verify
-Iroh reconnect after a network change and a CE restart. Only one device credential is active: forget the
-pairing in iOS and revoke it in CE before re-pairing, and confirm the old
-credential is rejected.
+Iroh reconnect after a network change and a CE restart. Keep both devices
+paired. Rename each one and verify that the names persist after restarting
+CE. Unpair one from iOS and check that its credential is rejected while the
+other keeps syncing. Repeat from the Mac using the device’s **Unpair** button.
 
 The gateway currently rejects push registration with `notifications_unavailable`
 and does not deliver previously registered notifications. Re-enabling delivery

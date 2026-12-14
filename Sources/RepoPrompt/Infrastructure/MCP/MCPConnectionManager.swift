@@ -225,6 +225,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         return false
     }
 
+    /// Workspace-catalog actions that do not require an active workspace/tab on the target
+    /// presentation window and are therefore valid against an empty chooser window (`activeWorkspaceID == nil`).
+    nonisolated static func allowsEmptyChooserTargetWindow(toolName: String, args: [String: Value]) -> Bool {
+        guard toolName == MCPGlobalToolName.manageWorkspaces,
+              let action = args["action"]?.stringValue?.lowercased()
+        else { return false }
+        switch action {
+        case "list", "switch", "create", "hide", "unhide", "delete":
+            return true
+        default:
+            return false
+        }
+    }
+
     nonisolated static func multiWindowSelectionGuidance() -> String {
         "Multiple RepoPrompt windows detected. Bind your connection to a tab context to route tool calls:\n\n" +
             "**Recommended: Bind by exact workspace root paths (auto-resolves to the matching workspace/window tab context)**\n" +
@@ -773,6 +787,13 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     var bootstrapClaimedPIDByConnectionID: [UUID: Int] = [:]
     var bootstrapObservedPeerPIDByConnectionID: [UUID: Int] = [:]
+    var agentsMapApprovedPeers: [UUID: DirectClientPeer] = [:]
+    var agentsMapDirectSendService: AgentsMapDirectSendService?
+
+    struct DirectClientPeer: Equatable {
+        let identity: MCPApprovalProcessIdentity
+        let clientName: String
+    }
 
     struct AutomaticAgentAdmission {
         enum Source {
@@ -784,6 +805,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let authorityGeneration: UInt64
         let observedHelperPID: Int
         let source: Source
+        var helperIdentity: MCPApprovalProcessIdentity?
     }
 
     /// One initialize handoff only; never a standing connection/name grant.
@@ -957,6 +979,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var requiresExpectedAgentPID: Bool
         /// One-shot policies stay queued but unavailable while route installation awaits.
         var reservationConnectionID: UUID?
+        var deferredTransport: DeferredTransport?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
     }
 
@@ -1083,6 +1106,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     enum RunCatalogObservationOrigin: Equatable {
         case completeList, invalidation, syntheticDebug, retirement
     }
+
+    var deferredTransports: [UUID: DeferredTransport] = [:]
+    /// Only the original cleanup can resume its successor. Run IDs can be reused.
+    var deferredCleanupWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
 
     struct RunCatalogSocketIncarnation: Hashable {
         let connectionID: UUID
@@ -1390,6 +1417,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var source: Source
         var hasHandshake: Bool
         var lastUpdated: Date
+        var verifiedAgentHelper: MCPApprovalProcessIdentity?
     }
 
     /// Identity context per connection

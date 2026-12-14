@@ -279,57 +279,15 @@ extension WorkspaceManagerViewModel {
         return true
     }
 
-    private static func resolveComposeTabRoutingSnapshot(
-        tabID: UUID,
-        workspaces: [WorkspaceModel],
-        activeWorkspaceID: UUID?,
-        activeComposeTabID: UUID?,
-        captureActiveUIState: Bool,
-        liveSnapshotProvider: (ComposeTabState) -> ComposeTabState
-    ) -> (workspaceID: UUID, snapshot: ComposeTabState, usesLiveUIState: Bool)? {
-        for workspace in workspaces {
-            guard let tab = workspace.composeTabs.first(where: { $0.id == tabID }) else { continue }
-            let usesLiveUIState = captureActiveUIState
-                && workspace.id == activeWorkspaceID
-                && tab.id == activeComposeTabID
-            let snapshot = usesLiveUIState ? liveSnapshotProvider(tab) : tab
-            return (workspace.id, snapshot, usesLiveUIState)
-        }
-        return nil
-    }
-
     func resolveComposeTabRoutingSnapshot(
-        for tabID: UUID,
+        for tabID: UUID, workspaceID: UUID? = nil,
         captureActiveUIState: Bool = true
     ) -> (workspaceID: UUID, snapshot: ComposeTabState, usesLiveUIState: Bool)? {
-        Self.resolveComposeTabRoutingSnapshot(
-            tabID: tabID,
-            workspaces: workspaces,
-            activeWorkspaceID: activeWorkspaceID,
-            activeComposeTabID: promptViewModel.activeComposeTabID,
-            captureActiveUIState: captureActiveUIState
-        ) { [weak self] base in
-            guard let self else { return base }
-            return collectComposeTabSnapshot(name: base.name, base: base)
-        }
-    }
-
-    static func test_resolveComposeTabRoutingSnapshot(
-        for tabID: UUID,
-        workspaces: [WorkspaceModel],
-        activeWorkspaceID: UUID?,
-        activeComposeTabID: UUID?,
-        captureActiveUIState: Bool = true,
-        liveSnapshotProvider: (ComposeTabState) -> ComposeTabState = { $0 }
-    ) -> (workspaceID: UUID, snapshot: ComposeTabState, usesLiveUIState: Bool)? {
-        resolveComposeTabRoutingSnapshot(
-            tabID: tabID,
-            workspaces: workspaces,
-            activeWorkspaceID: activeWorkspaceID,
-            activeComposeTabID: activeComposeTabID,
-            captureActiveUIState: captureActiveUIState,
-            liveSnapshotProvider: liveSnapshotProvider
-        )
+        guard let carrier = uniqueSessionCarrier(tabID: tabID, workspaceID: workspaceID), carrier.stashedTabID == nil else { return nil }
+        let usesLiveUIState = captureActiveUIState && carrier.workspaceID == activeWorkspaceID
+            && tabID == promptViewModel.activeComposeTabID
+        let tab = carrier.tab
+        return (carrier.workspaceID, usesLiveUIState ? collectComposeTabSnapshot(name: tab.name, base: tab) : tab, usesLiveUIState)
     }
 
     struct ComposeTabBindingCandidate: Equatable {
@@ -341,17 +299,11 @@ extension WorkspaceManagerViewModel {
     }
 
     func composeTab(with id: UUID) -> ComposeTabState? {
-        for workspace in workspaces {
-            if let tab = workspace.composeTabs.first(where: { $0.id == id }) {
-                return tab
-            }
-        }
-        return nil
+        firstTabCarrier(tabID: id)?.tab
     }
 
     func composeTab(for identity: WorkspaceSelectionIdentity) -> ComposeTabState? {
-        workspaces.first(where: { $0.id == identity.workspaceID })?
-            .composeTabs.first(where: { $0.id == identity.tabID })
+        firstTabCarrier(tabID: identity.tabID, workspaceID: identity.workspaceID)?.tab
     }
 
     func composeTabName(with id: UUID) -> String? {
@@ -359,30 +311,20 @@ extension WorkspaceManagerViewModel {
     }
 
     func bindingCandidate(forContextID id: UUID) -> ComposeTabBindingCandidate? {
-        guard let workspace = activeWorkspace,
-              let tab = workspace.composeTabs.first(where: { $0.id == id })
-        else { return nil }
-        return ComposeTabBindingCandidate(
-            tabID: tab.id,
-            workspaceID: workspace.id,
-            workspaceName: workspace.name,
-            isActiveInWorkspace: workspace.activeComposeTabID == tab.id,
-            repoPaths: workspace.repoPaths
-        )
+        guard let candidate = storedBindingCandidate(forContextID: id), candidate.workspaceID == activeWorkspaceID else { return nil }
+        return candidate
     }
 
     func storedBindingCandidate(forContextID id: UUID) -> ComposeTabBindingCandidate? {
-        for workspace in workspaces {
-            guard let tab = workspace.composeTabs.first(where: { $0.id == id }) else { continue }
-            return ComposeTabBindingCandidate(
-                tabID: tab.id,
-                workspaceID: workspace.id,
-                workspaceName: workspace.name,
-                isActiveInWorkspace: workspace.activeComposeTabID == tab.id,
-                repoPaths: workspace.repoPaths
-            )
-        }
-        return nil
+        guard let carrier = uniqueSessionCarrier(tabID: id), carrier.stashedTabID == nil,
+              let workspace = workspace(withID: carrier.workspaceID) else { return nil }
+        return ComposeTabBindingCandidate(
+            tabID: id,
+            workspaceID: workspace.id,
+            workspaceName: workspace.name,
+            isActiveInWorkspace: workspace.activeComposeTabID == id,
+            repoPaths: workspace.repoPaths
+        )
     }
 
     func bindingCandidates(matchingWorkingDirs dirs: [String], includeHidden: Bool = false) -> [ComposeTabBindingCandidate] {
@@ -609,15 +551,7 @@ extension WorkspaceManagerViewModel {
 
     @MainActor
     func activeAgentSessionID(forTabID tabID: UUID, inWorkspaceID workspaceID: UUID? = nil) -> UUID? {
-        for workspace in workspaces where workspaceID == nil || workspace.id == workspaceID {
-            if let tab = workspace.composeTabs.first(where: { $0.id == tabID }) {
-                return tab.activeAgentSessionID
-            }
-            if let stashed = workspace.stashedTabs.first(where: { $0.tab.id == tabID }) {
-                return stashed.tab.activeAgentSessionID
-            }
-        }
-        return nil
+        firstTabCarrier(tabID: tabID, workspaceID: workspaceID, includeStashed: true)?.tab.activeAgentSessionID
     }
 
     @MainActor
@@ -631,7 +565,9 @@ extension WorkspaceManagerViewModel {
         var changedWorkspaceIDs = Set<UUID>()
         let now = Date()
 
-        for workspaceIndex in workspaces.indices where workspaceID == nil || workspaces[workspaceIndex].id == workspaceID {
+        for workspaceIndex in workspaces.indices where workspaces[workspaceIndex].consolidatedIntoWorkspaceID == nil
+            && (workspaceID == nil || workspaces[workspaceIndex].id == workspaceID)
+        {
             var didChangeWorkspace = false
 
             for tabIndex in workspaces[workspaceIndex].composeTabs.indices
@@ -801,7 +737,9 @@ extension WorkspaceManagerViewModel {
         forTabID tabID: UUID,
         inWorkspaceID workspaceID: UUID? = nil
     ) -> Bool {
-        for workspaceIndex in workspaces.indices where workspaceID == nil || workspaces[workspaceIndex].id == workspaceID {
+        for workspaceIndex in workspaces.indices where workspaces[workspaceIndex].consolidatedIntoWorkspaceID == nil
+            && (workspaceID == nil || workspaces[workspaceIndex].id == workspaceID)
+        {
             if let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tabID }) {
                 guard workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID == expectedSessionID else { return false }
                 workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID = sessionID
@@ -824,7 +762,9 @@ extension WorkspaceManagerViewModel {
     }
 
     func updateComposeTab(_ tab: ComposeTabState, workspaceID: UUID? = nil, markDirty: Bool = true) {
-        for workspaceIndex in workspaces.indices where workspaceID == nil || workspaces[workspaceIndex].id == workspaceID {
+        for workspaceIndex in workspaces.indices where workspaces[workspaceIndex].consolidatedIntoWorkspaceID == nil
+            && (workspaceID == nil || workspaces[workspaceIndex].id == workspaceID)
+        {
             if let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tab.id }) {
                 let editedWorkspaceID = workspaces[workspaceIndex].id
                 guard canPresentComposeTab(workspaceID: editedWorkspaceID, tabID: tab.id) else { return }
@@ -987,9 +927,7 @@ extension WorkspaceManagerViewModel {
     /// Used by MCP virtual context commits to avoid triggering empty live-UI snapshots.
     @MainActor
     func updateComposeTabStoredOnly(_ tab: ComposeTabState) {
-        guard let workspaceID = workspaces.first(where: { workspace in
-            workspace.composeTabs.contains(where: { $0.id == tab.id })
-        })?.id else { return }
+        guard let workspaceID = firstTabCarrier(tabID: tab.id)?.workspaceID else { return }
         _ = updateComposeTabStoredOnly(tab, inWorkspaceID: workspaceID)
     }
 
@@ -1000,6 +938,7 @@ extension WorkspaceManagerViewModel {
     func updateComposeTabStoredOnly(_ tab: ComposeTabState, inWorkspaceID workspaceID: UUID) -> Bool {
         guard canPresentComposeTab(workspaceID: workspaceID, tabID: tab.id),
               let workspaceIndex = workspaces.firstIndex(where: { $0.id == workspaceID }),
+              workspaces[workspaceIndex].consolidatedIntoWorkspaceID == nil,
               let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tab.id })
         else { return false }
 

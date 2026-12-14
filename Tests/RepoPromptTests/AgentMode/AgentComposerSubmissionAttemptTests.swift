@@ -2704,8 +2704,8 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertTrue(host.workspaceActivation?.isCurrent == true)
 
         // 3. Submit through real composer projection + claim + executePresentedComposerSubmitAttempt on the canonical host.
-        let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
-        navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
         let editorTabID = try XCTUnwrap(agent.currentTabID)
         let editorSession = await agent.ensureSessionReady(tabID: editorTabID)
         editorSession.selectedAgent = .openCode

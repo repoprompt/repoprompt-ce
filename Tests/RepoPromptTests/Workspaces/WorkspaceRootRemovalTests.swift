@@ -719,12 +719,8 @@ import XCTest
             }
         }
 
-        func testFinalRootUsesActiveFallbackButUnmatchedRequestDoesNotSwitch() async throws {
+        func testFinalRootExitsToEmptyWindowButUnmatchedRequestDoesNotSwitch() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture(configuration: { [$0[0]] }) { fixture in
-                let fallback = try await fixture.createAdditionalWorkspace(
-                    name: "Default", repoPaths: [], isSystemWorkspace: true
-                )
-                XCTAssertTrue(fallback.isSystemWorkspace, "Final-root fallback uses the System Default, not a user namesake")
                 let before = try await fixture.capturePassive()
                 try await fixture.perform("unmatched final-root removal returned") {
                     await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[1])
@@ -738,15 +734,15 @@ import XCTest
                 XCTAssertEqual(unmatched.primaryRoots, before.primaryRoots)
                 XCTAssertEqual(unmatched.diskBytes, before.diskBytes)
                 XCTAssertEqual(unmatched.rootNotificationCount, before.rootNotificationCount)
-                try await fixture.perform("final-root fallback completed") {
+                try await fixture.perform("final-root exit completed") {
                     await fixture.manager.removeActiveWorkspaceRoot(path: fixture.rootPaths[0])
                 }
                 try await fixture.settle()
-                XCTAssertEqual(fixture.manager.activeWorkspaceID, fallback.id)
+                XCTAssertNil(fixture.manager.activeWorkspaceID)
                 XCTAssertEqual(fixture.manager.workspace(withID: fixture.workspace.id)?.repoPaths, [fixture.rootPaths[0]])
                 let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: fixture.workspaceURL))
                 XCTAssertEqual(disk.repoPaths, [fixture.rootPaths[0]], "Final removal does not persist empty configuration")
-                XCTAssertEqual(fixture.files.visibleRootShellProjections.map(\.fullPath), fallback.repoPaths)
+                XCTAssertTrue(fixture.files.visibleRootShellProjections.isEmpty)
             }
         }
 

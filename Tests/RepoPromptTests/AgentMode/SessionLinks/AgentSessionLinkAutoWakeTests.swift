@@ -1528,8 +1528,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return try await prepare(candidate, owner, activations)
         }
         try await activateVisibleLifetimeWorkspace(workspace, in: window, expectsHost: false)
-        let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
-        navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
         let outgoing = agent.runtimeHost
         guard case let .workspaceActivationFailed(initialOwner) = agent.ui.transcript.snapshot.panePresentation else {
             return XCTFail("A refused workspace activation must finish restoring and offer Retry")
@@ -1681,8 +1681,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
 
         try await activateVisibleLifetimeWorkspace(workspace, in: window, expectsHost: false)
-        let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
-        navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
         let outgoing = agent.runtimeHost
         guard case let .workspaceActivationFailed(initialOwner) = agent.ui.transcript.snapshot.panePresentation else {
             return XCTFail("A refused workspace activation must settle and offer Retry")
@@ -2362,8 +2362,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         } else {
             failedSaveDestination = nil
         }
-        let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
-        navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("present the original composer") {
             guard agent.currentTabID == tab.id, agent.sessions[tab.id] === session else { return false }
@@ -2692,6 +2692,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertEqual(visible.map(\.standardizedFullPath), [otherRoot.standardizedFileURL.path])
             }
             try await completeHeldTool?()
+            if otherRoot != nil {
+                let retained = await window.workspaceRuntimeRegistry?.runtime(for: workspace.id)
+                XCTAssertTrue(retained?.fileContextStore === rootLease.resources.files, "The running Agent still holds the original workspace runtime")
+            }
             try await activateVisibleLifetimeWorkspace(workspace, in: window)
             if otherRoot != nil {
                 let visible = await window.workspaceFilesViewModel.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
@@ -3233,8 +3237,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         action: FirstSaveAction
     ) async throws {
         let agent = window.agentModeViewModel
-        let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
-        navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
+        let navigation = AgentModeNavigationController()
+        navigation.onAppear(isEmptyWorkspace: false, windowState: window, agentModeVM: agent)
         let openedNewChat = action == .repromptRefresh
         if openedNewChat { await agent.openNewAgentComposer() }
         let editorTabID = try XCTUnwrap(agent.currentTabID)

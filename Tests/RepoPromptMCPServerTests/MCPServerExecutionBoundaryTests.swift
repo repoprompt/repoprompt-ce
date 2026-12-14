@@ -26,6 +26,34 @@ final class MCPServerExecutionBoundaryTests: XCTestCase {
         }
     }
 
+    func testCancellationWhileFormattingAbortsDeferredPublicationBeforeUnwind() async throws {
+        let fixture = try await ServerExecutionFixture.make(tool: "read_file")
+        let handoff = MCPToolPublicationHandoff()
+        let barrier = ServerPublicationBarrier()
+        let formatting = expectation(description: "formatting held")
+        let aborted = expectation(description: "publication aborted")
+        try handoff.install(commit: { XCTFail("Cancelled publication cannot commit") }, abort: { aborted.fulfill() })
+        let request = Task {
+            try await fixture.invoke(publicationHandoff: handoff) {
+                formatting.fulfill()
+                await barrier.hold()
+            }
+        }
+        await fulfillment(of: [formatting], timeout: 2)
+        request.cancel()
+        await fulfillment(of: [aborted], timeout: 2)
+        await barrier.release()
+        do {
+            _ = try await request.value
+            XCTFail("The aborted handoff must not publish a success result")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        let order = await fixture.checks.snapshot()
+        XCTAssertFalse(order.contains("notify"))
+        await fixture.cleanup()
+    }
+
     func testRevocationAtEitherDispatchFenceNeverEntersProvider() async throws {
         for failureIndex in 1 ... 6 {
             let fixture = try await ServerExecutionFixture.make(tool: "read_file", failAt: failureIndex)
@@ -92,6 +120,21 @@ final class MCPServerExecutionBoundaryTests: XCTestCase {
         let order = await checks.snapshot()
         XCTAssertEqual(order, ["claim", "window", "limiter", "authorization", "close"])
         await fixture.cleanup()
+    }
+}
+
+private actor ServerPublicationBarrier {
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func hold() async {
+        if !released { await withCheckedContinuation { waiting = $0 } }
+    }
+
+    func release() {
+        released = true
+        waiting?.resume()
+        waiting = nil
     }
 }
 
@@ -209,7 +252,10 @@ private final class ServerExecutionFixture: @unchecked Sendable {
         return fixture
     }
 
-    func invoke() async throws -> CallTool.Result {
+    func invoke(
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
+        beforeFormatting: @escaping @Sendable () async -> Void = {}
+    ) async throws -> CallTool.Result {
         let admissionClass = try XCTUnwrap(MCPDomainToolCatalog.admissionClass(for: tool))
         let identity = MCPDomainToolCatalog.operationIdentity(for: tool, input: .missing)
         return try await limiters.withPermit(lane: admissionClass.connectionLane) {
@@ -285,7 +331,10 @@ private final class ServerExecutionFixture: @unchecked Sendable {
                 toolName: self.tool,
                 supervisor: supervisor,
                 gate: gate,
-                beforeFormatting: { await checks.record("format") },
+                beforeFormatting: {
+                    await checks.record("format")
+                    await beforeFormatting()
+                },
                 beforeObservers: { await checks.record("observers") },
                 format: { value in
                     XCTAssertEqual(value, .string("effect"))
@@ -307,7 +356,7 @@ private final class ServerExecutionFixture: @unchecked Sendable {
                 try await supervisor.dispatch({ bridge, context in
                     try await self.captured.invoke(context: context, providerEntry: bridge, diagnosticSink: { _ in })
                 }, invocationContext: context)
-            }, windowScoped: true, release: { lease?.release() })
+            }, windowScoped: true, publicationHandoff: publicationHandoff, release: { lease?.release() })
         }
     }
 
