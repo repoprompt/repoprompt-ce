@@ -2054,7 +2054,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await assertCanonicalCodexComputerUse(restored: false, bindWhenArming: true)
     }
 
-    private func assertCanonicalCodexComputerUse(restored: Bool, bindWhenArming: Bool = false) async throws {
+    func testCanonicalCodexComputerUseAttachesHostInstalledLaneOnlyOnLocalVisit() async throws {
+        try await assertCanonicalCodexComputerUse(restored: true, hostInstalled: true)
+    }
+
+    private func assertCanonicalCodexComputerUse(restored: Bool, bindWhenArming: Bool = false, hostInstalled: Bool = false) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CanonicalComputerUse-\(UUID())")
         let root = directory.appendingPathComponent("root", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -2096,7 +2100,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         tab.activeAgentSessionID = savedID
         var workspace = WorkspaceModel(name: "Canonical Codex", repoPaths: [root.path], customStoragePath: directory.appendingPathComponent("sessions"))
         workspace.composeTabs = [tab, sibling]
-        workspace.activeComposeTabID = tab.id
+        workspace.activeComposeTabID = hostInstalled ? sibling.id : tab.id
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let creation = try await authority.create(
             workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
@@ -2116,7 +2120,39 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(host.route.identity.kind, .independent)
         window.apiSettingsViewModel.isCodexConnected = true
         let session: AgentTabSession
-        if restored {
+        if hostInstalled {
+            try await AsyncTestWait.waitUntil("select sibling before host publication") { agent.currentTabID == sibling.id }
+            XCTAssertNil(host.scope.sessions[tab.id])
+            // Match AgentHostSessionCreation's direct installation without a window mutation.
+            session = host.scope.makeSession(tabID: tab.id)
+            session.beginPersistentBindingTransition()
+            try session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: XCTUnwrap(savedID), workspaceID: workspace.id))
+            session.createdByOverseerSessionID = UUID()
+            session.selectedAgent = .codexExec
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            var sessions = host.scope.sessions
+            sessions[tab.id] = session
+            host.scope.replaceSessions(sessions)
+            XCTAssertTrue(agent.computerUseComposerProps(session: session).isVisible)
+            XCTAssertTrue(agent.session(for: tab.id, createIfNeeded: false) === session)
+            XCTAssertNil(host.scope.presentation.admissionAttachment(for: session))
+            XCTAssertEqual(host.codexCoordinator.computerUseAdmissionMessage(session: session), CodexComputerUseWorkflow.ineligibleMessage)
+            agent.isAgentModeActive = true
+            await window.promptManager.switchComposeTab(tab.id, focusIntent: .userInitiated)
+            try await AsyncTestWait.waitUntil("attach the selected host-installed lane") {
+                agent.currentTabID == tab.id && host.scope.presentation.admissionAttachment(for: session) != nil
+            }
+            XCTAssertTrue(agent.sessions[tab.id] === session)
+            let retiring = try host.scope.store.makeLaneArchiveAdmission([
+                .init(workspaceID: workspace.id, tabID: tab.id, sessionID: XCTUnwrap(savedID))
+            ])
+            XCTAssertTrue(retiring.acquire())
+            defer { retiring.release() }
+            XCTAssertNotNil(host.scope.presentation.currentAttachment(for: session))
+            XCTAssertNil(host.scope.presentation.admissionAttachment(for: session))
+            XCTAssertEqual(host.codexCoordinator.computerUseAdmissionMessage(session: session), CodexComputerUseWorkflow.ineligibleMessage)
+        } else if restored {
             try await AsyncTestWait.waitUntil("select the saved Codex tab") { agent.currentTabID == tab.id }
             session = try XCTUnwrap(agent.session(for: tab.id, createIfNeeded: true))
             let loaded = await agent.ensureSessionReady(tabID: tab.id)
