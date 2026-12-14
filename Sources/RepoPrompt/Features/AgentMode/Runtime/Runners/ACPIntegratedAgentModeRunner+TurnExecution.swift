@@ -90,8 +90,18 @@ extension ACPIntegratedAgentModeRunner {
         var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
         defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var inputProof: AgentSessionLinkProviderInputRelease.Proof?
+        func validateQuietProvider() {
+            guard let owner = session.activeRunOwnership, owner.attemptID == runAttemptID,
+                  session.quietLedger.quietMode(owner: owner) != nil else { return }
+            if session.quietLedger.provider(owner: owner) != .init(agentKind: runRequest.agentKind)
+                || controller.providerID != runRequest.agentKind.acpProviderID || session.acpController !== controller
+            {
+                session.quietLedger.noteOccurrence(owner: owner)
+            }
+        }
         // The exact framed note is the whole provider input and must not be decorated.
         if !carry.exactNote {
+            validateQuietProvider()
             let decorated = hooks.providerInput.decoratedAgentMessage(
                 agentMessage,
                 session: session,
@@ -127,6 +137,7 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
             }
+            validateQuietProvider()
             guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
                 session,
                 oversightDispatch
@@ -156,6 +167,15 @@ extension ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
+        if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
+           !antigravityHostIsDrained(runID) || toolTrackingState.controllerByTabID[session.tabID]?.isTracking(runID: runID, attemptID: owner.attemptID) != true
+        {
+            session.noteAcceptedTaskInput()
+        }
+        validateQuietProvider()
+        if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
+            session.quietLedger.noteTokenProviderInputHandoff(owner: owner)
+        }
         log("controller.prompt begin", runID: runID)
         let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }
         guard released?.mustAbortDispatch != true else { return .cancelled }
@@ -876,8 +896,26 @@ extension ACPIntegratedAgentModeRunner {
             return
         }
         let supportsSessionResume = terminalState == .completed && controller != nil
+        var binding = hooks.bindTerminalSession(session)
+        let classifiesQuiet = supportsSessionResume && errorText == nil && session.quietLedger.quietMode(owner: ownership) == .exactZeroToolToken
+            && session.quietLedger.candidateStartKey(owner: ownership) != nil
+        if classifiesQuiet {
+            let tracker = toolTrackingState.controllerByTabID[session.tabID]
+            binding.hooks.flushQuietToolObservations = { [weak session] in
+                guard let session, let tracker, session.activeRunOwnership == ownership,
+                      tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
+                await tracker.waitForPendingEventDeliveries()
+                return true
+            }
+            binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
+                guard let self, let session, let tracker, antigravityHostIsDrained(runID),
+                      session.activeRunOwnership == ownership, toolTrackingState.controllerByTabID[session.tabID] === tracker,
+                      tracker.isTracking(runID: runID, attemptID: ownership.attemptID) else { return false }
+                return tracker.eventDeliveriesAreDrained
+            }
+        }
         await terminalCommitBarrier.commit(.init(
-            binding: hooks.bindTerminalSession(session),
+            binding: binding,
             ownership: ownership,
             expectedRunID: runID,
             terminalState: terminalState,
@@ -888,6 +926,7 @@ extension ACPIntegratedAgentModeRunner {
             finalizeNonCodexUsage: true,
             supportsFollowUp: supportsSessionResume,
             notifyTurnComplete: notifyTurnComplete,
+            classifiesQuietCheckIn: classifiesQuiet,
             prepareProviderState: {
                 session.pendingSupersedingTurnCompletions = 0
                 if retainsController {

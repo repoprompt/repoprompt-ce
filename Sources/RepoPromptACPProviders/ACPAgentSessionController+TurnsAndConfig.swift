@@ -23,6 +23,11 @@ extension ACPAgentSessionController {
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
+        if provider.providerID == .antigravity {
+            antigravityIdleStartTurnID = !steeringActivePrompt && state == .sessionOpen
+                && activePromptTurnID == nil && antigravityOpenToolIDs.isEmpty && !antigravityToolInventoryUncertain
+                ? promptTurnID : nil
+        }
         if !steeringActivePrompt {
             activePromptRequestKey = nil
             suppressSessionLoadReplayUpdates = false
@@ -203,7 +208,13 @@ extension ACPAgentSessionController {
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
         retireSupersededPromptRequest(with: .acknowledgedSuccessor)
-        emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
+        var stop = messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)
+        if antigravityIdleStartTurnID == promptTurnID, stopReason == "end_turn",
+           antigravityOpenToolIDs.isEmpty, !antigravityToolInventoryUncertain
+        {
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+        }
+        emit(.stream(stop))
         emitTerminal(
             state: terminalState(for: stopReason),
             errorText: terminalErrorText(for: stopReason)

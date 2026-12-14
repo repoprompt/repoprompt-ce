@@ -158,6 +158,13 @@ package struct AIStreamResult {
     package let contentMessageID: String?
     /// Native transport proof attached only to an attributed Claude compact boundary.
     package var nativeCompactInputID: UUID?
+
+    package enum AntigravityQuietEvidence {
+        case idleStartEndTurn, sessionInfo
+    }
+
+    /// Raw ACP evidence; never synthesized from a projected or repaired tool row.
+    package var antigravityQuietEvidence: AntigravityQuietEvidence?
     package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?

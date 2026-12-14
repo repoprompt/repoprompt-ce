@@ -1478,6 +1478,21 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         runLifecycle.terminalCommitInProgress
     }
 
+    private var quietDisplayDeferredForTerminalCommit = false
+
+    /// Only quiet-relevant publication needs to wait for the terminal stamp/settlement cut.
+    /// Remember an actual deferral even if the attempt or last live marker retires before phase end.
+    package func deferQuietDisplayForTerminalCommitIfNeeded() -> Bool {
+        guard terminalCommitInProgress else { return false }
+        let routineAttempt = activeRunOwnership.map {
+            isCurrentRunAttemptForCurrentBinding($0) && quietLedger.routineWakeID(owner: $0) != nil
+        } == true
+        guard quietDisplayDeferredForTerminalCommit || routineAttempt || !quietLedger.hiddenSourceIDs.isEmpty else { return false }
+        quietDisplayDeferredForTerminalCommit = true
+        uiState.quietTranscriptDisplayCacheStorage = nil
+        return true
+    }
+
     package var lastTerminalCommitRevision: AgentRunTerminalCommitRevision? {
         runLifecycle.lastTerminalCommitRevision
     }
@@ -1670,7 +1685,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             guard let self else { return }
             noteMonitorObservationInputsChanged()
             guard !terminalCommitInProgress else { return }
-            if uiState.quietTranscriptDisplayCacheStorage == nil, !quietLedger.hiddenSourceIDs.isEmpty {
+            let deferred = quietDisplayDeferredForTerminalCommit
+            quietDisplayDeferredForTerminalCommit = false
+            if deferred || (uiState.quietTranscriptDisplayCacheStorage == nil && !quietLedger.hiddenSourceIDs.isEmpty) {
                 onQuietDisplayMaskChanged?(self)
             }
             onTerminalCommitSettled?(self)

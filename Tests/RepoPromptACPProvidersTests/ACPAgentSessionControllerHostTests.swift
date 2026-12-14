@@ -101,6 +101,123 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         await controller.shutdown()
     }
 
+    func testAntigravityLoadReplayPreservesOnlyCertainEmptyInventoryAcrossPrompts() async throws {
+        for variant in [
+            "balanced", "unclosed", "unicode", "malformed", "overflow", "foreign", "fallback", "missing-discriminator",
+            "invalid-discriminator", "unknown-update", "missing-session-id", "invalid-session-id", "invalid-status", "malformed-envelope",
+            "mode-update", "contradictory-mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"
+        ] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravityReplay-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = directory.appendingPathComponent("server.py")
+            try #"""
+            import json, sys
+            variant = "\#(variant)"
+            turn = 0
+            def send(**frame):
+                print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+            def update(session, **fields):
+                send(method="session/update", params={"sessionId": session, "update": fields})
+            for line in sys.stdin:
+                request = json.loads(line)
+                method = request.get("method")
+                if "id" not in request:
+                    continue
+                id = request["id"]
+                if method == "initialize":
+                    send(id=id, result={"agentCapabilities": {"loadSession": True}})
+                elif method == "session/load":
+                    session = "foreign" if variant == "foreign" else "restored"
+                    count = 257 if variant == "overflow" else 256 if variant == "duplicate-at-cap" else 4 if variant == "running-aliases" else 1
+                    for index in range(count):
+                        status = ("in_progress", "inprogress", "in-progress", "running")[index] if variant == "running-aliases" else "in_progress"
+                        update(session, sessionUpdate="tool_call", toolCallId=str(index), status=status)
+                    if variant == "unicode":
+                        update(session, sessionUpdate="tool_call", toolCallId="\u00e9", status="running")
+                        update(session, sessionUpdate="tool_call_update", toolCallId="e\u0301", status="completed")
+                    if variant == "duplicate-at-cap":
+                        update(session, sessionUpdate="tool_call_update", toolCallId="0", status="running")
+                    if variant in ("mode-update", "contradictory-mode-update"):
+                        fields = {"sessionUpdate": "current_mode_update", "currentModeId": "default"}
+                        if variant == "contradictory-mode-update":
+                            fields["toolCallId"] = "unexpected"
+                        update(session, **fields)
+                    if variant not in ("unclosed", "fallback"):
+                        for index in range(count):
+                            update(session, sessionUpdate="tool_call_update", toolCallId=str(index), status="completed")
+                    if variant in ("malformed", "fallback"):
+                        update(session, sessionUpdate="tool_call_update", status="completed")
+                    if variant == "missing-discriminator":
+                        update(session, status="in_progress")
+                    if variant == "invalid-discriminator":
+                        update(session, sessionUpdate=7, status="in_progress")
+                    if variant == "unknown-update":
+                        update(session, sessionUpdate="future_update", status="in_progress")
+                    if variant in ("missing-session-id", "invalid-session-id"):
+                        params = {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "0", "status": "completed"}}
+                        if variant == "invalid-session-id":
+                            params["sessionId"] = 7
+                        send(method="session/update", params=params)
+                    if variant == "invalid-status":
+                        update(session, sessionUpdate="tool_call_update", toolCallId="0", status=7)
+                    if variant == "malformed-envelope":
+                        send(method="session/update", params={"sessionId": session, "update": "malformed"})
+                    if variant == "fallback":
+                        send(id=id, error={"code": -32602, "message": "Session not found"})
+                    else:
+                        send(id=id, result={})
+                elif method == "session/new":
+                    send(id=id, result={"sessionId": "fresh"})
+                elif method == "session/prompt":
+                    turn += 1
+                    if variant == "cross-turn":
+                        if turn == 1:
+                            update("restored", sessionUpdate="tool_call", toolCallId="live", status="running")
+                        elif turn == 2:
+                            update("restored", sessionUpdate="tool_call_update", toolCallId="live", status="completed")
+                        update("restored", sessionUpdate="agent_message_chunk", content={"type": "text", "text": "[rp:noop]"})
+                    send(id=id, result={"stopReason": "end_turn"})
+                else:
+                    send(id=id, result={})
+            """#.write(to: script, atomically: true, encoding: .utf8)
+            let provider = FixtureProvider(providerID: .antigravity, script: script.path, observations: directory.path)
+            let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: "restored", attachments: [], taskLabelKind: nil)
+            let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+            do {
+                let bootstrap = try await controller.bootstrap()
+                XCTAssertEqual(bootstrap.didFallbackToNewSessionAfterLoadFailure, variant == "fallback", variant)
+                let expectedUncertain = !["balanced", "unclosed", "unicode", "fallback", "mode-update", "running-aliases", "duplicate-at-cap", "cross-turn"].contains(variant)
+                XCTAssertEqual(controller.antigravityToolInventory == .uncertain, expectedUncertain, "\(variant) after bootstrap")
+                for turn in 1 ... (variant == "cross-turn" ? 3 : 2) {
+                    if turn > 1 {
+                        let prepared = await controller.prepareForNextTurn()
+                        XCTAssertTrue(prepared, variant)
+                    }
+                    let stream = await controller.currentEventsStream()
+                    try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Routine wake"))
+                    var evidence: [AIStreamResult.AntigravityQuietEvidence] = []
+                    for await event in stream {
+                        if case let .stream(result) = event, let quiet = result.antigravityQuietEvidence {
+                            evidence.append(quiet)
+                        }
+                        if case .terminal = event {
+                            break
+                        }
+                    }
+                    let expectedIdle = ["balanced", "fallback", "mode-update", "running-aliases", "duplicate-at-cap"].contains(variant)
+                        || (variant == "cross-turn" && turn == 3)
+                    XCTAssertEqual(evidence.contains(.idleStartEndTurn), expectedIdle, "\(variant), turn \(turn)")
+                    XCTAssertEqual(controller.antigravityToolInventory == .uncertain, expectedUncertain, "\(variant), turn \(turn)")
+                }
+                await controller.shutdown()
+            } catch {
+                await controller.shutdown()
+                throw error
+            }
+        }
+    }
+
     func testAntigravitySteeringKeepsTheSuccessorRunningAcrossTheEarlierPromptResponse() async throws {
         try await exerciseAntigravitySteering(stop: false)
     }

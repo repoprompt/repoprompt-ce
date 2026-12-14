@@ -568,6 +568,10 @@ final class AgentSessionRuntimeHost {
             dependencies: dependencies,
             hooks: hooks,
             toolTrackingHooks: toolTrackingHooks,
+            antigravityHostIsDrained: { [tools = route.toolExecutionRuntime, windowID = routeID] runID in
+                !tools.hasActiveToolExecutions(runID: runID)
+                    && !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID)
+            },
             perfRecorder: perfRecorder
         )
         installWorktreeEffects(

@@ -41,15 +41,14 @@ extension AgentModeViewModel {
     @discardableResult
     func prepareQuietTranscriptDisplay() -> Bool {
         guard let session = activeSession else { return true }
+        // Inline run-state publication can reenter UI sync while the terminal barrier owns the
+        // actor. Its existing phase-end callback requests the scoped refresh after that phase.
+        if session.deferQuietDisplayForTerminalCommitIfNeeded() {
+            return false
+        }
         let base = scopedActiveTranscriptPresentation(for: currentTabID)
         let key = quietDisplayKey(session, base: base)
         guard session.quietTranscriptDisplayCache?.key != key else { return true }
-        // Inline run-state publication can reenter UI sync while the terminal barrier owns the
-        // actor. Its existing phase-end callback requests the scoped refresh after that phase.
-        if session.terminalCommitInProgress, session.quietDisplayCandidate != nil || !session.quietLedger.hiddenSourceIDs.isEmpty {
-            session.quietTranscriptDisplayCache = nil
-            return false
-        }
         let hidden = session.quietLedger.hiddenSourceIDs
         let reusable = session.quietTranscriptArchiveDisplayCache.flatMap { $0.matches(key) ? $0.region : nil }
         // Archive replacement/reset and mask/binding retirement clear this part in AgentTabSession.

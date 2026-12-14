@@ -22,7 +22,8 @@ actor AgentToolTracker {
     func registerEnhancedObserver(
         runID: UUID,
         onCalled: @escaping @Sendable (UUID, String, [String: Value]?) async -> Void,
-        onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void
+        onCompleted: @escaping @Sendable (UUID, String, [String: Value]?, String, Bool) async -> Void,
+        onOrdinaryActivity: (@Sendable () -> Void)? = nil
     ) async -> UUID {
         let manager = ServerNetworkManager.shared
 
@@ -31,7 +32,8 @@ actor AgentToolTracker {
         // observer installed before a provider readiness boundary returns.
         let observer = ServerNetworkManager.ToolEventObserver(
             onCalled: onCalled,
-            onCompleted: onCompleted
+            onCompleted: onCompleted,
+            onOrdinaryActivity: onOrdinaryActivity
         )
         let token = await manager.registerToolEventObserver(for: runID, observer: observer)
         trackedRunID = runID
@@ -153,6 +155,10 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
         lock.unlock()
     }
 
+    var isIdle: Bool {
+        lock.withLock { activeDrainToken == nil && queuedOperationHead == queuedOperations.count }
+    }
+
     func waitUntilIdle() async {
         await withCheckedContinuation { continuation in
             lock.lock()
@@ -267,7 +273,8 @@ final class AgentToolTrackingController {
         attemptID: UUID? = nil,
         clientNameHint: String?,
         onCalled: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) -> Void,
-        onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void
+        onCompleted: @escaping @MainActor (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) -> Void,
+        onOrdinaryActivity: (@MainActor @Sendable () -> Void)? = nil
     ) async {
         if trackedRunID == runID, trackingAttemptID == attemptID {
             if registrationRunID == runID, let registrationTask {
@@ -393,6 +400,16 @@ final class AgentToolTrackingController {
                             }
                         #endif
                     }
+                },
+                onOrdinaryActivity: onOrdinaryActivity.map { callback in
+                    { [weak self, eventDeliveryMailbox] in
+                        eventDeliveryMailbox.enqueue { [weak self] in
+                            await MainActor.run { [weak self] in
+                                guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
+                                callback()
+                            }
+                        }
+                    }
                 }
             )
             guard let self, trackedRunID == runID, trackingGeneration == generation else { return }
@@ -499,7 +516,14 @@ final class AgentToolTrackingController {
         registrationTask = nil
     }
 
-    /// Flush the already-enqueued call observation before capturing its stable transcript row.
+    @MainActor func isTracking(runID: UUID, attemptID: UUID) -> Bool {
+        trackedRunID == runID && trackingAttemptID == attemptID && registrationTask == nil
+    }
+
+    var eventDeliveriesAreDrained: Bool {
+        eventDeliveryMailbox.isIdle
+    }
+
     func waitForPendingEventDeliveries() async {
         await eventDeliveryMailbox.waitUntilIdle()
     }

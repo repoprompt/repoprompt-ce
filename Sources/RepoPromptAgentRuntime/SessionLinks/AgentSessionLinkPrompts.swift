@@ -23,11 +23,19 @@ package enum AgentSessionLinkPrompts {
     /// Shared by classification and routine-dispatch copy. Calling this predicate is not provider
     /// enablement: the normal terminal path must first qualify its accepted ingress coverage.
     package static func supportsQuietCheckIn(_ provider: AgentSessionLinkPromptProviderContext) -> Bool {
+        provider.quietMode != nil
+    }
+
+    package static func routineQuietWakeInstruction(for provider: AgentSessionLinkPromptProviderContext) -> String {
         switch provider {
-        case .codexExec, .claudeCode: true
-        // Devin stays disabled for BOTH classification and future copy until exact own-echo U4 proof exists.
-        case .devin, .unselected, .claudeCodeGLM, .kimiCode, .customClaudeCompatible,
-             .openCode, .cursor, .grokBuild, .antigravity: false
+        case .antigravity:
+            "If this routine wake needs no action or substantive reply, reply with exactly \(AgentQuietCheckInMode.exactToken) and nothing else, without calling any tools (including self_noop). This supersedes any earlier routine-wake instruction."
+        case .claudeCode:
+            "Nothing needed? Call self_noop, then reply briefly."
+        case .codexExec:
+            "Nothing needed? Call self_noop."
+        default:
+            ""
         }
     }
 
@@ -258,13 +266,8 @@ package enum AgentSessionLinkPrompts {
             return AgentSessionLinkPromptRenderResult(fragment: fragment)
         }
 
-        let quietReplyGuidance: String? = if request.routineQuietCheckIn, supportsQuietCheckIn(request.providerContext) {
-            request.providerContext == .claudeCode
-                ? "Nothing needed? Call self_noop, then reply briefly."
-                : "Nothing needed? Call self_noop."
-        } else {
-            nil
-        }
+        let requestedMode = request.routineQuietMode == request.providerContext.quietMode ? request.routineQuietMode : nil
+        let quietReplyGuidance = requestedMode == .selfNoopTool ? routineQuietWakeInstruction(for: request.providerContext) : nil
         let omitsDuplicateAutonomy = request.membershipKind == .inventory
             && request.laneGuidanceMode == .full
         var fragments: [String] = []
@@ -316,7 +319,23 @@ package enum AgentSessionLinkPrompts {
         ) else {
             return AgentSessionLinkPromptRenderResult(fragment: joined(fragments))
         }
-        fragments.append(renderedPassive.fragment)
+        var effectiveMode: AgentQuietCheckInMode? = renderedPassive.attentionRequests.isEmpty && requestedMode == .selfNoopTool ? .selfNoopTool : nil
+        var passiveText = renderedPassive.fragment
+        if requestedMode == .exactZeroToolToken, renderedPassive.attentionRequests.isEmpty {
+            let candidate = passiveFragment(
+                passive,
+                entries: renderedPassive.entries,
+                attentionRequests: renderedPassive.attentionRequests,
+                guidanceMode: request.laneGuidanceMode,
+                includesAutonomyContract: !omitsDuplicateAutonomy,
+                quietReplyGuidance: routineQuietWakeInstruction(for: request.providerContext)
+            )
+            if candidate.utf8.count <= passiveBudget {
+                passiveText = candidate
+                effectiveMode = .exactZeroToolToken
+            }
+        }
+        fragments.append(passiveText)
         return AgentSessionLinkPromptRenderResult(
             fragment: joined(fragments),
             passiveBatch: AgentSessionLinkPromptRenderResult.RenderedPassiveBatch(
@@ -326,7 +345,8 @@ package enum AgentSessionLinkPrompts {
                 // envelope shows. Subsetting rows never changes the overflow position it disclosed.
                 overflowProducedThrough: passive.overflowProduced,
                 includesUnattributedOverflow: passive.unacknowledgedOverflowCount > 0
-            )
+            ),
+            routineQuietMode: effectiveMode
         )
     }
 

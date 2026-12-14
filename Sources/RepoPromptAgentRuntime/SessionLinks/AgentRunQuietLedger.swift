@@ -59,6 +59,8 @@ package struct AgentRunQuietLedger {
         var rangeIsComplete = true
         var seal: Seal?
         var codexAssociation: CodexAssociation?
+        var idleStartEndTurn = false
+        var tokenInputHandedOff = false
         var declarationBodyEntries: UInt8 = 0
         var declarationHostInvocationID: UUID?
         var acceptedDeclarationInvocationID: UUID?
@@ -81,7 +83,8 @@ package struct AgentRunQuietLedger {
     package typealias DisplayCandidate = AgentRunQuietDisplayCandidate
 
     package var displayCandidate: DisplayCandidate? {
-        guard let current = attempt, let start = candidateStartKey(owner: current.owner),
+        guard let current = attempt, current.provider.quietMode == .selfNoopTool,
+              let start = candidateStartKey(owner: current.owner),
               let wakeID = current.routineWakeID, let baseline = current.baseline else { return nil }
         return .init(owner: current.owner, startKey: start, wakeID: wakeID, turnID: baseline.turnID, local: baseline.local)
     }
@@ -100,6 +103,10 @@ package struct AgentRunQuietLedger {
 
     package mutating func noteAcceptedStream(_ result: AIStreamResult, owner: AgentRunOwnership) {
         guard let current = attempt, current.owner == owner, current.seal == nil else { return }
+        if current.provider == .antigravity, let evidence = result.antigravityQuietEvidence {
+            noteAntigravityNative(result, evidence: evidence, owner: owner)
+            return
+        }
         let neutral: Bool = switch result.type {
         case "content", "final_content", "reasoning", "usage", "message_stop", "transport_activity":
             true
@@ -108,7 +115,8 @@ package struct AgentRunQuietLedger {
         case "session_state_changed":
             ["running", "idle"].contains(result.text?.lowercased() ?? "")
         case "system":
-            ["Agent initialized", "Agent completed", "Agent cancelled"].contains(result.text ?? "")
+            ["Agent initialized", "Agent completed"].contains(result.text ?? "")
+                || (current.provider.quietMode != .exactZeroToolToken && result.text == "Agent cancelled")
         case "harness_empty_output_reprompt_candidate":
             current.provider == .claudeCode && candidateStartKey(owner: owner) != nil
                 && current.declarationBodyEntries == 1 && current.acceptedDeclarationInvocationID != nil
@@ -119,7 +127,30 @@ package struct AgentRunQuietLedger {
         default:
             false
         }
-        if !neutral { noteOccurrence(owner: owner) }
+        if !neutral {
+            noteOccurrence(owner: owner)
+        }
+    }
+
+    private mutating func noteAntigravityNative(
+        _ result: AIStreamResult, evidence: AIStreamResult.AntigravityQuietEvidence, owner: AgentRunOwnership
+    ) {
+        switch evidence {
+        case .sessionInfo where result.type == "status":
+            break
+        case .idleStartEndTurn where result.type == "message_stop":
+            attempt?.idleStartEndTurn = true
+        default:
+            noteOccurrence(owner: owner)
+        }
+    }
+
+    package func provider(owner: AgentRunOwnership) -> AgentSessionLinkPromptProviderContext? {
+        attempt?.owner == owner ? attempt?.provider : nil
+    }
+
+    package func quietMode(owner: AgentRunOwnership) -> AgentQuietCheckInMode? {
+        provider(owner: owner)?.quietMode
     }
 
     /// Exact correlation-string validation shared by quiet check-in native tool-use checks
@@ -161,21 +192,45 @@ package struct AgentRunQuietLedger {
         }
     }
 
+    package func canStartRoutineWake(owner: AgentRunOwnership, sourceRevision: Int) -> Bool {
+        guard let attempt, attempt.owner == owner, attempt.seal == nil, attempt.routineWakeID == nil,
+              !attempt.hasOccurrence, attempt.rangeIsComplete, facts != nil,
+              attempt.baseline?.sourceRevision == sourceRevision
+        else { return false }
+        return AgentSessionLinkPrompts.supportsQuietCheckIn(attempt.provider)
+    }
+
     /// The existing winning transport fence is the authority; no dispatch/owner journal is kept.
-    package mutating func recordPhysicalDispatch(owner: AgentRunOwnership, wakeID: UUID, routineQuietCheckIn: Bool, alreadyAcquired: Bool, sourceRevision: Int? = nil) {
+    package mutating func recordPhysicalDispatch(owner: AgentRunOwnership, wakeID: UUID, routineQuietMode: AgentQuietCheckInMode?, alreadyAcquired: Bool, sourceRevision: Int? = nil) {
         guard let current = attempt, current.owner == owner, current.seal == nil else { return }
         if alreadyAcquired {
             // Same-owner/same-wake reentry is idempotent. An acquired replay onto any other owner
             // cannot borrow the prior owner's origin, even when its frozen claim still qualifies.
-            if current.routineWakeID != wakeID { noteOccurrence(owner: owner) }
-        } else if routineQuietCheckIn, AgentSessionLinkPrompts.supportsQuietCheckIn(current.provider) {
+            if current.routineWakeID != wakeID || (routineQuietMode != nil && routineQuietMode != current.provider.quietMode) {
+                noteOccurrence(owner: owner)
+            }
+        } else if routineQuietMode != nil, routineQuietMode == current.provider.quietMode, current.routineWakeID == nil,
+                  !current.hasOccurrence, current.rangeIsComplete, facts != nil
+        {
             if current.baseline?.sourceRevision != sourceRevision {
                 attempt?.baseline = nil
+                if routineQuietMode == .exactZeroToolToken {
+                    noteOccurrence(owner: owner)
+                }
             }
             markRoutineWake(owner: owner, wakeID: wakeID)
         } else {
             noteOccurrence(owner: owner)
         }
+    }
+
+    /// Unlike a reentrant acquisition check, a second actual ACP input on this owner is work.
+    package mutating func noteTokenProviderInputHandoff(owner: AgentRunOwnership) {
+        guard isOpen(owner: owner), quietMode(owner: owner) == .exactZeroToolToken else { return }
+        if attempt?.tokenInputHandedOff == true {
+            noteOccurrence(owner: owner)
+        }
+        attempt?.tokenInputHandedOff = true
     }
 
     package mutating func noteOccurrence(owner: AgentRunOwnership) {
@@ -187,6 +242,10 @@ package struct AgentRunQuietLedger {
     @discardableResult
     package mutating func enterDeclarationBody(owner: AgentRunOwnership, hostInvocationID: UUID) -> Bool {
         guard isOpen(owner: owner) else { return false }
+        guard quietMode(owner: owner) == .selfNoopTool else {
+            noteOccurrence(owner: owner)
+            return false
+        }
         let entries = min(2, (attempt?.declarationBodyEntries ?? 0) + 1)
         attempt?.declarationBodyEntries = entries
         guard attempt?.declarationBodyEntries == 1 else { noteOccurrence(owner: owner)
@@ -238,8 +297,10 @@ package struct AgentRunQuietLedger {
     }
 
     package mutating func noteDeclarationAssistantText(owner: AgentRunOwnership, text: String) {
-        guard isOpen(owner: owner), !text.isEmpty else { return }
-        if attempt?.acceptedDeclarationInvocationID == nil { noteOccurrence(owner: owner) }
+        guard isOpen(owner: owner), quietMode(owner: owner) == .selfNoopTool, !text.isEmpty else { return }
+        if attempt?.acceptedDeclarationInvocationID == nil {
+            noteOccurrence(owner: owner)
+        }
     }
 
     package func declarationMaySeal(owner: AgentRunOwnership, canonicalInvocations: [UUID]) -> Bool {
@@ -447,8 +508,16 @@ package struct AgentRunQuietLedger {
         rows: some Collection<AgentChatItem>
     ) -> Bool {
         guard let current = attempt, current.owner == owner, rangeIsComplete,
-              let accepted = current.acceptedDeclarationInvocationID,
               current.startKey >= 0, endKey >= current.startKey else { return false }
+        let tokenMode = current.provider.quietMode == .exactZeroToolToken
+        let canonical = current.acceptedDeclarationInvocationID
+        if tokenMode {
+            guard current.idleStartEndTurn, current.declarationBodyEntries == 0 else { return false }
+        } else if canonical == nil {
+            return false
+        }
+        let token = Array(AgentQuietCheckInMode.exactToken.utf8)
+        var matchedBytes = 0
         var expectedKey = current.startKey
         var sawEnd = false
         var sourceIDs: Set<UUID> = []
@@ -463,26 +532,46 @@ package struct AgentRunQuietLedger {
                 guard !overflow else { return false }
                 expectedKey = next
             }
+            if tokenMode {
+                guard !row.hasNonLocalProvenance, row.dispatchedProviderText == nil,
+                      row.recoveryDiagnostic == nil, row.delegationDecisionBatch == nil,
+                      row.workflow == nil, row.codexGoalMode == nil, !row.isLocalControlPlaneEcho,
+                      row.userInputOrigin == nil, row.quietCheckInWakeID == nil,
+                      row.attachments.isEmpty, row.taggedFileAttachments.isEmpty,
+                      row.toolName == nil, row.toolInvocationID == nil, row.toolArgsJSON == nil,
+                      row.toolResultJSON == nil, row.toolIsError == nil,
+                      row.kind == .system || row.laneUpdateDisplayAttribution == nil else { return false }
+            }
             switch row.kind {
             case .toolCall, .toolResult:
-                guard AgentTranscriptToolNormalizer.normalizedToolName(row.toolName) == MCPWindowToolName.selfNoop,
-                      let invocationID = row.toolInvocationID, invocationID == accepted,
+                guard !tokenMode, AgentTranscriptToolNormalizer.normalizedToolName(row.toolName) == MCPWindowToolName.selfNoop,
+                      let invocationID = row.toolInvocationID, invocationID == canonical,
                       row.toolIsError != true else { return false }
                 executions.insert(invocationID)
                 if row.kind == .toolResult, row.toolResultJSON != nil { sawResult = true }
             case .assistant, .assistantInline:
-                // Semantic ingress irreversibly latches text before accepted body intent. Queued
-                // host callbacks can materialize canonical H after allowed closing text; source-row
-                // order is not a second temporal authority. Range/identity/result checks still apply.
-                break
+                // Tool mode relies on semantic ingress for temporal ordering: queued host
+                // callbacks can materialize canonical H after allowed closing text.
+                if tokenMode {
+                    for byte in row.text.utf8 {
+                        if AgentQuietCheckInMode.isTokenBoundaryWhitespace(byte), matchedBytes == 0 || matchedBytes == token.count {
+                            continue
+                        }
+                        guard matchedBytes < token.count, byte == token[matchedBytes] else { return false }
+                        matchedBytes += 1
+                    }
+                }
             case .thinking:
                 break
             case .system:
-                guard hostMarkerIDs.contains(row.id),
+                guard !tokenMode || row.id == current.routineWakeID, hostMarkerIDs.contains(row.id),
                       row.text == AgentLaneUpdateDisplayAttribution.canonicalSystemText else { return false }
             case .user, .error:
                 return false
             }
+        }
+        if tokenMode {
+            return sawEnd && matchedBytes == token.count
         }
         return sawEnd && sawResult && declarationMaySeal(owner: owner, canonicalInvocations: Array(executions))
     }

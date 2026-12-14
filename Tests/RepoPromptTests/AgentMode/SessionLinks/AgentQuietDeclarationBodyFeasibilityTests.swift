@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 #if DEBUG
     import Foundation
     import MCP
+    import RepoPromptAIContracts
     import RepoPromptDomainRuntime
     import XCTest
     @_spi(TestSupport) @testable import RepoPromptApp
@@ -184,21 +185,21 @@ import RepoPromptAgentRuntime
             let window: WindowState
             var workspace: WorkspaceManagerViewModel
             let session: AgentTabSession
-            let owner: AgentRunOwnership
+            private(set) var owner: AgentRunOwnership
             let endpoint: DomainAgentSessionLinkEndpointIdentity
-            let context: ToolInvocationContext
-            let wakeID = UUID()
+            private(set) var context: ToolInvocationContext
+            private(set) var wakeID = UUID()
             var origin: AgentSelfMCPCallOrigin
             var returnedEndpoint: DomainAgentSessionLinkEndpointIdentity?
             var beforeMetadata: () async -> Void = {}
 
-            init(routine: Bool = true, ordinaryRows: [AgentChatItem]? = nil, preparedWindow: WindowState? = nil, preparedTabID: UUID? = nil) throws {
+            init(routine: Bool = true, ordinaryRows: [AgentChatItem]? = nil, preparedWindow: WindowState? = nil, preparedTabID: UUID? = nil, agent: AgentProviderKind = .claudeCode) throws {
                 let window = preparedWindow ?? WindowState()
                 self.window = window
                 let tabID = preparedTabID ?? UUID()
                 workspace = preparedWindow != nil ? window.workspaceManager : AgentSessionLinkEndpointTestSupport.installWorkspace(on: window.agentModeViewModel, tabID: tabID, name: "Self noop body")
                 session = window.agentModeViewModel.session(for: tabID)
-                session.selectedAgent = .claudeCode
+                session.selectedAgent = agent
                 session.hasLoadedPersistedState = true
                 _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
                 session.recordRestorationAuthoritative(.persistedPayloadApplied)
@@ -231,7 +232,7 @@ import RepoPromptAgentRuntime
             /// Use the actual window manager and existing workspace-adoption owner BEFORE
             /// creating/binding/beginning the session. A VM-only endpoint manager does not
             /// establish the pane owner needed by window readers and published hydration.
-            static func assembled() async throws -> Fixture {
+            static func assembled(agent: AgentProviderKind = .claudeCode, routine: Bool = true) async throws -> Fixture {
                 let window = WindowState()
                 let manager = window.workspaceManager
                 let vm = window.agentModeViewModel
@@ -247,7 +248,17 @@ import RepoPromptAgentRuntime
                 await vm.test_waitForSessionListCacheRefresh()
                 vm.test_setCurrentTabIDOverride(tabID)
                 XCTAssertEqual(vm.currentPaneOwner?.workspaceID, model.id)
-                return try Fixture(preparedWindow: window, preparedTabID: tabID)
+                return try Fixture(routine: routine, preparedWindow: window, preparedTabID: tabID, agent: agent)
+            }
+
+            func beginNextAttempt() throws {
+                XCTAssertFalse(session.runState.isActive)
+                session.installRunID(UUID())
+                owner = session.beginRunAttempt(source: "self-noop-body-test")
+                session.runState = .running
+                wakeID = UUID()
+                context = .trustedLocal(toolName: MCPWindowToolName.selfNoop, metadata: .init(connectionID: UUID(), clientName: "self-noop-test", windowID: window.windowID))
+                origin = try .init(endpoint: endpoint, runID: XCTUnwrap(session.runID), runAttemptID: owner.attemptID)
             }
 
             func body() async throws -> Value {
