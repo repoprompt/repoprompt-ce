@@ -674,8 +674,12 @@
             let bash = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == bashID })
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == ordinaryID }?.text, source[46].text)
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == loginID }?.text, source[47].text)
-            var tail = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == tailID })
-            tail.text += " BASH_AND_ERROR_TAIL"
+            // A projected conclusion is non-streaming. Editing it and copying it back
+            // into the source would make the next delta start a different row.
+            let tailIndex = try XCTUnwrap(session.items.firstIndex { $0.id == tailID })
+            let tail = session.items[tailIndex]
+            XCTAssertTrue(tail.isStreaming)
+            let expectedText = tail.text + " BASH_AND_ERROR_TAIL"
             // Use the same owner for both changes. Updating the UI store alone lets a
             // pending view-model publication overwrite the probe before SwiftUI draws.
             session.setBashLiveExecution(.init(
@@ -694,13 +698,15 @@
             ))
             recorder.bodies = [:]
             recorder.counts = [:]
-            publishSourceItem(tail, in: fixture)
+            XCTAssertTrue(session.appendAssistantText(" BASH_AND_ERROR_TAIL", at: tailIndex))
+            vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
+            vm.updateBindingsFromSession(session)
             try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
                 let current = fixture.store.snapshot
                 let live = current.activeBashLiveExecutionByItemID[bashID]?.executionKey
-                return "tail rendered=\(recorder.latestBody[tailID] == tail.text), live=\(live ?? "none"), Bash bodies=\(recorder.bodies[bashID, default: 0])"
+                return "tail rendered=\(recorder.latestBody[tailID] == expectedText), live=\(live ?? "none"), Bash bodies=\(recorder.bodies[bashID, default: 0])"
             }) {
-                recorder.latestBody[tailID] == tail.text && recorder.bodies[bashID, default: 0] > 0
+                recorder.latestBody[tailID] == expectedText && recorder.bodies[bashID, default: 0] > 0
                     && fixture.store.snapshot.activeBashLiveExecutionByItemID[bashID]?.output == "updated output"
             }
             XCTAssertEqual(recorder.bodies[ordinaryID, default: 0], 0)
@@ -714,7 +720,8 @@
             try await wait(fixture, seconds: 5, gate: "normal VM delta reaches attached native storage") {
                 recorder.attached(tailID, window: fixture.window).contains { $0.string.contains("NORMAL_VM_DELTA") }
             }
-            XCTAssertTrue(session.items.last?.text.hasSuffix("NORMAL_VM_DELTA") == true)
+            XCTAssertEqual(session.items.last?.id, tailID)
+            XCTAssertEqual(session.items.last?.text, expectedText + " NORMAL_VM_DELTA")
         }
 
         private enum Workload: String {
