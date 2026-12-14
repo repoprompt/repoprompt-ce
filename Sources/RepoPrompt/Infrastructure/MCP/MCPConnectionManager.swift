@@ -805,6 +805,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let authorityGeneration: UInt64
         let observedHelperPID: Int
         let source: Source
+        var helperIdentity: MCPApprovalProcessIdentity?
     }
 
     /// One initialize handoff only; never a standing connection/name grant.
@@ -978,6 +979,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var requiresExpectedAgentPID: Bool
         /// One-shot policies stay queued but unavailable while route installation awaits.
         var reservationConnectionID: UUID?
+        var deferredTransport: DeferredTransport?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
     }
 
@@ -1104,6 +1106,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     enum RunCatalogObservationOrigin: Equatable {
         case completeList, invalidation, syntheticDebug, retirement
     }
+
+    var deferredTransports: [UUID: DeferredTransport] = [:]
+    /// Only the original cleanup can resume its successor. Run IDs can be reused.
+    var deferredCleanupWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
 
     struct RunCatalogSocketIncarnation: Hashable {
         let connectionID: UUID
@@ -1411,6 +1417,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         var source: Source
         var hasHandshake: Bool
         var lastUpdated: Date
+        var verifiedAgentHelper: MCPApprovalProcessIdentity?
     }
 
     /// Identity context per connection

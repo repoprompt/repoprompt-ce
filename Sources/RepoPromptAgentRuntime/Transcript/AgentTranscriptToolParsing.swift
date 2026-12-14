@@ -1210,6 +1210,10 @@ final class AgentTranscriptProjectionBuildContext {
     let processingContext: AgentToolResultProcessingContext
     let excludingQuiet: Bool
     let replyPresentation: Bool
+    var isLocalReplyPresentation: Bool {
+        replyPresentation && excludingQuiet
+    }
+
     var replyState: AgentTranscriptReplyClassifier.State = .inactive
     var spanReplyIDs = Set<UUID>()
     var spanReplyIndices: [Int] = []

@@ -389,6 +389,9 @@ final class MCPHostRouteResources {
 
     #if DEBUG
         /// Suspend the actual transfer after tentative publication to exercise actor reentrancy.
+        var test_beforeDeferredTransportPublication: (@MainActor (MCPRunRoutingCleanupReceipt) async -> Void)?
+        var test_beforeConsumeRoutingCleanup: (@MainActor (MCPRunRoutingCleanupReceipt) async -> Void)?
+        var test_onDeferredCleanupJoin: (@MainActor () -> Void)?
         var test_afterProcessConnectionTransfer: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async -> Void)?
         /// An in-process provider fixture can supply its real socket after the exact policy is armed.
         /// The fixture may stop its own startup, but a successful hook never substitutes for route proof.
@@ -489,18 +492,25 @@ final class MCPHostRouteResources {
         return .canonical(resolve)
     }
 
-    func installPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, connectionID: UUID, clientName: String?, tabID: UUID?) async -> PolicyContextInstallation? {
+    func installPendingPolicy(
+        _ receipt: MCPRunRoutingCleanupReceipt, connectionID: UUID, clientName: String?, tabID: UUID?,
+        deferredBinding: ServerNetworkManager.DeferredTransport.Binding? = nil
+    ) async -> PolicyContextInstallation? {
         guard !isClosing, !receipt.isConsumed, receipt.routeOwner === self else { return nil }
         // The receipt selects the originating adapter, even on a shared physical route.
         if let resolve = receipt.providerContextResolver {
             guard let context = await resolve() else { return nil }
+            if let deferredBinding, ServerNetworkManager.DeferredTransport.Binding(context.snapshot) != deferredBinding { return nil }
             return installProviderContext(context, receipt: receipt, connectionID: connectionID, tabID: tabID)
         }
         guard providerContextSource == nil else { return nil }
         return runRouting?.install(self, receipt, connectionID, clientName, tabID)
     }
 
-    func canCommitPendingPolicy(_ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken) async -> Bool {
+    func canCommitPendingPolicy(
+        _ receipt: MCPRunRoutingCleanupReceipt, token: MCPRunRouteBindings.PendingPolicyToken,
+        deferredTransport: ServerNetworkManager.DeferredTransport? = nil
+    ) async -> Bool {
         func isCurrent() -> Bool {
             !isClosing && receipt.routeOwner === self && !receipt.isConsumed
                 && runRouteBindings.cleanupOwnership(for: token.connectionID)?.policyID == receipt.policyID
@@ -512,6 +522,14 @@ final class MCPHostRouteResources {
             guard isCurrent(), await providerBindingIsPublished(receipt, connectionID: token.connectionID),
                   await validate()
             else { return false }
+        }
+        if let deferredTransport {
+            let expectedEndpoint = deferredTransport.route.observerEndpoint
+            guard ServerNetworkManager.DeferredTransport.Binding(runRouteBindings.tabContextByConnectionID[token.connectionID]) == deferredTransport.binding,
+                  registeredModelObserverEndpoint(
+                      registration: receipt, connectionID: token.connectionID,
+                      workspaceID: expectedEndpoint.workspaceID, tabID: expectedEndpoint.tabID
+                  ) == expectedEndpoint else { return false }
         }
         return isCurrent()
     }
@@ -544,6 +562,9 @@ final class MCPHostRouteResources {
 
     func consumeCleanup(_ receipt: MCPRunRoutingCleanupReceipt) async {
         guard receipt.routeOwner === self else { return }
+        #if DEBUG
+            await test_beforeConsumeRoutingCleanup?(receipt)
+        #endif
         runRouteBindings.consumeCleanup(receipt) { connectionID in
             if receipt.providerContextResolver != nil {
                 removeProviderContext(connectionID: connectionID, runID: receipt.runID)
