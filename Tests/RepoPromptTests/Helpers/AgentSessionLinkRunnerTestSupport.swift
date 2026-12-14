@@ -215,7 +215,8 @@ final class AgentSessionLinkRunnerHarness {
         testWindowID: Int = 1,
         testMCPServer: MCPServerViewModel? = nil,
         initialWorkspaceTabID: UUID? = nil,
-        attachmentHooks: AgentModeRunService.AttachmentLifecycleHooks? = nil
+        attachmentHooks: AgentModeRunService.AttachmentLifecycleHooks? = nil,
+        antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false }
     ) {
         self.stubSystemPrompt = stubSystemPrompt
         workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePath)
@@ -316,12 +317,22 @@ final class AgentSessionLinkRunnerHarness {
             ),
             transcript: .init(
                 handleHeadlessStreamResult: { result, session, runID, attemptID in
-                    if replayTranscript { await harnessBox?.host.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID) }
+                    if replayTranscript {
+                        await (sessionLinkHost ?? harnessBox?.host)?.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID)
+                    }
                 },
-                finalizeStreamingItems: { session in if replayTranscript { harnessBox?.host.streamRuntime.finalizeStreamingItems(in: session) } },
+                finalizeStreamingItems: {
+                    session in if replayTranscript {
+                        (sessionLinkHost ?? harnessBox?.host)?.streamRuntime.finalizeStreamingItems(in: session)
+                    }
+                },
                 finalizePendingToolCalls: { _, _ in },
                 finalizePendingToolCallsWithUpperBound: { _, _, _ in },
-                flushPendingAssistantDelta: { session in if replayTranscript { harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session) } },
+                flushPendingAssistantDelta: {
+                    session in if replayTranscript {
+                        (sessionLinkHost ?? harnessBox?.host)?.streamRuntime.flushPendingAssistantDelta(session)
+                    }
+                },
                 beginClaudeProviderOutputSegment: { session in
                     if replayTranscript {
                         harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session)
@@ -366,7 +377,7 @@ final class AgentSessionLinkRunnerHarness {
                             epoch: harnessBox.promptEpoch,
                             inventory: harnessBox.inventory,
                             passiveNotices: harnessBox.passiveNotices,
-                            routineQuietCheckIn: harnessBox.routineQuietCheckIn
+                            routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
                         ) { request in
                             AgentSessionLinkPrompts.rendered(request)
                         }
@@ -411,7 +422,7 @@ final class AgentSessionLinkRunnerHarness {
                             let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
                             return harnessBox.claimStore.claimOutcome(
                                 dispatchID: effectiveID, epoch: harnessBox.promptEpoch, inventory: harnessBox.inventory,
-                                passiveNotices: harnessBox.passiveNotices, routineQuietCheckIn: harnessBox.routineQuietCheckIn,
+                                passiveNotices: harnessBox.passiveNotices, routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil,
                                 render: AgentSessionLinkPrompts.rendered
                             )
                         },
@@ -441,7 +452,8 @@ final class AgentSessionLinkRunnerHarness {
         service = AgentModeRunService(
             dependencies: dependencies,
             hooks: hooks,
-            toolTrackingHooks: .noOp
+            toolTrackingHooks: .noOp,
+            antigravityHostIsDrained: antigravityHostIsDrained
         )
         harnessBox = self
     }
@@ -740,6 +752,7 @@ enum AgentSessionLinkACPServerScript {
     /// - `ACP_CLOSE_STDIN_ON_NEW` (`1`): close the pipe before replying to `session/new`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
+    /// - `ACP_REPLY_TO_QUIET_TOKEN` (`1`): reply with the token only when the prompt invites it.
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
     /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
     /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
@@ -943,6 +956,9 @@ enum AgentSessionLinkACPServerScript {
                         "size": int(size)
                     })
                 text = json.dumps(params)
+                if os.environ.get("ACP_REPLY_TO_QUIET_TOKEN") == "1":
+                    reply = "[rp:noop]" if "reply with exactly [rp:noop]" in text else "Ordinary check-in"
+                    notify_update(params.get("sessionId"), {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
                 if fail_marker and fail_marker in text:
                     respond_error(request.get("id"), "prompt rejected")
                 else:

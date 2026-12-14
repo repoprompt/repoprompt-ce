@@ -4,6 +4,18 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
+extension AgentSessionLinkOutboundPromptClaim {
+    var routineQuietCheckIn: Bool {
+        routineQuietMode != nil
+    }
+}
+
+extension AgentRunQuietLedger {
+    mutating func recordPhysicalDispatch(owner: AgentRunOwnership, wakeID: UUID, routineQuietCheckIn: Bool, alreadyAcquired: Bool, sourceRevision: Int? = nil) {
+        recordPhysicalDispatch(owner: owner, wakeID: wakeID, routineQuietMode: routineQuietCheckIn ? quietMode(owner: owner) : nil, alreadyAcquired: alreadyAcquired, sourceRevision: sourceRevision)
+    }
+}
+
 /// The same real source/barrier replay used by the model and scale fixtures. No provider process,
 /// replacement classifier, or final-row insertion: input passes the accepted stream seam.
 @MainActor

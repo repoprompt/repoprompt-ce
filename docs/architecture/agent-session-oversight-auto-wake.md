@@ -1030,27 +1030,32 @@ below, but it still cannot enqueue, authorize, or alter the Auto-wake itself.
 
 Quietness and delivery have different owners. `AgentTabSession` owns one exact run-attempt ledger.
 A normal drained terminal barrier seals the finished range synchronously, after its second ownership
-check and before teardown. A positively routine first physical dispatch may be quiet only when no
-accepted task input, other tool, interaction, recovery, uncertainty, incomplete range, or queued successor
-occurred. Exactly one accepted same-run `self_noop` declaration and its successfully completed,
-identity-correlated canonical result are required. Leading assistant output is ordinary; text-only
-closing output after the declaration need not use a keyword. Silence, `[ack]` and all other magic
-replies without that declaration remain ordinary. Completion notifications are unchanged. Unsupported providers, natural/manual/periodic/waiting/control work,
-watchdog completion, and replay onto a new owner are ordinary.
+check and before teardown. A routine Auto-wake or periodic Keep-alive can qualify at the first physical handoff.
+Accepted work, attention, interaction, recovery, incomplete evidence, or a queued successor
+keeps the turn ordinary. Manual wakes, natural turns, waiting continuations, control commands,
+watchdog completion and replay onto a new owner remain ordinary.
 
-The owed batch is reserved early; the existing attempt retains its original idle-follow-up candidacy,
-not frozen quiet qualification. After provider preparation, the prompt owner finalizes the claim/render
-`routineQuietCheckIn` Boolean from an actual returned definition for the same run, observer incarnation,
-connection and lifecycle, plus the ordinary-occurrence veto, before physical input. Current route
-authorization remains required. The returned offer keeps its original routing-generation token. It can
+Antigravity receives a request for exactly `[rp:noop]` without tools. The instruction uses only
+space left after selecting the owed lane batch. A periodic wake can carry it without a lane claim.
+The provider must start idle and finish with `end_turn` and a known empty tool inventory.
+The ACP controller tracks open tools across warm prompts and load replay. Uncertainty lasts
+until a fresh session. Any native tool activity or host request, including a refused request,
+vetoes the attempt. Certification compares the complete assistant suffix byte by byte, ignoring
+only outer ASCII spaces, tabs, CR and LF. Reasoning and the registered wake marker add no text.
+Streaming output stays visible until certification. The canonical transcript keeps the reply.
+
+The prompt owner rechecks the captured provider, attempt, local opt-out and rendered attention
+at handoff. Antigravity requires no returned catalog entry. Claude Code and Codex require one
+accepted same-run `self_noop` declaration with its successful, identity-correlated result.
+Leading assistant output remains ordinary. Closing text after the declaration is allowed.
+Current route authorization remains required. The returned offer keeps its original routing-generation token. It can
 survive a generation renewal or unrelated registry and link revisions when `self_noop` retains its
 original scoped registration, identical client-shaped definition, and live outbound consent. The manager
 checks the exact client and endpoint, the advertisement and connection policy revisions, and the
 captured and current consent expiries. Invalidated evidence requires a fresh returned list.
 
-Qualification may upgrade only before acquisition and may still be removed until release. The proof
-requires one matching returned definition before dispatch. Rendered attention prevents qualification.
-With that proof, Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
+Qualification may upgrade only before acquisition and may still be removed until release. For tool-based
+qualification, the proof requires one matching returned definition before dispatch. Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
 receives `Nothing needed? Call self_noop.` in the dispatch's lane guidance within the existing 24 KiB
 budget and deterministic subset selection. The reserved receipt still governs delivery.
 Devin's classification and copy
@@ -1734,15 +1739,15 @@ does not converge.
 
 Quiet work is omitted only from local transcript presentation. Canonical items and structured audit,
 Read (including link reads and MCP logs/handoff), replay/save/export, previews and completion
-notifications remain intact. Existing exact-owner provisional candidates are staged before local
+notifications remain intact. Tool-based provisional candidates are staged before local
 grouping, so their marker, reasoning, declaration card and closing text do not flash. An ordinary veto
 or failed certification releases the actual ordinary work. Provisional staging never mints saved proof.
 The UI synchronization owner prepares one derived presentation keyed by exact session/binding,
 base presentation revision and internal display-mask revision. Getters never rebuild it. Every
 archive install/reset invalidates it; unchanged reads reuse the same archived array buffer.
 Terminal sealing only changes membership/revision and requests the existing transcript-runtime
-refresh. Inline UI synchronization during the terminal barrier waits for its existing phase-end
-signal before preparing a mask; hiding never bumps the canonical presentation revision.
+refresh. Quiet-related UI updates during the terminal barrier retry at phase end, even if the owner
+has retired. Other turns publish immediately. Hiding leaves the canonical presentation revision intact.
 
 Masks follow positively retained source anchors, including a synthetic conclusion's original source
 ID. Mixed groups retain ordinary siblings and rebuild counts/narration/anchors with the existing

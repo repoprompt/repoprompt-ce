@@ -3135,7 +3135,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
         let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .codexExec)
         let dispatch = AgentSessionLinkPromptDispatchID.autoWake(wakeID: UUID())
         let ordinary = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, render: render))
-        let outcome = store.claimOutcome(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true) { request in
+        let outcome = store.claimOutcome(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode) { request in
             // The optional rendering may exhaust its passive budget. It cannot destroy the
             // valid ordinary reservation for this same fingerprint.
             AgentSessionLinkPromptRenderResult(fragment: self.render(request).fragment)
@@ -3145,23 +3145,24 @@ extension AgentSessionLinkPromptClaimStoreTests {
         XCTAssertTrue(store.isPending(ordinary))
     }
 
-    func testRoutineBooleanIsDefaultFalseAndPartOfRenderClaimCopyAndReuseIdentity() throws {
+    func testRoutineModeIsDefaultNilAndPartOfRenderClaimCopyAndReuseIdentity() throws {
         let live = inventory(revision: 1, targetCount: 1)
         let batch = passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)])
-        for provider in [AgentSessionLinkPromptProviderContext.codexExec, .claudeCode, .devin, .unselected] {
+        for provider in [AgentSessionLinkPromptProviderContext.codexExec, .claudeCode, .antigravity, .devin, .unselected] {
             let store = AgentSessionLinkOutboundPromptClaimStore()
             let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: provider)
             let dispatch = AgentSessionLinkPromptDispatchID.autoWake(wakeID: UUID())
             var renderedBits: [Bool] = []
             let render: (AgentSessionLinkPromptRenderRequest) -> AgentSessionLinkPromptRenderResult = {
-                renderedBits.append($0.routineQuietCheckIn)
+                renderedBits.append($0.routineQuietMode != nil)
                 return self.render($0)
             }
             let ordinary = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, render: render))
-            XCTAssertFalse(ordinary.routineQuietCheckIn)
-            let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render))
-            let supports = provider == .codexExec || provider == .claudeCode
-            XCTAssertEqual(routine.routineQuietCheckIn, supports)
+            XCTAssertNil(ordinary.routineQuietMode)
+            let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode, render: render))
+            let supports = provider.quietMode != nil
+            XCTAssertEqual(routine.routineQuietMode, provider.quietMode)
+            XCTAssertEqual(routine.fragment.contains("reply with exactly [rp:noop]"), provider == .antigravity)
             XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop."), provider == .codexExec)
             XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop, then reply briefly."), provider == .claudeCode)
             XCTAssertFalse(ordinary.fragment.contains("Nothing needed? Call self_noop"))
@@ -3170,12 +3171,75 @@ extension AgentSessionLinkPromptClaimStoreTests {
             }
             XCTAssertEqual(renderedBits, supports ? [false, true] : [false])
             XCTAssertEqual(Set([ordinary, routine]).count, supports ? 2 : 1)
-            let retry = store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render)
+            let retry = store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode, render: render)
             XCTAssertEqual(retry, routine)
             XCTAssertEqual(renderedBits.count, supports ? 2 : 1)
-            let natural = try XCTUnwrap(store.claim(dispatchID: .codexNativeSend(UUID()), epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render))
-            XCTAssertFalse(natural.routineQuietCheckIn, "ordinary dispatch family cannot qualify")
+            let natural = try XCTUnwrap(store.claim(dispatchID: .codexNativeSend(UUID()), epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode, render: render))
+            XCTAssertNil(natural.routineQuietMode, "ordinary dispatch family cannot qualify")
         }
+    }
+
+    func testFullPeriodicEnvelopePreservesReleasedStatusAndReceiptWithoutQuietMode() async throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let live = inventory(revision: 1, targetCount: 1)
+        let batch = passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)])
+        let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .antigravity)
+        let base = try XCTUnwrap(store.claim(
+            dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: live, passiveNotices: batch, render: render
+        ))
+        let passive = try XCTUnwrap(base.passive)
+        XCTAssertTrue(passive.receipt.deliveredAttentionOccurrences.isEmpty)
+        let space = AgentSessionLinkPrompts.maximumRenderedBytes - base.fragment.utf8.count
+        let full = AgentSessionLinkOutboundPromptClaim(
+            observerSessionID: base.observerSessionID, dispatchID: base.dispatchID, epochToken: base.epochToken,
+            membership: base.membership, passiveQueue: base.passiveQueue, passive: passive,
+            laneGuidanceMode: base.laneGuidanceMode, inventoryGuidanceRevision: base.inventoryGuidanceRevision,
+            fragment: base.fragment + String(repeating: "x", count: max(0, space)), observerEndpoint: base.observerEndpoint
+        )
+        let proof = await AgentSessionLinkProviderInputRelease.prove(full) { _ in false }
+        let released = AgentSessionLinkProviderInputRelease.handoff(
+            original: full, proof: proof, current: { .requiredLaneBatchUnavailable },
+            isPending: { $0 == full }, consume: { _ in false }
+        )
+        XCTAssertNil(released.appendingPeriodicQuietInstruction(for: .antigravity))
+        XCTAssertFalse(released.mustAbortDispatch)
+        XCTAssertNil(released.routineQuietMode)
+        XCTAssertEqual(released.claim?.passive?.receipt, passive.receipt)
+        XCTAssertEqual(released.text("wake"), AgentSessionLinkPromptComposer.decorated("wake", with: full))
+    }
+
+    func testPeriodicQuietSuffixFitsOnlyInSpareUTF8BytesIncludingSeparator() throws {
+        let limit = AgentSessionLinkPrompts.maximumRenderedBytes
+        for provider in [AgentSessionLinkPromptProviderContext.antigravity, .codexExec, .claudeCode] {
+            let suffix = try XCTUnwrap(AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: nil))
+            XCTAssertEqual(suffix, "\n\n" + AgentSessionLinkPrompts.routineQuietWakeInstruction(for: provider))
+            let space = limit - suffix.utf8.count
+            let fragment = String(repeating: "界", count: space / 3) + String(repeating: "x", count: space % 3)
+            XCTAssertEqual((fragment + suffix).utf8.count, limit)
+            XCTAssertEqual(AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: fragment), suffix)
+            XCTAssertNil(AgentSessionLinkPrompts.periodicQuietSuffix(for: provider, after: fragment + "x"))
+        }
+        XCTAssertNil(AgentSessionLinkPrompts.periodicQuietSuffix(for: .unselected, after: nil))
+    }
+
+    func testQuietModeMismatchAndProviderEpochRebaseNeverReuseTokenCopy() throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let live = inventory(revision: 1, targetCount: 1)
+        let batch = passiveSnapshot(linkSetRevision: 1, targetIDs: [grantedTargetID(0)])
+        let dispatch = AgentSessionLinkPromptDispatchID.autoWake(wakeID: UUID())
+        let antigravity = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .antigravity)
+        let token = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .exactZeroToolToken, render: render))
+        XCTAssertEqual(token.routineQuietMode, .exactZeroToolToken)
+        let mismatch = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: antigravity, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
+        XCTAssertNil(mismatch.routineQuietMode)
+        XCTAssertFalse(mismatch.fragment.contains("reply with exactly [rp:noop]"))
+        XCTAssertNotEqual(token, mismatch)
+        let claude = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .claudeCode)
+        let legacy = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: claude, inventory: live, passiveNotices: batch, routineQuietMode: .selfNoopTool, render: render))
+        XCTAssertEqual(legacy.routineQuietMode, .selfNoopTool)
+        XCTAssertFalse(legacy.fragment.contains("reply with exactly [rp:noop]"))
+        XCTAssertTrue(legacy.fragment.contains("Nothing needed? Call self_noop, then reply briefly."))
+        XCTAssertNotEqual(token.epochToken, legacy.epochToken)
     }
 
     func testActuallyRenderedAttentionDisqualifiesWhileOmittedAttentionDoesNot() throws {
@@ -3186,7 +3250,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
         let epoch = AgentSessionLinkPromptEpoch(endpoint: endpoint, allowsSupplement: true, providerContext: .claudeCode)
         for includesAttention in [true, false] {
             let store = AgentSessionLinkOutboundPromptClaimStore()
-            let claim = try XCTUnwrap(store.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true) { request in
+            let claim = try XCTUnwrap(store.claim(dispatchID: .autoWake(wakeID: UUID()), epoch: epoch, inventory: live, passiveNotices: batch, routineQuietMode: epoch.providerContext.quietMode) { request in
                 guard !includesAttention, let offered = request.passiveNotices else { return self.render(request) }
                 // Simulate a renderer choosing only the status subset. Render those actual bytes,
                 // rather than falsely removing attention from the receipt while leaving it in copy.
@@ -3201,11 +3265,11 @@ extension AgentSessionLinkPromptClaimStoreTests {
                 return self.render(.init(
                     membershipKind: request.membershipKind, inventory: request.inventory,
                     passiveNotices: subset, toolReference: request.toolReference,
-                    laneGuidanceMode: request.laneGuidanceMode, routineQuietCheckIn: request.routineQuietCheckIn,
+                    laneGuidanceMode: request.laneGuidanceMode, routineQuietMode: request.routineQuietMode,
                     providerContext: request.providerContext
                 ))
             })
-            XCTAssertEqual(claim.routineQuietCheckIn, !includesAttention)
+            XCTAssertEqual(claim.routineQuietMode, includesAttention ? nil : .selfNoopTool)
             XCTAssertEqual(claim.passive?.receipt.deliveredAttentionOccurrences.isEmpty, !includesAttention)
         }
     }
@@ -3219,8 +3283,8 @@ extension AgentSessionLinkPromptClaimStoreTests {
         for provider in AgentSessionLinkPromptProviderContext.allCases {
             for reminder in [false, true] {
                 for nearCap in [false, true] {
-                    // Other providers are byte-identical controls; Claude/Codex exercise every basis.
-                    let bases = provider == .claudeCode || provider == .codexExec ? modes : ["routine"]
+                    let bases = provider.quietMode != nil ? modes : ["routine"]
+                    let literal = AgentSessionLinkPrompts.routineQuietWakeInstruction(for: provider)
                     for basis in bases {
                         var live = inventory(revision: 1, targetCount: nearCap ? 16 : 1)
                         if nearCap {
@@ -3294,7 +3358,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
                             }
                             let claim = try XCTUnwrap(store.claim(
                                 dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch,
-                                routineQuietCheckIn: offersQuiet, render: AgentSessionLinkPrompts.rendered
+                                routineQuietMode: offersQuiet ? provider.quietMode : nil, render: AgentSessionLinkPrompts.rendered
                             ))
                             XCTAssertEqual(store.pendingClaim(dispatchID: dispatch, observerSessionID: endpoint.sessionID), claim)
                             XCTAssertLessThanOrEqual(claim.fragment.utf8.count, AgentSessionLinkPrompts.maximumRenderedBytes)
@@ -3302,7 +3366,12 @@ extension AgentSessionLinkPromptClaimStoreTests {
                         }
                         let before = try makeClaim(offersQuiet: false)
                         let after = try makeClaim(offersQuiet: basis == "routine" || basis == "overflow" || basis == "attention")
-                        let qualifies = AgentSessionLinkPrompts.supportsQuietCheckIn(provider) && (basis == "routine" || basis == "overflow")
+                        let fits = provider != .antigravity || before.fragment.utf8.count + literal.utf8.count + 1 <= AgentSessionLinkPrompts.maximumRenderedBytes
+                        let qualifies = fits && AgentSessionLinkPrompts.supportsQuietCheckIn(provider) && (basis == "routine" || basis == "overflow")
+                        if provider == .antigravity {
+                            XCTAssertEqual(before.passive?.receipt, after.passive?.receipt, "Token copy may only use spare budget")
+                            XCTAssertEqual(after.routineQuietMode, qualifies ? .exactZeroToolToken : nil)
+                        }
                         XCTAssertEqual(
                             after.fragment.components(separatedBy: codexLiteral).count - 1,
                             qualifies && provider == .codexExec ? 1 : 0,
@@ -3317,7 +3386,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
                             XCTAssertEqual(before.fragment, after.fragment)
                         }
                         if basis == "attention" {
-                            XCTAssertFalse(after.routineQuietCheckIn)
+                            XCTAssertNil(after.routineQuietMode)
                             XCTAssertEqual(after.passive?.receipt.deliveredAttentionOccurrences.count, 1)
                         }
                         let receipt = try XCTUnwrap(after.passive?.receipt)
@@ -3342,7 +3411,6 @@ extension AgentSessionLinkPromptClaimStoreTests {
                         let data = try JSONSerialization.data(withJSONObject: measurement, options: [.sortedKeys])
                         print("QUIET_C4_ENVELOPE " + data.base64EncodedString())
                         if qualifies, !reminder, !nearCap, basis == "routine" {
-                            let literal = provider == .claudeCode ? claudeLiteral : codexLiteral
                             let range = try XCTUnwrap(after.fragment.range(of: literal))
                             let hint = String(after.fragment[range])
                             print("W2_TRIAL_HINT " + Data(literal.utf8).base64EncodedString())

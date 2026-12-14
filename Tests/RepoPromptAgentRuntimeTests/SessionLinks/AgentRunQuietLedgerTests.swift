@@ -62,6 +62,72 @@ private struct AgentQuietCheckInFixture {
 
 final class AgentRunQuietLedgerTests: XCTestCase {
     @MainActor
+    func testAntigravityRequiresExactTokenAndZeroToolActivity() {
+        let accepted = [["[rp:noop]"], [" \t[rp:", "noop]\r\n"]]
+        let rejected = [[], [""], ["[rp:noop]."], ["`[rp:noop]`"], ["[RP:NOOP]"], ["\u{00A0}[rp:noop]"], ["[rp:noop]\u{200B}"], ["[rp: noop]"], ["[rp:noop][rp:noop]"], ["Done. [rp:noop]"], ["[rp:noop] Done"], ["［rp:noop］"]]
+        for (index, chunks) in (accepted + rejected).enumerated() {
+            var fixture = AgentQuietCheckInFixture()
+            fixture.begin(provider: .antigravity)
+            for chunk in chunks {
+                fixture.ledger.noteDeclarationAssistantText(owner: fixture.owner, text: chunk)
+            }
+            XCTAssertNil(fixture.ledger.displayCandidate)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
+            let quiet = index < accepted.count
+            let seal = fixture.seal(fixture.rows(chunks))
+            XCTAssertEqual(seal?.isQuiet, quiet, String(describing: chunks))
+            XCTAssertEqual(seal?.facts, .init(settledThrough: 1, ordinaryThrough: quiet ? 0 : 1))
+        }
+        for type in ["tool_call", "tool_result", "event", "error"] {
+            var fixture = AgentQuietCheckInFixture()
+            fixture.begin(provider: .antigravity)
+            fixture.ledger.noteAcceptedStream(.init(type: type, text: nil), owner: fixture.owner)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
+            XCTAssertEqual(fixture.seal(fixture.rows(["[rp:noop]"]))?.isQuiet, false, type)
+        }
+    }
+
+    @MainActor
+    func testAntigravityTokenRangeRejectsCorruptionAndHandlesLargeSuffix() {
+        for variant in ["large", "first-input", "streaming", "gap", "duplicate", "unregistered-marker", "tool-row", "host", "body", "no-idle", "repeat"] {
+            var fixture = AgentQuietCheckInFixture()
+            fixture.begin(provider: .antigravity)
+            var stop = AIStreamResult(type: "message_stop", text: nil)
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+            if variant != "no-idle" {
+                fixture.ledger.noteAcceptedStream(stop, owner: fixture.owner)
+            }
+            var rows = fixture.rows(["[rp:", "noop]"])
+            switch variant {
+            case "large":
+                rows = fixture.rows(Array(repeating: "thought", count: 10000), kind: .thinking)
+                rows.append(.init(kind: .assistant, text: String(repeating: " ", count: 1_000_000) + "[rp:noop]", sequenceIndex: fixture.startKey + rows.count))
+            case "streaming": rows[0].isStreaming = true
+            case "gap": rows[1].sequenceIndex += 1
+            case "duplicate": rows[1] = .init(id: rows[0].id, kind: .assistantInline, text: "noop]", sequenceIndex: rows[1].sequenceIndex)
+            case "unregistered-marker": rows.append(.laneUpdateAutoWake(wakeID: fixture.wakeID, acceptedAt: Date(), sequenceIndex: rows[1].sequenceIndex + 1))
+            case "tool-row": rows.append(.toolCall(name: "self_noop", invocationID: UUID(), argsJSON: "{}", sequenceIndex: rows[1].sequenceIndex + 1))
+            case "host": fixture.ledger.noteOccurrence(owner: fixture.owner)
+            case "first-input", "repeat":
+                fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner)
+                if variant == "repeat" {
+                    fixture.ledger.noteTokenProviderInputHandoff(owner: fixture.owner)
+                }
+            case "body":
+                XCTAssertFalse(fixture.ledger.enterDeclarationBody(owner: fixture.owner, hostInvocationID: UUID()))
+                XCTAssertEqual(fixture.ledger.declarationBodyEntryCardinality(owner: fixture.owner), 1)
+                XCTAssertNil(fixture.ledger.acceptedDeclarationInvocationID(owner: fixture.owner))
+            default: break
+            }
+            XCTAssertEqual(fixture.seal(rows)?.isQuiet, variant == "large" || variant == "first-input", variant)
+        }
+    }
+
+    @MainActor
     func testQuietAndOrdinaryClosuresAdvanceCheckedAggregateFactsOnce() throws {
         var fixture = AgentQuietCheckInFixture()
         fixture.begin()
@@ -370,8 +436,8 @@ extension AgentRunQuietLedgerTests {
         for ordinary in [true, false] {
             var fixture = AgentQuietCheckInFixture()
             fixture.begin(routine: false)
-            fixture.ledger.recordPhysicalDispatch(owner: fixture.owner, wakeID: UUID(), routineQuietCheckIn: !ordinary, alreadyAcquired: false)
-            fixture.ledger.recordPhysicalDispatch(owner: fixture.owner, wakeID: fixture.wakeID, routineQuietCheckIn: true, alreadyAcquired: false)
+            fixture.ledger.recordPhysicalDispatch(owner: fixture.owner, wakeID: UUID(), routineQuietMode: ordinary ? nil : .selfNoopTool, alreadyAcquired: false)
+            fixture.ledger.recordPhysicalDispatch(owner: fixture.owner, wakeID: fixture.wakeID, routineQuietMode: .selfNoopTool, alreadyAcquired: false)
             XCTAssertFalse(try fixture.sealDeclaration()?.isQuiet == true)
         }
     }

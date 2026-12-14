@@ -12,7 +12,7 @@ extension ACPIntegratedAgentModeRunner {
 
     @MainActor
     final class ToolTrackingState {
-        fileprivate var controllerByTabID: [UUID: AgentToolTrackingController] = [:]
+        fileprivate(set) var controllerByTabID: [UUID: AgentToolTrackingController] = [:]
         fileprivate var runIDByTabID: [UUID: UUID] = [:]
         fileprivate let correlation = ACPToolCorrelationState()
     }
@@ -93,17 +93,35 @@ extension ACPIntegratedAgentModeRunner {
             toolTrackingState.controllerByTabID[session.tabID] = c
             return c
         }()
+        let owner = session.activeRunOwnership
+        let observesOrdinaryActivity = owner.flatMap { session.quietLedger.quietMode(owner: $0) } == .exactZeroToolToken
+        let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if observesOrdinaryActivity, let owner {
+            { [weak session] in
+                guard let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
+                session.quietLedger.noteOccurrence(owner: owner)
+            }
+        } else {
+            nil
+        }
         await controller.startTracking(
             runID: runID,
+            attemptID: observesOrdinaryActivity ? owner?.attemptID : nil,
             clientNameHint: clientNameHint,
             onCalled: { [weak self, weak session] invocationID, toolName, args in
                 guard let self, let session else { return }
+                if observesOrdinaryActivity, let activeOwner = session.activeRunOwnership, activeOwner != owner {
+                    return
+                }
                 handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
             },
             onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
                 guard let self, let session else { return }
+                if observesOrdinaryActivity, let activeOwner = session.activeRunOwnership, activeOwner != owner {
+                    return
+                }
                 handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
-            }
+            },
+            onOrdinaryActivity: ordinaryActivity
         )
     }
 
@@ -160,12 +178,20 @@ extension ACPIntegratedAgentModeRunner {
         return (argsJSON, storedToolName, resolvedInvocationID)
     }
 
+    private func noteAntigravityHostTool(_ session: AgentTabSession) {
+        guard let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
+              let runID = toolTrackingState.runIDByTabID[session.tabID],
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
+        session.quietLedger.noteOccurrence(owner: owner)
+    }
+
     private func handleTrackerToolCall(
         invocationID: UUID,
         toolName: String,
         args: [String: Value]?,
         session: AgentTabSession
     ) {
+        noteAntigravityHostTool(session)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         #if DEBUG
@@ -228,6 +254,7 @@ extension ACPIntegratedAgentModeRunner {
         isError: Bool,
         session: AgentTabSession
     ) {
+        noteAntigravityHostTool(session)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         #if DEBUG
@@ -570,6 +597,20 @@ extension ACPIntegratedAgentModeRunner {
                 continuation.finish()
             }
             _ = await consumeEvents(stream, session: session, runID: runID, runAttemptID: owner.attemptID)
+        }
+
+        func testSettleQuietReplay(
+            session: AgentTabSession, runID: UUID, owner: AgentRunOwnership, controller: ACPAgentSessionController,
+            replay: () async -> Void
+        ) async {
+            await startToolTracking(for: session, runID: runID, clientNameHint: "antigravity")
+            await replay()
+            await finalize(
+                session: session, runID: runID, runAttemptID: owner.attemptID, controller: controller,
+                attachmentReservationID: nil, terminalState: .completed, errorText: nil,
+                notifyTurnComplete: true, shouldShutdownController: false
+            )
+            await prepareToolTrackingTeardown(for: session, matchingRunID: runID)?()
         }
 
         func testRetireToolCorrelation(tabID: UUID) {

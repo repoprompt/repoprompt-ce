@@ -2004,6 +2004,22 @@ import XCTest
             }
         }
 
+        func testRefusedRequestVetoesQuietOnlyForTheCurrentObserverOnAWarmConnection() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                let counts = OSAllocatedUnfairLock(initialState: [0, 0])
+                for turn in 0 ... 1 {
+                    let token = await manager.registerToolEventObserver(for: agent.runID, observer: .init(
+                        onCalled: { _, _, _ in },
+                        onCompleted: nil,
+                        onOrdinaryActivity: { counts.withLock { $0[turn] += 1 } }
+                    ))
+                    _ = try await agent.endpoint.callTool(name: "unknown_quiet_probe", arguments: [:])
+                    await manager.unregisterToolEventObserver(for: agent.runID, token: token)
+                    XCTAssertEqual(counts.withLock { $0 }, [1, turn])
+                }
+            }
+        }
+
         func testFencedNoncompactListRequiresRetryUntilCatalogCommit() async throws {
             try await withReadyRunCatalogAgent { manager, agent, _, _ in
                 await manager.setEnabled(false)

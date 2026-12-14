@@ -321,6 +321,7 @@ package actor ACPAgentSessionController {
     }
 
     let provider: any ACPAgentProvider
+    package nonisolated let providerID: ACPProviderID
     let host: any ACPAgentSessionHost
     let allowsProviderProcessLaunchForTesting: Bool
     let oracleRequestContext: OracleRequestContext?
@@ -395,6 +396,34 @@ package actor ACPAgentSessionController {
     var recentDevinToolCalls: [String: [String: Any]] = [:]
     var recentDevinToolCallIDs: [String] = []
     var activePromptTurnID: UUID?
+    /// ACP updates lack a turn ID. Keep the observed open-tool inventory across prompt boundaries,
+    /// and never treat an overlapping prompt response as an idle-start completion.
+    /// Tool IDs are opaque. Canonically equivalent Unicode spellings can name different calls.
+    var antigravityOpenToolIDs: Set<Data> = [] {
+        didSet { publishAntigravityInventory() }
+    }
+
+    var antigravityToolInventoryUncertain = false {
+        didSet { publishAntigravityInventory() }
+    }
+
+    package enum ToolInventory {
+        case empty, open, uncertain
+    }
+
+    private nonisolated let inventorySnapshot = OSAllocatedUnfairLock(initialState: ToolInventory.empty)
+
+    private func publishAntigravityInventory() {
+        let snapshot: ToolInventory = antigravityToolInventoryUncertain ? .uncertain : antigravityOpenToolIDs.isEmpty ? .empty : .open
+        inventorySnapshot.withLock { $0 = snapshot }
+    }
+
+    /// The final synchronous prompt handoff cannot suspend to query the controller.
+    package nonisolated var antigravityToolInventory: ToolInventory {
+        inventorySnapshot.withLock { $0 }
+    }
+
+    var antigravityIdleStartTurnID: UUID?
     var activePromptRequestKey: String?
     var supersededPromptTurnID: UUID?
     var supersededPromptRequestKey: String?
@@ -490,6 +519,7 @@ package actor ACPAgentSessionController {
         oracleRequestContext: OracleRequestContext? = nil
     ) throws {
         self.provider = provider
+        providerID = provider.providerID
         self.host = host
         self.allowsProviderProcessLaunchForTesting = allowsProviderProcessLaunchForTesting
         self.oracleRequestContext = oracleRequestContext
