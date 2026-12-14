@@ -2,6 +2,7 @@ import Foundation
 import JSONSchema
 import MCP
 import Ontology
+import os
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptMCPServer
@@ -91,6 +92,97 @@ private extension Array {
 @MainActor
 final class WindowRoutingService: Service {
     let domainRegistrationID = MCPDomainToolRegistrationID()
+
+    @MainActor
+    private final class AgentWorkspaceOpen {
+        let destination: WorkspaceModel.AgentOpenDestination
+
+        let agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?
+
+        init(destination: WorkspaceModel.AgentOpenDestination, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?) {
+            self.destination = destination
+            self.agentFolder = agentFolder
+        }
+
+        let requestID = UUID()
+        let confirmationDeadline = ContinuousClock.now + .seconds(15)
+        var windowID: Int?
+        weak var window: WindowState?
+        var reusedWindow = false
+        var settlementWatchdog: Task<Void, Never>?
+        var result: AgentWorkspaceOpenResult? {
+            didSet {
+                guard let result else { return }
+                for waiter in waiters.values {
+                    waiter.yield(result)
+                    waiter.finish()
+                }
+                waiters.removeAll()
+            }
+        }
+
+        private var waiters: [UUID: AsyncStream<AgentWorkspaceOpenResult>.Continuation] = [:]
+
+        func waitForConfirmation() async throws -> AgentWorkspaceOpenResult {
+            try Task.checkCancellation()
+            if let result { return result }
+            guard ContinuousClock.now < confirmationDeadline else { return .unconfirmed(windowID) }
+            let id = UUID()
+            let (stream, continuation) = AsyncStream<AgentWorkspaceOpenResult>.makeStream()
+            waiters[id] = continuation
+            let deadline = confirmationDeadline
+            let timeout = Task {
+                try? await ContinuousClock().sleep(until: deadline)
+                continuation.finish()
+            }
+            defer {
+                timeout.cancel()
+                waiters.removeValue(forKey: id)
+            }
+            for await result in stream {
+                try Task.checkCancellation()
+                return result
+            }
+            try Task.checkCancellation()
+            return .unconfirmed(windowID)
+        }
+    }
+
+    enum AgentWorkspaceOpenResult: Equatable {
+        case opened(Int)
+        case alreadyOpen(Int)
+        case failed
+        case ineligible
+        case unconfirmed(Int?)
+
+        /// A shared opener can settle before the joining caller finishes checking its folder.
+        /// Only the window that actually opened may confirm the request after that suspension.
+        @MainActor
+        func confirmingDestination(
+            joining: Bool,
+            folderIsCurrent: () async -> Bool,
+            canDispatch: () -> Bool,
+            readyWindowID: (Int) -> Int?
+        ) async throws -> Self {
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            if joining {
+                let valid = await folderIsCurrent()
+                try Task.checkCancellation()
+                guard canDispatch() else { return .ineligible }
+                guard valid else { return .failed }
+            }
+            switch self {
+            case let .opened(id), let .alreadyOpen(id):
+                guard readyWindowID(id) == id else { return .unconfirmed(id) }
+                return joining ? .alreadyOpen(id) : self
+            case .ineligible, .failed, .unconfirmed:
+                return self
+            }
+        }
+    }
+
+    private var agentWorkspaceOpens: [UUID: AgentWorkspaceOpen] = [:]
 
     nonisolated static func validateAddFolderWorkspace(_ workspace: WorkspaceModel) throws {
         guard workspace.isSystemWorkspace == false else {
@@ -1103,15 +1195,179 @@ final class WindowRoutingService: Service {
         return newWindow
     }
 
-    private func openNewWindowShowingWorkspace(_ workspace: WorkspaceModel) async throws -> WindowState {
-        let newWindow = try await openRoutingWindow()
+    private func openNewWindowShowingWorkspace(
+        _ workspace: WorkspaceModel,
+        agentOpen: AgentWorkspaceOpen? = nil,
+        admitCorrelatedDispatch: (@MainActor () -> Bool)? = nil
+    ) async throws -> WindowState {
+        let newWindow: WindowState = if let agentOpen {
+            try await windowStates.openNewMainWindow(requestID: agentOpen.requestID, admitDispatch: admitCorrelatedDispatch)
+        } else {
+            try await openRoutingWindow()
+        }
+        agentOpen?.windowID = newWindow.windowID
+        agentOpen?.window = newWindow
         await newWindow.awaitWorkspaceRoutingReadiness()
         try Task.checkCancellation()
-        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
-        if !switchResult.didSwitch {
+        if agentOpen != nil {
+            while !newWindow.workspaceManager.isInitialized || newWindow.workspaceManager.isSwitchingWorkspace || newWindow.nsWindow == nil {
+                guard !newWindow.isClosing else { throw CancellationError() }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try Task.checkCancellation()
+            if let existing = readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) {
+                let eligible = await existing.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentOpen?.agentFolder)
+                try Task.checkCancellation()
+                guard eligible else { throw MCPError.invalidRequest("Saved workspace is unavailable.") }
+                if readyAgentWorkspaceWindow(workspace.id, excluding: newWindow.windowID) === existing {
+                    agentOpen?.reusedWindow = true
+                    return existing
+                }
+            }
+        }
+        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(
+            to: workspace, saveState: true, silent: agentOpen != nil,
+            requiresEligibleAgentDestination: agentOpen != nil, agentFolder: agentOpen?.agentFolder
+        )
+        if agentOpen != nil {
+            guard switchResult.didSwitch, !newWindow.isClosing, newWindow.nsWindow != nil,
+                  newWindow.workspaceManager.activeWorkspaceID == workspace.id
+            else {
+                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
+            }
+        } else if !switchResult.didSwitch {
             throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
         }
         return newWindow
+    }
+
+    func waitForAgentWorkspaceRestore(id: UUID) async {
+        // Use the same window registry that chooses and creates the destination.
+        _ = await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
+    }
+
+    func savedWorkspaceForAgentOpen(id: UUID, source: WindowState) async -> WorkspaceModel? {
+        if let client = source.workspaceManager.domainWorkspaceAuthorityClient {
+            return await source.workspaceManager.savedAgentOpenDestination(id: id, client: client)
+        }
+        let matches = await loadWorkspaceInventorySnapshot(from: source.workspaceManager, includeHidden: true)
+            .filter { $0.id == id }
+        guard let workspace = matches.only,
+              WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(workspace) else { return nil }
+        return workspace
+    }
+
+    func ensureAgentWorkspaceWindow(
+        _ workspace: WorkspaceModel,
+        sourceWindowID: Int,
+        agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
+        canDispatch: @escaping @MainActor () -> Bool,
+        claimDispatch: @escaping @MainActor (@Sendable () -> Bool) -> Bool
+    ) async throws -> AgentWorkspaceOpenResult {
+        try Task.checkCancellation()
+        guard canDispatch() else { return .ineligible }
+        if let window = readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) {
+            let eligible = await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
+            try Task.checkCancellation()
+            guard canDispatch() else { return .ineligible }
+            guard eligible else { return .failed }
+            if readyAgentWorkspaceWindow(workspace.id, preferred: sourceWindowID) === window {
+                return .alreadyOpen(window.windowID)
+            }
+        }
+
+        let cancelledBeforeDispatch = OSAllocatedUnfairLock(initialState: false)
+        let pending: AgentWorkspaceOpen
+        let joins: Bool
+        if let existing = agentWorkspaceOpens[workspace.id] {
+            guard existing.destination == workspace.agentOpenDestination, existing.agentFolder == agentFolder else { return .failed }
+            pending = existing
+            joins = true
+        } else {
+            pending = AgentWorkspaceOpen(destination: workspace.agentOpenDestination, agentFolder: agentFolder)
+            joins = false
+            agentWorkspaceOpens[workspace.id] = pending
+            // The SwiftUI open request cannot be retracted; keep tracking it even if all callers leave.
+            let opening = Task { @MainActor in
+                defer {
+                    pending.settlementWatchdog?.cancel()
+                    pending.settlementWatchdog = nil
+                    if agentWorkspaceOpens[workspace.id] === pending {
+                        agentWorkspaceOpens.removeValue(forKey: workspace.id)
+                    }
+                }
+                guard !windowStates.isTerminating else {
+                    pending.result = .failed
+                    return
+                }
+                var refusedBeforeDispatch = false
+                do {
+                    let window = try await openNewWindowShowingWorkspace(workspace, agentOpen: pending) {
+                        // Cancellation and dispatch compete at the final point before SwiftUI sees the request.
+                        let accepted = canDispatch() && claimDispatch {
+                            cancelledBeforeDispatch.withLock { decided in
+                                guard !decided else { return false }
+                                decided = true
+                                return true
+                            }
+                        }
+                        refusedBeforeDispatch = !accepted
+                        return accepted
+                    }
+                    pending.result = pending.reusedWindow ? .alreadyOpen(window.windowID) : .opened(window.windowID)
+                } catch is CancellationError {
+                    pending.result = refusedBeforeDispatch ? .ineligible : .unconfirmed(pending.windowID)
+                } catch WindowOpenError.openerUnavailable {
+                    pending.result = .failed
+                } catch {
+                    pending.result = .unconfirmed(pending.windowID)
+                }
+            }
+            pending.settlementWatchdog = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                opening.cancel()
+                pending.result = .unconfirmed(pending.windowID)
+                // A cancelled worker cannot publish a switch that has not passed its commit gate.
+                // Keep the reservation if activation already owns that gate; don't open over it.
+                if pending.window?.workspaceManager.hasCommittedRequestedWorkspaceSwitch != true,
+                   agentWorkspaceOpens[workspace.id] === pending
+                {
+                    agentWorkspaceOpens.removeValue(forKey: workspace.id)
+                }
+            }
+        }
+        let result = try await withTaskCancellationHandler {
+            try await pending.waitForConfirmation()
+        } onCancel: {
+            if !joins { cancelledBeforeDispatch.withLock { $0 = true } }
+        }
+        let confirmed = try await result.confirmingDestination(joining: joins, folderIsCurrent: {
+            guard let agentFolder else { return true }
+            return await agentFolder.isCurrent(in: workspace.repoPaths)
+        }, canDispatch: canDispatch, readyWindowID: { id in
+            readyAgentWorkspaceWindow(workspace.id, preferred: id)?.windowID
+        })
+        if joins, result == .ineligible, confirmed == .ineligible, canDispatch() {
+            // The first caller lost authority before creating any window. Use this caller's fence.
+            return try await ensureAgentWorkspaceWindow(
+                workspace, sourceWindowID: sourceWindowID, agentFolder: agentFolder, canDispatch: canDispatch, claimDispatch: claimDispatch
+            )
+        }
+        return confirmed
+    }
+
+    private func isPendingAgentWindow(_ window: WindowState) -> Bool {
+        guard let requestID = window.mcpOpenRequestID else { return false }
+        return agentWorkspaceOpens.values.contains { $0.requestID == requestID }
+    }
+
+    private func readyAgentWorkspaceWindow(_ id: UUID, preferred: Int? = nil, excluding: Int? = nil) -> WindowState? {
+        let matches = windowStates.allWindows.filter {
+            $0.windowID != excluding && !$0.isClosing && $0.nsWindow != nil
+                && !$0.workspaceManager.isSwitchingWorkspace && $0.workspaceManager.activeWorkspaceID == id
+                && !isPendingAgentWindow($0)
+        }
+        return matches.first { $0.windowID == preferred } ?? matches.min { $0.windowID < $1.windowID }
     }
 
     private func resolveWorkspaceApprovalWindow(

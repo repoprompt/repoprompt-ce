@@ -181,6 +181,36 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
     #endif
 
     @MainActor
+    func testSessionAdminCatalogSeparatesWindowOpenFromIndependentRoutes() async throws {
+        #if DEBUG
+            let full = MCPDomainSessionAdminToolDefinition.definition
+            let canonical = try XCTUnwrap(full.inputSchema.objectValue?["properties"]?.objectValue)
+            let independent = MCPIndependentHostCapabilities.independentRouteToolSupport
+            let manager = ServerNetworkManager()
+            for support in [independent, .unrestricted, independent] {
+                let actual = try await manager.debugCachedToolSchema(
+                    definition: full, purpose: .agentModeRun, surface: .full, routeToolSupport: support
+                )
+                let fields = try XCTUnwrap(actual.objectValue?["properties"]?.objectValue)
+                let operations = try XCTUnwrap(fields["op"]?.objectValue?["enum"]?.arrayValue)
+                XCTAssertEqual(operations.contains(.string("open_workspace")), support == .unrestricted)
+                XCTAssertTrue(operations.contains(.string("request_scope")))
+                let unavailable: Set<String> = support == .unrestricted ? [] : ["workspace_id", "folder_path"]
+                XCTAssertEqual(Set(fields.keys), Set(canonical.keys).subtracting(unavailable))
+                for key in fields.keys where key != "workspace" && key != "op" {
+                    XCTAssertEqual(fields[key], canonical[key], "Changed unrelated session_admin argument: \(key)")
+                }
+                let guidance = support.project(full).description
+                XCTAssertTrue(guidance.contains("request_scope"))
+                XCTAssertEqual(guidance.contains("open_workspace"), support == .unrestricted)
+                let workspace = try XCTUnwrap(fields["workspace"]?.objectValue?["description"]?.stringValue)
+                XCTAssertTrue(workspace.contains("request_scope"))
+                XCTAssertEqual(workspace.contains("open_workspace"), support == .unrestricted)
+            }
+        #endif
+    }
+
+    @MainActor
     func testInterleavedPhysicalAndIndependentAgentManageSchemas() async throws {
         #if DEBUG
             let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))

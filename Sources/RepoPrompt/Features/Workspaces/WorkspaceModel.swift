@@ -311,6 +311,17 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     var name: String
     var repoPaths: [String]
 
+    /// Only the saved destination displayed for consent may be opened or joined.
+    struct AgentOpenDestination: Equatable {
+        let id: UUID
+        let name: String
+        let repoPaths: [String]
+    }
+
+    var agentOpenDestination: AgentOpenDestination {
+        .init(id: id, name: name, repoPaths: repoPaths)
+    }
+
     /// User-chosen colour id (`workspace.json` key `color`); nil means None. Stored raw, so an id
     /// unknown to this build is preserved on re-save. Render through `workspaceColor`.
     var color: String?
@@ -627,8 +638,7 @@ extension WorkspaceModel {
         )
     }
 
-    /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
-    /// or deleted from this heuristic, and an explicit library choice always takes precedence.
+    /// Classifies library membership without migrating or deleting workspace documents.
     var isTemporaryWorkspace: Bool {
         lifecycleKind == .scratch
     }

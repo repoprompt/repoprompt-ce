@@ -110,7 +110,7 @@ struct PermissionsSettingsView: View {
             }
 
             VStack(spacing: 12) {
-                ForEach(WorkspaceApprovalOperation.allCases, id: \.self) { operation in
+                ForEach(WorkspaceApprovalOperation.allCases.filter(\.allowsStandingApproval), id: \.self) { operation in
                     OperationPermissionRow(
                         operation: operation,
                         isEnabled: approvalManager.settings.autoApproveOperations.contains(operation),
@@ -318,6 +318,8 @@ private struct OperationPermissionRow: View {
 
     private var operationDescription: String {
         switch operation {
+        case .openWorkspace:
+            "Opening a workspace requires one-time approval"
         case .createWorkspace:
             "Allow creating new workspaces"
         case .deleteWorkspace:

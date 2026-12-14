@@ -15,6 +15,7 @@ import RepoPromptDomainRuntime
 @MainActor
 public final class WorkspaceApprovalManager: ObservableObject {
     public static let shared = WorkspaceApprovalManager()
+    static let approvalBudgetSeconds = 300
 
     @Published public private(set) var pendingRequest: WorkspaceApprovalRequest?
     /// Window that should present `pendingRequest`, or `nil` to present app-wide.
@@ -41,7 +42,8 @@ public final class WorkspaceApprovalManager: ObservableObject {
     }
 
     public func requestApproval(for request: WorkspaceApprovalRequest) async -> WorkspaceApprovalResult {
-        if settings.shouldAutoApprove(operation: request.operation, clientID: request.clientID) {
+        let allowsStandingApproval = request.operation.allowsStandingApproval
+        if allowsStandingApproval, settings.shouldAutoApprove(operation: request.operation, clientID: request.clientID) {
             updatePolicyLastUsed(clientID: request.clientID)
             return .approved(alwaysAllow: false)
         }
@@ -58,16 +60,18 @@ public final class WorkspaceApprovalManager: ObservableObject {
         let result = await broker.request(DomainMutationApprovalRequest(
             id: request.id,
             principalSummary: request.clientID,
-            toolName: "manage_workspaces",
+            toolName: allowsStandingApproval ? "manage_workspaces" : "session_admin",
             action: request.operation.rawValue,
             risk: request.operation.riskLevel.domainRisk,
             summary: request.summary,
             windowID: request.windowID,
-            deadline: Date().addingTimeInterval(300)
+            deadline: (allowsStandingApproval ? Date() : request.timestamp)
+                .addingTimeInterval(TimeInterval(Self.approvalBudgetSeconds)),
+            allowsStandingApproval: allowsStandingApproval
         ))
         switch result {
         case let .approved(alwaysAllow):
-            if alwaysAllow {
+            if alwaysAllow, allowsStandingApproval {
                 addAutoApproval(clientID: request.clientID, operation: request.operation)
             }
             return .approved(alwaysAllow: alwaysAllow)
@@ -196,8 +200,12 @@ public final class WorkspaceApprovalManager: ObservableObject {
 
     private func presentDomainApproval(_ request: DomainMutationApprovalRequest) -> Bool {
         guard let appRequest = requestsByID[request.id] else { return false }
+        let target = livePresentationTarget(for: appRequest.windowID)
+        if !appRequest.operation.allowsStandingApproval {
+            guard let target, target == appRequest.windowID else { return false }
+        }
         pendingRequest = appRequest
-        presentedTargetWindowID = livePresentationTarget(for: appRequest.windowID)
+        presentedTargetWindowID = target
         isApprovalOverlayVisible = true
         bringWindowToFront(windowID: appRequest.windowID)
         if !NSApp.isActive {

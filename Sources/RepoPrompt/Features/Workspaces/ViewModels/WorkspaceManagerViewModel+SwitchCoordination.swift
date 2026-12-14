@@ -451,6 +451,11 @@ extension WorkspaceManagerViewModel {
         return .blocked(report.message)
     }
 
+    /// Fallback recovery never publishes the requested destination, even if the fallback commits.
+    var hasCommittedRequestedWorkspaceSwitch: Bool {
+        committedWorkspaceSwitchOperationID != nil && recoveringWorkspaceSwitchOperationID == nil
+    }
+
     func cancellationResult(
         operationID: UUID,
         targetWorkspace: WorkspaceModel,
@@ -514,7 +519,8 @@ extension WorkspaceManagerViewModel {
 
     @MainActor
     func requestWorkspaceSwitch(
-        to newWorkspace: WorkspaceModel, saveState: Bool = true, reason: String = "userOrInternal", silent: Bool = false
+        to newWorkspace: WorkspaceModel, saveState: Bool = true, reason: String = "userOrInternal", silent: Bool = false,
+        requiresEligibleAgentDestination: Bool = false, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil
     ) async -> WorkspaceSwitchResult {
         func userVisibleWorkspaceSwitchResult(_ result: WorkspaceSwitchResult, blockingOperationID: UUID? = nil) -> WorkspaceSwitchResult {
             silent ? result : self.userVisibleWorkspaceSwitchResult(result, blockingOperationID: blockingOperationID)
@@ -581,6 +587,12 @@ extension WorkspaceManagerViewModel {
             )
         }
         if newWorkspace.id == activeWorkspaceID {
+            if requiresEligibleAgentDestination || agentFolder != nil {
+                let id = newWorkspace.id
+                let confirmed = await agentOpenDestinationIsEligible(newWorkspace, agentFolder: agentFolder) { self.activeWorkspaceID == id && !self.isSwitchingWorkspace }
+                if let cancellation = explicitActivationCancellation(for: newWorkspace) { return cancellation }
+                return confirmed ? .switched : .blocked("Saved workspace is unavailable.")
+            }
             // Benign no-op (launch restore, save-and-exit on the system workspace, MCP
             // switch to the current workspace): stay silent instead of raising the
             // blocked-notice alert reserved for actionable blockages.
@@ -617,7 +629,8 @@ extension WorkspaceManagerViewModel {
             saveState: saveState,
             reason: reason,
             operationID: operationID,
-            silent: silent
+            silent: silent,
+            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder
         )
         let finalResult = await completeWorkspaceSwitchOperation(
             operationID,
@@ -784,7 +797,8 @@ extension WorkspaceManagerViewModel {
         saveState: Bool,
         reason: String,
         operationID: UUID,
-        silent: Bool
+        silent: Bool,
+        requiresEligibleAgentDestination: Bool, agentFolder: DomainWorkspaceAuthorityClient.AgentFolder?
     ) async -> WorkspaceSwitchResult {
         let activeSessions = activeSessionSnapshot()
         let preservedAgentProvider = agentSwitchSessionProvider.flatMap { provider in
@@ -861,7 +875,8 @@ extension WorkspaceManagerViewModel {
             to: newWorkspace,
             saveState: saveState,
             reason: reason,
-            operationID: operationID
+            operationID: operationID,
+            requiresEligibleAgentDestination: requiresEligibleAgentDestination, agentFolder: agentFolder
         )
     }
 

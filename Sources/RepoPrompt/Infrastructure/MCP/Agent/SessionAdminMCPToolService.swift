@@ -33,6 +33,32 @@ struct SessionAdminMCPToolService {
     let resolveObserverEndpoint: ObserverEndpointResolver
     let scopes: () -> DelegationScopeRuntime
     let administration: () -> any AgentSessionAdministrationService
+    enum WorkspaceSelector: Equatable {
+        case id(UUID)
+        case folder(String)
+
+        init(args: [String: Value]) throws {
+            // Keep the original workspace spelling for existing clients.
+            let selectors = Set(args.keys).subtracting(["op"])
+            if selectors == ["folder_path"], let path = args["folder_path"]?.stringValue {
+                let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.contains("\0"), (trimmed as NSString).expandingTildeInPath.hasPrefix("/") else {
+                    throw MCPError.invalidParams("folder_path must be an absolute directory path or start with ~.")
+                }
+                self = .folder(trimmed)
+            } else if selectors == ["workspace_id"] || selectors == ["workspace"],
+                      let raw = (args["workspace_id"] ?? args["workspace"])?.stringValue,
+                      let id = UUID(uuidString: raw)
+            {
+                self = .id(id)
+            } else {
+                throw MCPError.invalidParams("open_workspace requires exactly one of workspace_id (saved workspace UUID) or folder_path, with no other arguments.")
+            }
+        }
+    }
+
+    var openWorkspace: ((WorkspaceSelector, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value)?
+
     var resolveCanonicalObserverEndpoint: ((MCPRequestMetadata) async -> Endpoint?)?
     var now: () -> Date = Date.init
     var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin) }
@@ -73,6 +99,13 @@ struct SessionAdminMCPToolService {
             }
         }
 
+        if op == "open_workspace" {
+            guard let openWorkspace else { throw Self.unavailableError }
+            let metadata = await captureRequestMetadata()
+            let window = try requireTargetWindow()
+            let endpoint = try await resolveCaller(metadata: metadata, window: window)
+            return try await openWorkspace(WorkspaceSelector(args: args), endpoint, window, metadata)
+        }
         let endpoint = try await resolveCaller()
         let caller = DomainAgentSessionCallerIdentity.agentSession(endpoint.sessionID)
         let value: Value = switch op {
@@ -103,7 +136,10 @@ struct SessionAdminMCPToolService {
             }
             return endpoint
         }
-        let window = try requireTargetWindow()
+        return try await resolveCaller(metadata: metadata, window: requireTargetWindow())
+    }
+
+    private func resolveCaller(metadata: MCPRequestMetadata, window: WindowState) async throws -> Endpoint {
         guard !window.isClosing,
               let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
                   metadata: metadata,
@@ -263,7 +299,7 @@ struct SessionAdminMCPToolService {
             "result": .string("ok"),
             "has_live_scope": .bool(runtime.hasLiveScope(grantedTo: callerSessionID)),
             "scopes": .array(scopes.map { Self.scopeValue($0, now: now(), ending: runtime.ending(for: $0.id)) }),
-            "operation_catalog": Self.operationCatalog(),
+            "operation_catalog": Self.operationCatalog(canOpenWorkspace: openWorkspace != nil),
             "guidance": .string("Capabilities describe authority, not tool discovery. For a one-target task, become_overseer with session_id and optional message requests exactly the needed capabilities and continues automatically after approval, without waiting for catalog refresh. Other catalog changes may arrive next turn. A new link authorizes operations immediately on a current route. Use agent_session_link list for exact live link capabilities. Scope membership and guardrails are checked on every call.")
         ], runtime: runtime)
     }
@@ -560,8 +596,11 @@ struct SessionAdminMCPToolService {
 
     /// Discovery is derived from the same operation identities used by authorization. It grants
     /// nothing; scope_status returns the caller's own grants beside this target-independent catalog.
-    static func operationCatalog() -> Value {
-        var rows: [Value] = MCPDomainSessionAdminToolDefinition.advertisedOperations.map { op in
+    static func operationCatalog(canOpenWorkspace: Bool = true) -> Value {
+        let operations = MCPDomainSessionAdminToolDefinition.advertisedOperations.filter {
+            canOpenWorkspace || $0 != "open_workspace"
+        }
+        var rows: [Value] = operations.map { op in
             let operation = DomainAgentSessionTargetOperation(rawValue: "session_admin.\(op)")
             var required = operation?.requiredScopeCapabilities(for: .idle) ?? []
             if op == "link" { required.formUnion([.observe, .control]) }
@@ -569,6 +608,10 @@ struct SessionAdminMCPToolService {
                 "tool": .string("session_admin"), "op": .string(op),
                 "scope_capabilities": capabilitiesValue(required)
             ]
+            if op == "open_workspace" {
+                row.removeValue(forKey: "scope_capabilities")
+                row["authority"] = .string("full_access_or_one_time_workspace_approval")
+            }
             if op == "archive" || op == "retire" {
                 row["when_running_also_requires"] = capabilitiesValue([.control])
             }

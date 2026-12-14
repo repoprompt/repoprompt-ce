@@ -97,7 +97,7 @@ final class SessionAdminExecutionContractTests: XCTestCase {
         let workspaceOperations: Set = ["worktree_create", "worktree_bind", "worktree_unbind", "worktree_release", "worktree_inventory", "merge_preview", "merge_apply"]
         let sessionOperations: Set = [
             "rename", "set_pin", "reorder_pins", "set_group", "reorder_groups", "archive", "unarchive",
-            "link", "unlink", "reparent", "adopt", "release", "retire", "fork", "set_model", "set_effort", "undo"
+            "link", "unlink", "reparent", "adopt", "release", "retire", "fork", "set_model", "set_effort", "undo", "open_workspace"
         ]
         for operation in MCPDomainSessionAdminToolDefinition.operations {
             let contract = MCPToolExecutionContractCatalog.contract(for: MCPWindowToolName.sessionAdmin, arguments: ["op": .string(operation)])
@@ -123,6 +123,7 @@ final class SessionAdminExecutionContractTests: XCTestCase {
                 return (operation, kind)
             })
             XCTAssertEqual(byOperation["rename"], "lifecycle_managed_cancellable")
+            XCTAssertEqual(byOperation["open_workspace"], "lifecycle_managed_cancellable")
             XCTAssertEqual(byOperation["merge_preview"], "workspace_lifecycle_cancellable")
             XCTAssertEqual(byOperation["worktree_inventory"], "workspace_lifecycle_cancellable")
             XCTAssertNil(byOperation["inventory"])

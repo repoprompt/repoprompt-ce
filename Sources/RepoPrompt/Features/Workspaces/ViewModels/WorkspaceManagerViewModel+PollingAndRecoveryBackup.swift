@@ -1107,6 +1107,16 @@ extension WorkspaceManagerViewModel {
         }
     }
 
+    /// Check the persisted marker without changing the presenting window's restore classification.
+    static func savedWorkspaceIsUnmarked(id: UUID, fileURL: URL) async -> Bool {
+        let candidate = AuthorityIncompleteRestoreCandidate(workspaceID: id, savedFileURL: fileURL)
+        let isUnmarked: Bool? = await DomainWorkspaceAuthorityClient.folderProbe.read {
+            if case .unmarked = Self.savedConsolidationMarkerStatus(for: candidate) { return true }
+            return false
+        }
+        return isUnmarked == true
+    }
+
     private nonisolated static func authorityIncompleteRestoreIDs(
         from candidates: [AuthorityIncompleteRestoreCandidate]
     ) async -> Set<UUID> {
