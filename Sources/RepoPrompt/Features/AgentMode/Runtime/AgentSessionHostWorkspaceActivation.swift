@@ -181,8 +181,12 @@ final class AgentSessionHostWorkspaceActivation {
                   !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
                   let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
                   var tab = savedTarget.carrier(in: workspace) else { return nil }
+            // A different session may be displayed on this carrier. Its title cannot
+            // grant or veto automatic naming for the historical session.
+            if tab.activeAgentSessionID != sessionID || tab.hasDefaultName {
+                tab.name = savedTitle ?? savedTarget.entry.name
+            }
             tab.activeAgentSessionID = sessionID
-            if tab.hasDefaultName, let savedTitle { tab.name = savedTitle }
             if let savedSelection { tab.selection = savedSelection }
             if let savedPrompt { tab.promptText = savedPrompt.text
                 if savedPrompt.clearsOverride { tab.contextOverrides.useOverridePrompt = false
@@ -367,6 +371,7 @@ final class AgentSessionHostWorkspaceActivation {
         let tabID = command.writer.session.tabID
         guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
               var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+              !workspace.composeTabsDecodeWasLossy,
               let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
         if let title { workspace.composeTabs[index].name = title }
@@ -403,30 +408,31 @@ final class AgentSessionHostWorkspaceActivation {
         validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
     ) async throws -> HostTabNameCommitResult {
         for _ in 0 ..< 4 {
-            guard await validatesOrigin() else {
+            guard let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
+                  await validatesOrigin()
+            else {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
             try command.requireCurrent()
             guard !Task.isCancelled, isCurrent, hostBinding?.scope === command.writer.scope,
-                  let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
                   snapshot.health != .removed,
                   let original = executionTab(in: snapshot, command: command)
             else {
                 throw AgentHostWorkspaceResources.Failure.contextChanged
             }
-            if let savedTarget {
-                guard original.hasDefaultName, ComposeTabState.isDefaultName(savedTarget.entry.name), original.name != name else {
-                    return .unchanged
-                }
-                savedTitle = name
-                return .applied(snapshot: nil, name: name)
-            }
             guard original.hasDefaultName, original.name != name else {
                 return .unchanged
+            }
+            if savedTarget != nil {
+                savedTitle = name
+                return .applied(snapshot: nil, name: name)
             }
             let tabID = command.writer.session.tabID
             guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
                   var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  !workspace.composeTabsDecodeWasLossy,
+                  workspace.composeTabs.count(where: { $0.id == tabID }) == 1,
+                  !workspace.stashedTabs.contains(where: { $0.tab.id == tabID }),
                   let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
             else {
                 throw AgentHostWorkspaceResources.Failure.contextChanged

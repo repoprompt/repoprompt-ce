@@ -29,6 +29,20 @@ final class AgentProvisionalAdmissionClaim: Equatable {
     @MainActor
     private(set) var state: State = .provisional
 
+    /// A reused tab survives discard. Retain its exact compensation across retries.
+    @MainActor
+    private(set) var recoveryMutation: WorkspaceAgentAdmissionDocument.RecoveryMutation = .removeTab
+
+    @MainActor
+    func retainExistingTabBinding(restoring name: (applied: String, original: String)? = nil) {
+        guard state == .provisional else { return }
+        if let name {
+            recoveryMutation = .clearBindingRestoringName(appliedName: name.applied, originalName: name.original)
+        } else {
+            recoveryMutation = .clearBinding
+        }
+    }
+
     init(identity: AgentProvisionalAdmissionIdentity) {
         self.identity = identity
     }

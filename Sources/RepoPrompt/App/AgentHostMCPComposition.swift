@@ -332,6 +332,11 @@ extension AgentSessionRuntimeHost {
                 } else if let endpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) {
                     AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged([endpoint])
                 }
+                // A committed rename survives a rebind. Do not enqueue side effects on a successor.
+                guard command.isCurrent, workspaceActivation === activation,
+                      activation.owns(scope: scope, route: route),
+                      hostFileCommand(connection)?.identity == command.identity
+                else { throw MCPFileToolAuthorityFailure.superseded }
                 session.isDirty = true
                 scope.persistence.scheduleSave(for: tabID)
                 scope.mcp.handleObservedMCPStateChange(for: session)

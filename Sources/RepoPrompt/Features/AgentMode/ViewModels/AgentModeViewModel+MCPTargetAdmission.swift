@@ -456,7 +456,7 @@ extension AgentModeViewModel {
                 discardAuthorityID: discardAuthorityID,
                 creationHandle: creation?.creationHandle
             )
-            bindingOnlyMCPSessionTargetRecoveryIDs.insert(identity.recoveryID)
+            claim.retainExistingTabBinding()
             registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
             do {
                 let hydrated = await ensureSessionReady(tabID: tabID)
@@ -496,10 +496,14 @@ extension AgentModeViewModel {
                 try requireCurrentAgentSessionLifecycleAdmission(provisionalTarget)
                 if let trimmedSessionName = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !trimmedSessionName.isEmpty,
-                   let tab = workspaceManager.composeTab(with: tabID),
-                   tab.hasDefaultName
+                   let promptManager,
+                   let workspace = workspaceManager.activeWorkspace, workspace.id == expectedWorkspaceID,
+                   let tab = workspace.composeTabs.first(where: { $0.id == tabID }),
+                   tab.activeAgentSessionID == intendedSessionID, tab.hasDefaultName
                 {
-                    promptManager?.renameComposeTab(tabID, to: AgentSession.validatedName(trimmedSessionName))
+                    let name = AgentSession.validatedName(trimmedSessionName)
+                    claim.retainExistingTabBinding(restoring: (name, tab.name))
+                    promptManager.renameComposeTab(tabID, to: name)
                 }
                 if parentSessionID != nil {
                     applySpawnParentSessionID(
@@ -1063,9 +1067,6 @@ extension AgentModeViewModel {
     /// Closes the provisional recovery claim once a target becomes externally real.
     func mcpAcceptSessionTarget(_ target: MCPSessionTarget) {
         target.recoveryClaim?.markAccepted()
-        if let recoveryID = target.recoveryClaim?.identity.recoveryID {
-            bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
-        }
         releaseOutstandingProvisionalMCPSessionTarget(target)
     }
 
@@ -1156,7 +1157,6 @@ extension AgentModeViewModel {
         if result == .complete {
             pendingMCPSessionTargetDiscards.removeValue(forKey: recoveryID)
             retiringMCPSessionTargetDiscardSessionIDByRecoveryID.removeValue(forKey: recoveryID)
-            bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
             releaseOutstandingProvisionalMCPSessionTarget(pending.target)
             return
         }
@@ -1236,11 +1236,9 @@ extension AgentModeViewModel {
                     }
                 }
 
-                let outcome = if bindingOnlyMCPSessionTargetRecoveryIDs.contains(recoveryID) {
-                    await workspaceManager.recoverProvisionalAgentSessionBinding(identity)
-                } else {
-                    await workspaceManager.recoverProvisionalAgentAdmission(identity)
-                }
+                let outcome = await workspaceManager.recoverProvisionalAgentAdmission(
+                    identity, mutation: claim.recoveryMutation
+                )
                 guard pendingMCPSessionTargetDiscardIsCurrent(
                     recoveryID: recoveryID,
                     target: target,
@@ -1428,7 +1426,6 @@ extension AgentModeViewModel {
             mcpRuntime.outstandingProvisionalTargets.removeValue(forKey: recoveryID)
             provisionalRuntimeTargetIdentityByRecoveryID.removeValue(forKey: recoveryID)
         }
-        bindingOnlyMCPSessionTargetRecoveryIDs.remove(recoveryID)
         guard let sessionID = target.sessionID,
               let discardAuthorityID = target.discardAuthorityID
         else { return }
@@ -1592,7 +1589,7 @@ extension AgentModeViewModel {
             return true
         }
 
-        if bindingOnlyMCPSessionTargetRecoveryIDs.contains(recoveryID) {
+        if claim.recoveryMutation.isClearBinding {
             do {
                 try await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.automaticDiscard) {
                     try await agentSessionDeleter(sessionID, workspace)
