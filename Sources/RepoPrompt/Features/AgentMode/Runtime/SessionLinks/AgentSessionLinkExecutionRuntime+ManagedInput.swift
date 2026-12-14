@@ -45,6 +45,15 @@ extension AgentSessionLinkExecutionRuntime {
         // Steering recovery restores a queued instruction's draft into the composer. A managed
         // steer carries none, so a withdrawn one can never reappear as the target user's draft.
         let restorableDraftText = managedTurn == nil ? trimmedText : ""
+        let inputAdmission: AgentProviderInputAdmission? = originatingCommand.flatMap(AgentSessionRuntimeStore.WriterReceipt.init).map { writer in
+            .init(isCurrent: { [weak session] in
+                guard let session else { return false }
+                return writer.disposition(for: session) == .current
+            }, ownsCleanup: { [weak session] in
+                guard let session else { return false }
+                return writer.disposition(for: session) != .claimLost
+            })
+        }
         switch route {
         case .acpPrompt:
             // ACP live steering uses the same serialized queued-flush shape as
@@ -72,7 +81,8 @@ extension AgentSessionLinkExecutionRuntime {
                     )
                 },
                 skipsSlashExpansion: skipsSlashExpansion,
-                providerTaggedFileAttachments: providerTaggedFiles
+                providerTaggedFileAttachments: providerTaggedFiles,
+                runtimeInputAdmission: inputAdmission
             )
             let command = originatingCommand ?? instructionCommand(for: session)
             #if DEBUG
@@ -92,15 +102,7 @@ extension AgentSessionLinkExecutionRuntime {
                 localComposerCandidate: localComposerCandidate, skipsSlashExpansion: skipsSlashExpansion,
                 providerTaggedFiles: providerTaggedFiles,
                 accepted: { managedTurn?.sink.resolve(.delivered(.queuedInterrupt)) },
-                inputAdmission: originatingCommand.flatMap(AgentSessionRuntimeStore.WriterReceipt.init).map { writer in
-                    .init(isCurrent: { [weak session] in
-                        guard let session else { return false }
-                        return writer.disposition(for: session) == .current
-                    }, ownsCleanup: { [weak session] in
-                        guard let session else { return false }
-                        return writer.disposition(for: session) != .claimLost
-                    })
-                }
+                inputAdmission: inputAdmission
             )
         }
     }

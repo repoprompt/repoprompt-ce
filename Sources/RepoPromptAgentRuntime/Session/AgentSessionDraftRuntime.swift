@@ -33,6 +33,27 @@ package final class AgentSessionDraftRuntime {
         )
     }
 
+    /// Prepend undelivered files in submission order without replacing newer chips.
+    package static func restoreAttachments(
+        session: AgentTabSession, attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment]
+    ) -> Bool {
+        guard !attachments.isEmpty || !taggedFiles.isEmpty else { return false }
+        var changed = false
+        var existingImages = Set(session.pendingFileAttachments.map(\.id))
+        let restoredImages = attachments.filter { existingImages.insert($0.id).inserted }
+        if !restoredImages.isEmpty {
+            session.pendingFileAttachments = restoredImages + session.pendingFileAttachments
+            changed = true
+        }
+        var existingPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
+        let restoredFiles = taggedFiles.filter { existingPaths.insert($0.relativePath).inserted }
+        if !restoredFiles.isEmpty {
+            session.pendingTaggedFileAttachments = restoredFiles + session.pendingTaggedFileAttachments
+            changed = true
+        }
+        return changed
+    }
+
     /// Recovery belongs to the original runtime, even with no attached composer. A recycled tab
     /// object must never receive the rejected input's draft, attachments, or workflow.
     @discardableResult
@@ -43,19 +64,7 @@ package final class AgentSessionDraftRuntime {
     ) -> Bool {
         guard let scope, let membership = scope.membership(of: session) else { return false }
         let originalWorkflowGeneration = session.userWorkflowSelectionMutationGeneration
-        var changed = false
-        let existingImages = Set(session.pendingFileAttachments.map(\.id))
-        let restoredImages = attachments.filter { !existingImages.contains($0.id) }
-        if !restoredImages.isEmpty {
-            session.pendingFileAttachments = restoredImages + session.pendingFileAttachments
-            changed = true
-        }
-        let existingPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
-        let restoredFiles = taggedFiles.filter { !existingPaths.contains($0.relativePath) }
-        if !restoredFiles.isEmpty {
-            session.pendingTaggedFileAttachments = restoredFiles + session.pendingTaggedFileAttachments
-            changed = true
-        }
+        var changed = Self.restoreAttachments(session: session, attachments: attachments, taggedFiles: taggedFiles)
         if let workflow, let workflowMutationGeneration,
            session.userWorkflowSelectionMutationGeneration == workflowMutationGeneration,
            session.selectedWorkflow == nil

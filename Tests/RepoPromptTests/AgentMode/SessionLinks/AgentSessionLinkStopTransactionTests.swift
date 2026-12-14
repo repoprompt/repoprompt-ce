@@ -1038,9 +1038,12 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
         )
         fixture.session.installPersistentSessionBinding(replacementBinding)
         fixture.viewModel.storeDraftText(for: fixture.tabID, "replacement draft")
+        let replacement = AgentFileAttachment(source: .url("https://example.invalid/new-draft.png"))
+        fixture.session.pendingFileAttachments = [replacement]
         releaseRestart.finish(())
         await finishedRestart.value()
         XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.tabID), "replacement draft")
+        XCTAssertEqual(fixture.session.pendingFileAttachments, [replacement])
         XCTAssertNotEqual(fixture.session.runState, .running)
     }
 

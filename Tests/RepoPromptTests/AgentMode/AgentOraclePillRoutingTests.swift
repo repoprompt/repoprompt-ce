@@ -2505,9 +2505,17 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path), title: "shot.png")
         session.appendItem(.user("look", attachments: [attachment]))
         let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
+        session.runState = .running
+        let nextImage = try writeSourceImage()
+        let attachedNextImage = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [nextImage])
+        XCTAssertTrue(attachedNextImage)
+        let nextDraft = try XCTUnwrap(session.pendingFileAttachments.first)
 
         viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
         await viewModel.attachmentRuntime.waitForRetention()
+        XCTAssertEqual(session.pendingFileAttachments, [nextDraft])
+        guard case let .localFile(nextPath) = nextDraft.source else { return XCTFail("Expected an imported draft file") }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: nextPath)), try Data(contentsOf: nextImage))
 
         let keptPath = AgentSessionAttachmentStore(rootURL: attachmentsRoot)
             .sessionFolderURL(sessionID: agentSessionID)
@@ -2928,22 +2936,95 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         XCTAssertEqual(session.pendingFileAttachments.count, 1)
     }
 
-    func testPasteAndDropAreBlockedWhileAgentIsBusyWithoutTouchingTheTranscript() async throws {
+    func testRunningComposerStagesAndRemovesPickedFileAndPastedImageWithoutChangingTranscript() async throws {
         let viewModel = makeViewModel()
         let tabID = UUID()
         let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
         session.runState = .running
-        let itemCountBefore = session.items.count
-        let source = try writeSourceImage()
-
-        XCTAssertEqual(viewModel.imageAttachmentBlockReason(tabID: tabID), .agentBusy)
-        let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [source])
-        XCTAssertFalse(accepted)
-
+        session.appendItem(.user("in progress"))
+        let before = session.items
+        let actions = AgentComposerActions.make(vm: viewModel, subject: .tab(tabID), composerUI: viewModel.ui.composer, windowID: 0)
+        let file = workspaceDirectory.appendingPathComponent("notes.txt")
+        try Data("notes".utf8).write(to: file)
+        let attach = try XCTUnwrap(actions.prepareFileAttachment(tabID))
+        await attach([file])
+        let image = try writeSourceImage()
+        let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [image])
+        XCTAssertTrue(accepted)
+        let staged = session.pendingFileAttachments
+        XCTAssertEqual(staged.map(\.fileName), [file.lastPathComponent, image.lastPathComponent])
+        for attachment in staged {
+            actions.removePendingAttachment(tabID, attachment.id)
+        }
         XCTAssertTrue(session.pendingFileAttachments.isEmpty)
-        XCTAssertEqual(session.items.count, itemCountBefore, "A running turn streams into the last row")
-        XCTAssertEqual(viewModel.imageAttachmentNotice?.tabID, tabID)
-        XCTAssertEqual(viewModel.imageAttachmentNotice?.message, AgentImageAttachmentBlockReason.agentBusy.message)
+        XCTAssertEqual(session.items, before)
+    }
+
+    func testTextOnlyFollowUpRefusesFilesBeforeConsumingTheComposerDraft() throws {
+        let viewModel = makeViewModel()
+        let source = try writeSourceImage()
+        let bytes = try Data(contentsOf: source)
+        for draft in ["  please review  ", ""] {
+            let tabID = UUID()
+            let session = viewModel.session(for: tabID)
+            session.selectedAgent = .openCode
+            session.runState = .running
+            let attachment = AgentFileAttachment(source: .localFile(path: source.path))
+            session.pendingFileAttachments = [attachment]
+            viewModel.storeDraftText(for: tabID, draft)
+            XCTAssertEqual(
+                viewModel.submitUserTurn(text: draft, tabID: tabID),
+                .blocked(message: "Files are still attached to your draft. Send them after this turn finishes.")
+            )
+            XCTAssertEqual(viewModel.draftRuntime.text(for: tabID), draft)
+            XCTAssertEqual(session.pendingFileAttachments, [attachment])
+            XCTAssertEqual(try Data(contentsOf: source), bytes)
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+            XCTAssertTrue(session.items.isEmpty)
+        }
+    }
+
+    func testRunningClaudeSteeringTakesTheStagedFileWithItsUserRow() throws {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
+        let owner = session.beginRunAttempt(source: "test.claude.steering")
+        session.runState = .running
+        // Hold the steering drain so the test observes delivery ownership without launching a provider.
+        session.isMCPInstructionDispatchInProgress = true
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/steer.png"))
+        session.pendingFileAttachments = [attachment]
+        XCTAssertEqual(viewModel.submitUserTurn(text: "Review this", tabID: tabID), .submitted)
+        let row = try XCTUnwrap(session.items.last { $0.kind == .user })
+        let steering = try XCTUnwrap(session.pendingClaudeSteeringInstructions.first)
+        XCTAssertEqual(steering.targetRunAttemptID, owner.attemptID)
+        XCTAssertEqual(steering.optimisticUserItemID, row.id)
+        XCTAssertEqual(steering.attachments, [attachment])
+        XCTAssertEqual(row.attachments, [attachment])
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
+    func testNoncomposerFollowUpLeavesHumanFilesAndTagsOutOfTheRequest() {
+        let viewModel = makeViewModel()
+        let tabID = UUID()
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .openCode
+        session.runState = .running
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/draft.png"))
+        let tag = AgentTaggedFileAttachment(relativePath: "Note.swift", displayName: "Note.swift")
+        session.pendingFileAttachments = [attachment]
+        session.pendingTaggedFileAttachments = [tag]
+        XCTAssertEqual(viewModel.submitUserTurn(text: "Text only", tabID: tabID, isLocalComposerInput: false), .submitted)
+        XCTAssertTrue(viewModel.notificationSubmitInstruction(tabID: tabID, text: "Notification reply"))
+        XCTAssertEqual(session.pendingInstructions.map(\.providerText), ["Text only", "Notification reply"])
+        let rows = session.items.filter { $0.kind == .user }
+        XCTAssertEqual(rows.map(\.text), ["Text only", "Notification reply"])
+        XCTAssertTrue(rows.allSatisfy { $0.attachments.isEmpty && $0.taggedFileAttachments.isEmpty })
+        XCTAssertEqual(session.pendingFileAttachments, [attachment])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
     }
 
     func testPasteAndDropAreBlockedForProvidersWithoutImageSupport() async throws {
@@ -2953,6 +3034,14 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.selectedAgent = .grokBuild
         let source = try writeSourceImage()
 
+        session.runState = .running
+        let running = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [source])
+        XCTAssertFalse(running)
+        XCTAssertTrue(session.items.isEmpty)
+        let notice = AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice
+        XCTAssertEqual(notice?.message, AgentImageAttachmentBlockReason.providerUnsupported(providerName: AgentProviderKind.grokBuild.displayName).message)
+
+        session.runState = .idle
         let accepted = await viewModel.attachImagesIfAllowed(tabID: tabID, urls: [source])
         XCTAssertFalse(accepted)
 
@@ -3033,12 +3122,21 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let tabID = UUID()
         let original = viewModel.session(for: tabID)
         let source = try writeSourceImage()
+        let actions = AgentComposerActions.make(vm: viewModel, subject: .tab(tabID), composerUI: viewModel.ui.composer, windowID: 0)
+        let pick = try XCTUnwrap(actions.prepareFileAttachment(tabID))
         let attachBeforeReplacement = viewModel.prepareAttachmentIntake(tabID: tabID)
         viewModel.test_removeSession(tabID: tabID)
         let replacement = viewModel.session(for: tabID)
         await attachBeforeReplacement([source], [])
+        await pick([source])
         XCTAssertTrue(original.pendingFileAttachments.isEmpty)
         XCTAssertTrue(replacement.pendingFileAttachments.isEmpty)
+        replacement.runState = .running
+        let attachBeforeCycle = viewModel.prepareAttachmentIntake(tabID: tabID)
+        replacement.testInstallPersistentSessionBinding(sessionID: nil)
+        await attachBeforeCycle([source], [])
+        XCTAssertTrue(replacement.pendingFileAttachments.isEmpty)
+        XCTAssertNil(AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice)
         let attachBeforeRebinding = viewModel.prepareAttachmentIntake(tabID: tabID)
         replacement.testInstallPersistentSessionBinding(sessionID: UUID())
         await attachBeforeRebinding([source], [])
@@ -3191,12 +3289,16 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let before = session.items
         let source = try writeSourceImage()
         let attach = viewModel.prepareAttachmentIntake(tabID: tabID)
-        for urls in [[], [source]] {
-            await attach(urls, [AgentAttachmentFailure(fileName: "folder", reason: "Not a regular file")])
-            XCTAssertEqual(session.items, before)
-            XCTAssertTrue(session.pendingFileAttachments.isEmpty)
-            XCTAssertEqual(viewModel.imageAttachmentNotice?.message, AgentImageAttachmentBlockReason.agentBusy.message)
-        }
+        let loadFailure = AgentAttachmentFailure(fileName: "folder", reason: "Not a regular file")
+        await attach([], [loadFailure])
+        XCTAssertEqual(AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice?.message, "Failed to attach folder: Not a regular file")
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        await attach([source, workspaceDirectory], [loadFailure])
+        XCTAssertEqual(session.items, before)
+        XCTAssertEqual(session.pendingFileAttachments.count, 1)
+        let notice = try XCTUnwrap(AgentComposerProjection.props(vm: viewModel, subject: .tab(tabID)).imageAttachmentNotice?.message)
+        XCTAssertTrue(notice.contains("Failed to attach folder: Not a regular file"))
+        XCTAssertTrue(notice.contains("Only files can be attached, not folders."))
     }
 
     func testMixedEditorFileAndRawImageDropKeepsBothWithoutDuplicatingRepresentations() async throws {

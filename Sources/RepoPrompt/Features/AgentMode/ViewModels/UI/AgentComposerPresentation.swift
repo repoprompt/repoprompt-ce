@@ -83,7 +83,7 @@ enum AgentComposerProjection {
         let acp = agent == .openCode && !allowsWorkspaceScopedDiscovery ? [] : (vm?.acpModelParameterControls(session: session, agent: agent, model: model, parameterSelections: draft?.parameters) ?? [])
         return AgentComposerProps(
             computerUse: session.flatMap { vm?.computerUseComposerProps(session: $0) } ?? .hidden,
-            imageAttachmentNotice: vm?.imageAttachmentNotice.flatMap { notice in current || notice.tabID == tabID ? notice : nil },
+            imageAttachmentNotice: session?.imageAttachmentNotice,
             submitDisabledReason: subject.isDraft ? nil : vm?.composerSubmitDisabledReason(tabID: tabID, session: session),
             currentTabID: tabID,
             submitTarget: current ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session) : session.flatMap { vm?.makeComposerSubmitTarget(tabID: tabID, session: $0) },

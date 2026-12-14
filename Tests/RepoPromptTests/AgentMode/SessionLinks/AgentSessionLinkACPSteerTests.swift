@@ -157,13 +157,14 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     private func mixedSteeringBatch(
         _ fixture: Fixture,
-        localDraft: String = "typed local draft"
+        localDraft: String = "typed local draft",
+        tags: [AgentTaggedFileAttachment] = []
     ) -> ([AgentModeViewModel.TabSession.ACPSteeringInstruction], AgentSessionLinkManagedSteerSink) {
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
             providerText: "local provider text", interruptedPromptProviderText: nil,
-            attachments: [], taggedFileAttachments: [], draftText: localDraft,
+            attachments: [], taggedFileAttachments: tags, draftText: localDraft,
             optimisticUserItemID: nil, createdAt: Date()
         )
         let message = request("managed scheduled direction")
@@ -388,6 +389,27 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         sink.resolve(.notAccepted(message: "late duplicate"))
         XCTAssertEqual(sink.outcome, .delivered(.queuedFollowUp))
         XCTAssertEqual(fixture.session.pendingInstructions.first?.providerText, envelope)
+    }
+
+    func testACPTextFollowUpCannotConsumeOrReplayUnsentLocalTags() async throws {
+        let fixture = try await makeFixture()
+        let tag = AgentTaggedFileAttachment(relativePath: "Keep.swift", displayName: "Keep.swift")
+        let (batch, sink) = mixedSteeringBatch(fixture, tags: [tag])
+        let session = fixture.session
+        fixture.viewModel.test_requeueDequeuedACPSteeringAfterStop(
+            batch, session: session, stopFence: AgentRunStartStopFence(session: session)
+        )
+        XCTAssertEqual(sink.outcome, .delivered(.queuedFollowUp))
+        let queued = try XCTUnwrap(session.pendingInstructions.first)
+        XCTAssertTrue(queued.providerText.contains("managed scheduled direction"))
+        XCTAssertFalse(queued.providerText.contains("local provider text"))
+        XCTAssertNil(queued.localDraftText)
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: session.tabID), "typed local draft")
+        await fixture.viewModel.cancelAgentRun(tabID: session.tabID)
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: session.tabID), "typed local draft")
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
     }
 
     func testActiveRunStopRestoresOnlyTypedLocalACPFollowUpDraft() async throws {
@@ -838,11 +860,14 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     func testStoppedFlushRestoresOnlyDequeuedLocalACPDraft() async throws {
         let fixture = try await makeFixture()
         let oldFence = AgentRunStartStopFence(session: fixture.session)
+        let tag = AgentTaggedFileAttachment(relativePath: "Local.swift", displayName: "Local.swift")
+        let newer = AgentTaggedFileAttachment(relativePath: "New.swift", displayName: "New.swift")
+        fixture.session.pendingTaggedFileAttachments = [newer]
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
             providerText: "local direction", interruptedPromptProviderText: nil,
-            attachments: [], taggedFileAttachments: [], draftText: "local direction",
+            attachments: [], taggedFileAttachments: [tag], draftText: "local direction",
             optimisticUserItemID: nil, createdAt: Date()
         )
         let message = request("managed direction")
@@ -851,7 +876,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
             providerText: "managed direction", interruptedPromptProviderText: nil,
-            attachments: [], taggedFileAttachments: [], draftText: "",
+            attachments: [], taggedFileAttachments: [.init(relativePath: "Managed.swift", displayName: "Managed.swift")], draftText: "",
             optimisticUserItemID: nil, createdAt: Date(),
             managed: .init(
                 sink: sink, attributedItemID: UUID(),
@@ -866,7 +891,40 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertTrue(draft.contains("local direction"))
         XCTAssertFalse(draft.contains("managed direction"))
+        XCTAssertEqual(fixture.session.pendingTaggedFileAttachments, [tag, newer])
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
+    }
+
+    func testReacquiredACPWriterDoesNotInheritQueuedLocalFiles() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let vm = fixture.viewModel
+        let command = try XCTUnwrap(vm.runtimeCommand(sessionID: XCTUnwrap(session.activeAgentSessionID)))
+        let scope = command.writer.scope
+        let service = try XCTUnwrap(scope.execution)
+        let tag = AgentTaggedFileAttachment(relativePath: "Earlier.swift", displayName: "Earlier.swift")
+        let row = AgentChatItem.user("earlier", taggedFileAttachments: [tag], sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        session.isMCPInstructionDispatchInProgress = true
+        defer { session.isMCPInstructionDispatchInProgress = false }
+        XCTAssertTrue(vm.linkExecutionRuntime.submitActiveProviderSteering(
+            .acpPrompt, session: session, wrappedText: row.text, attachmentsToSend: [], taggedFilesToSend: [tag],
+            trimmedText: row.text, userItem: row, originatingCommand: command
+        ))
+        let pending = try XCTUnwrap(session.pendingACPSteeringInstructions.first)
+        let admission = try XCTUnwrap(pending.runtimeInputAdmission)
+        XCTAssertTrue(admission.isCurrent())
+        var members = scope.sessions
+        members.removeValue(forKey: session.tabID)
+        scope.replaceSessions(members)
+        members[session.tabID] = session
+        scope.replaceSessions(members)
+        XCTAssertFalse(admission.ownsCleanup())
+        session.draftText = "new writer"
+        service.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        XCTAssertEqual(session.draftText, "new writer")
+        XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
 
     func testAugmentationSuspensionCannotMutateReboundACPQueueOrComposer() async throws {

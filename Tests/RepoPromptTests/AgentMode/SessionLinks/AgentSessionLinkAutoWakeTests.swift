@@ -6153,11 +6153,23 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 mcpServerEnabler: { await withCheckedContinuation { releaseMCP = $0 } },
                 codexCoordinator: fixture.viewModel.test_codexCoordinator, hooks: harness.hooks
             )
-            if drift == "retireExisting" { _ = session.beginRunAttempt(source: "existing") }
+            // Only an admitted serial submission may send files on an existing attempt.
+            var fallback: AgentTabSession.CodexFallbackSubmissionContext?
+            if drift == "retireExisting" {
+                _ = session.beginRunAttempt(source: "existing")
+                let ticket = session.codexDispatchSerialGate.issueTicket()
+                let admitted = await session.codexDispatchSerialGate.awaitTurn(ticket)
+                XCTAssertTrue(admitted)
+                fallback = .init(
+                    queueID: UUID(), providerText: "preserve startup", attachments: [attachment], taggedFileAttachments: [],
+                    draftText: "preserve startup", optimisticUserItemID: nil, origin: .manual, dispatchTicket: ticket
+                )
+            }
+            defer { if let ticket = fallback?.dispatchTicket { session.codexDispatchSerialGate.finish(ticket) } }
             let task = Task {
                 await runner.startRun(
                     tabID: fixture.tabID, session: session, origin: origin,
-                    initialMessageForRun: "preserve startup", attachments: [attachment], fallbackContext: nil,
+                    initialMessageForRun: "preserve startup", attachments: [attachment], fallbackContext: fallback,
                     selfCompactDispatchID: noteID
                 )
             }

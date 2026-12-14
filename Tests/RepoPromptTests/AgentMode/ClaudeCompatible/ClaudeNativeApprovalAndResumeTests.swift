@@ -2427,9 +2427,12 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         return try (harness, session, controller, XCTUnwrap(installed))
     }
 
-    private func queueSteer(_ text: String, in session: AgentTabSession, service: AgentModeRunService) throws {
+    private func queueSteer(
+        _ text: String, in session: AgentTabSession, service: AgentModeRunService,
+        files: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment] = []
+    ) throws {
         let owner = try XCTUnwrap(session.activeRunOwnership)
-        let row = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
+        let row = AgentChatItem.user(text, attachments: files, taggedFileAttachments: tags, sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
         let id = UUID()
         session.pendingClaudeSteeringInstructions.append(.init(
@@ -2437,8 +2440,8 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             targetRunID: session.runID,
             targetRunAttemptID: owner.attemptID,
             providerText: text,
-            attachments: [],
-            taggedFileAttachments: [],
+            attachments: files,
+            taggedFileAttachments: tags,
             draftText: text,
             optimisticUserItemID: row.id,
             createdAt: Date()
@@ -2544,6 +2547,59 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(session.activeNonCodexTurnTokenAccumulator?.estimatedUserInputTokens, AgentSessionUsageRuntime.estimateRuntimeTokens(for: first))
         XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [AgentSessionUsageRuntime.estimateRuntimeTokens(for: second)])
         await h.host.cancelAgentRun(tabID: session.tabID, origin: .internalLifecycle)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testFileBearingStartupRejectsStaleClaudeEventsWithoutAddingTranscriptError() async throws {
+        let (h, session, controller, listener) = try await spyFixture()
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        let scope = try XCTUnwrap(h.host.runtimeCommand(sessionID: binding.sessionID)).writer.scope
+        let workspaceID = binding.workspaceID
+        let links = try XCTUnwrap(scope.linkExecution)
+        let attachment = AgentFileAttachment(source: .url("https://example.invalid/unsent.png"))
+        let row = AgentChatItem.user("Unsent input", attachments: [attachment], sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let outcome = AgentRunStartOutcomeRecorder()
+        var preparations = 0
+        var successor: AgentRunOwnership?
+        let environment = AgentSessionRunStartRuntime.Environment(
+            currentWorkspaceID: { workspaceID },
+            prepareSession: { exact in
+                preparations += 1
+                guard preparations == 2 else { return }
+                XCTAssertTrue(listener.isCurrent())
+                XCTAssertNotNil(listener.subscription, "Startup has already reserved the original events")
+                exact.installRunID(UUID())
+                successor = exact.beginRunAttempt(source: "test.claude.successor")
+                exact.runState = .running
+                XCTAssertFalse(listener.isCurrent())
+            },
+            availabilityFailure: { _ in nil },
+            bindSession: { _ in .init(sessionID: binding.sessionID, creation: nil) },
+            providerSwitchRefusal: { _ in "Unexpected switch" },
+            input: AgentSessionProviderInputRuntime(skillCatalog: AgentSkillCatalog()),
+            workspacePaths: { [] }, inputWorkspace: { _ in nil }, initialThreadInput: { _ in nil },
+            composition: {
+                XCTFail("The stale startup must not reach the provider")
+                return h.host.test_composeRunService(h.service)
+            }
+        )
+        let result = await scope.startup.start(
+            session: session, initialMessage: row.text, attachments: [attachment],
+            directStartOptions: .init(localComposerCandidate: candidate, initialUserItemID: row.id),
+            startOutcome: outcome, claudeCoordinator: h.host.claudeCoordinator, links: links, environment: environment
+        )
+        if case let .preDispatchRejected(message)? = result {
+            XCTAssertFalse(message.isEmpty)
+        } else {
+            XCTFail("Unsent files need a pre-dispatch rejection for composer recovery")
+        }
+        XCTAssertEqual(preparations, 2)
+        XCTAssertEqual(session.activeRunOwnership, try XCTUnwrap(successor))
+        XCTAssertEqual(session.items.map(\.id), [row.id])
+        let sends = await controller.sentMessages
+        XCTAssertTrue(sends.isEmpty)
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
@@ -3225,8 +3281,58 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
-    func testDefinitivelyUnsentSteerReleasesCompletedProviderWork() async throws {
+    func testStopRestoresHeldClaudeFilesAndTagsOnceWithoutSending() async throws {
+        try await assertHeldClaudeStop(includeTaggedMessage: false)
+        try await assertHeldClaudeStop(includeTaggedMessage: true)
+    }
+
+    private func assertHeldClaudeStop(includeTaggedMessage: Bool) async throws {
         let (h, session, controller, _) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: UUID()))
+        await until("provider starts") { session.runState == .running }
+        let image = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        let tag = AgentTaggedFileAttachment(relativePath: "Note.swift", displayName: "Note.swift")
+        session.isMCPInstructionDispatchInProgress = true
+        session.pendingFileAttachments = [image]
+        XCTAssertEqual(h.host.submitUserTurn(text: "", tabID: session.tabID), .submitted)
+        XCTAssertEqual(session.pendingClaudeSteeringInstructions.first?.attachments, [image])
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        if includeTaggedMessage { try queueSteer("tagged", in: session, service: service, tags: [tag]) }
+        let expectedTags = includeTaggedMessage ? [tag] : []
+        let expectedDraft = includeTaggedMessage ? "tagged\nnewer typing" : "newer typing"
+        session.draftText = "newer typing"
+        session.pendingFileAttachments = [newer]
+
+        await service.cancelRun(tabID: session.tabID, session: session, intent: .userStop, completion: .terminalTeardownCompleted)
+        session.isMCPInstructionDispatchInProgress = false
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        XCTAssertEqual(session.pendingFileAttachments, [image, newer])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, expectedTags)
+        XCTAssertEqual(session.draftText, expectedDraft)
+        session.pendingFileAttachments = [newer]
+        service.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
+        XCTAssertEqual(session.pendingFileAttachments, [newer])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, expectedTags)
+        XCTAssertEqual(session.draftText, expectedDraft)
+        let sends = await controller.sentCount
+        XCTAssertEqual(sends, 0)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testDefinitivelyUnsentSteerReleasesCompletedProviderWork() async throws {
+        try await assertUnsentSteerRecovery(superseded: false)
+    }
+
+    func testSupersededSteerRestoresDequeuedFileAndDraftExactlyOnce() async throws {
+        try await assertUnsentSteerRecovery(superseded: true)
+    }
+
+    private func assertUnsentSteerRecovery(superseded: Bool) async throws {
+        let (h, session, controller, _) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
         let providerID = UUID()
         await controller.setTurnInFlight(true)
         await controller.emit(.providerTurnStarted(turnID: providerID))
@@ -3237,23 +3343,30 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             isSessionCurrent: { $0 === session }, requestUIRefresh: { _, _ in }, scheduleSave: { _ in },
             stageClaudeResumeRecoveryHandoff: { _ in true }, prependPendingHandoff: { text, _ in text },
             qualifyAgentSessionLinkProviderInputRoute: { _, _ in await gate.wait()
-                return .unavailable
+                return superseded ? .superseded : .unavailable
             },
             hasCurrentAgentSessionLinkProviderInputRoute: { _, _ in false },
             decorateAgentSessionLinkPrompt: { text, _, _ in .init(text: text, claim: nil, mustAbortDispatch: false) },
             acquireAgentSessionLinkPhysicalDispatch: { _, _ in true }, recordAgentSessionLinkPhysicalDispatchNotAttempted: { _, _ in },
             recordAgentSessionLinkPhysicalDispatchFailure: { _, _ in }, acceptAgentSessionLinkPromptClaim: { _, _, _ in }
         ), providerBindingService: h.host.providerBindingService)
-        try queueSteer("never sent", in: session, service: h.service)
-        _ = await h.service.submitQueuedClaudeSteeringIfSupported(session: session)
+        let held = AgentFileAttachment(source: .url("https://example.invalid/held.png"))
+        let newer = AgentFileAttachment(source: .url("https://example.invalid/newer.png"))
+        try queueSteer("never sent", in: session, service: service, files: [held])
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
         await until("route qualification is held") { gate.isWaiting }
         await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
         await until("protected answer is consumed") { session.claudeExpectedTurnIDs.isEmpty }
         XCTAssertEqual(session.runState, .running)
+        XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
+        session.draftText = "new typing"
+        session.pendingFileAttachments = [newer]
         gate.open()
         await until("definite refusal releases retained answer") { session.runState == .completed && session.agentTask == nil }
         let count = await controller.sentCount
         XCTAssertEqual(count, 0)
+        XCTAssertEqual(session.pendingFileAttachments, [held, newer])
+        XCTAssertEqual(session.draftText, "never sent\nnew typing")
         await h.host.claudeCoordinator.shutdownClaudeSession(session)
     }
 
@@ -3560,22 +3673,28 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
 
     func testUncertainSteerWriteCannotReplayProtectedProviderSuccess() async throws {
         let (h, session, controller, _) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
         let providerID = UUID()
         await controller.setTurnInFlight(true)
         await controller.emit(.providerTurnStarted(turnID: providerID))
         await until("provider starts") { session.runState == .running }
         let owner = try XCTUnwrap(session.activeRunOwnership)
-        try queueSteer("replacement instruction", in: session, service: h.service)
+        let image = AgentFileAttachment(source: .url("https://example.invalid/attempted.png"))
+        try queueSteer("replacement instruction", in: session, service: service, files: [image])
         let gate = Gate()
         await controller.setFailSendAfterRecord(true)
         await controller.setSendSuspension { await gate.wait() }
-        let accepted = await h.service.submitQueuedClaudeSteeringIfSupported(session: session)
+        let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
         XCTAssertTrue(accepted)
         await until("physical write receipt is held") { gate.isWaiting }
         await controller.emit(.turnsCompleted(turnIDs: [providerID], status: .completed))
         XCTAssertEqual(session.activeRunOwnership, owner)
+        session.draftText = "newer user edit"
         gate.open()
         await until("uncertain write fails and retires instead of replaying success") { session.runState == .failed && session.claudeController == nil && session.agentTask == nil }
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertEqual(session.draftText, "newer user edit")
+        XCTAssertTrue(session.items.contains { $0.text == "replacement instruction" && $0.attachments == [image] })
         XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, owner)
         XCTAssertEqual(session.lastTerminalCommitRevision?.terminalState, .failed)
         try await AsyncTestWait.waitUntil("retired controller cleanup finishes", timeout: 2) { await controller.shutdownCount == 1 }

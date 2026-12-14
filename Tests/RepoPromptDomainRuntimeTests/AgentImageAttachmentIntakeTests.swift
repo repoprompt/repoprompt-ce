@@ -74,25 +74,19 @@ final class AgentAttachmentDropTrackerTests: XCTestCase {
 }
 
 final class AgentImageAttachmentGuardTests: XCTestCase {
-    func testGuardBlocksWithoutTabWhileBusyAndForUnsupportedProviders() {
+    func testGuardAllowsBusyDraftsButRequiresATabAndProviderSupport() {
         XCTAssertNil(AgentImageAttachmentGuard.blockReason(
-            hasTab: true, isAgentBusy: false, providerSupportsImages: true, providerName: "Claude Code"
+            hasTab: true, providerSupportsImages: true, providerName: "Claude Code"
         ))
         XCTAssertEqual(
             AgentImageAttachmentGuard.blockReason(
-                hasTab: false, isAgentBusy: false, providerSupportsImages: true, providerName: "Claude Code"
+                hasTab: false, providerSupportsImages: true, providerName: "Claude Code"
             ),
             .noActiveTab
         )
         XCTAssertEqual(
             AgentImageAttachmentGuard.blockReason(
-                hasTab: true, isAgentBusy: true, providerSupportsImages: true, providerName: "Claude Code"
-            ),
-            .agentBusy
-        )
-        XCTAssertEqual(
-            AgentImageAttachmentGuard.blockReason(
-                hasTab: true, isAgentBusy: false, providerSupportsImages: false, providerName: "Grok Build"
+                hasTab: true, providerSupportsImages: false, providerName: "Grok Build"
             ),
             .providerUnsupported(providerName: "Grok Build")
         )

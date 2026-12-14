@@ -510,6 +510,9 @@ extension AgentModeViewModel {
             scheduledProviderSwitchSubmission?(task)
             return .submitted // Existing sync ingress means scheduled; claimed/MCP callers await it.
         }
+        if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: canonicalHost?.scope.linkExecution ?? linkExecutionRuntime) {
+            return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        }
         // Original attachments remain on the row and in every recovery snapshot. Only the
         // provider-facing list is consumed: prepared bytes must not be read a second time.
         let providerTaggedFiles = preparedTaggedInput == nil ? taggedFilesToSend : []
@@ -679,7 +682,7 @@ extension AgentModeViewModel {
         persistenceRuntime.scheduleSave(for: session)
 
         @MainActor func recoverRejectedPreparedTurn(draftText: String, message: String) {
-            guard preparedTurnIsCurrent(),
+            guard preparedTurnIsCurrent(), session.composerStartCancellation?.isWithdrawn != true,
                   restoreRejectedManualSubmissionComposerState(
                       repromptedText: repromptedText, tabID: tabID, session: session,
                       draftText: draftText, attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
@@ -1029,7 +1032,7 @@ extension AgentModeViewModel {
                     recoverRejectedPreparedTurn(draftText: draftText, message: Self.staleComposerSubmitTargetMessage)
                     return
                 }
-                await startAgentRun(
+                let outcome = await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,
                     attachments: attachmentsToSend,
@@ -1039,6 +1042,9 @@ extension AgentModeViewModel {
                     directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
+                if case let .preDispatchRejected(message)? = outcome, isLocalComposerInput, !attachmentsToSend.isEmpty, composerStart?.isWithdrawn != true {
+                    recoverRejectedPreparedTurn(draftText: composerStart?.didRestoreDraft == true ? "" : restorationDraftText, message: message)
+                }
             }
         } else if case let .steer(steering) = route {
             #if DEBUG
