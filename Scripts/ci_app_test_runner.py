@@ -329,6 +329,8 @@ _USERDEFAULTS_SANDBOX_SHIM_SOURCE = r"""
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sysexits.h>
+#import <unistd.h>
 
 static NSUserDefaults *gIsolatedDefaults = nil;
 static NSString *gIsolatedSuiteName = nil;
@@ -376,25 +378,43 @@ __attribute__((constructor))
 static void rpce_install_isolated_user_defaults(void) {
     @autoreleasepool {
         const char *suite = getenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        NSString *suiteName = suite && *suite ? [NSString stringWithUTF8String:suite] : nil;
         const char *self_path = getenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
         rpce_strip_self_from_dyld_insert(self_path);
         unsetenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
         unsetenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
-        if (!suite || !*suite) {
-            return;
+        if (!suiteName.length) {
+            _exit(EX_CONFIG);
         }
-        NSString *suiteName = [NSString stringWithUTF8String:suite];
-        NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
-        if (!isolated) {
-            return;
+        Class host = [NSUserDefaults class];
+        // The app and MCP test bundles can load into this same process. Publish
+        // only a verified destination so their constructors reuse this object.
+        const void *key = (const void *)sel_registerName("rp_test_isolated_standard_defaults");
+        @synchronized (host) {
+            NSUserDefaults *installed = objc_getAssociatedObject(host, key);
+            if (installed) {
+                if (installed != [NSUserDefaults standardUserDefaults]) {
+                    _exit(EX_CONFIG);
+                }
+                return;
+            }
+            NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+            Method original = class_getClassMethod(host, @selector(standardUserDefaults));
+            if (!isolated || !original) {
+                _exit(EX_CONFIG);
+            }
+            gIsolatedSuiteName = suiteName;
+            gIsolatedDefaults = isolated;
+            method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
+            NSString *probe = NSUUID.UUID.UUIDString;
+            [isolated setObject:probe forKey:probe];
+            BOOL verified = [[[isolated persistentDomainForName:suiteName] objectForKey:probe] isEqual:probe];
+            [isolated removeObjectForKey:probe];
+            if (!verified || [NSUserDefaults standardUserDefaults] != isolated) {
+                _exit(EX_CONFIG);
+            }
+            objc_setAssociatedObject(host, key, isolated, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        Method original = class_getClassMethod([NSUserDefaults class], @selector(standardUserDefaults));
-        if (!original) {
-            return;
-        }
-        gIsolatedSuiteName = suiteName;
-        gIsolatedDefaults = isolated;
-        method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
     }
 }
 """.lstrip()

@@ -1397,12 +1397,20 @@ class TestExecutionTests(unittest.TestCase):
                 "#import <Foundation/Foundation.h>\n"
                 "#include <stdlib.h>\n"
                 "#include <unistd.h>\n"
+                "#ifdef WITH_TEST_BUNDLE\n"
+                "#include \"RepoPromptTestSandboxPreflight.h\"\n"
+                "#endif\n"
                 "int main(int argc, const char *argv[]) {\n"
                 "  @autoreleasepool {\n"
                 "    const char *mine = getenv(\"PROBE_VALUE\");\n"
                 "    NSString *expected = [NSString stringWithUTF8String:mine];\n"
                 "    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];\n"
+                "#ifdef WITH_TEST_BUNDLE\n"
+                "    if (!rp_test_sandbox_preflight_passed() || !rp_test_is_isolated_defaults((__bridge const void *)ud)) return 13;\n"
+                "#endif\n"
+                "    NSString *suite = [NSString stringWithUTF8String:getenv(\"PROBE_SUITE\")];\n"
                 "    [ud setObject:expected forKey:@\"GlobalCustomStorageURL\"];\n"
+                "    if (![[[ud persistentDomainForName:suite] objectForKey:@\"GlobalCustomStorageURL\"] isEqual:expected]) return 14;\n"
                 "    usleep(150000);\n"
                 "    NSString *actual = [ud stringForKey:@\"GlobalCustomStorageURL\"];\n"
                 "    NSString *xctestArg = [ud stringForKey:@\"XCTest\"];\n"
@@ -1419,6 +1427,16 @@ class TestExecutionTests(unittest.TestCase):
                 ["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation", "-o", str(probe_bin), str(probe_m)],
                 check=True,
                 capture_output=True,
+            )
+            # Exercise the same probe once with the shim alone and once with
+            # the actual linked constructor. Both must use the suite the runner owns.
+            preflight = SCRIPT_DIR.parent / "Tests" / "RepoPromptTestSandboxPreflight"
+            mixed = root / "mixed"
+            subprocess.run(
+                ["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation", "-DWITH_TEST_BUNDLE",
+                 "-I", str(preflight / "include"), "-o", str(mixed), str(probe_m),
+                 str(preflight / "RepoPromptTestSandboxPreflight.c"), str(preflight / "RepoPromptTestDefaults.m")],
+                check=True,
             )
             self.assertTrue(runner._is_macho_binary(str(probe_bin)))
             self.assertFalse(runner._is_macho_binary(str(probe_m)))
@@ -1437,8 +1455,10 @@ class TestExecutionTests(unittest.TestCase):
             )
             env_a["PROBE_VALUE"] = "SuiteA-Value"
             env_b["PROBE_VALUE"] = "SuiteB-Value"
+            for env in (env_a, env_b):
+                env["PROBE_SUITE"] = env[runner.USERDEFAULTS_SUITE_ENV]
             p_a = subprocess.Popen([str(probe_bin), "-XCTest", "SuiteA-Value"], env=env_a)
-            p_b = subprocess.Popen([str(probe_bin), "-XCTest", "SuiteB-Value"], env=env_b)
+            p_b = subprocess.Popen([str(mixed), "-XCTest", "SuiteB-Value"], env=env_b)
             try:
                 self.assertEqual(p_a.wait(timeout=15), 0)
                 self.assertEqual(p_b.wait(timeout=15), 0)
