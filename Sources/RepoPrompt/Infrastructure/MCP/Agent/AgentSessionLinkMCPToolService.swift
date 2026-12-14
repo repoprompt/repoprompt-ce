@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // The `agent_session_link` MCP tool surface: argument validation, operation dispatch, the
@@ -759,14 +760,7 @@ struct AgentSessionLinkMCPToolService {
             "notice": .string(Self.untrustedContentNotice),
             "link_set_revision": .int(Int(clamping: inventory.linkSetRevision)),
             "items": .array(page.map { item in
-                .object([
-                    "link_id": .string(item.linkID.uuidString),
-                    "session_id": .string(item.targetSessionID.uuidString),
-                    "name": AgentMCPToolHelpers.stringOrNull(item.displayName),
-                    "capabilities": .array(item.capabilityNames.map { .string($0) }),
-                    "managed": .bool(item.capabilities.contains(.manage)),
-                    "created_by_you": .bool(createdByYou.contains(item.targetSessionID))
-                ])
+                AgentSessionLinkResponseRenderer.inventoryItemValue(item, createdByYou: createdByYou.contains(item.targetSessionID))
             }),
             "has_more": .bool(hasMore),
             "next_cursor": hasMore
@@ -850,6 +844,9 @@ struct AgentSessionLinkMCPToolService {
                 "auto_wake_snooze": AgentSessionLinkResponseRenderer
                     .autoWakeSnoozeValue(snoozes[state.sessionID])
             ]
+            if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+                payload["deep_link"] = .string(url.absoluteString)
+            }
             payload.merge(AgentSessionLinkResponseRenderer.pendingSendFields(
                 pendingSends[state.sessionID] ?? .empty,
                 targetSessionID: state.sessionID

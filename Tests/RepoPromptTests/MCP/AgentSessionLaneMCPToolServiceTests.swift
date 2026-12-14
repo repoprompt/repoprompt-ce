@@ -7,7 +7,8 @@ import XCTest
 final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
     func testCreationReceiptIsFlatAndAllocationRefusalHasNoSessionID() {
         let sessionID = UUID()
-        let receipt = AgentSessionLaneCreateReceipt(
+        let workspaceID = UUID()
+        var receipt = AgentSessionLaneCreateReceipt(
             result: .created,
             sessionID: sessionID,
             sessionName: "Review",
@@ -16,7 +17,8 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
             firstTask: .queued,
             laneCount: 3,
             duplicate: true,
-            workspaceName: "Café \"QA\""
+            workspaceName: "Café \"QA\"",
+            targetWorkspaceID: workspaceID
         )
         let payload = AgentSessionLaneMCPToolService.render(receipt).objectValue
         XCTAssertEqual(payload?["result"]?.stringValue, "created")
@@ -26,6 +28,9 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
         XCTAssertEqual(payload?["duplicate"], .bool(true))
         XCTAssertNil(payload?["link_reason"])
         XCTAssertEqual(payload?["workspace"]?.stringValue, "Café \"QA\"")
+        XCTAssertEqual(payload?["deep_link"], .string("repoprompt-ce://agent/session?workspace_id=\(workspaceID)&session_id=\(sessionID)"))
+        receipt.targetWorkspaceID = nil
+        XCTAssertNil(AgentSessionLaneMCPToolService.render(receipt).objectValue?["deep_link"])
 
         let refused = AgentSessionLaneMCPToolService.render(
             AgentSessionLaneCreateReceipt.refused(.laneLimitReached, laneCount: AgentSessionLanePolicy.agentSessionLaneMaximumCount)
@@ -36,7 +41,9 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
         for reason in [AgentSessionLaneCreateReceipt.Reason.denied, .modelUnavailable, .laneLimitReached] {
             var receipt = AgentSessionLaneCreateReceipt.refused(reason, laneCount: AgentSessionLanePolicy.agentSessionLaneMaximumCount)
             receipt.workspaceName = "Must not leak"
+            receipt.targetWorkspaceID = workspaceID
             XCTAssertNil(AgentSessionLaneMCPToolService.render(receipt).objectValue?["workspace"])
+            XCTAssertNil(AgentSessionLaneMCPToolService.render(receipt).objectValue?["deep_link"])
         }
     }
 
@@ -85,6 +92,7 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
     func testPromptInventoryCarriesCreatedByYouWithoutChangingGrantCapabilities() {
         let observerID = UUID()
         let targetID = UUID()
+        let workspaceID = UUID()
         let inventory = DomainAgentSessionLinkInventory(
             sessionID: observerID,
             linkSetRevision: 1,
@@ -96,11 +104,13 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
                 targetSessionID: targetID,
                 displayName: "Lane",
                 capabilities: DomainAgentSessionLinkCapability.version1,
-                createdAt: Date(timeIntervalSince1970: 0)
+                createdAt: Date(timeIntervalSince1970: 0),
+                targetWorkspaceID: workspaceID
             )]
         )
         let annotated = AgentSessionLinkPromptInventory(inventory) { $0 == targetID }
         XCTAssertEqual(annotated.items.first?.createdByYou, true)
+        XCTAssertEqual(annotated.items.first?.targetWorkspaceID, workspaceID)
         XCTAssertEqual(annotated.items.first?.capabilityNames, inventory.items.first?.capabilityNames)
         XCTAssertEqual(AgentSessionLinkPromptInventory(inventory).items.first?.createdByYou, false)
     }

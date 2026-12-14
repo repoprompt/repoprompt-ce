@@ -810,6 +810,9 @@ package enum AgentSessionLinkPrompts {
         attributes += " capabilities=\"\(escaped(item.capabilityNames.joined(separator: ",")))\""
         attributes += " managed=\"\(item.capabilityNames.contains("manage") ? "true" : "false")\""
         attributes += " created_by_you=\"\(item.createdByYou ? "true" : "false")\""
+        if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: item.targetWorkspaceID, sessionID: item.targetSessionID) {
+            attributes += " deep_link=\"\(escaped(url.absoluteString))\""
+        }
         return "<session \(attributes) />"
     }
 

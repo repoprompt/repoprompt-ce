@@ -479,9 +479,10 @@ extension WindowState {
 
     func navigateAgentDeepLinkTab(
         _ tabID: UUID, sessionID: UUID?, workspaceID: UUID, workspaceLink: Bool = false,
+        lookupIsCurrent: (@MainActor () -> Bool)? = nil,
         existingVisitIntent: UUID? = nil, onDeferredSuccess: (@MainActor () -> Void)? = nil
     ) async -> AgentSessionRouteResult {
-        guard !isClosing, !Task.isCancelled, !workspaceManager.isSwitchingWorkspace,
+        guard lookupIsCurrent?() != false, !isClosing, !Task.isCancelled, !workspaceManager.isSwitchingWorkspace,
               let activeWorkspace = workspaceManager.activeWorkspace,
               activeWorkspace.id == workspaceID
         else {
@@ -494,6 +495,7 @@ extension WindowState {
             return .tabUnavailable
         }
 
+        let lookup = lookupIsCurrent.map { AgentModeViewModel.SessionLookup(isCurrent: $0) }
         let visitRegistry = workspaceLink ? nil : agentModeViewModel.preparedSessionRuntimes
         let visitSessionID = sessionID ?? workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID)
         let visitIntent = existingVisitIntent ?? visitSessionID.flatMap { visitRegistry?.beginRuntimeVisitIntent($0) }
@@ -519,6 +521,7 @@ extension WindowState {
                 workspaceLink: workspaceLink,
                 restoringStashedCarrier: tabIsStashed && !tabIsActive,
                 visitIntent: visitIntent,
+                lookup: lookup,
                 resumePreparedVisit: resume
             )
             guard activationResult == .ready else {
@@ -530,6 +533,12 @@ extension WindowState {
             return .workspaceUnavailable
         }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
+        if let lookupIsCurrent {
+            guard lookupIsCurrent(), let current = workspaceManager.activeWorkspace,
+                  current.composeTabs.contains(where: { $0.id == tabID }) == tabIsActive,
+                  current.stashedTabs.first(where: { $0.tab.id == tabID })?.id == activeWorkspace.stashedTabs.first(where: { $0.tab.id == tabID })?.id
+            else { return .sessionUnavailable }
+        }
         if tabIsStashed {
             guard await promptManager.restoreStashedComposeTab(containingTabID: tabID) != nil else {
                 return .tabUnavailable
@@ -545,6 +554,20 @@ extension WindowState {
               finalWorkspace.id == workspaceID
         else {
             return .workspaceUnavailable
+        }
+        if let lookupIsCurrent {
+            guard lookupIsCurrent() else { return .sessionUnavailable }
+            // A canonical stash has no active runtime until its tab has been restored.
+            if tabIsStashed {
+                let result = await agentModeViewModel.activateRoutedAgentSession(
+                    tabID: tabID, sessionID: sessionID, workspace: finalWorkspace,
+                    workspaceLink: true, lookup: lookup
+                )
+                guard result == .ready else { return agentSessionRouteResult(for: result) }
+            }
+            guard lookupIsCurrent(), agentModeViewModel.sessions[tabID]?.activeAgentSessionID == sessionID else {
+                return .sessionUnavailable
+            }
         }
         if workspaceLink { return .routed }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }

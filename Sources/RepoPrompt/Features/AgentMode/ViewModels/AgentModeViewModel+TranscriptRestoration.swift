@@ -1162,6 +1162,17 @@ extension AgentModeViewModel {
         return activationIsCurrent() && visitIsCurrent() && sessions[tabID] === session ? session : unadmittedSession(tabID: tabID)
     }
 
+    /// The stash has no active writer until restoration. Prepare the transcript before
+    /// changing placement and carry that exact read across the two activation passes.
+    final class SessionLookup {
+        let isCurrent: @MainActor () -> Bool
+        fileprivate var preparedStash: AgentSessionHydrationPayload?
+
+        init(isCurrent: @escaping @MainActor () -> Bool) {
+            self.isCurrent = isCurrent
+        }
+    }
+
     func activateRoutedAgentSession(
         tabID: UUID,
         sessionID: UUID?,
@@ -1169,6 +1180,7 @@ extension AgentModeViewModel {
         workspaceLink: Bool = false,
         restoringStashedCarrier: Bool = false,
         visitIntent: UUID? = nil,
+        lookup: SessionLookup? = nil,
         resumePreparedVisit: (@MainActor (UUID) async -> Void)? = nil
     ) async -> AgentRouteSessionActivationResult {
         let owners = preparedSessionRuntimes
@@ -1231,7 +1243,7 @@ extension AgentModeViewModel {
         let routeOwner = sessionIndexStore.latestSessionIndexOwner
         let routeHost = runtimeHost
         func routeActivationIsCurrent(requiresActiveCarrier: Bool = true) -> Bool {
-            !Task.isCancelled && !isAwaitingWorkspaceAdoption && !hasPreparedForWindowClose && !hasDetachedClosingPresentation
+            lookup?.isCurrent() != false && !Task.isCancelled && !isAwaitingWorkspaceAdoption && !hasPreparedForWindowClose && !hasDetachedClosingPresentation
                 && workspaceManager?.activeWorkspaceID == workspace.id && workspaceManager?.isSwitchingWorkspace == false
                 && sessionIndexStore.latestSessionIndexOwner == routeOwner && runtimeHost === routeHost
                 && (
@@ -1255,8 +1267,22 @@ extension AgentModeViewModel {
                 return true
             }
             guard stashedCarrierIsCurrent() else { return .blockedByActiveDifferentSession }
-            guard let saved = try? await dataService.loadAgentSession(id: sessionID, for: workspace),
-                  saved.id == sessionID else { return .sessionNotFound }
+            let saved: AgentSession
+            if let lookup {
+                let request = AgentSessionHydrationRequest(
+                    workspace: workspace, tabID: tabID, sessionID: sessionID,
+                    resolvedDisplayName: resolvedSessionDisplayName(for: tabID), hasPendingQuestionUI: false,
+                    transcriptViewportState: .liveBottom, isCompressedHistoryRevealed: false, initialPerformanceSnapshot: .empty
+                )
+                guard let prepared = try? await dataService.preparePersistedHydration(request),
+                      prepared.sourceWorkspaceID == workspace.id, prepared.sessionID == sessionID else { return .sessionNotFound }
+                saved = prepared.persistedSession
+                lookup.preparedStash = prepared
+            } else {
+                guard let stored = try? await dataService.loadAgentSession(id: sessionID, for: workspace) else { return .sessionNotFound }
+                saved = stored
+            }
+            guard saved.id == sessionID else { return .sessionNotFound }
             guard stashedCarrierIsCurrent() else { return .blockedByActiveDifferentSession }
             if let storedWorkspaceID = saved.workspaceID, storedWorkspaceID != workspace.id { return .sessionWorkspaceMismatch }
             if let storedTabID = saved.composeTabID, storedTabID != tabID { return .sessionTabMismatch }
@@ -1333,7 +1359,14 @@ extension AgentModeViewModel {
             let routePrepareStartMS = restorePerfRecorder.timestampMSIfEnabled()
         #endif
         do {
-            guard let preparedPayload = try await dataService.preparePersistedHydration(hydrationRequest) else {
+            let prepared: AgentSessionHydrationPayload?
+            if let stash = lookup?.preparedStash {
+                guard workspaceManager?.activeAgentSessionID(forTabID: tabID) == sessionID else { return .sessionTabMismatch }
+                prepared = stash
+            } else {
+                prepared = try await dataService.preparePersistedHydration(hydrationRequest)
+            }
+            guard let preparedPayload = prepared else {
                 #if DEBUG
                     restorePerfRecorder.event(
                         "agentSessionHydration.routeActivationPrepare",
@@ -1411,7 +1444,8 @@ extension AgentModeViewModel {
                 expectedTransition: transitionToken,
                 requiresHydration: true,
                 workspaceLink: workspaceLink,
-                visitIntent: intent
+                visitIntent: intent,
+                bindingCommitIsCurrent: lookup?.isCurrent
             )
         } catch PersistentBindingMutationError.blockedByOwnership {
             return .blockedByActiveDifferentSession
@@ -1422,6 +1456,11 @@ extension AgentModeViewModel {
         guard routeActivationIsCurrent(), visitIsCurrent() else { return .blockedByActiveDifferentSession }
         if workspaceLink, preparedSessionRuntimes?.hasPreparedRuntime(sessionID) == true {
             return .blockedByActiveDifferentSession
+        }
+        // An unchanged binding can skip the rebind commit. End lookup preparation before
+        // publishing hydration readiness for that same binding.
+        if lookup != nil {
+            session.finishPersistentBindingTransition(generation: transitionGeneration)
         }
         prepareSessionForRouteActivation(session)
         guard let binding = session.persistentSessionBindingIdentity else {

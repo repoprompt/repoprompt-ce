@@ -396,6 +396,7 @@ package struct DomainAgentSessionManagedObservationRequirement: Hashable, Sendab
 
 /// One authorized target row: sanitized snapshot plus the successor wait cursor.
 package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
+    package let targetWorkspaceID: UUID?
     package let sessionID: UUID
     package let linkID: UUID
     package let linkGeneration: UInt64
@@ -409,8 +410,10 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
         linkGeneration: UInt64,
         snapshot: DomainAgentSessionObservationSnapshot,
         changeSequence: UInt64,
-        waitCursor: String
+        waitCursor: String,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.sessionID = sessionID
         self.linkID = linkID
         self.linkGeneration = linkGeneration
@@ -423,6 +426,7 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
 // MARK: - Inventory
 
 package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
+    package let targetWorkspaceID: UUID?
     package let sourceScopeID: UUID?
     package let linkID: UUID
     package let generation: UInt64
@@ -442,8 +446,10 @@ package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
         displayName: String?,
         capabilities: Set<DomainAgentSessionLinkCapability>,
         createdAt: Date,
-        sourceScopeID: UUID? = nil
+        sourceScopeID: UUID? = nil,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.sourceScopeID = sourceScopeID
         self.linkID = linkID
         self.generation = generation
