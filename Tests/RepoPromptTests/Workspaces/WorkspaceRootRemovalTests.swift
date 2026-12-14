@@ -24,7 +24,12 @@ import XCTest
                     try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: moved), workspaceID: before.model.id)
                 }
                 let after = try await fixture.capturePassive()
-                assertPassiveConvergence(after, paths: [moved, fixture.rootPaths[1]])
+                // The retained root stays loaded. The relocated root is loaded after it,
+                // while the workspace and visible shells keep the user's original order.
+                assertPassiveConvergence(
+                    after, paths: [moved, fixture.rootPaths[1]],
+                    primaryLoadOrder: [fixture.rootPaths[1], moved]
+                )
                 XCTAssertEqual(after.disk.id, before.disk.id)
                 XCTAssertEqual(after.disk.name, before.disk.name)
                 XCTAssertEqual(after.disk.composeTabs.map(\.id), before.disk.composeTabs.map(\.id))
@@ -1313,13 +1318,14 @@ import XCTest
 
         private func assertPassiveConvergence(
             _ capture: WorkspaceAuthorityRootTestFixture.Capture, paths: [String],
+            primaryLoadOrder: [String]? = nil,
             file: StaticString = #filePath, line: UInt = #line
         ) {
             XCTAssertEqual(capture.model.repoPaths, paths, "manager roots", file: file, line: line)
             let working = try? JSONDecoder().decode(WorkspaceModel.self, from: capture.canonical.document.documentBytes)
             XCTAssertEqual(working?.repoPaths, paths, "canonical working roots", file: file, line: line)
             XCTAssertEqual(capture.disk.repoPaths, paths, "saved disk roots", file: file, line: line)
-            XCTAssertEqual(capture.primaryRoots.map(\.standardizedFullPath), paths, "primary store roots", file: file, line: line)
+            XCTAssertEqual(capture.primaryRoots.map(\.standardizedFullPath), primaryLoadOrder ?? paths, "primary store roots", file: file, line: line)
             XCTAssertEqual(capture.shellPaths, paths, "visible shell order", file: file, line: line)
             XCTAssertEqual(capture.readinessObservation.requestedRoots.map(\.standardizedFullPath), paths, "passive ordered coverage", file: file, line: line)
             XCTAssertEqual(capture.shellIDs, capture.readinessObservation.requestedRoots.map(\.id), "passive exact shell/store IDs", file: file, line: line)
