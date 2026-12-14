@@ -133,12 +133,26 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         let current = try XCTUnwrap(next?.routingWaitGeneration)
         XCTAssertNotEqual(oldGeneration, current)
         XCTAssertNotEqual(first?.runBindingTicket, next?.runBindingTicket)
+        #if DEBUG
+            let lateCommit = try await lease.debugAcknowledgeCommittedRoute(XCTUnwrap(first))
+            XCTAssertEqual(lateCommit, .revocationFenced)
+            let pending = await lease.currentRoutingTerminalOutcome()
+            XCTAssertNil(pending)
+        #endif
         await MCPRoutingWaiter.notifyRouted(runID: runID, generation: oldGeneration, connectionID: UUID())
         let stale = await lease.currentRoutingTerminalOutcome()
         XCTAssertNil(stale)
         await MCPRoutingWaiter.notifyRouted(runID: runID, generation: current, connectionID: UUID())
         let outcome = await observation.value
         XCTAssertEqual(outcome, .routed)
+        let confirmed = await lease.confirmDiscoveryCompletion()
+        XCTAssertTrue(confirmed)
+
+        // A retry can still replace the provider after the waiter finishes.
+        let replacedAgain = await lease.reinstallPolicyForReplacementProcess()
+        XCTAssertTrue(replacedAgain)
+        let inherited = await lease.confirmDiscoveryCompletion()
+        XCTAssertFalse(inherited, "An unrouted replacement cannot inherit the earlier provider's success")
         await lease.finishOwnedProviderRouting()
         let afterCleanup = await MCPRoutingWaiter.generation(runID: runID)
         XCTAssertNil(afterCleanup)

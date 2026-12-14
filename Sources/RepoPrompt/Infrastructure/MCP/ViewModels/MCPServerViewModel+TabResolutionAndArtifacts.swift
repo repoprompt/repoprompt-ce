@@ -766,20 +766,44 @@ extension MCPServerViewModel {
         return true
     }
 
-    /// Initial visible composition borrows this real context owner until route drain releases its
-    /// catalog. This is never installed on the owner's own legacy catalog (which would self-retain),
-    /// and never constructs a presentation for a saved target. The same methods perform the work.
+    /// Discovery on a window now owns its registration just like an independent
+    /// route. Only a borrowed route must retain the context owner through drain.
+    /// The window already owns its own resources and must never retain itself.
     @MainActor
-    func makeRunRouting(route routeResources: MCPHostRouteResources) -> MCPHostRouteResources.RunRouting {
-        precondition(routeResources !== self.routeResources)
-        return .init(
-            install: { [weak self] routeResources, receipt, connectionID, clientName, tabID in
-                guard let self, receipt.routeOwner === routeResources, !receipt.isConsumed,
-                      routeResources.retainContextCleanupOwner(self) else { return nil }
+    func makeRunRouting(route origin: MCPHostRouteResources) -> MCPHostRouteResources.RunRouting {
+        .init(
+            install: { [weak self, weak origin] routeResources, receipt, connectionID, clientName, tabID in
+                guard let self, origin === routeResources, receipt.routeOwner === routeResources, !receipt.isConsumed,
+                      routeResources === self.routeResources || routeResources.retainContextCleanupOwner(self) else { return nil }
                 defer { routeResources.releaseContextOwnerIfUnregisteredAndDrained() }
                 let token: PendingPolicyRunIDMappingToken?
                 var workspaceID: UUID?
-                if let tabID {
+                let bindings = routeResources.runRouteBindings
+                let detached = bindings.detachedContextBuilderTabContextByRunID[receipt.runID]
+                let previous = bindings.connectionIDByRunID[receipt.runID]
+                let live = previous.flatMap { bindings.tabContextByConnectionID[$0] }
+                // A restarted discovery child continues the run's selection. Looking up
+                // the visible tab here would discard work already done by its predecessor.
+                if routeResources === self.routeResources, let context = detached?.context ?? live {
+                    guard context.runID == receipt.runID, context.windowID == receipt.routeID,
+                          tabID == nil || tabID == context.tabID,
+                          previous.map({ detached == nil && bindings.hasCurrentMapping(runID: receipt.runID, connectionID: $0) }) ?? true,
+                          var resumed = installFrozenTabContext(
+                              route: routeResources, clientID: connectionID.uuidString, clientName: clientName,
+                              context: context, signalRouting: false, deferRunIDReplacementForPendingPolicy: true,
+                              cleanupReceipt: receipt
+                          )
+                    else { return nil }
+                    if let previous, resumed.displacedPendingPolicyTokenID != nil {
+                        // Rollback deliberately cannot revive an older policy token. Keep
+                        // its last selection as data only, without restoring admission.
+                        resumed.detachedDiscovery = .init(connectionID: previous, context: context)
+                    } else {
+                        resumed.detachedDiscovery = bindings.detachedContextBuilderTabContextByRunID.removeValue(forKey: receipt.runID)
+                    }
+                    token = resumed
+                    workspaceID = context.workspaceID
+                } else if let tabID {
                     guard let resolved = workspaceManager?.resolveComposeTabRoutingSnapshot(for: tabID, captureActiveUIState: false) else { return nil }
                     workspaceID = resolved.workspaceID
                     token = installTabContext(
@@ -798,16 +822,16 @@ extension MCPServerViewModel {
                 guard let token else { return nil }
                 return .init(token: token, workspaceID: workspaceID, tabID: routeResources.runRouteBindings.tabContextByConnectionID[connectionID]?.tabID)
             },
-            rollback: { [weak self] routeResources, token, clientName, generation in
-                guard let self else { return nil }
+            rollback: { [weak self, weak origin] routeResources, token, clientName, generation in
+                guard let self, origin === routeResources else { return nil }
                 defer { routeResources.releaseContextOwnerIfUnregisteredAndDrained() }
                 return rollbackPendingPolicyRunIDMapping(
                     route: routeResources, token, clientName: clientName, windowID: routeResources.identity.routeID,
                     signalRoutingFailure: false, routingWaitGeneration: generation
                 )
             },
-            removeContext: { [weak self] routeResources, receipt, connectionID in
-                guard let self else { return }
+            removeContext: { [weak self, weak origin] routeResources, receipt, connectionID in
+                guard let self, origin === routeResources else { return }
                 removeTabContext(
                     route: routeResources, forConnectionID: connectionID, clientName: nil,
                     windowID: receipt.routeID, runID: receipt.runID, removeQueuedPendingContext: false
@@ -936,6 +960,11 @@ extension MCPServerViewModel {
                 runID: token.runID,
                 removeQueuedPendingContext: false
             )
+            if let detached = token.detachedDiscovery,
+               routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[token.runID] == nil
+            {
+                routeResources.runRouteBindings.detachedContextBuilderTabContextByRunID[token.runID] = detached
+            }
             if let promotedContextToRestore {
                 _ = routeResources.runRouteBindings.pendingRunScopedTabContexts.enqueueReplacing(
                     promotedContextToRestore.context,

@@ -1050,11 +1050,16 @@ extension ContextBuilderAgentViewModel {
         record: ContextBuilderRunRecord
     ) async -> ContextBuilderRunTerminalOutcome {
         var discoveryLease: MCPBootstrapLease?
+        var finishedDiscovery = false
         return await AsyncScope.withCleanup({}, cleanup: { [weak self, weak record] in
-            if let self, let record {
-                await clearTabContextForAgent(agent: record.agentKind, runID: record.runID)
+            if finishedDiscovery {
+                await discoveryLease?.finishOwnedProviderRouting()
+            } else {
+                await discoveryLease?.failAndCleanup()
             }
-            await discoveryLease?.finishOwnedProviderRouting()
+            if let self, let record {
+                discardDiscoveryContext(agent: record.agentKind, runID: record.runID)
+            }
         }) { [weak self, weak record] in
             guard let self, let record, acceptsEvents(from: record) else { return .cancelled }
             let session = record.session
@@ -1119,14 +1124,12 @@ extension ContextBuilderAgentViewModel {
             }
 
             guard acceptsEvents(from: record) else {
-                await lease.failAndCleanup()
                 return .cancelled
             }
 
             activeAgentRuns.insert(runID)
             if let workspaceContext = record.workspaceContext {
                 guard let clientName = record.agentKind.mcpClientNameHint else {
-                    await lease.failAndCleanup()
                     return .failed("Failed to identify the nested Context Builder MCP client.")
                 }
                 _ = mcpServer.installFrozenTabContext(
@@ -1137,7 +1140,6 @@ extension ContextBuilderAgentViewModel {
                 )
             } else if let configuration = record.mcpConfiguration {
                 guard let clientName = record.agentKind.mcpClientNameHint else {
-                    await lease.failAndCleanup()
                     return .failed("Failed to identify the nested Context Builder MCP client.")
                 }
                 var nestedContext = configuration.nestedTabContext
@@ -1155,15 +1157,12 @@ extension ContextBuilderAgentViewModel {
                 try await validateStartupContext(record.workspaceContext)
                 try Task.checkCancellation()
             } catch is CancellationError {
-                await lease.failAndCleanup()
                 return .cancelled
             } catch {
-                await lease.failAndCleanup()
                 guard acceptsEvents(from: record) else { return .cancelled }
                 return .failed(error.localizedDescription)
             }
             guard acceptsEvents(from: record) else {
-                await lease.failAndCleanup()
                 return .cancelled
             }
 
@@ -1197,7 +1196,6 @@ extension ContextBuilderAgentViewModel {
             }
             guard record.installProvider(provider) else {
                 await provider.dispose()
-                await lease.failAndCleanup()
                 return .cancelled
             }
 
@@ -1215,7 +1213,6 @@ extension ContextBuilderAgentViewModel {
                         agentKind: record.agentKind
                     )
                     guard acceptsEvents(from: record) else {
-                        await lease.failAndCleanup()
                         return .cancelled
                     }
                 }
@@ -1226,7 +1223,6 @@ extension ContextBuilderAgentViewModel {
                 try await validateStartupContext(record.workspaceContext, phase: .launchRevalidation)
                 try Task.checkCancellation()
                 guard acceptsEvents(from: record) else {
-                    await lease.failAndCleanup()
                     return .cancelled
                 }
                 #if DEBUG
@@ -1249,14 +1245,17 @@ extension ContextBuilderAgentViewModel {
                         stream, record: record, lease: lease
                     )
                 }
-                guard streamOutcome == .completed else {
-                    return streamOutcome
+                guard streamOutcome == .completed else { return streamOutcome }
+                guard await lease.confirmDiscoveryCompletion() else {
+                    return .failed(ContextBuilderMCPRoutingError.completedWithoutRoute(
+                        agentDisplayName: record.agentKind.displayName,
+                        clientName: record.agentKind.mcpClientNameHint ?? record.agentKind.displayName
+                    ).localizedDescription)
                 }
+                finishedDiscovery = true
             } catch is CancellationError {
-                await lease.failAndCleanup()
                 return .cancelled
             } catch {
-                await lease.failAndCleanup()
                 guard acceptsEvents(from: record) else { return .cancelled }
                 if let readinessError = error as? ContextBuilderWorkspaceContextError {
                     return .failed(readinessError.localizedDescription)

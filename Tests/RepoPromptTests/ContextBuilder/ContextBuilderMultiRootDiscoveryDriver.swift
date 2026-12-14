@@ -258,8 +258,19 @@ import XCTest
             let policies = await network.debugPendingPolicySnapshot(for: name)
             XCTAssertEqual(policies.count(where: { $0.runID == runID && $0.purpose == .discoverRun }), 1)
             _ = try activeTabID(forRunID: runID)
-            await network.registerExpectedAgentPID(getpid(), for: name, runID: runID)
-            return try await connect(name: name, purpose: .discoverRun)
+            // The injected provider has no process launcher. Supply the same
+            // registration as the real discovery child, including its v3 ticket.
+            let current = await network.runPolicyStateByRunID[runID]?.cleanupReceipt
+            let registration = try XCTUnwrap(current)
+            XCTAssertTrue(registration.routeOwner === window.mcpServer.routeResources)
+            let ticket = try XCTUnwrap(registration.runBindingTicket)
+            await network.registerExpectedAgentPID(getpid(), for: name, runID: runID, registration: registration)
+            let child = try await connect(name: name, purpose: .discoverRun, ticket: ticket)
+            let owner = window.mcpServer.runRouteBindings.cleanupOwnership(for: child.connectionID)
+            XCTAssertEqual(owner?.policyID, registration.policyID)
+            let bound = await network.ownedRunRoutingRegistration(for: child.connectionID)
+            XCTAssertTrue(bound == registration, "Only the pending discovery registration may own the child")
+            return child
         }
 
         func installAdditionalTab(name: String = "Concurrent") async throws -> UUID {
@@ -315,13 +326,13 @@ import XCTest
                 .promptText
         }
 
-        func connect(name: String, purpose: MCPRunPurpose) async throws -> RoutedConnection {
-            let connection = try await Self.openConnection(name: name, purpose: purpose)
+        func connect(name: String, purpose: MCPRunPurpose, ticket: String? = nil) async throws -> RoutedConnection {
+            let connection = try await Self.openConnection(name: name, purpose: purpose, ticket: ticket)
             connections.append(connection)
             return connection
         }
 
-        static func openConnection(name: String, purpose: MCPRunPurpose) async throws -> RoutedConnection {
+        static func openConnection(name: String, purpose: MCPRunPurpose, ticket: String? = nil) async throws -> RoutedConnection {
             var descriptors = [Int32](repeating: -1, count: 2)
             guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENFILE)
@@ -346,6 +357,9 @@ import XCTest
             let transport = try UnixSocketMCPTransport(connectedFD: descriptors[1], connectionID: id, correlationConnectionID: token)
             descriptors[1] = -1
             await network.debugInstallDirectAdmissionConnectionForTesting(connectionID: id, connection: server, pendingClientID: name)
+            if let ticket {
+                await network.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: id)
+            }
             _ = await network.debugInstallConnectionLimiterForTesting(connectionID: id)
             let connection = RoutedConnection(client: Client(name: name, version: "1.0"), connectionID: id, server: server)
             do {

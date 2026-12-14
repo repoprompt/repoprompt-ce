@@ -555,6 +555,7 @@ actor MCPBootstrapLease {
         acpLeaseLog("[ACP-Runner] lease run=\(spec.runID) gate=\(spec.gateID) reinstalling connection policy for a replacement provider process")
         let previousReceipt = cleanupReceipts.last
         let operation = Task {
+            defer { self.policyReinstallOperation = nil }
             if self.routingOwner != nil {
                 // The old process retains its original registration, including its waiter.
                 // A replacement must never borrow that generation after old-process shutdown.
@@ -565,7 +566,6 @@ actor MCPBootstrapLease {
         }
         policyReinstallOperation = operation
         await operation.value
-        policyReinstallOperation = nil
         guard routingOwner == nil || cleanupReceipts.last != previousReceipt else { return false }
         policyInstalled = true
         guard !shouldAbortAcquire else { return false }
@@ -650,7 +650,12 @@ actor MCPBootstrapLease {
             guard !Task.isCancelled, !cleanupRequested else { return .cancelled }
             guard generation == routingWaitGeneration else { continue }
             await progress.finish(with: outcome)
-            if generation == routingWaitGeneration { return outcome }
+            guard generation == routingWaitGeneration else { continue }
+            #if DEBUG
+                await recordDiagnosticEvent("route_wait_completed", fields: ["outcome": String(describing: outcome)])
+                guard generation == routingWaitGeneration else { continue }
+            #endif
+            return outcome
         }
         return .cancelled
     }
@@ -679,18 +684,54 @@ actor MCPBootstrapLease {
         )
     }
 
+    /// A stream can outlive its first routed helper. If the provider retried,
+    /// the first helper's terminal event cannot authorize a later attempt.
+    func confirmDiscoveryCompletion() async -> Bool {
+        guard !cleanupRequested, !Task.isCancelled, spec.purpose == .discoverRun else { return false }
+        await policyReinstallOperation?.value
+        guard !cleanupRequested, !Task.isCancelled, policyReinstallOperation == nil else { return false }
+        guard routingOwner != nil else { return true }
+        guard let current = cleanupReceipts.last, ownsCurrentRegistration(current) else { return false }
+        guard cleanupReceipts.count > 1 else { return true }
+        let routed = await currentRoutingTerminalOutcome()?.routed == true
+        guard ownsCurrentRegistration(current) else { return false }
+        if !routed {
+            guard await resolveRouteAuthorityAtProviderCompletion() == .committed else { return false }
+        }
+        return ownsCurrentRegistration(current) && !Task.isCancelled
+    }
+
     /// Resolves a provider-boundary race through the same route authority used by bounded waits.
     /// Re-signaling a confirmed route prevents notification lag from parking the indefinite waiter.
     func resolveRouteAuthorityAtProviderCompletion() async -> MCPRunRouteAuthorityDecision {
-        let decision = await resolveRouteAuthority()
-        if decision == .committed {
-            if routingOwner == nil { await MCPRoutingWaiter.notifyRouted(runID: spec.runID) }
-            else if let generation = routingWaitGeneration {
-                await MCPRoutingWaiter.notifyRouted(runID: spec.runID, generation: generation)
-            }
+        guard routingOwner != nil else {
+            let decision = await resolveRouteAuthority()
+            if decision == .committed { await MCPRoutingWaiter.notifyRouted(runID: spec.runID) }
+            return decision
         }
-        return decision
+        guard let current = cleanupReceipts.last, ownsCurrentRegistration(current),
+              await resolveRouteAuthority() == .committed else { return .revocationFenced }
+        return await acknowledgeCommittedRoute(current)
     }
+
+    private func ownsCurrentRegistration(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
+        !cleanupRequested && policyReinstallOperation == nil && !receipt.isConsumed
+            && cleanupReceipts.last == receipt && receipt.routingWaitGeneration == routingWaitGeneration
+    }
+
+    /// The network decision belongs to the registration sampled before the actor
+    /// hop. Never borrow the waiter assigned to a later installation.
+    private func acknowledgeCommittedRoute(_ receipt: MCPRunRoutingCleanupReceipt) async -> MCPRunRouteAuthorityDecision {
+        guard ownsCurrentRegistration(receipt), let generation = receipt.routingWaitGeneration else { return .revocationFenced }
+        await MCPRoutingWaiter.notifyRouted(runID: spec.runID, generation: generation)
+        return ownsCurrentRegistration(receipt) ? .committed : .revocationFenced
+    }
+
+    #if DEBUG
+        func debugAcknowledgeCommittedRoute(_ receipt: MCPRunRoutingCleanupReceipt) async -> MCPRunRouteAuthorityDecision {
+            await acknowledgeCommittedRoute(receipt)
+        }
+    #endif
 
     private func releaseRouting(
         selection: RoutingWaitSelection,
