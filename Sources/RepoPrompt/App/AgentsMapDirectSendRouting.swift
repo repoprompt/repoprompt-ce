@@ -65,6 +65,19 @@ enum AgentsMapDirectSendRouting {
         let writer: AgentSessionRuntimeStore.Command
     }
 
+    /// A writer may outlive a tab. Count physical claims, including stashes and same-ID
+    /// duplicates, every time an already resolved target crosses a dispatch boundary.
+    private static func ownsOpenTab(_ target: Wire.Target, in manager: WorkspaceManagerViewModel) -> Bool {
+        guard manager.isInitialized, manager.activeWorkspaceID == target.workspaceID,
+              let owner = manager.composeTabCarrierWorkspace(workspaceID: target.workspaceID),
+              !owner.workspace.composeTabsDecodeWasLossy
+        else { return false }
+        let claims = manager.sessionCarriers(sessionIDs: [target.sessionID], tabIDs: [target.tabID])
+        guard claims.count == 1, let claim = claims.first else { return false }
+        return claim.stashedTabID == nil && claim.workspaceID == target.workspaceID
+            && claim.tab.id == target.tabID && claim.tab.activeAgentSessionID == target.sessionID
+    }
+
     private static func capture(
         window: WindowState, session: AgentTabSession, sessionID: UUID, epoch: UUID
     ) -> Result<Capture, CaptureFailure> {
@@ -86,6 +99,9 @@ enum AgentsMapDirectSendRouting {
                   sessionID: endpoint.sessionID, appEpoch: epoch, persistentBindingGeneration: generation,
                   bindingTransitionGeneration: endpoint.bindingTransitionGeneration
               ) else { return .failure(.init(.targetChanged)) }
+        guard let manager = model.workspaceManager, ownsOpenTab(target, in: manager) else {
+            return .failure(.init(.targetChanged))
+        }
         return .success(Capture(target: target, resident: resident, writer: writer))
     }
 
@@ -128,7 +144,7 @@ enum AgentsMapDirectSendRouting {
         ) { [weak window, weak model, weak workspaceManager, weak session] in
             guard let window, let model, let workspaceManager, let session else { return false }
             return windows.agentsMapVisualWindow(withID: expected.windowID) === window && window.mcpServer.windowToolsEnabled
-                && model.workspaceManager === workspaceManager && workspaceManager.activeWorkspaceID == expected.workspaceID
+                && model.workspaceManager === workspaceManager && ownsOpenTab(expected, in: workspaceManager)
                 && model.runtimeHost.routeID == capturedEndpoint.windowID
                 && model.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID) == capturedEndpoint
                 && ((try? model.authoritativeLiveSession(for: expected.sessionID)) === session)

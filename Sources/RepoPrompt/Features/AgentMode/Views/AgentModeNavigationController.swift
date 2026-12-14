@@ -5,17 +5,15 @@ final class AgentModeNavigationController: ObservableObject {
     @Published var columnVisibility: NavigationSplitViewVisibility = .all
     @Published var preferredColumn: NavigationSplitViewColumn = .sidebar
 
-    init(isSystemWorkspaceMode: Bool) {
-        _ = isSystemWorkspaceMode
-    }
+    init() {}
 
     func onAppear(
-        isSystem: Bool,
+        isEmptyWorkspace: Bool,
         windowState: WindowState,
         agentModeVM: AgentModeViewModel
     ) {
         agentModeVM.setAgentModeActive(true)
-        applyWorkspaceMode(isSystem: isSystem, windowState: windowState, agentModeVM: agentModeVM)
+        applyWorkspaceMode(isEmptyWorkspace: isEmptyWorkspace, windowState: windowState, agentModeVM: agentModeVM)
     }
 
     func onDisappear(windowState: WindowState, agentModeVM: AgentModeViewModel) {
@@ -24,21 +22,21 @@ final class AgentModeNavigationController: ObservableObject {
     }
 
     func onWorkspaceModeChanged(
-        isSystem: Bool,
+        isEmptyWorkspace: Bool,
         windowState: WindowState,
         agentModeVM: AgentModeViewModel
     ) {
-        applyWorkspaceMode(isSystem: isSystem, windowState: windowState, agentModeVM: agentModeVM)
+        applyWorkspaceMode(isEmptyWorkspace: isEmptyWorkspace, windowState: windowState, agentModeVM: agentModeVM)
     }
 
     private func applyWorkspaceMode(
-        isSystem: Bool,
+        isEmptyWorkspace: Bool,
         windowState: WindowState,
         agentModeVM: AgentModeViewModel
     ) {
         // Keep sidebar visibility stable across onboarding / no-workspace transitions.
         // Those screens are full-screen, so we avoid mutating split-view state here.
-        if isSystem {
+        if isEmptyWorkspace {
             windowState.setAgentTitlebarAccessoryVisible(false)
             return
         }

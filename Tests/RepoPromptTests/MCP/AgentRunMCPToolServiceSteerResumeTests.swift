@@ -279,6 +279,44 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertFalse(registered)
     }
 
+    func testDirectSendRequiresMatchingChannelAndRejectsUnregisteredConnections() async {
+        let map = AgentsMapDirectSend.clientName
+        let external = ExternalClientSend.clientName
+        for channel in [map, external] {
+            XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: channel, initialized: channel))
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: nil, initialized: channel))
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: "codex", initialized: channel))
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: channel, initialized: "codex"))
+            let service = await ServerNetworkManager.shared.admittedDirectSendService(connectionID: UUID(), clientName: channel)
+            XCTAssertNil(service)
+        }
+        XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: map, initialized: external))
+        XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: external, initialized: map))
+        XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: "helper", initialized: "codex"))
+    }
+
+    func testDirectSendRejectsProviderFromAnIndependentRoute() async throws {
+        let network = ServerNetworkManager.shared
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+        let runID = UUID()
+        let name = "provider-\(runID)"
+        let installed = await network.installClientConnectionPolicy(
+            for: name, windowID: route.identity.routeID, restrictedTools: [], runID: runID,
+            purpose: .agentModeRun, routingOwner: route
+        )
+        let registration = try XCTUnwrap(installed)
+        addTeardownBlock { await network.cleanupRunRoutingState(ownedBy: registration) }
+        let peer = MCPApprovalProcessIdentity(
+            pid: getpid(), parentPID: getppid(), effectiveUID: geteuid(),
+            startSeconds: 1, startMicroseconds: 5, executablePath: "/test/provider"
+        )
+        await network.registerExpectedAgentPID(peer.pid, for: name, runID: runID, registration: registration)
+        let expected = await network.expectedAgentPIDs(for: name, runID: runID)
+        XCTAssertTrue(expected.contains(peer.pid))
+        let independent = await network.isIndependentAgentsMapPeer(peer)
+        XCTAssertFalse(independent)
+    }
+
     func testAgentsMapUsesExactResidentInstructionWithoutConsumingDraft() async throws {
         let window = try await makeWindow()
         let model = window.agentModeViewModel
@@ -496,6 +534,37 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertEqual(target.workspaceID, resident.endpoint.workspaceID)
         XCTAssertEqual(target.tabID, session.tabID)
         XCTAssertEqual(target.sessionID, sessionID)
+
+        // Keep the runtime writer alive while the visible tab changes underneath it.
+        // Neither a new lookup nor an old wire target may reach the waiting provider.
+        let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == target.workspaceID })
+        let original = manager.workspaces
+        let carryingTab = try XCTUnwrap(original[workspaceIndex].composeTabs.first { $0.id == target.tabID })
+        let before = session.items.map(\.id)
+        for placement in ["removed", "stashed", "duplicate", "duplicate workspace", "lossy"] {
+            var changed = original
+            var withoutTab = original[workspaceIndex]
+            withoutTab.composeTabs.removeAll { $0.id == target.tabID }
+            switch placement {
+            case "removed": changed[workspaceIndex] = withoutTab
+            case "stashed":
+                withoutTab.stashedTabs.append(StashedTab(tab: carryingTab))
+                changed[workspaceIndex] = withoutTab
+            case "duplicate": changed[workspaceIndex].composeTabs.append(carryingTab)
+            case "duplicate workspace": changed.append(withoutTab)
+            case "lossy": changed[workspaceIndex].composeTabsDroppedDuringDecode = 1
+            default: return XCTFail("Unexpected test case")
+            }
+            manager.workspaces = changed
+            let lookupReply = await service.handle(.resolve(lookup))
+            let reply = await service.handle(.submit(id: UUID(), target: target, text: "stale target"))
+            manager.workspaces = original
+            guard case .resolve(.closedOrMissing, nil, _) = lookupReply,
+                  case .receipt(_, .closedOrMissing, false, false, false, nil, nil, _) = reply
+            else { return XCTFail("Direct send accepted a \(placement) tab") }
+            XCTAssertEqual(session.items.map(\.id), before)
+            XCTAssertNotNil(session.instructionContinuation)
+        }
 
         let agentsMapRequestID = UUID()
         let agentsMapReply = await service.handle(.submit(id: agentsMapRequestID, target: target, text: "hello from agents map"))

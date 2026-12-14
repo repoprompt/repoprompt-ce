@@ -1167,9 +1167,8 @@ extension WorkspaceFilesViewModel {
         ) {
             deltaReplayChunkSizeOverride = chunkSize
             deltaReplayInterChunkDelayNanosecondsOverride = interChunkDelayNanoseconds
-            let store = workspaceFileContextStore
-            Task { [store] in
-                await store.updateDeferredReplayImmediateChunkSizeOverride(chunkSize)
+            Task { [deferredReplay] in
+                await deferredReplay.updateImmediateReplayChunkSizeOverride(chunkSize)
             }
         }
 
@@ -1183,9 +1182,8 @@ extension WorkspaceFilesViewModel {
                 // Tests that need replay ingress should feed deltas through receiveWatcherFileSystemDeltasForTesting.
                 let rootKey = folder.standardizedFullPath
                 let replayIngressGeneration = advanceRootReplayIngressGeneration(forRootKey: rootKey)
-                let store = workspaceFileContextStore
-                Task { [store] in
-                    await store.registerDeferredReplayRootGeneration(replayIngressGeneration, forRootKey: rootKey)
+                Task { [deferredReplay] in
+                    await deferredReplay.registerActiveRootGeneration(replayIngressGeneration, forRootKey: rootKey)
                 }
             }
             rebuildFileHierarchyIndex(for: folder)
@@ -1197,7 +1195,7 @@ extension WorkspaceFilesViewModel {
             let rootKey = folder.standardizedFullPath
             let generation = currentRootReplayIngressGeneration(forRootKey: rootKey)
                 ?? advanceRootReplayIngressGeneration(forRootKey: rootKey)
-            await workspaceFileContextStore.registerDeferredReplayRootGeneration(generation, forRootKey: rootKey)
+            await deferredReplay.registerActiveRootGeneration(generation, forRootKey: rootKey)
             return generation
         }
 
@@ -1207,7 +1205,7 @@ extension WorkspaceFilesViewModel {
             forRootFolder folder: FolderViewModel,
             capturedGeneration: UInt64
         ) async {
-            let ingress = await workspaceFileContextStore.ingestDeferredReplayLiveDeltas(
+            let ingress = await deferredReplay.ingestLiveDeltas(
                 deltas,
                 forRootKey: folder.standardizedFullPath,
                 rootGeneration: capturedGeneration
@@ -1239,7 +1237,7 @@ extension WorkspaceFilesViewModel {
 
         @MainActor
         func enqueuePendingDeltasForTesting(_ deltas: [FileSystemDelta], forRootFolder folder: FolderViewModel) async {
-            _ = await workspaceFileContextStore.enqueueDeferredReplayDeltas(deltas, forRootKey: folder.standardizedFullPath)
+            _ = await deferredReplay.enqueueDeferredDeltas(deltas, forRootKey: folder.standardizedFullPath)
         }
 
         @MainActor
@@ -1268,13 +1266,13 @@ extension WorkspaceFilesViewModel {
 
         @MainActor
         func pendingDeltaCountForTesting(forRootFolder folder: FolderViewModel) async -> Int {
-            await workspaceFileContextStore.pendingDeferredReplayDeltaCount(forRootKey: folder.standardizedFullPath)
+            await deferredReplay.pendingDeltaCount(forRootKey: folder.standardizedFullPath)
         }
 
         #if DEBUG
             @MainActor
             func deferredReplayBufferDiagnosticsForTesting() async -> DeferredReplayBufferDiagnostics {
-                await workspaceFileContextStore.deferredReplayDiagnosticsSnapshot()
+                await deferredReplay.diagnosticsSnapshot()
             }
         #endif
 
@@ -1285,7 +1283,7 @@ extension WorkspaceFilesViewModel {
                     await task.value
                     continue
                 }
-                if await !(workspaceFileContextStore.hasDeferredReplayPendingWork()), !isReplayingDeltas {
+                if await !(deferredReplay.hasPendingWork()), !isReplayingDeltas {
                     return
                 }
                 await Task.yield()

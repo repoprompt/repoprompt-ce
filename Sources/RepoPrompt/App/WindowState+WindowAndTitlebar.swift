@@ -27,6 +27,34 @@ extension WindowState {
         update(window)
     }
 
+    /// Only the exact request which provisioned an empty navigation window can
+    /// discard it. An explicit New Window or a claimed restore slot never qualifies.
+    func discardUnusedNavigationWindow() {
+        guard case let .mcp(requestID) = openIntent else { return }
+        unusedNavigationRequest = requestID
+        finishNavigationCleanup()
+    }
+
+    func finishNavigationCleanup() {
+        if takeNavigationCloseIfReady(attached: nsWindow != nil) { requestClose() }
+    }
+
+    func takeNavigationCloseIfReady(attached: Bool) -> Bool {
+        guard let request = unusedNavigationRequest else { return false }
+        guard openIntent == .mcp(requestID: request), !isClosing,
+              !restoreLifetime.hasAcceptedRestore, !workspaceManager.isSwitchingWorkspace,
+              workspaceManager.activeWorkspaceSwitch == nil, workspaceManager.activeWorkspaceID == nil,
+              commandQueue.isEmpty, !isProcessingCommandQueue, pendingRestorePlacement == nil,
+              nsWindow?.attachedSheet == nil
+        else {
+            unusedNavigationRequest = nil
+            return false
+        }
+        guard attached else { return false }
+        unusedNavigationRequest = nil
+        return true
+    }
+
     func updateAttachedWindow(_ window: NSWindow?) {
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
@@ -79,6 +107,9 @@ extension WindowState {
         requestWindowTitleUpdate(reason: .windowAttached)
         // Install Agent mode titlebar accessory if requested before window was attached
         applyAgentTitlebarAccessoryIfPossible()
+        if unusedNavigationRequest != nil {
+            Task { @MainActor [weak self] in self?.finishNavigationCleanup() }
+        }
         StartupPhaseLog.mark(.windowAttached, window: windowID)
     }
 
@@ -407,7 +438,7 @@ extension WindowState {
 
     /// Starts a new Agent session tab (mirrors the titlebar "New Session" control).
     func startNewAgentSessionFromGlobalShortcut() {
-        guard workspaceManager.activeWorkspace?.isSystemWorkspace == false else { return }
+        guard workspaceManager.activeWorkspace != nil else { return }
 
         Task {
             let activeTabID = await MainActor.run { agentModeViewModel.currentTabID }
@@ -444,7 +475,7 @@ extension WindowState {
 
     /// Restores the most recently stashed session, like reopening the last closed tab.
     func reopenLastStashedAgentSessionFromShortcut() {
-        guard let workspace = workspaceManager.activeWorkspace, !workspace.isSystemWorkspace,
+        guard let workspace = workspaceManager.activeWorkspace,
               agentModeViewModel.canPerformDirectSidebarCommand(workspaceID: workspace.id),
               let stashed = workspace.stashedTabs.max(by: { $0.stashedAt < $1.stashedAt })
         else { return }
@@ -453,7 +484,7 @@ extension WindowState {
 
     /// Switches to the next session in sidebar order with an unseen attention badge.
     func focusNextAttentionAgentSessionFromShortcut() {
-        guard workspaceManager.activeWorkspace?.isSystemWorkspace == false,
+        guard workspaceManager.activeWorkspace != nil,
               let tabID = agentModeViewModel.nextAttentionSidebarSessionTabID(
                   from: promptManager.activeComposeTabID,
                   in: promptManager.currentComposeTabs
@@ -667,11 +698,10 @@ extension WindowState {
         }
     }
 
-    /// The workspace the installed title shows, when it can be coloured (not System).
+    /// The workspace the installed title shows, when it can be coloured.
     func titleColorableWorkspace() -> WorkspaceModel? {
         guard let workspaceID = coherentTitlePresentation.workspaceID,
-              let workspace = workspaceManager.workspace(withID: workspaceID),
-              !workspace.isSystemWorkspace
+              let workspace = workspaceManager.workspace(withID: workspaceID)
         else { return nil }
         return workspace
     }

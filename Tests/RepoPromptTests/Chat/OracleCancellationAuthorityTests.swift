@@ -28,15 +28,27 @@ final class OracleCancellationAuthorityTests: XCTestCase {
 
     func testImagePreparationPublicationOwnership() async throws {
         let composition = WindowStateCompositionFactory.make(
-            windowID: -9342, deferredInitialAgentSystemWorkspaceRefresh: true, sharedMCPService: MCPService()
+            windowID: -9342, sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false, automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OracleImagePreparation-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var workspace = WorkspaceModel(name: "Image Prep Test", repoPaths: [], customStoragePath: root)
+        let tab = ComposeTabState(id: UUID())
+        workspace.composeTabs = [tab]
+        workspace.activeComposeTabID = tab.id
+        composition.workspaceManager.workspaces.append(workspace)
+        composition.workspaceManager.activeWorkspace = workspace
+        composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         let oracle = composition.oracleViewModel
         defer {
             oracle.oracleImageThumbnailsForTesting = nil
             oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
             composition.workspaceManager.prepareForWindowClose()
             oracle.sessions = []
+            try? FileManager.default.removeItem(at: root)
         }
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
         composition.apiSettingsViewModel.isOpenAIKeyValid = true
@@ -200,8 +212,9 @@ final class OracleCancellationAuthorityTests: XCTestCase {
     ) async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: cancellationKind == .explicit ? -9340 : -9341,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory
@@ -214,14 +227,11 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
 
-        var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        var workspace = WorkspaceModel(name: "Oracle Cancellation Test", repoPaths: [], customStoragePath: root)
         let tab = ComposeTabState(id: UUID())
-        workspace.customStoragePath = root
         workspace.composeTabs = [tab]
         workspace.activeComposeTabID = tab.id
-        if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-            composition.workspaceManager.workspaces[index] = workspace
-        }
+        composition.workspaceManager.workspaces.append(workspace)
         composition.workspaceManager.activeWorkspace = workspace
         composition.promptManager.loadComposeTabsFromWorkspace(workspace)
         composition.apiSettingsViewModel.openAIApiKey = "test-key"
@@ -1012,13 +1022,15 @@ final class OracleCancellationAuthorityTests: XCTestCase {
     ) async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9342,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
         )
         await composition.workspaceManager.awaitInitialized()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("OracleCatalog-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let workspaceToConfigure = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+        let workspaceToConfigure = WorkspaceModel(name: "Oracle Catalog Test", repoPaths: [], customStoragePath: root)
+        composition.workspaceManager.workspaces.append(workspaceToConfigure)
         try await AsyncScope.withCleanup({}, cleanup: {
             for workspace in composition.workspaceManager.workspaces {
                 await composition.oracleViewModel.drainTrackedAutosaves(for: workspace.id)

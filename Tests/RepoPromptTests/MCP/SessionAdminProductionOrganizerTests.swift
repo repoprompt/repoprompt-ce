@@ -2025,6 +2025,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                         workspace, reason: "sessionAdminProductionJourney"
                     )
                     XCTAssertEqual(switched, .switched)
+                    let agent = window.agentModeViewModel
+                    let adopted = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    XCTAssertTrue(adopted)
+                    await agent.test_waitForSessionListCacheRefresh()
                 }
                 // Activation resolves the manager's canonical workspace, not every field of the
                 // caller's local replacement. Install the actual carriers only after it settles.
@@ -2055,7 +2059,10 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     agent.test_refreshSessionListCache(for: installed)
                     await agent.test_waitForSessionListCacheRefresh()
                 } else {
-                    let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+                    let owner = try isolated
+                        ? AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+                        : XCTUnwrap(agent.sessionIndexOwner)
+                    XCTAssertEqual(owner.workspaceID, workspace.id)
                     let entries = [fixture.callerTab, fixture.targetTab].map { tab in
                         AgentSessionIndexEntry(
                             id: tab.activeAgentSessionID!, tabID: tab.id, name: tab.name,

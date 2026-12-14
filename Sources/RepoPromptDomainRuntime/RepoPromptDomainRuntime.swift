@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptShared
 
 package enum DomainRuntimeMode: String, CaseIterable, Sendable {
@@ -121,6 +122,7 @@ package actor MCPDomainRuntime {
     package nonisolated let persistenceCoordinator: DomainPersistenceCoordinator
     package nonisolated let workspaceStore: DomainWorkspaceStore
     package nonisolated let contextStore: DomainContextStore
+    package nonisolated let workspaceRuntimeRegistry: DomainWorkspaceRuntimeRegistry
     package nonisolated let routingCoordinator: DomainRoutingCoordinator
     package nonisolated let standaloneScopeCoordinator: DomainStandaloneScopeCoordinator
     package nonisolated let readSideEffectCoordinator: DomainReadSideEffectCoordinator
@@ -136,10 +138,17 @@ package actor MCPDomainRuntime {
     package nonisolated let credentialEnvelopeStore: DomainCredentialEnvelopeStore
     package nonisolated let longRunningToolProvider: MCPDomainLongRunningToolProvider
 
+    private struct ShutdownHookState {
+        var stopped = false
+        var hooks: [UUID: @Sendable () async -> Void] = [:]
+    }
+
+    private nonisolated let shutdownHooksLock = OSAllocatedUnfairLock(initialState: ShutdownHookState())
     private let workspaceAuthority: DomainWorkspaceContextAuthority
     private var lifecycle: DomainRuntimeLifecycle = .created
     private var publicationSequence: UInt64 = 0
     private var startTask: Task<Void, Never>?
+    private var shutdownTask: Task<Void, Never>?
     private var externalReloadTask: Task<Void, Never>?
 
     package init(
@@ -180,6 +189,7 @@ package actor MCPDomainRuntime {
         let contextStore = DomainContextStore(authority: authority)
         self.workspaceStore = workspaceStore
         self.contextStore = contextStore
+        workspaceRuntimeRegistry = DomainWorkspaceRuntimeRegistry()
         let routingCoordinator = DomainRoutingCoordinator(
             identity: runtimeIdentity,
             contextStore: contextStore,
@@ -276,6 +286,7 @@ package actor MCPDomainRuntime {
         startTask = nil
         let workspaceSnapshot = await workspaceAuthority.snapshot()
         let agentSessions = await agentSessionStore.snapshot()
+        guard lifecycle == .starting else { return }
         lifecycle = workspaceSnapshot.health.acceptsMutations && agentSessions.persistenceHealth == .ready
             ? .ready
             : .degraded
@@ -283,16 +294,44 @@ package actor MCPDomainRuntime {
         startExternalReloadPollingIfNeeded()
     }
 
+    /// Registers a runtime-scoped cleanup hook invoked automatically when `shutdown()` runs
+    /// (for example, to tear down process-owned `WorkspaceRuntimeRegistry` or catalog caches).
+    @discardableResult
+    package nonisolated func registerShutdownHook(
+        _ hook: @escaping @Sendable () async -> Void
+    ) -> UUID {
+        let id = UUID()
+        let alreadyStopped = shutdownHooksLock.withLock { state -> Bool in
+            if state.stopped { return true }
+            state.hooks[id] = hook
+            return false
+        }
+        if alreadyStopped {
+            Task { await hook() }
+        }
+        return id
+    }
+
+    package nonisolated func unregisterShutdownHook(_ id: UUID) {
+        shutdownHooksLock.withLock { state in
+            _ = state.hooks.removeValue(forKey: id)
+        }
+    }
+
     package func shutdown() async -> DomainShutdownResult {
         let previousLifecycle = lifecycle
-        guard lifecycle != .stopped else {
-            return DomainShutdownResult(
-                identity: identity,
-                previousLifecycle: previousLifecycle,
-                finalLifecycle: .stopped
-            )
+        if let shutdownTask {
+            await shutdownTask.value
+        } else if lifecycle != .stopped {
+            lifecycle = .draining
+            let task = Task { await self.finishShutdown() }
+            shutdownTask = task
+            await task.value
         }
-        lifecycle = .draining
+        return DomainShutdownResult(identity: identity, previousLifecycle: previousLifecycle, finalLifecycle: .stopped)
+    }
+
+    private func finishShutdown() async {
         startTask?.cancel()
         startTask = nil
         publishSnapshot()
@@ -312,13 +351,19 @@ package actor MCPDomainRuntime {
         await credentialEnvelopeStore.shutdown()
         await readSideEffectCoordinator.shutdown()
         await routingCoordinator.shutdown()
+        let hooks = shutdownHooksLock.withLock { state -> [@Sendable () async -> Void] in
+            state.stopped = true
+            let registered = Array(state.hooks.values)
+            state.hooks.removeAll()
+            return registered
+        }
+        for hook in hooks {
+            await hook()
+        }
+        await workspaceRuntimeRegistry.shutdown()
         lifecycle = .stopped
+        shutdownTask = nil
         publishSnapshot()
-        return DomainShutdownResult(
-            identity: identity,
-            previousLifecycle: previousLifecycle,
-            finalLifecycle: .stopped
-        )
     }
 
     package func snapshot() async -> DomainRuntimeSnapshot {
@@ -379,7 +424,7 @@ package actor MCPDomainRuntime {
         guard lifecycle == .ready || lifecycle == .degraded else { return }
         let snapshot = await workspaceAuthority.snapshot()
         let next: DomainRuntimeLifecycle = snapshot.health.acceptsMutations ? .ready : .degraded
-        guard next != lifecycle else { return }
+        guard lifecycle == .ready || lifecycle == .degraded, next != lifecycle else { return }
         lifecycle = next
         publishSnapshot()
     }

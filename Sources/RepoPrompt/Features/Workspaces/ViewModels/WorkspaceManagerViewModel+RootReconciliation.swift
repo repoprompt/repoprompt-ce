@@ -671,4 +671,116 @@ extension WorkspaceManagerViewModel {
     }
 
     static let agentDeepLinkSwitchReason = "agentDeepLink"
+
+    func rootManifest(_ paths: [String]) -> WorkspacePrimaryRootManifest {
+        WorkspacePrimaryRootManifest(normalizedPaths: paths.map { fileManager.workspaceRootIdentity(for: $0) })
+    }
+
+    private func newestRootProposal(workspaceID: UUID) -> RootEditSaveContext? {
+        // Older unresolved proposals remain acknowledgement candidates and own their blockers,
+        // but must never become a visible overlay again after a newer edit has finished.
+        pendingRootProposals[workspaceID]?.values.first {
+            !$0.superseded && $0.context.generation == rootEditGenerationByWorkspaceID[workspaceID]
+        }?.context
+    }
+
+    func beginExplicitRootEdit(_ workspace: WorkspaceModel, proposedPaths: [String]) -> RootEditSaveContext {
+        // Initialize the accepted target before assigning any optimistic roots (legacy included).
+        if rootTargets[workspace.id] == nil {
+            if let accepted = canonicalRootStateByWorkspaceID[workspace.id]?.repoPaths ?? (domainWorkspaceAuthorityClient == nil ? workspace.repoPaths : nil) {
+                acceptRootReconciliationTarget(workspaceID: workspace.id, repoPaths: accepted)
+            }
+        }
+        rootEditGenerationByWorkspaceID[workspace.id, default: 0] += 1
+        let context = RootEditSaveContext(
+            operationID: UUID(),
+            workspaceID: workspace.id,
+            generation: rootEditGenerationByWorkspaceID[workspace.id, default: 0],
+            previousPaths: workspace.repoPaths,
+            proposedPaths: proposedPaths,
+            activationGeneration: activeWorkspaceID == workspace.id ? rootActivationGeneration : nil,
+            issueIDAtStart: domainWorkspaceAuthorityIssue?.id
+        )
+        pendingRootProposals[workspace.id, default: [:]][context.operationID] = PendingRootProposal(context: context)
+        beginRootReconciliationEdit(workspaceID: workspace.id, operationID: context.operationID)
+        return context
+    }
+
+    func rootEditIsCurrent(_ context: RootEditSaveContext) -> Bool {
+        workspace(withID: context.workspaceID) != nil &&
+            rootEditGenerationByWorkspaceID[context.workspaceID] == context.generation &&
+            pendingRootProposals[context.workspaceID]?[context.operationID]?.superseded == false
+    }
+
+    func supersedeExplicitRootEdits(workspaceID: UUID) {
+        rootEditGenerationByWorkspaceID[workspaceID, default: 0] += 1
+        for id in pendingRootProposals[workspaceID]?.keys.map(\.self) ?? [] {
+            pendingRootProposals[workspaceID]?[id]?.superseded = true
+        }
+    }
+
+    func endExplicitRootEdit(_ context: RootEditSaveContext) {
+        guard pendingRootProposals[context.workspaceID]?.removeValue(forKey: context.operationID) != nil else { return }
+        if pendingRootProposals[context.workspaceID]?.isEmpty == true {
+            pendingRootProposals.removeValue(forKey: context.workspaceID)
+        }
+        if let index = workspaceIndex(for: context.workspaceID),
+           let paths = newestRootProposal(workspaceID: context.workspaceID)?.proposedPaths ?? canonicalRootStateByWorkspaceID[context.workspaceID]?.repoPaths,
+           workspaces[index].repoPaths != paths
+        {
+            workspaces[index].repoPaths = paths
+            bumpStateVersion(for: context.workspaceID)
+        }
+        endRootReconciliationEdit(workspaceID: context.workspaceID, operationID: context.operationID)
+    }
+
+    @discardableResult
+    func observeCanonicalRoots(_ workspace: WorkspaceModel, revisions: DomainRevisionState, publishesRoots: Bool = true) -> [String] {
+        let manifest = WorkspacePrimaryRootManifest(normalizedPaths: workspace.repoPaths.map { fileManager.workspaceRootIdentity(for: $0) })
+        let previous = canonicalRootStateByWorkspaceID[workspace.id]
+        guard revisions.workingRevision >= (previous?.revisions.workingRevision ?? 0),
+              revisions.savedRevision >= (previous?.revisions.savedRevision ?? 0)
+        else {
+            return newestRootProposal(workspaceID: workspace.id)?.proposedPaths ?? previous?.repoPaths ?? workspace.repoPaths
+        }
+        canonicalRootStateByWorkspaceID[workspace.id] = CanonicalRootState(repoPaths: workspace.repoPaths, manifest: manifest, revisions: revisions)
+        if let previous, previous.manifest != manifest,
+           pendingRootProposals[workspace.id]?.values.contains(where: { !$0.superseded && rootManifest($0.context.proposedPaths) == manifest }) != true
+        {
+            // This is a genuine external root transition, not a metadata publication or an ack.
+            supersedeExplicitRootEdits(workspaceID: workspace.id)
+            bumpStateVersion(for: workspace.id)
+        }
+        recordRepoPathBaseline(for: workspace)
+        let projectedPaths = newestRootProposal(workspaceID: workspace.id)?.proposedPaths ?? workspace.repoPaths
+        if publishesRoots {
+            if let index = workspaceIndex(for: workspace.id), workspaces[index].repoPaths != projectedPaths {
+                workspaces[index].repoPaths = projectedPaths
+            }
+            acceptRootReconciliationTarget(workspaceID: workspace.id, repoPaths: workspace.repoPaths)
+            if previous?.manifest != manifest {
+                requestRootReconciliation(workspaceID: workspace.id)
+            }
+        }
+        return projectedPaths
+    }
+
+    func refreshCanonicalRootState(workspaceID: UUID) async {
+        guard let client = domainWorkspaceAuthorityClient else { return }
+        let snapshot = await client.canonicalWorkspaceSnapshot(workspaceID)
+        guard !rootReconciliationClosing, workspaceIndex(for: workspaceID) != nil else { return }
+        guard let snapshot else {
+            canonicalRootStateByWorkspaceID.removeValue(forKey: workspaceID)
+            supersedeExplicitRootEdits(workspaceID: workspaceID)
+            removeRootReconciliationTarget(workspaceID: workspaceID)
+            return
+        }
+        guard snapshot.revisions.workingRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.workingRevision ?? 0),
+              snapshot.revisions.savedRevision >= (domainWorkspaceRevisionsByID[workspaceID]?.savedRevision ?? 0) else { return }
+        do {
+            let canonical = try Self.decodeDomainWorkspaceProjection(documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL)
+            applyDomainAuthorityBaseline(workspaceID: workspaceID, revisions: snapshot.revisions, digest: snapshot.document.contentDigest, health: snapshot.health, catalogRevision: domainWorkspaceCatalogRevision)
+            observeCanonicalRoots(canonical, revisions: snapshot.revisions)
+        } catch { reportDomainProjectionFailure(error) }
+    }
 }

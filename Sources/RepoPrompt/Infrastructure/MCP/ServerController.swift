@@ -410,13 +410,6 @@ final actor ServerController: ObservableObject {
         return MCPApprovalProcessIdentity.resolve(peerPID: Int32(pid), bundledHelper: bundledHelper)
     }
 
-    private nonisolated static func executablePath(forPID pid: Int) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        let result = proc_pidpath(pid_t(pid), &buffer, UInt32(buffer.count))
-        guard result > 0 else { return nil }
-        return String(cString: buffer)
-    }
-
     // MARK: - Dashboard & Auto-Approve Management
 
     /// Returns the list of always-allowed client IDs

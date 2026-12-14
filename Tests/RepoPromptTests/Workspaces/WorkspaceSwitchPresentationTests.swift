@@ -87,10 +87,11 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
         manager.isRefreshing = false
     }
 
-    func testActiveWorkspaceRequestIsBlockedWithoutPublishingNotice() async throws {
+    func testActiveWorkspaceRequestIsBlockedWithoutPublishingNotice() async {
         let manager = makeComposition().workspaceManager
         await manager.awaitInitialized()
-        let active = try XCTUnwrap(manager.activeWorkspace)
+        let active = manager.createWorkspace(name: "Active NoOp Target", repoPaths: [], ephemeral: true)
+        _ = await manager.requestWorkspaceSwitch(to: active, saveState: false, reason: "setup")
 
         let result = await manager.requestWorkspaceSwitch(to: active, reason: "sameWorkspaceNoOp")
 
@@ -159,7 +160,6 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
         return WindowStateCompositionFactory.make(
             windowID: -1000 - Int.random(in: 1 ... 99),
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
     }
@@ -201,7 +201,6 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
 
             let composition = WindowStateCompositionFactory.make(
                 windowID: -600 - Int.random(in: 1 ... 99),
-                deferredInitialAgentSystemWorkspaceRefresh: true,
                 sharedMCPService: MCPService(),
                 workspaceSearchService: searchService,
                 loadStoredAPISettingsDataOnInit: false,

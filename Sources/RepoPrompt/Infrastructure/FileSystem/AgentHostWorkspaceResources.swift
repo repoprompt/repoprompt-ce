@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -26,6 +27,55 @@ struct AgentHostWorkspaceResources {
 
     let files: WorkspaceFileContextStore
     let contexts: DomainContextStore?
+    private(set) var runtimeAttachment: RuntimeAttachment?
+
+    @MainActor
+    final class RuntimeAttachment {
+        let registry: WorkspaceRuntimeRegistry
+        let lease: WorkspaceRuntimeLease
+        private nonisolated let releasedLock = OSAllocatedUnfairLock(initialState: false)
+
+        init(registry: WorkspaceRuntimeRegistry, lease: WorkspaceRuntimeLease) {
+            self.registry = registry
+            self.lease = lease
+        }
+
+        deinit {
+            let shouldRelease = releasedLock.withLock { released in
+                guard !released else { return false }
+                released = true
+                return true
+            }
+            if shouldRelease {
+                let registry = registry
+                let viewportID = lease.viewportID
+                Task { _ = await registry.release(viewportID: viewportID) }
+            }
+        }
+
+        func release() async {
+            let shouldRelease = releasedLock.withLock { released in
+                guard !released else { return false }
+                released = true
+                return true
+            }
+            guard shouldRelease else { return }
+            _ = await registry.release(viewportID: lease.viewportID)
+        }
+    }
+
+    static func attach(
+        workspaceID: UUID, rootPaths: [String], registry: WorkspaceRuntimeRegistry, contexts: DomainContextStore?
+    ) async -> Self {
+        let lease = await registry.acquire(workspaceID: workspaceID, viewportID: .agentHost(UUID()), rootPaths: rootPaths)
+        var resources = Self(files: lease.runtime.fileContextStore, contexts: contexts)
+        resources.runtimeAttachment = RuntimeAttachment(registry: registry, lease: lease)
+        return resources
+    }
+
+    func releaseRuntimeAttachment() async {
+        await runtimeAttachment?.release()
+    }
 
     #if DEBUG
         /// Deterministic suspension point right after root retention, before post-retention validation.
@@ -34,6 +84,7 @@ struct AgentHostWorkspaceResources {
 
     func withContexts(_ contexts: DomainContextStore?) -> AgentHostWorkspaceResources {
         var copy = AgentHostWorkspaceResources(files: files, contexts: contexts)
+        copy.runtimeAttachment = runtimeAttachment
         #if DEBUG
             copy.test_afterRetainRootsBeforeRecheck = test_afterRetainRootsBeforeRecheck
         #endif

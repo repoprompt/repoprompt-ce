@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "minimumCodexVersion": "0.173.0",
+  "minimumCodexVersion": "0.177.3",
   "experimental": true,
   "methodChecks": [
     {
@@ -2063,8 +2063,7 @@
         "includeStartupContext",
         "codexResponseHandoffMode",
         "prompt"
-      ],
-      "maySend": ["voice"]
+      ]
     },
     {
       "union": "ClientRequest.json",

@@ -32,13 +32,6 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    private func saveWorkspaceIndex(_ entries: [WorkspaceIndexEntry]) throws {
-        guard domainWorkspaceAuthorityClient == nil else { return }
-        try ensureBaseRootExists(at: currentBaseRoot)
-        let data = try JSONEncoder().encode(entries)
-        try data.write(to: workspaceIndexFileURL, options: .atomic)
-    }
-
     private func saveWorkspaceIndexAsync(_ entries: [WorkspaceIndexEntry]) async throws {
         guard domainWorkspaceAuthorityClient == nil else { return }
         try ensureBaseRootExists(at: currentBaseRoot)
@@ -210,44 +203,42 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    /// Loads a fresh snapshot from the owning persistence authority. Runtime-owned managers use
-    /// the bootstrapped domain catalog; the complete legacy index/file loader remains the fallback
-    /// while that authority is not yet bootstrapped and for isolated legacy managers.
+    /// Loads a fresh snapshot from the owning persistence authority. Runtime-owned managers always
+    /// read from the domain catalog without falling back to legacy `workspacesIndex.json` scanning.
     func loadWorkspaceSnapshotFromDisk() async -> [WorkspaceModel] {
         if let domainWorkspaceAuthorityClient {
             let snapshot = await domainWorkspaceAuthorityClient.snapshot()
-            if snapshot.isBootstrapped {
-                var unavailableWorkspaceIDs = snapshot.unavailableWorkspaceIDs
-                let loaded = snapshot.workspaces.compactMap { authoritative -> WorkspaceModel? in
-                    do {
-                        return try decodeDomainWorkspaceCatalogRecord(authoritative)
-                    } catch {
-                        unavailableWorkspaceIDs.insert(authoritative.document.workspaceID)
-                        reportDomainProjectionFailure(error)
-                        return nil
-                    }
+            guard snapshot.isBootstrapped else { return [] }
+            var unavailableWorkspaceIDs = snapshot.unavailableWorkspaceIDs
+            let loaded = snapshot.workspaces.compactMap { authoritative -> WorkspaceModel? in
+                do {
+                    return try decodeDomainWorkspaceCatalogRecord(authoritative)
+                } catch {
+                    unavailableWorkspaceIDs.insert(authoritative.document.workspaceID)
+                    reportDomainProjectionFailure(error)
+                    return nil
                 }
-                let fileURLs = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
-                    ($0.document.workspaceID, $0.document.fileURL)
-                })
-                let revisions = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
-                    ($0.document.workspaceID, $0.revisions)
-                })
-                let classification = await refreshAuthorityIncompleteRestoreClassification(
-                    workspaces: loaded, fileURLsByWorkspaceID: fileURLs, revisionsByWorkspaceID: revisions,
-                    publicationSequence: snapshot.publicationSequence, unavailableWorkspaceIDs: unavailableWorkspaceIDs
-                )
-                if case .superseded = classification {
-                    // One bounded attempt reuses this inventory. Refusal or another supersession
-                    // intentionally returns the existing inventory for liveness, without waiting or spinning.
-                    await refreshAuthorityIncompleteRestoreClassification(
-                        workspaces: loaded, fileURLsByWorkspaceID: fileURLs, revisionsByWorkspaceID: revisions,
-                        publicationSequence: snapshot.publicationSequence, unavailableWorkspaceIDs: unavailableWorkspaceIDs,
-                        preservingCurrentCoverage: true
-                    )
-                }
-                return loaded
             }
+            let fileURLs = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
+                ($0.document.workspaceID, $0.document.fileURL)
+            })
+            let revisions = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
+                ($0.document.workspaceID, $0.revisions)
+            })
+            let classification = await refreshAuthorityIncompleteRestoreClassification(
+                workspaces: loaded, fileURLsByWorkspaceID: fileURLs, revisionsByWorkspaceID: revisions,
+                publicationSequence: snapshot.publicationSequence, unavailableWorkspaceIDs: unavailableWorkspaceIDs
+            )
+            if case .superseded = classification {
+                // One bounded attempt reuses this inventory. Refusal or another supersession
+                // intentionally returns the existing inventory for liveness, without waiting or spinning.
+                await refreshAuthorityIncompleteRestoreClassification(
+                    workspaces: loaded, fileURLsByWorkspaceID: fileURLs, revisionsByWorkspaceID: revisions,
+                    publicationSequence: snapshot.publicationSequence, unavailableWorkspaceIDs: unavailableWorkspaceIDs,
+                    preservingCurrentCoverage: true
+                )
+            }
+            return loaded
         }
 
         let base = currentBaseRoot
@@ -288,39 +279,43 @@ extension WorkspaceManagerViewModel {
         }.value
     }
 
-    /// Reloads only the presets for all workspaces from disk
+    /// Reloads only the presets for all workspaces from the authority (or legacy index fallback).
     func reloadPresetsFromDisk() {
-        let base = currentBaseRoot
-        let indexURL = workspaceIndexFileURL
-
-        // Cancel any prior run and install a new token
         reloadPresetsTask?.cancel()
         let token = UUID()
         reloadPresetsToken = token
 
+        if let domainWorkspaceAuthorityClient {
+            reloadPresetsTask = Task { @MainActor [weak self, token] in
+                guard let self else { return }
+                defer { if reloadPresetsToken == token { reloadPresetsTask = nil } }
+                let snapshot = await domainWorkspaceAuthorityClient.snapshot()
+                guard !Task.isCancelled, reloadPresetsToken == token else { return }
+                let updates: [(id: UUID, presets: [WorkspacePreset], activePresetID: UUID?)] = snapshot.workspaces.compactMap { record in
+                    guard let ws = try? decodeDomainWorkspaceCatalogRecord(record) else { return nil }
+                    return (ws.id, ws.presets, ws.activePresetID)
+                }
+                applyReloadedPresets(updates)
+            }
+            return
+        }
+
+        let base = currentBaseRoot
+        let indexURL = workspaceIndexFileURL
         reloadPresetsTask = Task.detached(priority: .utility) { [weak self, indexURL, base, token] in
             let indexEntries = Self.loadWorkspaceIndex(from: indexURL)
             var updatesMutable: [(id: UUID, presets: [WorkspacePreset], activePresetID: UUID?)] = []
 
             for entry in indexEntries {
-                if Task.isCancelled {
-                    return
-                }
-
-                let wURL: URL
-                if let customURL = entry.customStoragePath {
-                    wURL = customURL.appendingPathComponent("workspace.json")
+                if Task.isCancelled { return }
+                let wURL: URL = if let customURL = entry.customStoragePath {
+                    customURL.appendingPathComponent("workspace.json")
                 } else {
-                    let folder = base.appendingPathComponent(
+                    base.appendingPathComponent(
                         DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
-                    )
-                    wURL = folder.appendingPathComponent("workspace.json")
+                    ).appendingPathComponent("workspace.json")
                 }
-
-                guard FileManager.default.fileExists(atPath: wURL.path) else {
-                    continue
-                }
-
+                guard FileManager.default.fileExists(atPath: wURL.path) else { continue }
                 do {
                     if let ws = try Self.loadPersistedWorkspaceFromFile(
                         at: wURL,
@@ -333,66 +328,37 @@ extension WorkspaceManagerViewModel {
                 }
             }
 
-            // Freeze mutable collection before crossing actor boundary
             let updates = updatesMutable
-            if Task.isCancelled {
-                return
-            }
+            if Task.isCancelled { return }
 
             await MainActor.run { [weak self, updates, token] in
-                guard let self else { return }
-                // Ensure this result is from the latest task
-                guard reloadPresetsToken == token else { return }
-
-                // Recompute the current index map (state may have changed since task started)
-                // Defensive: workspace IDs should be unique, but use a
-                // duplicate-tolerant (last-wins) init so a stray duplicate
-                // ID never SIGTRAPs during a background reload. Last-wins
-                // matches the array order semantics below.
-                let indexMap = Dictionary(
-                    workspaces.enumerated().map { ($1.id, $0) },
-                    uniquingKeysWith: { _, last in last }
-                )
-
-                for update in updates {
-                    guard let idx = indexMap[update.id],
-                          workspaces.indices.contains(idx) else { continue }
-                    workspaces[idx].presets = update.presets
-                    workspaces[idx].activePresetID = update.activePresetID
-                }
-
-                if activeWorkspace != nil {
-                    checkIfActivePresetIsDirty(with: fileManager.selectedFiles)
-                }
-
-                // Clear running task reference
+                guard let self, reloadPresetsToken == token else { return }
+                applyReloadedPresets(updates)
                 reloadPresetsTask = nil
             }
         }
     }
 
-    /// Legacy synchronous version - only used during initialization
-    func rebuildAndSaveIndex() {
-        // Exclude ephemeral workspaces from the index
-        let entries: [WorkspaceIndexEntry] = workspaces
-            .filter { !$0.isEphemeral }
-            .map {
-                WorkspaceIndexEntry(
-                    id: $0.id,
-                    name: $0.name,
-                    customStoragePath: $0.customStoragePath,
-                    isSystemWorkspace: $0.isSystemWorkspace,
-                    isHiddenInMenus: $0.isHiddenInMenus
-                )
-            }
-        do {
-            try saveWorkspaceIndex(entries)
-        } catch {
-            print("Error saving index: \(error)")
+    private func applyReloadedPresets(
+        _ updates: [(id: UUID, presets: [WorkspacePreset], activePresetID: UUID?)]
+    ) {
+        let indexMap = Dictionary(
+            workspaces.enumerated().map { ($1.id, $0) },
+            uniquingKeysWith: { _, last in last }
+        )
+        for update in updates {
+            guard let idx = indexMap[update.id],
+                  workspaces.indices.contains(idx) else { continue }
+            workspaces[idx].presets = update.presets
+            workspaces[idx].activePresetID = update.activePresetID
+        }
+        if activeWorkspace != nil {
+            checkIfActivePresetIsDirty(with: fileManager.selectedFiles)
         }
     }
 
     func rebuildAndSaveIndexAsync() async {
+        guard domainWorkspaceAuthorityClient == nil else { return }
         // Exclude ephemeral workspaces from the index
         let entries: [WorkspaceIndexEntry] = workspaces
             .filter { !$0.isEphemeral }
@@ -560,8 +526,6 @@ extension WorkspaceManagerViewModel {
                     lastSavedVersionByWorkspaceID[newWorkspace.id] = result.savedStateVersion
                     await workspaceDiskWriter.flush(url: result.fileURL)
                     recordRepoPathBaseline(for: newWorkspace)
-                    await rebuildAndSaveIndexAsync()
-                    await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
                     NotificationCenter.default.post(
                         name: .workspaceListDidChange,
                         object: nil,

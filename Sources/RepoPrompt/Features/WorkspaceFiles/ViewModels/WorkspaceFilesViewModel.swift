@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptInstrumentation
@@ -22,6 +23,7 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     // Track window focus
     var isWindowFocused: Bool = true
+    let deferredReplay = DeferredReplayBufferActor()
     var deferredReplayRoutingVersion: UInt64 = 0
 
     // ─────────────────────────────────────────────────────────────
@@ -418,7 +420,35 @@ class WorkspaceFilesViewModel: ObservableObject {
     var pendingSelectionRemoves = [FileViewModel]()
     @Published var folderBeingAdded: FolderViewModel?
 
-    let workspaceFileContextStore: WorkspaceFileContextStore
+    private(set) var workspaceFileContextStore: WorkspaceFileContextStore
+    private(set) var runtimeViewportID: DomainWorkspaceViewportID?
+
+    @discardableResult
+    func bindFileStore(_ store: WorkspaceFileContextStore, viewportID: DomainWorkspaceViewportID?) -> [Task<Void, Never>] {
+        if workspaceFileContextStore === store {
+            runtimeViewportID = viewportID
+            return []
+        }
+        let previous = [workspaceStoreDeltaBridgeTask, codemapMarkerReadinessTask, codemapRootStatusTask].compactMap(\.self)
+        for task in previous {
+            task.cancel()
+        }
+        workspaceFileContextStore = store
+        runtimeViewportID = viewportID
+        subscribeToWorkspaceStoreDeltaEvents()
+        subscribeToCodemapMarkerReadinessUpdates()
+        subscribeToCodemapRootStatusUpdates()
+        return previous
+    }
+
+    func unloadPresentationRoots(_ ids: [UUID], preservingRetentions: Bool = false) async {
+        if preservingRetentions || runtimeViewportID != nil {
+            await workspaceFileContextStore.detachRootPresentations(ids: ids, viewportID: runtimeViewportID)
+        } else {
+            await workspaceFileContextStore.unloadRoots(ids: ids)
+        }
+    }
+
     private weak var selectionCoordinator: WorkspaceSelectionCoordinator?
     private var selectionCoordinatorCancellable: AnyCancellable?
     private var pendingPresentationTasks: [UUID: Task<Void, Never>] = [:]
@@ -429,7 +459,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     var fileSystemSettingsCancellable: AnyCancellable?
     var nonGitCodeMapsSettingCancellable: AnyCancellable?
     var globalCodeMapsSettingCancellable: AnyCancellable?
-    var globalCodeMapsSettingRevision: UInt64 = 0
     var forceReloadOnNextFileSystemSettingsRefresh = false
 
     let selectionSliceCoordinator = SelectionSliceCoordinator()

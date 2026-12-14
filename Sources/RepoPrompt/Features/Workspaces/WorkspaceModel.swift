@@ -6,16 +6,6 @@ import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct WorkspaceDuplicateCleanupBackup: Codable {
-    struct BackupGroup: Codable {
-        let canonicalBeforeMerge: WorkspaceModel
-        let duplicatesBeforeDelete: [WorkspaceModel]
-    }
-
-    let createdAt: Date
-    let groups: [BackupGroup]
-}
-
 /// A single preset capturing which files/folders/prompts are included.
 struct WorkspacePreset: Codable, Identifiable, Equatable {
     let id: UUID
@@ -600,10 +590,19 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
 }
 
 extension WorkspaceModel {
+    /// Canonical collapsed lifecycle kind (`.saved` vs `.scratch`).
+    var lifecycleKind: WorkspaceLifecycleKind {
+        WorkspaceLifecycleKind.classify(
+            isEphemeral: isEphemeral,
+            isSavedWorkspace: isSavedWorkspace,
+            repoPaths: repoPaths
+        )
+    }
+
     /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
     /// or deleted from this heuristic, and an explicit library choice always takes precedence.
     var isTemporaryWorkspace: Bool {
-        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
+        lifecycleKind == .scratch
     }
 
     /// Indicates whether this workspace should not be persisted to disk

@@ -338,3 +338,21 @@ extension AgentSessionPresentationRuntime {
         return true
     }
 }
+
+/// Canonical ownership is a property of the execution host. Window and MCP
+/// routing use the same check and never infer ownership from presentation alone.
+@MainActor
+extension AgentSessionRuntimeStore.Writer {
+    var currentCanonicalHost: AgentSessionRuntimeHost? {
+        guard isCurrent, !scope.isRetiring,
+              let host = scope.executableHost, host.route.identity.kind == .independent, !host.route.isClosing,
+              let activation = host.workspaceActivation, activation.isCurrent,
+              activation.owns(scope: scope, route: host.route)
+        else { return nil }
+        return host
+    }
+
+    var hasDetachedCanonicalHost: Bool {
+        currentCanonicalHost != nil && !scope.sessions.values.contains { scope.presentation.hasPresenter(for: $0) }
+    }
+}

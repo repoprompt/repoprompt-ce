@@ -22,10 +22,10 @@ extension WorkspaceManagerViewModel {
             || (domainCatalogReconciliationGeneration > 0 && !requiresFullCatalogReconciliation)
     }
 
-    /// Retained unavailable rows and consolidated recovery copies are not restore targets.
-    /// Authority-backed System workspaces need the same accepted membership as other saved IDs.
+    /// Retained unavailable rows, legacy system workspaces, and consolidated recovery copies are not restore targets.
     func isWorkspaceAvailableForWindowRestoration(_ workspaceID: UUID) -> Bool {
         guard let workspace = workspace(withID: workspaceID), !workspace.isEphemeral,
+              !workspace.isSystemWorkspace,
               workspace.consolidatedIntoWorkspaceID == nil,
               !pendingConsolidatedRestoreIDs.contains(workspaceID)
         else { return false }
@@ -82,10 +82,6 @@ extension WorkspaceManagerViewModel {
             applied = applyDomainAuthorityMetadataProjection(
                 revisionsByWorkspaceID: revisions, digestsByWorkspaceID: digests, healthByWorkspaceID: health,
                 catalogRevision: snapshot.catalogRevision, publicationSequence: snapshot.publicationSequence,
-                canonicalSystemWorkspaceIDs: Set(records.compactMap { record in
-                    record.document.metadata.isSystemWorkspace && !record.document.metadata.isEphemeral
-                        ? record.document.workspaceID : nil
-                }),
                 unavailableWorkspaceIDs: snapshot.unavailableWorkspaceIDs
             )
         }
@@ -412,6 +408,11 @@ extension WorkspaceManagerViewModel {
                   workspaceID: workspaceID,
                   workingRevision: revisions.workingRevision,
                   digest: digest
+              )
+              || pendingMetadataPatchWriteMatches(
+                  operationID: operationID,
+                  workspaceID: workspaceID,
+                  workingRevision: revisions.workingRevision
               ),
               admitsDomainSelfEcho(baselineGeneration: baselineGeneration),
               !Task.isCancelled,
@@ -436,6 +437,14 @@ extension WorkspaceManagerViewModel {
         {
             adoptFullDocumentBaseline(workspaceID: workspaceID, revisions: revisions, digest: digest, fileURL: pending.baseline.fileURL)
             acknowledgeComposeTabEdits(pending)
+        } else if let operationID, let pending = pendingMetadataPatchWrites[operationID],
+                  pendingMetadataPatchWriteMatches(
+                      operationID: operationID,
+                      workspaceID: workspaceID,
+                      workingRevision: revisions.workingRevision
+                  )
+        {
+            adoptFullDocumentBaseline(workspaceID: workspaceID, revisions: revisions, digest: digest, fileURL: pending.baseline.fileURL)
         }
         lastDomainProjectionSequence = publicationSequence
         return true
@@ -598,9 +607,6 @@ extension WorkspaceManagerViewModel {
         }
         let retainedWorkspaceIDs = Set(retainedWorkspaces.map(\.id))
         let persistedWorkspaceIDs = decodedWorkspaceIDs.union(retainedWorkspaceIDs)
-        // Canonical System evidence comes from the incoming persisted projection, before any
-        // local ephemeral/creation/session reconciliation can append records.
-        let canonicalSystemWorkspaceIDs = Set(persistedProjection.filter(\.isSystemWorkspace).map(\.id))
         let previousCanonicalManifests = canonicalRootStateByWorkspaceID.mapValues(\.manifest)
         let staleWorkspaceIDs = Set(revisionsByWorkspaceID.compactMap { id, revision in
             isOlderDomainRevision(revision, workspaceID: id) ? id : nil
@@ -616,8 +622,7 @@ extension WorkspaceManagerViewModel {
             if !unavailableWorkspaceIDs.contains(workspace.id),
                revisionsByWorkspaceID[workspace.id] == nil, digestsByWorkspaceID[workspace.id] == nil,
                workspaceCreationTasksByID[workspace.id] == nil,
-               pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil,
-               systemWorkspaceCreationWaiters[workspace.id] == nil
+               pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil
             {
                 repairBaselines[workspace.id] = .absent
             }
@@ -652,7 +657,6 @@ extension WorkspaceManagerViewModel {
                 && (
                     workspaceCreationTasksByID[workspace.id] != nil
                         || pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] != nil
-                        || systemWorkspaceCreationWaiters[workspace.id] != nil
                 )
         })
         if domainWorkspaceAuthorityClient != nil {
@@ -724,8 +728,7 @@ extension WorkspaceManagerViewModel {
             removeRootReconciliationTarget(workspaceID: workspaceID)
         }
         reconcileProjectedWorkspaceSelection(
-            preferredActiveWorkspaceID: preferredActiveWorkspaceID,
-            canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
+            preferredActiveWorkspaceID: preferredActiveWorkspaceID
         )
         if let protectedWorkspaceIDs = lifecycleProjection?.newlyRequiredRepairWorkspaceIDs {
             for workspaceID in protectedWorkspaceIDs {
@@ -880,21 +883,17 @@ extension WorkspaceManagerViewModel {
     /// Selection-only reconciliation shared by full and metadata-only projection. Owns the
     /// "selection changed to non-nil → request root reconciliation" side effect.
     private func reconcileProjectedWorkspaceSelection(
-        preferredActiveWorkspaceID: UUID?,
-        canonicalSystemWorkspaceIDs: Set<UUID>
+        preferredActiveWorkspaceID: UUID?
     ) {
-        // Also fences a late Bridge application after startup ownership was cleared by close.
+        // Also fences a late Bridge application after close begins.
         guard !isPreparingForWindowClose else { return }
         let previousActiveWorkspaceID = activeWorkspaceID
         if hasEstablishedWorkspaceSelection {
             reconcileEstablishedProjectedWorkspaceSelection(
-                preferredActiveWorkspaceID: preferredActiveWorkspaceID,
-                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
+                preferredActiveWorkspaceID: preferredActiveWorkspaceID
             )
         } else {
-            reconcileFirstProjectedWorkspaceSelection(
-                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
-            )
+            reconcileFirstProjectedWorkspaceSelection()
         }
         if previousActiveWorkspaceID != activeWorkspaceID,
            !isPreparingForWindowClose, !isSwitchingWorkspace, activeWorkspaceSwitch == nil
@@ -907,12 +906,12 @@ extension WorkspaceManagerViewModel {
     }
 
     private func reconcileEstablishedProjectedWorkspaceSelection(
-        preferredActiveWorkspaceID: UUID?, canonicalSystemWorkspaceIDs: Set<UUID>
+        preferredActiveWorkspaceID: UUID?
     ) {
         func isEligible(_ workspace: WorkspaceModel) -> Bool {
-            workspace.consolidatedIntoWorkspaceID == nil
+            !workspace.isSystemWorkspace
+                && workspace.consolidatedIntoWorkspaceID == nil
                 && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && (systemWorkspaceCreationWaiters[workspace.id] == nil || canonicalSystemWorkspaceIDs.contains(workspace.id))
         }
 
         if let preferred = workspace(withID: preferredActiveWorkspaceID), isEligible(preferred),
@@ -922,28 +921,14 @@ extension WorkspaceManagerViewModel {
             return
         }
         if let activeWorkspace, isEligible(activeWorkspace) { return }
-        let fallback = workspaces.first { workspace in
-            isEligible(workspace) && (workspace.isEphemeral || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil)
-        }
-        adoptProjectedActiveWorkspaceID(fallback?.id)
+        adoptProjectedActiveWorkspaceID(nil)
     }
 
-    /// A never-established window never gets a first selection invented from catalog order:
-    /// the initial Default attempt or any admitted switch owns activation, and otherwise only an
-    /// eligible canonical System workspace may be adopted. No workspace is created here.
-    private func reconcileFirstProjectedWorkspaceSelection(canonicalSystemWorkspaceIDs: Set<UUID>) {
-        guard initialDefaultActivationAttempt == nil, activeWorkspaceSwitch == nil else { return }
-        let systemCandidate = workspaces.first { workspace in
-            canonicalSystemWorkspaceIDs.contains(workspace.id)
-                && workspace.isSystemWorkspace
-                && !workspace.isEphemeral
-                && workspace.consolidatedIntoWorkspaceID == nil
-                && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil
-        }
-        if let systemCandidate {
-            adoptProjectedActiveWorkspaceID(systemCandidate.id)
-        } else if activeWorkspaceID != nil {
+    /// A never-established window stays at `activeWorkspaceID == nil` (workspace chooser)
+    /// until explicit activation or window restoration selects a workspace.
+    private func reconcileFirstProjectedWorkspaceSelection() {
+        guard activeWorkspaceSwitch == nil else { return }
+        if activeWorkspaceID != nil {
             // Never-established means any stored ID is dangling or ineligible.
             setActiveWorkspaceID(nil)
         }
@@ -955,6 +940,7 @@ extension WorkspaceManagerViewModel {
             return
         }
         guard let workspace = workspace(withID: workspaceID),
+              !workspace.isSystemWorkspace,
               workspace.consolidatedIntoWorkspaceID == nil,
               !pendingConsolidatedRestoreIDs.contains(workspaceID)
         else {
@@ -977,7 +963,6 @@ extension WorkspaceManagerViewModel {
         healthByWorkspaceID: [UUID: DomainAuthorityHealth],
         catalogRevision: UInt64,
         publicationSequence: UInt64,
-        canonicalSystemWorkspaceIDs: Set<UUID>,
         unavailableWorkspaceIDs: Set<UUID> = []
     ) -> Bool {
         guard admitsDomainProjection(publicationSequence: publicationSequence, catalogRevision: catalogRevision) else {
@@ -999,13 +984,8 @@ extension WorkspaceManagerViewModel {
             publicationSequence: publicationSequence,
             unavailableWorkspaceIDs: unavailableWorkspaceIDs
         )
-        // A later no-digest publication must still let a failed-startup window converge on
-        // System. Established metadata-only behavior is unchanged. Empty evidence fails closed.
         if !hasEstablishedWorkspaceSelection {
-            reconcileProjectedWorkspaceSelection(
-                preferredActiveWorkspaceID: nil,
-                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
-            )
+            reconcileProjectedWorkspaceSelection(preferredActiveWorkspaceID: nil)
         }
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_health_projection")
         return true
@@ -1067,36 +1047,17 @@ extension WorkspaceManagerViewModel {
         captureActiveUIState: Bool,
         flushPendingUISelection: Bool
     ) -> (workspaceID: UUID, snapshot: ComposeTabState)? {
-        let workspaceIndex: Int? = if let requestedWorkspaceID {
-            workspaces.firstIndex(where: { $0.id == requestedWorkspaceID })
-        } else {
-            workspaces.firstIndex { workspace in
-                workspace.composeTabs.contains(where: { $0.id == tabID })
-            }
-        }
-
-        guard let workspaceIndex,
-              workspaces.indices.contains(workspaceIndex),
-              let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tabID })
-        else {
-            return nil
-        }
-
-        let workspace = workspaces[workspaceIndex]
-        let base = workspace.composeTabs[tabIndex]
-        let isActiveTab = workspace.id == activeWorkspaceID && tabID == promptViewModel.activeComposeTabID
-        guard isActiveTab, captureActiveUIState else {
-            return (workspace.id, base)
-        }
-
-        var snapshot = collectComposeTabSnapshot(name: base.name, base: base)
-        if flushPendingUISelection,
+        guard let route = resolveComposeTabRoutingSnapshot(
+            for: tabID, workspaceID: requestedWorkspaceID, captureActiveUIState: captureActiveUIState
+        ) else { return nil }
+        var snapshot = route.snapshot
+        if route.usesLiveUIState, flushPendingUISelection,
            let activeSelectionSnapshot = selectionCoordinator?.activeSelectionSnapshot(flushPendingUI: true),
            activeSelectionSnapshot.tabID == tabID
         {
             snapshot.selection = activeSelectionSnapshot.selection
         }
-        return (workspace.id, snapshot)
+        return (route.workspaceID, snapshot)
     }
 
     /// Returns the current expanded folder paths for creating a new tab.
@@ -1125,5 +1086,156 @@ extension WorkspaceManagerViewModel {
               let index = workspaceIndexMap[workspaceID],
               workspaces.indices.contains(index) else { return nil }
         return workspaces[index].composeTabs.first(where: { $0.id == tabID })
+    }
+
+    // MARK: - Domain Read Registration Seam
+
+    /// Returns the registration token a scoped read must register with, or `nil` when the last
+    /// confirmed registration already covers the workspace's current dirty-tracking state version
+    /// and file URL (the common case for consecutive reads). An outstanding attempt for the same
+    /// state is reused so retries after a failed registration stay idempotent.
+    func domainReadRegistrationToken(
+        for workspace: WorkspaceModel,
+        fileURL: URL
+    ) -> DomainReadRegistrationToken? {
+        let stateVersion = stateVersionByWorkspaceID[workspace.id, default: 0]
+        if let confirmed = confirmedDomainReadRegistrationsByWorkspaceID[workspace.id],
+           confirmed.stateVersion == stateVersion,
+           confirmed.fileURL == fileURL
+        {
+            return nil
+        }
+        if let pending = pendingDomainReadRegistrationsByWorkspaceID[workspace.id],
+           pending.stateVersion == stateVersion,
+           pending.fileURL == fileURL
+        {
+            return pending
+        }
+        nextDomainReadRegistrationAttemptID &+= 1
+        let token = DomainReadRegistrationToken(
+            workspaceID: workspace.id,
+            stateVersion: stateVersion,
+            attemptID: nextDomainReadRegistrationAttemptID,
+            fileURL: fileURL
+        )
+        pendingDomainReadRegistrationsByWorkspaceID[workspace.id] = token
+        return token
+    }
+
+    /// Confirms a successful awaited `registerForRead` for `token`. Confirmation requires the
+    /// workspace's current dirty-tracking state version, current file URL, and exact pending
+    /// attempt to still match: a state-version bump or a projection-driven invalidation that raced
+    /// the awaited registration keeps the cache unconfirmed so the next scoped read re-registers.
+    func confirmDomainReadRegistration(_ token: DomainReadRegistrationToken) {
+        guard stateVersionByWorkspaceID[token.workspaceID, default: 0] == token.stateVersion,
+              let workspace = workspace(withID: token.workspaceID),
+              workspaceFileURL(for: workspace) == token.fileURL,
+              pendingDomainReadRegistrationsByWorkspaceID[token.workspaceID] == token
+        else { return }
+        pendingDomainReadRegistrationsByWorkspaceID.removeValue(forKey: token.workspaceID)
+        confirmedDomainReadRegistrationsByWorkspaceID[token.workspaceID] = token
+    }
+
+    /// Drops confirmed and pending read registrations whose workspace was removed, became
+    /// unavailable, or whose projected digest moved. Retained presentation metadata is not proof
+    /// that the authority still holds a read overlay for the window's last-known model.
+    func invalidateConfirmedDomainReadRegistrations(
+        previousDigestsByWorkspaceID: [UUID: String],
+        projectedDigestsByWorkspaceID: [UUID: String]
+    ) {
+        for workspaceID in previousDigestsByWorkspaceID.keys
+            where projectedDigestsByWorkspaceID[workspaceID] == nil
+        {
+            invalidateDomainReadRegistration(for: workspaceID)
+        }
+        for (workspaceID, projected) in projectedDigestsByWorkspaceID
+            where previousDigestsByWorkspaceID[workspaceID] != projected
+        {
+            invalidateDomainReadRegistration(for: workspaceID)
+        }
+        // Defensive: tracked workspaces absent from the projected digest map cannot be validated.
+        for workspaceID in Array(confirmedDomainReadRegistrationsByWorkspaceID.keys)
+            where projectedDigestsByWorkspaceID[workspaceID] == nil
+        {
+            invalidateDomainReadRegistration(for: workspaceID)
+        }
+        for workspaceID in Array(pendingDomainReadRegistrationsByWorkspaceID.keys)
+            where projectedDigestsByWorkspaceID[workspaceID] == nil
+        {
+            invalidateDomainReadRegistration(for: workspaceID)
+        }
+    }
+
+    /// Removes one workspace's confirmed registration and outstanding pending attempt so an
+    /// in-flight registration token issued before this point cannot be confirmed afterward.
+    /// Both removals are complete: an invalidated or removed workspace retains no registration
+    /// state at all.
+    func invalidateDomainReadRegistration(for workspaceID: UUID) {
+        confirmedDomainReadRegistrationsByWorkspaceID.removeValue(forKey: workspaceID)
+        pendingDomainReadRegistrationsByWorkspaceID.removeValue(forKey: workspaceID)
+    }
+
+    #if DEBUG
+        func debugDomainReadRegistrationStateExistsForWorkspace(_ workspaceID: UUID) -> Bool {
+            confirmedDomainReadRegistrationsByWorkspaceID[workspaceID] != nil
+                || pendingDomainReadRegistrationsByWorkspaceID[workspaceID] != nil
+        }
+
+        /// Exercises failed-save full-catalog reconciliation admission and fencing.
+        func reconcileDuplicateCleanupAuthorityAfterFailedSaveForTesting() async -> Bool {
+            await reconcileAuthorityAfterFailedSave()
+        }
+    #endif
+
+    /// Re-projects the complete catalog after an uncertain failed save so local state never
+    /// teaches the presentation bridge a false model for an authoritative digest.
+    func reconcileAuthorityAfterFailedSave() async -> Bool {
+        guard let domainWorkspaceAuthorityClient else { return false }
+        setRequiresFullCatalogReconciliation(true)
+        for refetchBudget in [1, 0] {
+            let attempt = beginDomainCatalogAttempt()
+            let snapshot = await domainWorkspaceAuthorityClient.snapshot()
+            #if DEBUG
+                beforeFailedSaveCatalogApplicationForTesting?(snapshot)
+            #endif
+            guard !Task.isCancelled, !isPreparingForWindowClose else { return false }
+            guard snapshot.isBootstrapped else {
+                reportDomainCatalogFailure(.notBootstrapped, error: NSError(
+                    domain: "WorkspaceAuthorityReconciliation",
+                    code: 7,
+                    userInfo: [NSLocalizedDescriptionKey: "Runtime workspace catalog is not ready after a failed save."]
+                ), snapshot: snapshot, attempt: attempt)
+                return false
+            }
+            let result: DomainCatalogApplicationResult
+            do {
+                let projectedWorkspaces = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
+                result = applyDomainWorkspaceCatalog(
+                    snapshot,
+                    projection: .full(projectedWorkspaces),
+                    preferredActiveWorkspaceID: activeWorkspaceID,
+                    rootMapPolicy: .decodedModels,
+                    attempt: attempt
+                )
+            } catch {
+                reportDomainCatalogFailure(
+                    .modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt
+                )
+                return false
+            }
+            if result.receipt != nil { return true }
+            guard let reason = result.rejection,
+                  [.stalePublication, .staleCatalogRevision, .reentrant, .superseded].contains(reason),
+                  requiresFullCatalogReconciliation
+            else { return false }
+            if refetchBudget == 0 {
+                reportDomainCatalogFailure(.catalogChangedDuringRefresh, error: NSError(
+                    domain: "WorkspaceAuthorityReconciliation",
+                    code: 8,
+                    userInfo: [NSLocalizedDescriptionKey: "Runtime workspace catalog changed during failed-save reconciliation."]
+                ), snapshot: snapshot, attempt: attempt)
+            }
+        }
+        return false
     }
 }

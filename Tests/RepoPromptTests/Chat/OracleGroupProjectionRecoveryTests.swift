@@ -14,8 +14,9 @@ final class OracleGroupProjectionRecoveryTests: XCTestCase {
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let composition = WindowStateCompositionFactory.make(
                 windowID: partial ? -2885 : -2884,
-                deferredInitialAgentSystemWorkspaceRefresh: true,
-                sharedMCPService: MCPService()
+                sharedMCPService: MCPService(),
+                loadStoredAPISettingsDataOnInit: false,
+                automaticProviderModelDiscoveryEnabled: false
             )
             GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
             await composition.workspaceManager.awaitInitialized()
@@ -27,14 +28,11 @@ final class OracleGroupProjectionRecoveryTests: XCTestCase {
                 composition.oracleViewModel.sessions = []
                 try? FileManager.default.removeItem(at: root)
             }
-            var workspace = try XCTUnwrap(composition.workspaceManager.activeWorkspace)
+            var workspace = WorkspaceModel(name: "Projection Recovery Test", repoPaths: [], customStoragePath: root)
             let tab = ComposeTabState(id: UUID())
-            workspace.customStoragePath = root
             workspace.composeTabs = [tab]
             workspace.activeComposeTabID = tab.id
-            if let index = composition.workspaceManager.workspaces.firstIndex(where: { $0.id == workspace.id }) {
-                composition.workspaceManager.workspaces[index] = workspace
-            }
+            composition.workspaceManager.workspaces.append(workspace)
             composition.workspaceManager.activeWorkspace = workspace
             composition.promptManager.loadComposeTabsFromWorkspace(workspace)
             await composition.oracleViewModel.loadSessionsFromWorkspace()
@@ -167,7 +165,6 @@ final class OracleGroupProjectionRecoveryTests: XCTestCase {
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
         let composition = WindowStateCompositionFactory.make(
             windowID: -2886,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()

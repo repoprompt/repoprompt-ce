@@ -593,6 +593,10 @@ extension ServerNetworkManager {
                     }
 
                     let bootstrapClientName = self.pendingConnections[connectionID]
+                    guard Self.directSendIdentityMatches(bootstrap: bootstrapClientName, initialized: clientInfo.name) else {
+                        self.pendingConnections.removeValue(forKey: connectionID)
+                        return false
+                    }
                     self.pendingConnections[connectionID] = clientInfo.name
                     self.emitDashboardUpdate()
 

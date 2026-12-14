@@ -613,7 +613,6 @@ final class MCPStateSubscriptionTests: XCTestCase {
         server?.promptVM.cancelInitialModelRefreshForWindowClose()
         server?.promptVM.gitViewModel.prepareForWindowClose()
         server?.workspaceManager?.prepareForWindowClose()
-        await server?.workspaceManager?.awaitInitialWorkspaceActivationCompletion()
         await server?.workspaceManager?.awaitPostSwitchGitDataLoadShutdown()
         await server?.promptVM.awaitInitialModelRefreshCompletion()
         await server?.workspaceManager?.awaitRootReconciliationShutdown()

@@ -230,9 +230,9 @@ package struct AgentDirectRunStartOptions: Equatable {
 
 @MainActor
 package final class AgentDispatchFence: Equatable {
-    package let isCurrent: @MainActor () -> Bool
+    package let isCurrent: AgentDispatchCondition
 
-    package init(_ isCurrent: @escaping @MainActor () -> Bool) {
+    package init(_ isCurrent: @escaping AgentDispatchCondition) {
         self.isCurrent = isCurrent
     }
 

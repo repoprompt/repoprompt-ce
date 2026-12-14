@@ -536,10 +536,17 @@ extension AgentModeChatDetailView {
     func applyBottomReveal(_ event: BottomReveal.Event) {
         guard let reveal = pendingBottomReveal else { return }
         let entry = transcriptSnapshot.renderEntries?.entries.last
-        let action = reveal.request.action(
+        var action = reveal.request.action(
             for: event, scope: bottomRevealScope, entryID: entry?.id, revision: currentTranscriptPresentationRevision,
             canScroll: currentTabID == agentModeVM.currentTabID && !isUserInteractingWithScroll && programmaticScrollGate.isInFlight
         )
+        if let token = reveal.restoreToken {
+            guard token == rehydrateLayoutPassToken else {
+                cancelBottomRevealIfNeeded()
+                return
+            }
+            action = scrollEngine.restoreLayout.resolve(action, for: event, revision: currentTranscriptPresentationRevision)
+        }
         switch action {
         case .ignore: break
         case .cancel: cancelBottomRevealIfNeeded()

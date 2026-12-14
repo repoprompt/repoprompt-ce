@@ -41,7 +41,7 @@ enum AgentRunHostChildComposition {
         await routeResources.owner.requestTerminalDisposal()
         do {
             try await parent.requireCurrent()
-            let activation = try parent.activation.makeChildActivation(routeID: child.routeID, workspace: workspace, childSessionID: childSessionID)
+            let activation = try await parent.activation.makeChildActivation(routeID: child.routeID, workspace: workspace, childSessionID: childSessionID)
             let storage = AgentSessionStorageInputs(
                 workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
                 displayName: { displayName($0) }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },

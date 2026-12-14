@@ -1550,7 +1550,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         profile.mcpAgentRoleModelParameters = [:]
         settings.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
         try await withActivatedLaneFixture(canonicalHost: true) { fixture in
-            await fixture.window.workspaceManager.awaitInitialized()
+            _ = await installLaneWorkspace(in: fixture.window)
             fixture.host.acceptFirstTasks = true
             fixture.host.permitsLaneRetirement = true
             let workspaceBefore = fixture.window.workspaceManager.activeWorkspace
@@ -1949,6 +1949,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     func testCreateLaneUsesResolvedCallerOnceAndReportsHostAndSelectorFailures() async throws {
         try await withActivatedLaneFixture { fixture in
+            _ = await installLaneWorkspace(in: fixture.window)
             var windowReads = 0
             let service = AgentSessionLinkMCPToolService(
                 toolName: fixture.service.toolName, captureRequestMetadata: fixture.service.captureRequestMetadata,
@@ -2026,6 +2027,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
 
     func testRetainedAdmissionReplaysItsIdentityWithoutAllocatingOrDispatchingAgain() async throws {
         try await withActivatedLaneFixture { fixture in
+            _ = await installLaneWorkspace(in: fixture.window)
             fixture.host.laneAdmissionRecovery = .blockedManual(WorkspacePersistenceFailureCategory.authorityReadOnly.rawValue)
             let args: [String: Value] = [
                 "op": .string("create_lane"), "idempotency_key": .string("retained-admission"),

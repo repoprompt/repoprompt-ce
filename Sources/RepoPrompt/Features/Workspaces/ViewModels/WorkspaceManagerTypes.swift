@@ -691,17 +691,6 @@ struct WorkspacePersistenceFailure: Error, Equatable {
     }
 }
 
-enum InitialDefaultSelectionError: LocalizedError {
-    case nonSystemCandidate(workspaceID: UUID)
-
-    var errorDescription: String? {
-        switch self {
-        case .nonSystemCandidate:
-            "The workspace named \"Default\" is not a System workspace, so it was not activated automatically."
-        }
-    }
-}
-
 enum WorkspaceSavePreparationDecision: Equatable {
     case current
     case retry(nextRemainingCount: Int)

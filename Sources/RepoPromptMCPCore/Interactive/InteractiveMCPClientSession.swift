@@ -65,6 +65,13 @@ struct BindContextBinding: Decodable {
 private struct BindContextResponse: Decodable {
     let windows: [BindContextWindow]?
     let binding: BindContextBinding
+    let error: String?
+    let errorCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case windows, binding, error
+        case errorCode = "error_code"
+    }
 }
 
 enum ToolCallTimeoutPolicy: Equatable {
@@ -2130,34 +2137,9 @@ actor InteractiveMCPClientSession {
 
     func establishStartupRouting(contextID: String?, tabID: String?, windowID: Int?) async throws {
         if let contextID {
-            let result = try await bindContextID(
-                contextID,
-                windowID: windowID,
-                requestRawJSON: true
-            )
-            let binding = try confirmedBinding(from: result)
-            guard binding.contextID?.uuidString.caseInsensitiveCompare(contextID) == .orderedSame else {
-                throw InteractiveSessionError.handshakeFailed(
-                    reason: "bind_context returned a different context than requested"
-                )
-            }
-            return
-        }
-
-        if let tabID {
-            let result = try await bindTab(
-                selector: tabID,
-                windowID: windowID,
-                requestRawJSON: true
-            )
-            let binding = try confirmedBinding(from: result)
-            guard let selectedContextID,
-                  binding.contextID?.uuidString.caseInsensitiveCompare(selectedContextID) == .orderedSame
-            else {
-                throw InteractiveSessionError.handshakeFailed(
-                    reason: "bind_context returned a different context than the selected tab"
-                )
-            }
+            _ = try await bindContextID(contextID, windowID: windowID, requestRawJSON: true)
+        } else if let tabID {
+            _ = try await bindTab(selector: tabID, windowID: windowID, requestRawJSON: true)
         }
     }
 
@@ -2177,13 +2159,20 @@ actor InteractiveMCPClientSession {
             args["window_id"] = .int(windowID)
         }
         let result = try await callTool(name: "bind_context", arguments: args, timeout: .seconds(20))
-        if result.isError != true {
-            selectedContextID = contextID
-            if let response = try? decodeBindContextResponse(from: result) {
-                selectedWindowID = response.binding.windowID ?? selectedWindowID ?? windowID
-            } else if let windowID {
-                selectedWindowID = windowID
+        // Startup always requests structured output. Only change local routing after
+        // confirming that the server accepted this exact context.
+        if requestRawJSON {
+            let binding = try confirmedBinding(from: result)
+            guard binding.contextID?.uuidString.caseInsensitiveCompare(contextID) == .orderedSame else {
+                throw InteractiveSessionError.handshakeFailed(reason: "bind_context returned a different context than requested")
             }
+            selectedWindowID = binding.windowID ?? windowID ?? selectedWindowID
+            selectedContextID = contextID
+        } else if result.isError != true {
+            let response = try? decodeBindContextResponse(from: result)
+            guard response?.error == nil, response?.errorCode == nil else { return result }
+            selectedWindowID = response?.binding.windowID ?? windowID ?? selectedWindowID
+            selectedContextID = contextID
         }
         return result
     }
@@ -2303,7 +2292,12 @@ actor InteractiveMCPClientSession {
             }.first ?? "bind_context failed"
             throw InteractiveSessionError.handshakeFailed(reason: reason)
         }
-        return try decodeBindContextResponse(from: result).binding
+        let response = try decodeBindContextResponse(from: result)
+        // Authority refusals carry the unchanged (possibly previous) binding in a successful RPC.
+        if let reason = response.error ?? response.errorCode {
+            throw InteractiveSessionError.handshakeFailed(reason: reason)
+        }
+        return response.binding
     }
 
     // MARK: - Bootstrap Handshake

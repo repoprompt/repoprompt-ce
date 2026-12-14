@@ -175,7 +175,7 @@ package final class AgentSessionComposerSubmitRuntime {
     /// Capture the editor's submitted input even if the draft store has yet to receive that text.
     /// A matching stored draft can then be cleared without consuming newer typing.
     package func captureSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) {
-        guard isCurrent(claim) else { return }
+        guard claim.attempt.draftOrigin == .session, isCurrent(claim) else { return }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
         clearSubmittedDraft(claim)
     }
@@ -184,7 +184,7 @@ package final class AgentSessionComposerSubmitRuntime {
     /// rejection can distinguish that mutation from unrelated user typing without a new ledger.
     @discardableResult
     package func clearSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) -> Bool {
-        guard let scope, isCurrent(claim), claim.scope === scope,
+        guard claim.attempt.draftOrigin == .session, let scope, isCurrent(claim), claim.scope === scope,
               claim.sourceSession.draftMutationGeneration == claim.draftMutationGeneration,
               claim.sourceSession.draftText == claim.attempt.rawDraftSnapshot else { return false }
         claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)

@@ -1185,6 +1185,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             name: "Labelled \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
         let outgoingTitle = await resolveTitle(window)
+        let outgoingLabel = window.workspaceDisplayName
         var atAssignment: (number: Int?, displayed: String, label: String)?
         let token = window.workspaceManager.addWorkspaceDidSwitchListener(label: "issue1112LabelProbe") { workspace in
             guard workspace?.id == target.id else { return }
@@ -1196,7 +1197,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let probe = try XCTUnwrap(atAssignment)
         XCTAssertEqual(probe.number, 1)
         XCTAssertEqual(probe.displayed, outgoingTitle)
-        XCTAssertEqual(probe.label, WindowTitleFormatter.defaultTitle)
+        XCTAssertEqual(probe.label, outgoingLabel)
         await resolveTitle(window)
         XCTAssertEqual(window.workspaceDisplayName, target.name)
     }
@@ -1248,8 +1249,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
     }
 
-    /// Cancelled before publication, recovery settles without notifying switch listeners; the
-    /// switch finish alone reevaluates the title, which resolves System's existing number.
+    /// Cancelled before publication, recovery exits cleanly to the empty chooser and settles at
+    /// switch finish with the default window title.
     func testRecoveryWithoutSwitchNotificationSettlesAtSwitchFinish() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
@@ -1257,10 +1258,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let target = manager.createWorkspace(
             name: "Abandoned \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
-        let outgoingTitle = await resolveTitle(window)
-        var notifications = 0
-        let token = manager.addWorkspaceDidSwitchListener(label: "issue1112RecoveryProbe") { _ in notifications += 1 }
-        defer { manager.removeWorkspaceDidSwitchListener(token) }
+        _ = await resolveTitle(window)
         let gate = TitleGapGate()
         manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
             guard id == target.id else { return }
@@ -1271,17 +1269,16 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             _ = await manager.switchWorkspace(to: target, saveState: false, reason: "titleRecovery")
         }
         await gate.waitUntilHeld()
-        await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+        await manager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
 
         let naturalTitle = await titleResolvedAfterSwitchFinish(window) {
             await gate.release()
             await switchTask.value
         }
-        XCTAssertEqual(notifications, 0)
-        XCTAssertEqual(manager.activeWorkspace?.isSystemWorkspace, true)
-        XCTAssertEqual(window.workspaceInstanceNumber, 6)
-        XCTAssertEqual(naturalTitle, outgoingTitle)
-        XCTAssertEqual(fixture.nsWindow.title, outgoingTitle)
+        XCTAssertNil(manager.activeWorkspaceID)
+        XCTAssertNil(window.workspaceInstanceNumber)
+        XCTAssertEqual(naturalTitle, WindowTitleFormatter.defaultTitle)
+        XCTAssertEqual(fixture.nsWindow.title, WindowTitleFormatter.defaultTitle)
     }
 
     /// With no switch listener to assign a number, the finished switch settles the workspace as
@@ -1324,7 +1321,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         return await iterator.next()
     }
 
-    /// A switch cancelled while held recovers System, which resolves its existing assignment again.
+    /// A switch cancelled while held returns cleanly to the empty chooser without ever showing the target title.
     func testCancelledSwitchRecoversOutgoingAssignmentWithoutMixedTitle() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
@@ -1332,7 +1329,6 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             name: "Cancelled \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
         await resolveTitle(window)
-        let coherentTitle = window.displayedWindowTitle
         var published: [String] = []
         let observation = window.$displayedWindowTitle.sink { published.append($0) }
         defer { observation.cancel() }
@@ -1345,15 +1341,15 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
             _ = await window.workspaceManager.switchWorkspace(to: target, saveState: false, reason: "titleCancel")
         }
         await gate.waitUntilHeld()
-        await window.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+        await window.workspaceManager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
         await gate.release()
         await switchTask.value
         window.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting(nil)
         await resolveTitle(window)
 
-        XCTAssertEqual(window.workspaceManager.activeWorkspace?.isSystemWorkspace, true)
-        XCTAssertEqual(window.workspaceInstanceNumber, 6)
-        XCTAssertEqual(window.displayedWindowTitle, coherentTitle)
+        XCTAssertNil(window.workspaceManager.activeWorkspaceID)
+        XCTAssertNil(window.workspaceInstanceNumber)
+        XCTAssertEqual(window.displayedWindowTitle, WindowTitleFormatter.defaultTitle)
         XCTAssertFalse(published.contains { $0.hasPrefix(target.name) }, "\(published)")
     }
 
@@ -1404,9 +1400,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await resolveTitle(window)
         XCTAssertEqual(window.displayedWindowTitle, "\(renamed) — Renamed chat")
 
-        // Production tab loading projects the outgoing (System) selection while this workspace stays active.
-        let system = try XCTUnwrap(window.workspaceManager.workspaces.first(where: \.isSystemWorkspace))
-        window.promptManager.loadComposeTabsFromWorkspace(system, syncPromptText: false)
+        // Production tab loading projects a foreign workspace's selection while this workspace stays active.
+        window.promptManager.loadComposeTabsFromWorkspace(fixture.outgoing, syncPromptText: false)
         let foreignID = try XCTUnwrap(window.promptManager.activeComposeTabID)
         XCTAssertFalse(activeModel.composeTabs.contains { $0.id == foreignID })
         var selectionAtResolution: UUID?
@@ -1444,12 +1439,11 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: .teal))
         XCTAssertEqual(window.workspaceManager.activeWorkspace?.color, "teal")
 
-        let system = try XCTUnwrap(window.workspaceManager.workspaces.first(where: \.isSystemWorkspace))
-        _ = await window.workspaceManager.switchWorkspace(to: system, saveState: false, reason: "titleColorSystem")
+        _ = await window.workspaceManager.exitToEmptyWorkspace(saveState: false, reason: "titleColorEmpty")
         await resolveTitle(window)
         XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: nil, color: nil))
-        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: system.id)
-        XCTAssertNil(window.workspaceManager.workspace(withID: system.id)?.color)
+        window.setTitleWorkspaceColor(.red, expectedWorkspaceID: target.id)
+        XCTAssertEqual(window.workspaceManager.workspace(withID: target.id)?.color, "teal")
     }
 
     /// The colour has no window-level or title presentation (the former edge line reserved space at
@@ -1736,7 +1730,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let fixture = try await makeFixture(systemNumber: 6, register: false)
         let window = fixture.window
         await resolveTitle(window)
-        XCTAssertEqual(window.displayedWindowTitle, WindowTitleFormatter.defaultTitle)
+        XCTAssertTrue(window.displayedWindowTitle.hasPrefix(fixture.outgoing.name), window.displayedWindowTitle)
         let target = window.workspaceManager.createWorkspace(
             name: "Registered \(UUID().uuidString.prefix(6))", repoPaths: [fixture.rootURL.path], ephemeral: true
         )
@@ -1803,7 +1797,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertTrue(queued.pending, "precondition: real adoption queued after the number was assigned")
         XCTAssertEqual(queued.number, 1)
         XCTAssertEqual(queued.displayed, outgoingTitle)
-        XCTAssertEqual(queued.label, WindowTitleFormatter.defaultTitle)
+        XCTAssertEqual(queued.label, "\(fixture.outgoing.name) (6)")
         XCTAssertFalse(publications.contains { $0.pending && $0.title.hasPrefix(target.name) }, "\(publications)")
         let installed = try XCTUnwrap(viewModel.currentPaneOwner)
         XCTAssertEqual(installed.workspaceID, target.id)
@@ -2156,9 +2150,10 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         let window: WindowState
         let nsWindow: NSWindow
         let rootURL: URL
+        let outgoing: WorkspaceModel
     }
 
-    /// Registers a fresh window on System with exactly `systemNumber`, seeded from an empty
+    /// Registers a fresh window on an outgoing workspace with exactly `systemNumber`, seeded from an empty
     /// allocator by reserved window IDs; the process-wide allocator state is restored afterwards.
     private func makeFixture(systemNumber: Int, register: Bool = true) async throws -> Fixture {
         _ = try WorkspaceTestProcessSandbox.validate()
@@ -2187,20 +2182,22 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         }
 
         await window.workspaceManager.awaitInitialized()
-        let system = try XCTUnwrap(window.workspaceManager.workspaces.first(where: \.isSystemWorkspace))
+        let outgoing = window.workspaceManager.createWorkspace(
+            name: "Outgoing \(UUID().uuidString.prefix(6))",
+            repoPaths: [],
+            ephemeral: true
+        )
         for _ in 1 ..< systemNumber {
-            WindowStatesManager.shared.recordWorkspaceSwitch(forWindowID: WindowState.reserveWindowIDForTesting(), to: system)
+            WindowStatesManager.shared.recordWorkspaceSwitch(forWindowID: WindowState.reserveWindowIDForTesting(), to: outgoing)
         }
         if register {
             WindowStatesManager.shared.registerWindowState(window)
         }
-        if window.workspaceManager.activeWorkspaceID != system.id {
-            _ = await window.workspaceManager.switchWorkspace(
-                to: system, saveState: false, reason: "workspaceRestorationTitleTests"
-            )
-        }
+        _ = await window.workspaceManager.switchWorkspace(
+            to: outgoing, saveState: false, reason: "workspaceRestorationTitleTests"
+        )
         window.attachWindow(nsWindow)
-        return Fixture(window: window, nsWindow: nsWindow, rootURL: rootURL)
+        return Fixture(window: window, nsWindow: nsWindow, rootURL: rootURL, outgoing: outgoing)
     }
 
     @discardableResult

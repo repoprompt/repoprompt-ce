@@ -225,6 +225,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         return false
     }
 
+    /// Workspace-catalog actions that do not require an active workspace/tab on the target
+    /// presentation window and are therefore valid against an empty chooser window (`activeWorkspaceID == nil`).
+    nonisolated static func allowsEmptyChooserTargetWindow(toolName: String, args: [String: Value]) -> Bool {
+        guard toolName == MCPGlobalToolName.manageWorkspaces,
+              let action = args["action"]?.stringValue?.lowercased()
+        else { return false }
+        switch action {
+        case "list", "switch", "create", "hide", "unhide", "delete":
+            return true
+        default:
+            return false
+        }
+    }
+
     nonisolated static func multiWindowSelectionGuidance() -> String {
         "Multiple RepoPrompt windows detected. Bind your connection to a tab context to route tool calls:\n\n" +
             "**Recommended: Bind by exact workspace root paths (auto-resolves to the matching workspace/window tab context)**\n" +

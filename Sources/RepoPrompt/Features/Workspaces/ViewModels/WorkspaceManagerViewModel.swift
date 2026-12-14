@@ -30,6 +30,14 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The chooser's coherent rows (#1142). Authority-backed managers start loading; constructor
     /// rows are internal only until an accepted catalog reconciliation publishes.
     @WorkspaceChooserPublication private(set) var workspaceChooserPresentation: WorkspaceChooserPresentation = .loading
+    /// Metadata for the first paint only. These rows cannot establish catalog
+    /// membership, populate an active workspace, or advance a restore checkpoint.
+    struct InitialChooser {
+        let entries: [DomainWorkspaceCatalogEntry]
+        let resolve: @MainActor (DomainWorkspaceCatalogEntry) async -> WorkspaceModel?
+    }
+
+    @Published var initialChooser: InitialChooser?
     /// Installed by composition with weak Bridge captures; the manager owns no refresh task.
     var domainCatalogRefreshRequest: ((_ isRetry: Bool) -> Void)?
     var domainCatalogRefreshCancellation: (() -> Void)?
@@ -121,7 +129,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             // resolves still establishes history. Clearing never resets it.
             latchEstablishedWorkspaceSelectionIfValid()
             guard oldValue != activeWorkspaceID else { return }
-            if startupDefaultDeparture?.model.id != activeWorkspaceID { startupDefaultDeparture = nil }
             rootActivationDidChange()
             workspaceSearchReadinessFence.publish(nil)
             refreshSelectionMirrorContextRevision()
@@ -205,9 +212,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         [PendingPersistentWorkspacePublicationKey: PendingPersistentWorkspacePublication] = [:]
     var pendingPersistentWorkspaceCreationsByWorkspaceID:
         [UUID: PendingPersistentWorkspaceCreation] = [:]
-    // An entry exists from placeholder insertion until the authority writer finishes.
-    // Each activation owns only its continuation and can withdraw independently.
-    var systemWorkspaceCreationWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
     var domainWorkspaceFileURLsByID: [UUID: URL] = [:]
     var domainWorkspaceRevisionsByID: [UUID: DomainRevisionState] = [:]
     var domainWorkspaceDigestsByID: [UUID: String] = [:]
@@ -233,9 +237,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         let acknowledgedComposeTabEdits: [UUID: ComposeTabState]
     }
 
+    struct PendingMetadataPatchWrite {
+        let workspaceID: UUID
+        let baseline: FullDocumentWriteBaseline
+    }
+
     var fullDocumentWriteBaselines: [UUID: FullDocumentWriteBaseline] = [:]
     var fullDocumentAdoptionGenerations: [UUID: UInt64] = [:]
     var pendingFullDocumentWrites: [UUID: PendingFullDocumentWrite] = [:]
+    var pendingMetadataPatchWrites: [UUID: PendingMetadataPatchWrite] = [:]
+    /// In-flight metadata patch tasks tracked so subsequent `scheduleSave` calls serialize after
+    /// them without racing CAS baselines, while window close never cancels in-flight metadata patches.
+    var inFlightMetadataPatchTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
     var unpublishedComposeTabEdits: [WorkspaceSelectionIdentity: ComposeTabState] = [:]
     var workspaceRenameIntentByID: [UUID: UUID] = [:]
     var workspaceHiddenIntentByID: [UUID: UUID] = [:]
@@ -279,8 +292,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         var workspaceSavePreparationDidFinishHandlerForTesting:
             (@Sendable (UUID, URL, Int) async -> Void)?
         var workspaceSaveAfterAuthoritySnapshotHandlerForTesting:
-            (@Sendable (UUID) async -> Void)?
-        var systemWorkspaceCreationWillPublishHandlerForTesting:
             (@Sendable (UUID) async -> Void)?
         var workspaceSaveAttemptCountByWorkspaceIDForTesting: [UUID: Int] = [:]
         var workspaceSaveCapturePublicationCountByWorkspaceIDForTesting: [UUID: Int] = [:]
@@ -500,13 +511,6 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// second selection authority and never resets, so a later loss of selection is recoverable
     /// while an untouched window never has a first selection invented by catalog projection.
     var hasEstablishedWorkspaceSelection = false
-    /// One-shot ownership of the constructor's initial System Default activation. Retained until
-    /// its task finishes cleanup, even after supersession.
-    var initialDefaultActivationAttempt: InitialDefaultActivationAttempt?
-    var initialDefaultActivationTask: Task<Void, Never>?
-    /// The clean authority-backed model at the first Default publication, retired on departure.
-    var startupDefaultDeparture: (model: WorkspaceModel, digest: String)?
-    var isUnusedAutomaticChat: (@MainActor (UUID) -> Bool)?
     /// Set as the first statement of `prepareForWindowClose`; never reset.
     private(set) var isPreparingForWindowClose = false
     /// Synchronous Window hook fired when a non-startup activation is requested, before any
@@ -553,9 +557,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     let composeTabSnapshotSubject = PassthroughSubject<ComposeTabState, Never>()
     let fileManager: WorkspaceFilesViewModel
     let promptViewModel: PromptViewModel
-    let workspaceSearchService: WorkspaceSearchService
+    var workspaceSearchService: WorkspaceSearchService
+    var awaitWorkspaceFileResources: (@MainActor (UUID) async -> Bool)?
     /// Non-nil only in production composition; nil is the isolated legacy test owner.
     let domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient?
+    /// Process-owned lightweight workspace catalog shared across windows bound to the same runtime.
+    let workspaceCatalogStore: WorkspaceCatalogStore?
     /// Local storage owns temporary workspaces and standalone managers without a domain client.
     func ownsLocalPersistence(forActiveWorkspace workspaceID: UUID) -> Bool {
         guard activeWorkspaceID == workspaceID, let workspace = activeWorkspace, workspace.id == workspaceID else { return false }
@@ -584,7 +591,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     #if DEBUG
         var workspacePersistenceOutcomeOverrideForTesting: WorkspacePersistenceOutcome?
-        var duplicateCleanupBackupDirectoryOverrideForTesting: URL?
     #endif
 
     func setAgentSessionProjectionReconciler(
@@ -636,13 +642,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
         var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
         var workspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting: (@MainActor (UUID) async -> Void)?
-        var workspaceSwitchDidFinishHandlerForTesting: (@MainActor (UUID) -> Void)?
-        var initialDefaultResolutionHandlerForTesting: (@MainActor () async -> InitialDefaultResolutionDecisionForTesting)?
-        var initialDefaultActivationDidSupersedeHandlerForTesting: (@MainActor () -> Void)?
-        enum InitialDefaultResolutionDecisionForTesting: Equatable {
-            case proceed
-            case fail
-        }
+        var workspaceSwitchDidFinishHandlerForTesting: (@MainActor (UUID?) -> Void)?
     #endif
 
     struct WorkspaceDidSwitchListener {
@@ -744,7 +744,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     var workspaceHydrationGeneration: UInt64 = 0
     var workspaceSearchReadinessWaiters: [UUID: WorkspaceSearchReadinessWaiter] = [:]
     var postCatalogRootWorkTasks: [UInt64: [Task<WorkspaceRootLoadFailure?, Never>]] = [:]
-    var returnToSystemAfterSwitchCancellationOperationID: UUID?
+    var returnToEmptyAfterSwitchCancellationOperationID: UUID?
     var deletionCancellationTokenByWorkspaceSwitchOperationID: [UUID: WorkspaceDeletionCancellationToken] = [:]
     var committedWorkspaceSwitchOperationID: UUID?
     var recoveringWorkspaceSwitchOperationID: UUID?
@@ -771,6 +771,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         promptViewModel: PromptViewModel,
         workspaceSearchService: WorkspaceSearchService = WorkspaceSearchService(),
         domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient? = nil,
+        workspaceCatalogStore: WorkspaceCatalogStore? = nil,
         windowRegistry: (any WorkspaceWindowRegistry)? = nil,
         workspaceActivityCoordinator: WorkspaceActivityCoordinator? = nil,
         workspaceAgentAdmissionCoordinator: WorkspaceAgentAdmissionCoordinator = .shared,
@@ -791,6 +792,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         self.promptViewModel = promptViewModel
         self.workspaceSearchService = workspaceSearchService
         self.domainWorkspaceAuthorityClient = domainWorkspaceAuthorityClient
+        self.workspaceCatalogStore = workspaceCatalogStore
         self.windowRegistry = windowRegistry
         self.workspaceActivityCoordinator = workspaceActivityCoordinator
             ?? (windowRegistry ?? WorkspaceWindowRegistryAccess.current)?.workspaceActivityCoordinator
@@ -978,11 +980,14 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Listen for workspace list changes from other windows
+        // Listen for workspace list changes from other windows (legacy/bridgeless fallback only:
+        // authority-backed windows with a presentation bridge receive incremental updates from
+        // DomainWorkspaceContextAuthority and WorkspaceCatalogStore without full-disk reload storms).
         NotificationCenter.default.publisher(for: .workspaceListDidChange)
             .sink { [weak self] notification in
                 guard
                     let self,
+                    domainWorkspaceAuthorityClient == nil || domainCatalogRefreshRequest == nil,
                     let senderID = notification.userInfo?["managerID"] as? UUID,
                     senderID != instanceID
                 else { return }
@@ -1003,11 +1008,13 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Listen for preset changes from other windows
+        // Listen for preset changes from other windows (legacy/bridgeless fallback only:
+        // authority-backed windows already receive preset updates via the authority stream).
         NotificationCenter.default.publisher(for: .workspacePresetsDidChange)
             .sink { [weak self] notification in
                 guard
                     let self,
+                    domainWorkspaceAuthorityClient == nil || domainCatalogRefreshRequest == nil,
                     let senderID = notification.userInfo?["managerID"] as? UUID,
                     senderID != instanceID
                 else { return }
@@ -1024,24 +1031,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
         }
 
-        if !performInitialWorkspaceActivation {
-            completeInitialization()
-        } else if activeWorkspace == nil {
-            // Stored synchronously on the MainActor, before the task can advance, so Window and
-            // tests can install callbacks/hooks before startup runs.
-            let attempt = InitialDefaultActivationAttempt()
-            initialDefaultActivationAttempt = attempt
-            initialDefaultActivationTask = Task { [weak self] in
-                await self?.runInitialDefaultActivation(attempt: attempt)
-            }
-        } else {
-            // Already has an active workspace
-            completeInitialization()
-        }
+        _ = performInitialWorkspaceActivation
+        completeInitialization()
     }
 
     deinit {
-        initialDefaultActivationTask?.cancel()
         pollTimer?.invalidate()
         pollTimer = nil
         pollTimerSaveTask?.cancel()
@@ -1055,7 +1049,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         scheduledWorkspaceSaveTasks.removeAll()
         pendingPersistentWorkspacePublications.removeAll()
         pendingPersistentWorkspaceCreationsByWorkspaceID.removeAll()
-        systemWorkspaceCreationWaiters.removeAll()
         for tasks in postCatalogRootWorkTasks.values {
             tasks.forEach { $0.cancel() }
         }
@@ -1068,9 +1061,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         chooserOpeningCheck?.task.cancel()
         chooserOpeningCheck = nil
         domainCatalogRefreshCancellation?()
-        // Revoke and cancel startup; its handle stays retained so teardown can join it.
-        markInitialDefaultActivationSuperseded()
-        initialDefaultActivationTask?.cancel()
         beginRootReconciliationShutdown()
         stopPollTimer()
         reloadWorkspacesTask?.cancel()
@@ -1092,10 +1082,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         ownSaveFenceGeneration &+= 1
         pendingPersistentWorkspacePublications.removeAll()
         pendingPersistentWorkspaceCreationsByWorkspaceID.removeAll()
-        for waiters in systemWorkspaceCreationWaiters.values {
-            waiters.values.forEach { $0.resume() }
-        }
-        systemWorkspaceCreationWaiters.removeAll()
         postSwitchGitDataLoadTasks.values.forEach { $0.cancel() }
         for tasks in postCatalogRootWorkTasks.values {
             tasks.forEach { $0.cancel() }

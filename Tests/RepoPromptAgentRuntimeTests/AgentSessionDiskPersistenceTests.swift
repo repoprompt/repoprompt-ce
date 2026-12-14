@@ -3,6 +3,27 @@ import Foundation
 import XCTest
 
 final class AgentSessionDiskPersistenceTests: XCTestCase {
+    func testRetirementReadsSessionDirectoryCreatedDuringAbsenceCheck() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let sessions = root.appendingPathComponent("AgentSessions", isDirectory: true)
+        let child = sessions.appendingPathComponent("AgentSession-\(UUID().uuidString).json")
+
+        let files = try AgentSessionDataService.retirementDirectoryContents(at: sessions) {
+            do {
+                return try manager.contentsOfDirectory(at: sessions, includingPropertiesForKeys: nil)
+            } catch {
+                // Publish the peer's first session between the failed scan and its parent check.
+                try manager.createDirectory(at: sessions, withIntermediateDirectories: false)
+                try Data().write(to: child)
+                throw error
+            }
+        }
+        XCTAssertEqual(files.map(\.lastPathComponent), [child.lastPathComponent])
+    }
+
     func testWorkspaceDirectoryResolvesStandardCustomAndEphemeralTargetsHeadlessly() throws {
         let root = URL(fileURLWithPath: "/tmp/rpce-headless-workspaces", isDirectory: true)
         let workspaceID = try XCTUnwrap(UUID(uuidString: "11111111-2222-3333-4444-555555555555"))

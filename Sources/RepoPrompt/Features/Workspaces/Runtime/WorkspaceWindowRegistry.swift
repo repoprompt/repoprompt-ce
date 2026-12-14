@@ -37,7 +37,6 @@ protocol WorkspaceWindowHost: AnyObject {
     var isClosing: Bool { get }
     var isCurrentlyFocused: Bool { get }
     var workspaceManager: WorkspaceManagerViewModel { get }
-    func hasActiveWorkPreventingDuplicateCleanup() -> Bool
     func drainTrackedAutosaves(for workspaceID: UUID) async
 }
 

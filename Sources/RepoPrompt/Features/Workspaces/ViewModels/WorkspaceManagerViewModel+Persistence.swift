@@ -274,9 +274,10 @@ extension WorkspaceManagerViewModel {
         let fence = currentOwnSaveFence(workspaceID: workspaceID)
         // Own saves of one workspace run in order, so each starts from the previous one's authority
         // outcome instead of racing it with a stale CAS baseline (e.g. the window-close capture
-        // following a still-running tab-creation save).
-        // An in-flight poll save of this workspace is a predecessor too.
+        // following a still-running tab-creation save, or a tab edit following a workspace rename).
+        // An in-flight poll save or metadata patch of this workspace is a predecessor too.
         let predecessors = ownTrackedSaveTasks(workspaceID: workspaceID)
+            + (inFlightMetadataPatchTasksByWorkspaceID[workspaceID].map { Array($0.values) } ?? [])
         let task = Task { @MainActor [weak self] in
             defer {
                 self?.scheduledWorkspaceSaveTasks[workspaceID]?.removeValue(forKey: taskID)
@@ -308,21 +309,91 @@ extension WorkspaceManagerViewModel {
         let ownedPublicationGeneration: UInt64?
     }
 
-    /// The name or visibility change an optimistic setter is saving. Another window's
-    /// save can replace this window's copy while the save is suspended, or win the authority's
-    /// revision check first; the save then applies the change again to that window's adopted save
-    /// instead of saving the replacement as if it carried the change, or dropping it.
-    struct WorkspaceSaveFieldIntent {
-        /// Applies the change and returns true while the requesting setter still owns it and the
-        /// workspace still accepts it. A rename requires a name observed or requested by this
-        /// window's pending choices, so it cannot replace an unrelated peer rename.
-        let apply: @MainActor (inout WorkspaceModel) -> Bool
+    /// Atomically applies top-level workspace metadata changes (name, color, hidden state,
+    /// saved/temporary membership, recency) directly onto the latest canonical workspace record
+    /// under the authority mutation gate — without re-encoding tabs/prompts or rebasing conflicts.
+    @discardableResult
+    func persistWorkspaceMetadataPatchThroughDomainAuthority(
+        workspaceID: UUID,
+        patch: DomainWorkspaceMetadataPatch,
+        source: WorkspaceSaveSource
+    ) async throws -> DomainCommandOutcome {
+        guard let client = domainWorkspaceAuthorityClient else {
+            throw NSError(
+                domain: "RepoPrompt.DomainWorkspaceAuthority",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Runtime workspace authority is unavailable"]
+            )
+        }
+        guard workspace(withID: workspaceID)?.isEphemeral != true else {
+            throw WorkspaceDirectWriteError.ephemeralWorkspace
+        }
+        guard !agentAdmissionRecoveryOwnsWorkspace(workspaceID) else {
+            throw WorkspacePersistenceFailure(category: .durabilityUncertain)
+        }
+        let operationID = UUID()
+        let writeBaselineAtStart = fullDocumentWriteBaseline(workspaceID: workspaceID)
+        if let writeBaselineAtStart {
+            pendingMetadataPatchWrites[operationID] = PendingMetadataPatchWrite(
+                workspaceID: workspaceID,
+                baseline: writeBaselineAtStart
+            )
+        }
+        defer { pendingMetadataPatchWrites.removeValue(forKey: operationID) }
+        let outcome = await client.updateMetadata(
+            workspaceID: workspaceID,
+            patch: patch,
+            operationID: operationID
+        )
+        let baselineBeforeOutcome = fullDocumentWriteBaseline(workspaceID: workspaceID) ?? writeBaselineAtStart
+        applyDomainAuthorityOutcome(outcome, workspaceID: workspaceID)
+        guard Self.isSuccessfulDomainOutcome(outcome) else {
+            throw DomainWorkspaceAuthorityOperationError(outcome: outcome, workingCommitted: false)
+        }
+        if let snapshot = outcome.workspace {
+            let metadata = snapshot.document.metadata
+            WorkspaceFileDecodeCache.shared.invalidate(url: snapshot.document.fileURL)
+            if let index = workspaceIndex(for: workspaceID) {
+                let previousName = workspaces[index].name
+                workspaces[index].name = metadata.name
+                workspaces[index].color = metadata.color
+                workspaces[index].isHiddenInMenus = metadata.isHiddenInMenus
+                workspaces[index].isSavedWorkspace = metadata.isSavedWorkspace
+                workspaces[index].lastUsed = metadata.lastUsed
+                workspaces[index].dateModified = metadata.dateModified
+                if previousName != metadata.name {
+                    invalidateWorkspaceLocationLabels(
+                        workspaceID: workspaceID,
+                        previousName: previousName,
+                        name: metadata.name
+                    )
+                }
+            }
+            // If no peer mutation intervened between our adopted full-document baseline and this
+            // metadata-only patch, our local workspace model (including any queued compose-tab
+            // edits) remains a proven descendant of the new canonical document.
+            if let baselineBeforeOutcome,
+               fullDocumentAdoptionGenerations[workspaceID, default: 0] == baselineBeforeOutcome.adoptionGeneration,
+               outcome.before?.workingRevision == baselineBeforeOutcome.workingRevision
+            {
+                adoptFullDocumentBaseline(
+                    workspaceID: workspaceID,
+                    revisions: snapshot.revisions,
+                    digest: snapshot.document.contentDigest,
+                    fileURL: snapshot.document.fileURL
+                )
+            }
+            if let model = workspace(withID: workspaceID) {
+                workspaceSaveTracer.event(
+                    "workspaceSave.domain.metadataCommitted",
+                    metadata: workspaceSaveMetadata(for: model, source: source),
+                    url: snapshot.document.fileURL
+                )
+            }
+        }
+        return outcome
     }
 
-    /// Extra attempts a field save may spend applying its change again to another window's save,
-    /// whether that save won the revision check or was reinstalled over the change in memory,
-    /// before the failure is returned to the setter. Other saves get none.
-    private static let fieldIntentRebaseLimit = 7
     /// The proposal may differ from the local model for an explicit direct save. Both it and
     /// the observed model must keep the revision under which the save began across suspensions.
     private struct DomainAuthoritySaveCapture {
@@ -381,13 +452,6 @@ extension WorkspaceManagerViewModel {
         }
     }
 
-    private func publishRebasedWorkspace(_ workspace: WorkspaceModel) {
-        guard let index = workspaceIndex(for: workspace.id), workspaces[index] != workspace else { return }
-        let previousName = workspaces[index].name
-        workspaces[index] = workspace
-        invalidateWorkspaceLocationLabels(workspaceID: workspace.id, previousName: previousName, name: workspace.name)
-    }
-
     private func retryStaleDomainAuthoritySave(
         proposal: WorkspaceModel,
         capture: DomainAuthoritySaveCapture,
@@ -399,9 +463,7 @@ extension WorkspaceManagerViewModel {
         issueClearance: DomainAuthorityIssueClearance,
         ownedPublicationGeneration: UInt64?,
         ownSaveFence: OwnSaveFence?,
-        recaptureActivationGeneration: UInt64?,
-        fieldIntent: WorkspaceSaveFieldIntent?,
-        remainingFieldIntentRebases: Int
+        recaptureActivationGeneration: UInt64?
     ) async throws -> DomainAuthoritySaveResult {
         try Task.checkCancellation()
         #if DEBUG
@@ -453,12 +515,10 @@ extension WorkspaceManagerViewModel {
             throw WorkspacePersistenceFailure(category: .workspaceChanged)
         }
         if currentGeneration != capture.adoptionGeneration,
-           domainWorkspaceDigestsByID[proposal.id] == capture.digest,
-           fieldIntent == nil || fullDocumentWriteBaseline(workspaceID: proposal.id) == nil
+           domainWorkspaceDigestsByID[proposal.id] == capture.digest
         {
             // Reinstalling the same canonical bytes can still discard a local proposal. It is
             // not the committed predecessor handoff for which this retry preserves descendants.
-            // A field save applies its change to the reinstalled bytes below, so it continues.
             throw WorkspacePersistenceFailure(category: .workspaceChanged)
         }
         // A joined own publisher may have committed while the newer local model was captured.
@@ -471,31 +531,17 @@ extension WorkspaceManagerViewModel {
            domainWorkspaceRevisionsByID[proposal.id]?.workingRevision != capture.revisions?.workingRevision
            || domainWorkspaceDigestsByID[proposal.id] != capture.digest
         {
-            // A field save writes only its own field onto `current`, which may already carry this
-            // window's other field replays made since adoption. It needs proof that `current`
-            // descends from the adopted document, not that it equals it.
-            let descendsFromAdoptedDocument = fieldIntent != nil
-                && fullDocumentWriteBaseline(workspaceID: proposal.id) != nil
-            if !descendsFromAdoptedDocument {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = .sortedKeys
-                let digest = try DomainContentDigest.sha256(encoder.encode(current))
-                guard digest == domainWorkspaceDigestsByID[proposal.id] else {
-                    throw WorkspacePersistenceFailure(category: .workspaceChanged)
-                }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let digest = try DomainContentDigest.sha256(encoder.encode(current))
+            guard digest == domainWorkspaceDigestsByID[proposal.id] else {
+                throw WorkspacePersistenceFailure(category: .workspaceChanged)
             }
         }
-        // A field save re-applies its change below, so once its ordinary retry is spent it may
-        // keep rebasing on its own bounded allowance.
-        var nextRetryCount = remainingRetryCount - 1
-        var nextFieldIntentRebases = remainingFieldIntentRebases
-        if remainingRetryCount <= 0 {
-            guard fieldIntent != nil, remainingFieldIntentRebases > 0 else {
-                throw WorkspacePersistenceFailure(category: .localSavePreparationRetryExhausted)
-            }
-            nextRetryCount = 0
-            nextFieldIntentRebases -= 1
+        guard remainingRetryCount > 0 else {
+            throw WorkspacePersistenceFailure(category: .localSavePreparationRetryExhausted)
         }
+        let nextRetryCount = remainingRetryCount - 1
         recordAgentAdmissionLocalRetry(
             workspaceID: proposal.id,
             capturedStateVersion: capture.stateVersion,
@@ -518,16 +564,6 @@ extension WorkspaceManagerViewModel {
             current = recaptured
             retryPublicationGeneration = generation
         }
-        if let fieldIntent {
-            // `current` may be another window's adopted save, which lacks this change. Apply it
-            // on top so that window's edits survive too, and show it here: this window's own
-            // committed save is not echoed back to it.
-            try validateConsolidationLifecycle(proposal)
-            guard fieldIntent.apply(&current) else {
-                throw WorkspacePersistenceFailure(category: .cancelled)
-            }
-            publishRebasedWorkspace(current)
-        }
         return try await persistWorkspaceThroughDomainAuthority(
             current,
             targetURL: targetURL,
@@ -538,43 +574,8 @@ extension WorkspaceManagerViewModel {
             issueClearance: issueClearance,
             ownedPublicationGeneration: retryPublicationGeneration,
             ownSaveFence: ownSaveFence,
-            recaptureActivationGeneration: recaptureActivationGeneration,
-            fieldIntent: fieldIntent,
-            remainingFieldIntentRebases: nextFieldIntentRebases
+            recaptureActivationGeneration: recaptureActivationGeneration
         )
-    }
-
-    /// Waits, through the bridge's existing catalog refresh, until this window has adopted the save
-    /// that won the revision check, then applies `fieldIntent` to that adopted copy and shows it.
-    /// Returns nil when the change no longer applies or no adopted copy is writable after two
-    /// refreshes; the caller then returns the conflict.
-    private func workspaceRebasingFieldIntentAfterConflict(
-        proposal: WorkspaceModel,
-        fileURL: URL,
-        fieldIntent: WorkspaceSaveFieldIntent,
-        ownSaveFence: OwnSaveFence?
-    ) async throws -> WorkspaceModel? {
-        let workspaceID = proposal.id
-        guard let refresh = domainCatalogRefreshAwaiter else { return nil }
-        for _ in 0 ..< 2 {
-            // Stop if the refresh did not complete for the current bridge run; adoption itself is
-            // proven separately by the write baseline below.
-            guard await refresh() else { return nil }
-            try Task.checkCancellation()
-            guard !isPreparingForWindowClose,
-                  isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspaceID),
-                  var current = workspace(withID: workspaceID), !current.isEphemeral,
-                  workspaceFileURL(for: current) == fileURL
-            else { return nil }
-            guard fullDocumentWriteBaseline(workspaceID: workspaceID) != nil else { continue }
-            guard !pendingConsolidatedRestoreIDs.contains(workspaceID),
-                  current.consolidatedIntoWorkspaceID == proposal.consolidatedIntoWorkspaceID,
-                  fieldIntent.apply(&current)
-            else { return nil }
-            publishRebasedWorkspace(current)
-            return current
-        }
-        return nil
     }
 
     func persistWorkspaceThroughDomainAuthority(
@@ -587,9 +588,7 @@ extension WorkspaceManagerViewModel {
         issueClearance: DomainAuthorityIssueClearance? = nil,
         ownedPublicationGeneration: UInt64? = nil,
         ownSaveFence: OwnSaveFence? = nil,
-        recaptureActivationGeneration: UInt64? = nil,
-        fieldIntent: WorkspaceSaveFieldIntent? = nil,
-        remainingFieldIntentRebases: Int = 0
+        recaptureActivationGeneration: UInt64? = nil
     ) async throws -> DomainAuthoritySaveResult {
         let issueClearance = issueClearance ?? DomainAuthorityIssueClearance(issueID: domainWorkspaceAuthorityIssue?.id)
         guard !workspace.isEphemeral else {
@@ -640,8 +639,7 @@ extension WorkspaceManagerViewModel {
                 source: source, remainingRetryCount: remainingRetryCount,
                 creationOperationID: creationOperationID, issueClearance: issueClearance,
                 ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
-                recaptureActivationGeneration: recaptureActivationGeneration, fieldIntent: fieldIntent,
-                remainingFieldIntentRebases: remainingFieldIntentRebases
+                recaptureActivationGeneration: recaptureActivationGeneration
             )
         }
 
@@ -748,8 +746,7 @@ extension WorkspaceManagerViewModel {
                 source: source, remainingRetryCount: remainingRetryCount,
                 creationOperationID: creationOperationID, issueClearance: issueClearance,
                 ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
-                recaptureActivationGeneration: recaptureActivationGeneration, fieldIntent: fieldIntent,
-                remainingFieldIntentRebases: remainingFieldIntentRebases
+                recaptureActivationGeneration: recaptureActivationGeneration
             )
         }
         guard isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspace.id) else {
@@ -821,20 +818,13 @@ extension WorkspaceManagerViewModel {
                     source: source, remainingRetryCount: remainingRetryCount,
                     creationOperationID: creationOperationID, issueClearance: issueClearance,
                     ownedPublicationGeneration: ownedPublicationGeneration, ownSaveFence: ownSaveFence,
-                    recaptureActivationGeneration: recaptureActivationGeneration, fieldIntent: fieldIntent,
-                    remainingFieldIntentRebases: remainingFieldIntentRebases
+                    recaptureActivationGeneration: recaptureActivationGeneration
                 )
             }
             // Last point before this save writes to the authority. A superseded own save bails
             // here; past this point it is never interrupted by its superseding owner.
             guard isOwnSaveFenceCurrent(ownSaveFence, workspaceID: workspaceToSave.id) else {
                 throw WorkspacePersistenceFailure(category: .cancelled)
-            }
-            if let fieldIntent {
-                var validated = workspaceToSave
-                guard fieldIntent.apply(&validated), validated == workspaceToSave else {
-                    throw WorkspacePersistenceFailure(category: .cancelled)
-                }
             }
             if let existing {
                 // A manager without an accepted authority baseline may save only when its
@@ -933,41 +923,10 @@ extension WorkspaceManagerViewModel {
         )
         guard Self.isSuccessfulDomainOutcome(outcome) else {
             await refreshCanonicalRootState(workspaceID: workspaceToSave.id)
-            let failure = DomainWorkspaceAuthorityOperationError(
+            throw DomainWorkspaceAuthorityOperationError(
                 outcome: outcome,
                 workingCommitted: workingCommitted
             )
-            // Another window's save won the revision check. A field save rebases onto that save,
-            // once this window has adopted it, instead of dropping the change.
-            guard let fieldIntent, remainingFieldIntentRebases > 0, !requiresExactSnapshotAttempt,
-                  outcome.errorCode == .stateConflict, outcome.diagnostic == "workspace_revision_mismatch"
-            else { throw failure }
-            pendingOperationIDs.forEach { pendingFullDocumentWrites.removeValue(forKey: $0) }
-            pendingOperationIDs = []
-            do {
-                guard let rebased = try await workspaceRebasingFieldIntentAfterConflict(
-                    proposal: workspaceToSave, fileURL: targetURL,
-                    fieldIntent: fieldIntent, ownSaveFence: ownSaveFence
-                ) else { throw failure }
-                return try await persistWorkspaceThroughDomainAuthority(
-                    rebased,
-                    targetURL: targetURL,
-                    preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
-                    source: source,
-                    remainingRetryCount: 1,
-                    issueClearance: issueClearance,
-                    ownedPublicationGeneration: ownedPublicationGeneration,
-                    ownSaveFence: ownSaveFence,
-                    recaptureActivationGeneration: recaptureActivationGeneration,
-                    fieldIntent: fieldIntent,
-                    remainingFieldIntentRebases: remainingFieldIntentRebases - 1
-                )
-            } catch let later as DomainWorkspaceAuthorityOperationError where workingCommitted {
-                throw DomainWorkspaceAuthorityOperationError(outcome: later.outcome, workingCommitted: true)
-            } catch where workingCommitted {
-                // A local refusal after the working phase must not hide that it committed.
-                throw failure
-            }
         }
 
         if let index = workspaceIndex(for: workspaceToSave.id),
@@ -979,9 +938,6 @@ extension WorkspaceManagerViewModel {
             published.customStoragePath = workspaceToSave.customStoragePath
             published.isSystemWorkspace = workspaceToSave.isSystemWorkspace
             published.isHiddenInMenus = workspaceToSave.isHiddenInMenus
-            if fieldIntent != nil {
-                published.dateModified = workspaceToSave.dateModified
-            }
             if mergeResult.preservedDiskRepoPaths,
                rootEditGenerationByWorkspaceID[workspace.id, default: 0] == capturedRootEditGeneration
             {
@@ -1116,8 +1072,7 @@ extension WorkspaceManagerViewModel {
         _ workspace: WorkspaceModel,
         preserveDiskRepoPathsIfUnchangedSinceBaseline: Bool = true,
         source: WorkspaceSaveSource = .directUnknown,
-        rootEditContext: RootEditSaveContext? = nil,
-        fieldIntent: WorkspaceSaveFieldIntent? = nil
+        rootEditContext: RootEditSaveContext? = nil
     ) async throws -> URL {
         let targetURL = workspaceFileURL(for: workspace)
         guard !workspace.isEphemeral else { throw WorkspaceDirectWriteError.ephemeralWorkspace }
@@ -1137,9 +1092,7 @@ extension WorkspaceManagerViewModel {
                 targetURL: targetURL,
                 preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
                 source: source,
-                remainingRetryCount: 1,
-                fieldIntent: fieldIntent,
-                remainingFieldIntentRebases: fieldIntent == nil ? 0 : Self.fieldIntentRebaseLimit
+                remainingRetryCount: 1
             )
             lastSavedVersionByWorkspaceID[workspace.id] = result.savedStateVersion
             return result.fileURL

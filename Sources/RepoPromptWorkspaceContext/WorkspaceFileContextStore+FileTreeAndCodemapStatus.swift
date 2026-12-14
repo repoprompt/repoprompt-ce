@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -669,7 +668,11 @@ extension WorkspaceFileContextStore {
 
     /// Changing the opt-in revokes prior filesystem capabilities before admitting new work.
     /// Git-root sessions are not affected by this compatibility setting.
-    package func setNonGitCodeMapsEnabled(_ enabled: Bool) async {
+    package func setNonGitCodeMapsEnabled(_ enabled: Bool, settingsRevision: UInt64? = nil) async {
+        if let settingsRevision {
+            guard settingsRevision > nonGitSettingRevision else { return }
+            nonGitSettingRevision = settingsRevision
+        }
         guard nonGitCodeMapsEnabled != enabled else { return }
         nonGitCodeMapsEnabled = enabled
         var affectedRootIDs: [UUID] = []

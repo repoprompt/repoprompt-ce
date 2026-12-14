@@ -695,9 +695,9 @@ else
   fi
   # Scope each readiness check to its owner: another guard elsewhere cannot cover its removal.
   # Drain each scoped body: grep -q can SIGPIPE awk under pipefail.
-  if ! awk '/^    private func projectInitial\(/ { scoped=1 } /^    private func consume\(/ { scoped=0 } scoped { print }' "$m2_presentation_bridge" \
-    | grep 'if initial.isBootstrapped, initial.workspaces.isEmpty,' > /dev/null; then
-    fail "M2 initial Default creation must be gated by authority bootstrap readiness"
+  if awk '/^    private func projectInitial\(/ { scoped=1 } /^    private func consume\(/ { scoped=0 } scoped { print }' "$m2_presentation_bridge" \
+    | grep -E 'runtimeOwnedDefaultWorkspaceCandidate|client\.create' > /dev/null; then
+    fail "M2 initial projection must not synthesize a Default workspace (issue #2060 Phase 1)"
   fi
   if ! awk '/^    private func project\(/ { scoped=1 } /^    private func commitAccepted\(/ { scoped=0 } scoped { print }' "$m2_presentation_bridge" \
     | grep 'guard snapshot.isBootstrapped else' > /dev/null; then
@@ -936,6 +936,7 @@ allowed_tracked_docs=(
   "docs/migrations/build-modularization/m6-workspace-move-manifest.tsv"
   "docs/migrations/build-modularization/ratchets.json"
   "docs/migrations/build-modularization/build-ratchets.json"
+  "docs/migrations/build-modularization/core-purity-ratchets.json"
   "docs/migrations/build-modularization/phase4-4a4-subsystem-simplification-audit.md"
   "docs/open-source-readiness.md"
   "docs/plans/agent-mode-reprompter-2026-10-20.md"

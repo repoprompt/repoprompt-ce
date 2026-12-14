@@ -278,7 +278,9 @@ final class WindowRestoreCoordinator {
         }
         // Saved entries are never dropped automatically: an entry whose window failed to reopen
         // (on any number of launches) is retried and preserved until the user closes its window.
-        let eligible = loaded.filter { !$0.isEphemeral }
+        // Legacy system-workspace ("Default") entries from pre-refactor snapshots are skipped so
+        // empty chooser windows do not allocate restore slots.
+        let eligible = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
         guard let preferredIndex = Self.preferredEntryIndex(in: eligible) else {
             slots = []
             preferredSlotID = nil

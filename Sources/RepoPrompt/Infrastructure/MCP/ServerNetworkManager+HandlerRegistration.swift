@@ -35,6 +35,12 @@ extension ServerNetworkManager {
         typealias Result = ExternalClientSend.Response
     }
 
+    nonisolated static func directSendIdentityMatches(bootstrap: String?, initialized: String) -> Bool {
+        let channels = [AgentsMapDirectSend.clientName, ExternalClientSend.clientName]
+        guard channels.contains(initialized) || bootstrap.map({ channels.contains($0) }) == true else { return true }
+        return bootstrap == initialized
+    }
+
     func recordAgentsMapApprovedPeer(
         _ peer: MCPApprovalProcessIdentity,
         connectionID: UUID,
@@ -51,12 +57,15 @@ extension ServerNetworkManager {
         return true
     }
 
-    private func isIndependentAgentsMapPeer(_ peer: MCPApprovalProcessIdentity) -> Bool {
+    func isIndependentAgentsMapPeer(_ peer: MCPApprovalProcessIdentity) -> Bool {
         var pid = peer.pid
         for _ in 0 ..< 16 {
             // Provider registrations are server-owned; do not select them by the advertised name.
             if expectedAgentPIDsByClient.values.contains(where: { $0.contains(pid) })
                 || expectedAgentPIDsByRunID.values.contains(where: { $0.contains(pid) })
+                || runPolicyStateByRunID.values.contains(where: { state in
+                    state.expectedAgentPIDsByClient.values.contains { $0.contains(pid) }
+                })
             {
                 return false
             }
@@ -127,9 +136,13 @@ extension ServerNetworkManager {
             && isIndependentAgentsMapPeer(peer)
     }
 
-    private func directSendService() async -> AgentsMapDirectSendService {
+    func admittedDirectSendService(connectionID: UUID, clientName: String) async -> AgentsMapDirectSendService? {
+        guard await agentsMapConnectionIsAdmitted(connectionID, clientName: clientName) else { return nil }
         if let existing = agentsMapDirectSendService { return existing }
         let created = await AppDomainRuntimeComposition.makeAgentsMapDirectSendService()
+        // Creation crosses to MainActor. A disconnected or replaced peer cannot use
+        // the newly materialized ledger to reserve a request or read a receipt.
+        guard await agentsMapConnectionIsAdmitted(connectionID, clientName: clientName) else { return nil }
         if let existing = agentsMapDirectSendService { return existing }
         agentsMapDirectSendService = created
         return created
@@ -137,7 +150,7 @@ extension ServerNetworkManager {
 
     func registerHandlers(for server: MCP.Server, connectionID: UUID) async {
         await server.withMethodHandler(AgentsMapSendMethod.self) { [weak self] request in
-            guard let self, await agentsMapConnectionIsAdmitted(connectionID, clientName: AgentsMapDirectSend.clientName) else {
+            guard let service = await self?.admittedDirectSendService(connectionID: connectionID, clientName: AgentsMapDirectSend.clientName) else {
                 let unknown = if case .receipt = request {
                     true
                 } else {
@@ -145,14 +158,14 @@ extension ServerNetworkManager {
                 }
                 return AgentsMapDirectSendService.refusal(request, status: .error, code: .unauthorized, unknown: unknown)
             }
-            return await directSendService().handle(request)
+            return await service.handle(request)
         }
         await server.withMethodHandler(ExternalClientSendMethod.self) { [weak self] request in
-            guard let self, await agentsMapConnectionIsAdmitted(connectionID, clientName: ExternalClientSend.clientName) else {
+            guard let service = await self?.admittedDirectSendService(connectionID: connectionID, clientName: ExternalClientSend.clientName) else {
                 let unknown = if case .receipt = request { true } else { false }
                 return AgentsMapDirectSendService.refusal(request.legacyIdentity, status: .error, code: .unauthorized, unknown: unknown)
             }
-            return await directSendService().handleExternalClient(request)
+            return await service.handleExternalClient(request)
         }
 
         // ------------------------------------------------------------------
