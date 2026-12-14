@@ -154,7 +154,6 @@ public enum RegexToolkit {
         } catch {
             // Fall through to friendly error classification below.
         }
-        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // --- fast semantic guards --------------------------------------------
         // (1) unmatched parens  (2) unmatched [] char-class  (3) invalid escape

@@ -383,7 +383,10 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
         let apiSettings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keyManager),
             keyManager: keyManager,
-            loadStoredDataOnInit: false
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { false },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
         return (store, apiSettings)
     }

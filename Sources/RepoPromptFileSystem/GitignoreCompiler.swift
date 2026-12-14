@@ -208,7 +208,7 @@ public struct CompiledIgnoreRules: Sendable {
         guard !path.isEmpty else {
             #if DEBUG
                 var patternVisits = 0
-                var patternAttempts = 0
+                let patternAttempts = 0
                 defer {
                     IgnoreDebugMetricsRecorder.recordOutcomeEvaluation(
                         patternVisits: patternVisits,

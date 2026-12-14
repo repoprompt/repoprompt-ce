@@ -374,7 +374,7 @@ package enum CommandPathResolver {
     }
 
     package static func sanitizedExecutableOutput(_ rawLine: String, originalCommand: String, preferredBasenames: [String]? = nil) -> (path: String, isAliasTarget: Bool)? {
-        var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty else { return nil }
 
         var payload = line[...]
@@ -494,11 +494,9 @@ package enum CommandPathResolver {
     private static func selectExecutableToken(from tokens: [String], originalCommand: String, isAliasTarget: Bool, preferredBasenames: Set<String>) -> String? {
         // 1) Filter wrappers and env assignments (same behavior as before)
         var filtered: [String] = []
-        var skipEnvAssignments = false
         for token in tokens {
             if token.isEmpty { continue }
             if wrapperCommands.contains(token) {
-                skipEnvAssignments = token == "env" || token.hasSuffix("/env")
                 continue
             }
             // Drop KEY=VAL anywhere (env inline assignments). Keep rare paths with '=' (very unlikely).
@@ -582,7 +580,7 @@ package enum CommandPathResolver {
     }
 
     private static func stripOuterQuotesOrBackticks(_ input: Substring) -> Substring {
-        var s = trimWhitespace(input)
+        let s = trimWhitespace(input)
         guard s.count >= 2 else { return s }
         let first = s.first!, last = s.last!
         // Standard pairs: '...', "..."

@@ -906,7 +906,12 @@ package actor BootstrapSocketServer {
 
             // CRITICAL: Send accepted response BEFORE starting MCP server
             // This ensures CLI receives "accepted" before we start reading MCP messages
-            let writeOk = await sendResponseAsync(.accepted(), to: handshakeSocket)
+            let agentsMapVersion = request.clientName == AgentsMapDirectSend.clientName ? 1 : nil
+            let externalVersion = request.clientName == ExternalClientSend.clientName ? 1 : nil
+            let writeOk = await sendResponseAsync(
+                .accepted(agentsMapDirectSendVersion: agentsMapVersion, externalClientSendVersion: externalVersion),
+                to: handshakeSocket
+            )
             guard writeOk, isActiveHandshake(handshakeSocket, generation: generation) else {
                 logger.error("BootstrapSocketServer: failed or aborted accepted response for fd \(clientFD)")
                 await abortAcceptedAdmissionIfNeeded(admission)
