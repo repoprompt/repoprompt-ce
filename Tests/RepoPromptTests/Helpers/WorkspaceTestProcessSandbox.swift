@@ -1,7 +1,15 @@
 import Foundation
+import RepoPromptTestSandboxPreflight
 import XCTest
 
 #if DEBUG
+    extension WorkspaceAuthorityRootSandboxContractTests {
+        func testAppBundleInstallsIsolatedStandardPreferences() {
+            XCTAssertTrue(rp_test_sandbox_preflight_passed())
+            XCTAssertTrue(rp_test_is_isolated_defaults(Unmanaged.passUnretained(UserDefaults.standard).toOpaque()))
+        }
+    }
+
     /// Stateless, fail-closed validation of the checked-in CI runner process sandbox
     /// (`Scripts/ci_app_test_runner.py`). Call before any shared settings, sidecar, key, store,
     /// or singleton access; a failure aborts setup and never falls back to the user's storage.

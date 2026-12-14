@@ -335,6 +335,8 @@ _USERDEFAULTS_SANDBOX_SHIM_SOURCE = r"""
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sysexits.h>
+#import <unistd.h>
 
 static NSUserDefaults *gIsolatedDefaults = nil;
 static NSString *gIsolatedSuiteName = nil;
@@ -382,25 +384,43 @@ __attribute__((constructor))
 static void rpce_install_isolated_user_defaults(void) {
     @autoreleasepool {
         const char *suite = getenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        NSString *suiteName = suite && *suite ? [NSString stringWithUTF8String:suite] : nil;
         const char *self_path = getenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
         rpce_strip_self_from_dyld_insert(self_path);
         unsetenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
         unsetenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
-        if (!suite || !*suite) {
-            return;
+        if (!suiteName.length) {
+            _exit(EX_CONFIG);
         }
-        NSString *suiteName = [NSString stringWithUTF8String:suite];
-        NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
-        if (!isolated) {
-            return;
+        Class host = [NSUserDefaults class];
+        // The app and MCP test bundles can load into this same process. Publish
+        // only a verified destination so their constructors reuse this object.
+        const void *key = (const void *)sel_registerName("rp_test_isolated_standard_defaults");
+        @synchronized (host) {
+            NSUserDefaults *installed = objc_getAssociatedObject(host, key);
+            if (installed) {
+                if (installed != [NSUserDefaults standardUserDefaults]) {
+                    _exit(EX_CONFIG);
+                }
+                return;
+            }
+            NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+            Method original = class_getClassMethod(host, @selector(standardUserDefaults));
+            if (!isolated || !original) {
+                _exit(EX_CONFIG);
+            }
+            gIsolatedSuiteName = suiteName;
+            gIsolatedDefaults = isolated;
+            method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
+            NSString *probe = NSUUID.UUID.UUIDString;
+            [isolated setObject:probe forKey:probe];
+            BOOL verified = [[[isolated persistentDomainForName:suiteName] objectForKey:probe] isEqual:probe];
+            [isolated removeObjectForKey:probe];
+            if (!verified || [NSUserDefaults standardUserDefaults] != isolated) {
+                _exit(EX_CONFIG);
+            }
+            objc_setAssociatedObject(host, key, isolated, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        Method original = class_getClassMethod([NSUserDefaults class], @selector(standardUserDefaults));
-        if (!original) {
-            return;
-        }
-        gIsolatedSuiteName = suiteName;
-        gIsolatedDefaults = isolated;
-        method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
     }
 }
 """.lstrip()
@@ -682,6 +702,14 @@ def flatten_listed_tests(document: Mapping[str, object]) -> list[str]:
     return sorted(set(specifiers))
 
 
+# The bundle constructor refuses unsafe launches with EX_CONFIG. Never retry that refusal.
+PREFLIGHT_REFUSED = 78
+
+
+class PreflightRefused(Exception):
+    pass
+
+
 def helper_bundle_lister(helper: Path) -> BundleTestLister:
     def list_tests(bundle: Path, environment: Mapping[str, str]) -> Optional[list[str]]:
         with tempfile.TemporaryDirectory(prefix="rpce-test-list-") as directory:
@@ -697,6 +725,8 @@ def helper_bundle_lister(helper: Path) -> BundleTestLister:
                 return flatten_listed_tests(json.loads(output.read_text(encoding="utf-8")))
             except subprocess.CalledProcessError as error:
                 details = ((error.stderr or "") + "\n" + (error.stdout or "")).strip()
+                if error.returncode == PREFLIGHT_REFUSED:
+                    raise PreflightRefused(details) from error
                 if details:
                     print(f"swiftpm-xctest-helper failed for {bundle} (exit {error.returncode}):\n{details}",
                           file=sys.stderr, flush=True)
@@ -901,10 +931,14 @@ def run_local_tests(
         environment = isolated_suite_environment(Path(directory), "local", environment)
         command: tuple[str, ...] | None = None
         if test_product is None:
-            command = direct_command(
-                swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
-                scratch_path=scratch_path,
-            )
+            try:
+                command = direct_command(
+                    swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
+                    scratch_path=scratch_path,
+                )
+            except PreflightRefused as error:
+                print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+                return PREFLIGHT_REFUSED
         if command == ():
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' and executor is execute_command else 0
@@ -1023,7 +1057,11 @@ def run_module_tests(
                 print("::error::swiftpm-xctest-helper is unavailable; cannot list module tests")
                 return 2
             lister = helper_bundle_lister(helper)
-        specifiers = lister(bundle, environment)
+        try:
+            specifiers = lister(bundle, environment)
+        except PreflightRefused as error:
+            print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+            return PREFLIGHT_REFUSED
         if specifiers is None:
             print(f"::error::could not list tests in {bundle}")
             return 2
@@ -1052,7 +1090,7 @@ def run_module_tests(
         elif testing_helper_binary is None:
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' else 0
-        if testing_helper_binary is None:
+        if xctest_status == PREFLIGHT_REFUSED or testing_helper_binary is None:
             return xctest_status
         testing_env = (testing_environment or developer_library_environment)(environment)
         if testing_env is None:
