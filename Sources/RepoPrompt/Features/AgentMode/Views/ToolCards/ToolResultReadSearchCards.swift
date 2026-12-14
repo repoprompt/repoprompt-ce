@@ -144,16 +144,17 @@ struct WebSearchResultCard: View {
 
     var body: some View {
         let presentation = NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: normalizedToolName)
-        let summary = presentation?.inlineSummaryText ?? storageStatusSubtitle(for: item)
-        let status = presentation.map { ToolCardStatus.fromRenderStatus($0.status) }
+        let summary = presentation?.summary.inlineSummaryText ?? storageStatusSubtitle(for: item)
+        let status = presentation.map { ToolCardStatus.fromRenderStatus($0.summary.status) }
             ?? ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral)
         return ToolCardContainer(
             iconName: toolIcon(for: normalizedToolName),
             iconColor: ToolCardAccentResolver.color(for: normalizedToolName),
-            title: presentation?.title ?? toolDisplayName(for: normalizedToolName),
+            title: presentation?.summary.title ?? toolDisplayName(for: normalizedToolName),
             subtitle: nonEmptyToolCardSummary(summary, fallbackStatusFor: item),
             status: status,
             item: item,
+            isExpandable: presentation?.isExpandable,
             isExpanded: $isExpanded
         )
     }
@@ -161,43 +162,50 @@ struct WebSearchResultCard: View {
 
 struct NativeToolResultCard: View {
     let item: AgentChatItem
-    let normalizedToolName: String?
+    let header: ToolCardSingleLineHeader
+    let isExpandable: Bool
     @AgentTranscriptDisclosure("NativeToolResultCard") private var isExpanded = false
 
     var body: some View {
-        let presentation = NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: normalizedToolName)
-        return ToolCardContainer(
-            iconName: toolIcon(for: normalizedToolName ?? item.toolName),
-            iconColor: ToolCardAccentResolver.color(for: normalizedToolName ?? item.toolName),
-            title: presentation?.title ?? toolDisplayName(for: normalizedToolName ?? item.toolName),
-            subtitle: nonEmptyToolCardSummary(presentation?.inlineSummaryText, fallbackStatusFor: item),
-            status: presentation.map { ToolCardStatus.fromRenderStatus($0.status) }
-                ?? ToolResultStatusResolver.resolve(toolIsError: item.toolIsError, raw: item.toolResultJSON, fallback: .neutral),
+        ToolCardContainer(
+            iconName: header.iconName,
+            iconColor: header.iconColor,
+            title: header.title,
+            subtitle: header.subtitle,
+            status: header.status,
             item: item,
+            isExpandable: isExpandable,
             isExpanded: $isExpanded
         )
     }
 }
 
 enum NativeToolCardPresentationBuilder {
-    static func build(item: AgentChatItem, normalizedToolName: String?) -> AgentToolCardRenderSummary? {
+    struct Presentation: Equatable {
+        let summary: AgentToolCardRenderSummary
+        let isExpandable: Bool
+    }
+
+    static func build(item: AgentChatItem, normalizedToolName: String?) -> Presentation? {
         let normalizedToolName = normalizedToolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let summaryObject = ToolJSON.rawObject(from: item.toolResultJSON),
-           let renderSummary = AgentToolCardRenderSummary(summaryOnlyObject: summaryObject)
-        {
-            guard canTrustStoredSummary(renderSummary, normalizedToolName: normalizedToolName) else { return nil }
-            return renderSummary
-        }
         let rawObject = ToolJSON.rawObject(from: item.toolResultJSON)
-        let argsObject = ToolJSON.rawObject(from: item.toolArgsJSON)
-        let statusWord = statusWord(for: item)
-        return AgentToolCardRenderSummaryBuilder.build(
-            normalizedToolName: normalizedToolName,
-            rawToolName: item.toolName,
-            statusWord: statusWord,
-            rawObject: rawObject,
-            argsObject: argsObject,
-            allowExistingSummaryOnly: true
+        let summary: AgentToolCardRenderSummary
+        if let rawObject, let stored = AgentToolCardRenderSummary(summaryOnlyObject: rawObject) {
+            guard canTrustStoredSummary(stored, normalizedToolName: normalizedToolName) else { return nil }
+            summary = stored
+        } else {
+            guard let derived = AgentToolCardRenderSummaryBuilder.build(
+                normalizedToolName: normalizedToolName,
+                rawToolName: item.toolName,
+                statusWord: statusWord(toolIsError: item.toolIsError, rawObject: rawObject),
+                rawObject: rawObject,
+                argsObject: ToolJSON.rawObject(from: item.toolArgsJSON)
+            ) else { return nil }
+            summary = derived
+        }
+        return Presentation(
+            summary: summary,
+            isExpandable: toolResultHasPayload(raw: item.toolResultJSON, object: rawObject)
         )
     }
 
@@ -218,12 +226,11 @@ enum NativeToolCardPresentationBuilder {
         return AgentWebToolCanonicalNames.canonicalToolCardName(normalized) ?? normalized
     }
 
-    private static func statusWord(for item: AgentChatItem) -> String {
-        if item.toolIsError == true { return "failed" }
-        if item.toolIsError == false { return "success" }
-        guard let object = ToolJSON.rawObject(from: item.toolResultJSON) else { return "unknown" }
+    private static func statusWord(toolIsError: Bool?, rawObject: [String: Any]?) -> String {
+        if let toolIsError { return toolIsError ? "failed" : "success" }
+        guard let rawObject else { return "unknown" }
         for key in ["status", "state", "outcome", "result"] {
-            if let value = ToolRawJSON.string(object, key: key)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+            if let value = ToolRawJSON.string(rawObject, key: key)?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
                 return value
             }
         }

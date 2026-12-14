@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 @testable import RepoPromptApp
+import SwiftUI
 import XCTest
 
 /// Regression tests for the tool-card presentation projection fence.
@@ -23,6 +24,110 @@ final class ToolCardProjectionFenceTests: XCTestCase {
         private enum CodingKeys: String, CodingKey {
             case status
         }
+    }
+
+    // MARK: - Native result presentation
+
+    func testNativeProjectionKeepsRetentionSeparateFromTheRenderedSummary() throws {
+        let id = UUID()
+        let summary = #""render_summary":{"schema_version":1,"tool_name":"list_files","title":"Files","subtitle":"Source • 3 entries","status":"warning"}"#
+        func project(_ raw: String, name: String = "list_files") -> NativeToolCardPresentationBuilder.Presentation? {
+            let item = AgentChatItem(id: id, kind: .toolResult, text: raw, toolName: name, toolResultJSON: raw, sequenceIndex: 0)
+            return NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: name)
+        }
+
+        let retained = #"{"summary_only":true,\#(summary)}"#
+        let stored = try XCTUnwrap(project(retained))
+        XCTAssertEqual(stored.summary.title, "Files")
+        XCTAssertEqual(stored.summary.inlineSummaryText, "Source • 3 entries")
+        XCTAssertEqual(stored.summary.status, .warning)
+        XCTAssertFalse(stored.isExpandable)
+        XCTAssertNil(project(retained, name: "other_files"), "A different tool cannot lend this row its stored presentation")
+        XCTAssertNil(project(#"{"summary_only":true,"summary_text":"legacy"}"#))
+
+        // A hydrated payload can keep its render summary and item ID.
+        for raw in [#"{\#(summary),"entries":["new"]}"#, #"{"summary_only":false,\#(summary)}"#] {
+            let full = try XCTUnwrap(project(raw))
+            XCTAssertEqual(full.summary, stored.summary)
+            XCTAssertTrue(full.isExpandable)
+        }
+        let changed = try XCTUnwrap(project(#"{"state":"failed","message":"No such directory"}"#))
+        XCTAssertEqual(changed.summary.status, .failure)
+        XCTAssertEqual(changed.summary.inlineSummaryText, "No such directory")
+        XCTAssertTrue(changed.isExpandable)
+    }
+
+    func testNativeProjectionHandlesArgumentOnlyAndPlainTextResults() throws {
+        func project(_ result: String?) throws -> NativeToolCardPresentationBuilder.Presentation {
+            let item = AgentChatItem(
+                kind: .toolResult, text: "", toolName: "list_files",
+                toolArgsJSON: #"{"query":"sources"}"#, toolResultJSON: result, toolIsError: true, sequenceIndex: 0
+            )
+            let value = try XCTUnwrap(NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: item.toolName))
+            XCTAssertEqual(value.isExpandable, toolResultHasPayload(item))
+            XCTAssertEqual(value.summary.status, .failure)
+            return value
+        }
+        XCTAssertFalse(try project(nil).isExpandable)
+        XCTAssertFalse(try project(" \n").isExpandable)
+        XCTAssertTrue(try project("plain text").isExpandable)
+    }
+
+    @MainActor
+    func testSingleLineHeaderPreservesPresentationAndExcludesCustomControls() throws {
+        let date = Date(timeIntervalSince1970: 1234)
+        func header(
+            detail: String? = nil, badge: String? = nil, trailing: AnyView? = nil, running: Bool = false,
+            managesExpansion: Bool = false, expanded: Bool = false, showsTimestamp: Bool = true,
+            timestamp: Date? = date, subtitle: String = "Source"
+        ) -> ToolCardSingleLineHeader? {
+            ToolCardContainer(
+                iconName: "folder", iconColor: .orange, title: "List Files", headerStatusText: badge, detailText: detail,
+                subtitle: subtitle, status: running ? .running : .success, timestamp: timestamp,
+                showsTimestamp: showsTimestamp, headerTrailingView: trailing,
+                managesOwnExpansion: managesExpansion, isExpanded: .constant(expanded)
+            ) { EmptyView() }.singleLineHeader
+        }
+
+        let ordinary = try XCTUnwrap(header())
+        XCTAssertEqual(ordinary.timestamp, date)
+        XCTAssertEqual(ordinary, header(expanded: true))
+        XCTAssertNotEqual(ordinary, header(subtitle: "Tests"))
+        XCTAssertNotEqual(ordinary, header(timestamp: date.addingTimeInterval(60)))
+        XCTAssertNil(try XCTUnwrap(header(showsTimestamp: false)).timestamp)
+        XCTAssertNil(header(detail: "Details"))
+        XCTAssertNil(header(badge: "Busy"))
+        XCTAssertNil(header(trailing: AnyView(Button("Cancel") {})))
+        XCTAssertNil(header(running: true))
+        XCTAssertNil(header(managesExpansion: true))
+    }
+
+    @MainActor
+    func testCollapsedCardsKeepHeaderHeightAndDeferPayloadUntilDisclosure() {
+        var builds = 0
+        func payload() -> some View {
+            builds += 1
+            return Color.clear.frame(width: 60, height: 80)
+        }
+        func height(expandable: Bool, expanded: Bool) -> CGFloat {
+            let row = ToolCardContainer(
+                iconName: "folder", title: "List Files", subtitle: "Source", status: .success,
+                isExpandable: expandable, isExpanded: .constant(expanded)
+            ) { payload() }
+            return NSHostingView(rootView: row.frame(width: 620)).fittingSize.height
+        }
+        let header = ToolCardSingleLineHeader(
+            iconName: "folder", iconColor: .orange, title: "List Files", subtitle: "Source",
+            status: .success, timestamp: nil
+        )
+        let summary = NSHostingView(rootView: ToolCardSummaryRow(header: header).frame(width: 620))
+        let retained = height(expandable: false, expanded: true)
+        XCTAssertGreaterThan(retained, 20)
+        XCTAssertEqual(summary.fittingSize.height, retained, accuracy: 0.5)
+        let collapsed = height(expandable: true, expanded: false)
+        XCTAssertEqual(builds, 0)
+        XCTAssertGreaterThanOrEqual(height(expandable: true, expanded: true) - collapsed, 80)
+        XCTAssertGreaterThan(builds, 0)
     }
 
     // MARK: - Cache core semantics

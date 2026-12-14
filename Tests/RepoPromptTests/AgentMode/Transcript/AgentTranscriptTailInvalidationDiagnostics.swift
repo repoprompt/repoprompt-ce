@@ -181,6 +181,133 @@
             XCTAssertLessThanOrEqual(long.measured, 10)
         }
 
+        /// Reproduce a settled, tool-heavy transcript, including stored summaries, expandable
+        /// results and a specialized route. Keep the window hidden and dispatch through AppKit.
+        private static func collapsedToolResult(_ index: Int) -> AgentChatItem {
+            let read = index.isMultiple(of: 4)
+            let name = read ? "read_file" : "list_files"
+            let title = read ? "Read File" : "List Files"
+            let subtitle = read ? "Fixture\(index).swift • Lines 1-20 of 80" : "Fixture directory \(index) • 12 entries"
+            let raw = index % 4 == 1 ? """
+            {"status":"success","summary":"\(subtitle)","entries":["File.swift","Model.swift","View.swift"]}
+            """ : """
+            {"summary_only":true,"status":"success","summary_text":"\(subtitle)","render_summary":{"schema_version":1,"tool_name":"\(name)","title":"\(title)","subtitle":"\(subtitle)","status":"success"}}
+            """
+            return AgentChatItem(
+                id: id(index), timestamp: Date(timeIntervalSince1970: 1_800_000_000 + Double(index)),
+                kind: .toolResult, text: raw, toolName: name, toolInvocationID: id(index + 500),
+                toolArgsJSON: #"{"path":"Sources/Fixture\#(index)"}"#, toolResultJSON: raw,
+                toolIsError: false, sequenceIndex: index
+            )
+        }
+
+        func testCollapsedToolCardScrollTraversal() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1")
+            let source = (0 ..< 240).map { Self.collapsedToolResult($0) }
+            let tail = AgentChatItem(
+                id: Self.id(source.count), timestamp: Date(timeIntervalSince1970: 1_800_000_240),
+                kind: .assistant, text: "Finished listing fixture directories.", sequenceIndex: source.count
+            )
+            let recorder = Recorder()
+            var headers: [Date: Int] = [:]
+            let oldSink = AgentTranscriptTailRenderProbe.sink
+            let oldHeader = ToolCardHeaderProbe.sink
+            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
+            ToolCardHeaderProbe.sink = { date in
+                if let date { headers[date, default: 0] += 1 }
+            }
+            defer {
+                AgentTranscriptTailRenderProbe.sink = oldSink
+                ToolCardHeaderProbe.sink = oldHeader
+            }
+            let fixture = try await makeFixture(
+                turns: 1, recorder: recorder, deferMount: true, sourceItems: source + [tail], isRunning: false
+            )
+            defer {
+                fixture.window.contentView = nil
+                fixture.window.close()
+            }
+            XCTAssertEqual(fixture.store.snapshot.renderEntries?.entries.count(where: { $0.item?.kind == .toolResult }), source.count)
+            let started = ProcessInfo.processInfo.systemUptime
+            fixture.window.contentView = fixture.host
+            var transcriptScrollView: NSScrollView?
+            try await wait(fixture, seconds: 15, gate: "mounted idle transcript tail") {
+                transcriptScrollView = recorder.attached(tail.id, window: fixture.window).first?.enclosingScrollView
+                return transcriptScrollView != nil
+            }
+            let scrollView = try XCTUnwrap(transcriptScrollView)
+            // A clip-view scroll does not synthesize a user scroll phase. Start
+            // only after the production restore deadline and a stable bottom.
+            var observedBottom: RevealViewport?
+            var stableSince = ProcessInfo.processInfo.systemUptime
+            try await wait(fixture, seconds: 15, gate: "initial bottom anchor") {
+                let viewport = RevealViewport(scrollView: scrollView, window: fixture.window)
+                if viewport != observedBottom {
+                    observedBottom = viewport
+                    stableSince = ProcessInfo.processInfo.systemUptime
+                }
+                guard let viewport, abs(viewport.bottomGap) <= 32 else { return false }
+                return ProcessInfo.processInfo.systemUptime - stableSince >= 0.4
+            }
+            let mountMS = (ProcessInfo.processInfo.systemUptime - started) * 1000
+            let viewport = try XCTUnwrap(RevealViewport(scrollView: scrollView, window: fixture.window))
+            let document = try XCTUnwrap(scrollView.documentView)
+            let clip = scrollView.contentView
+            let awayFromBottom: CGFloat = document.isFlipped ? -1 : 1
+            let bytes = try JSONEncoder().encode(source).count
+            let mounted = headers.count
+            let began = ProcessInfo.processInfo.systemUptime
+            var latencies: [Double] = []
+            var threadMS: [Double] = []
+            var distance: CGFloat = 0
+            func traverse(_ laps: Int) async throws {
+                for _ in 0 ..< laps {
+                    for direction in [awayFromBottom, -awayFromBottom] {
+                        let startY = clip.bounds.minY
+                        for _ in 0 ..< source.count {
+                            let origin = clip.bounds.origin
+                            let minY = document.bounds.minY
+                            let maxY = max(minY, document.bounds.maxY - clip.bounds.height)
+                            let targetY = min(max(origin.y + direction * floor(clip.bounds.height / 2), minY), maxY)
+                            guard abs(targetY - origin.y) > 1 else { break }
+                            let stepStarted = ProcessInfo.processInfo.systemUptime
+                            let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                            clip.scroll(to: NSPoint(x: origin.x, y: targetY))
+                            scrollView.reflectScrolledClipView(clip)
+                            await withCheckedContinuation { continuation in
+                                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                                    continuation.resume()
+                                }
+                                CFRunLoopWakeUp(CFRunLoopGetMain())
+                            }
+                            fixture.host.layoutSubtreeIfNeeded()
+                            threadMS.append(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu) / 1_000_000)
+                            latencies.append((ProcessInfo.processInfo.systemUptime - stepStarted) * 1000)
+                        }
+                        let displacement = (clip.bounds.minY - startY) * direction
+                        distance += displacement
+                        XCTAssertGreaterThan(displacement, viewport.viewportSize.height * 4)
+                        let final = try XCTUnwrap(RevealViewport(scrollView: scrollView, window: fixture.window))
+                        let edge = direction > 0 ? final.documentBounds.maxY - final.visible.maxY : final.visible.minY - final.documentBounds.minY
+                        XCTAssertLessThanOrEqual(abs(edge), 2)
+                        XCTAssertEqual(fixture.state.agentModeViewModel.ui.runInteraction.snapshot.runState, .completed)
+                    }
+                }
+            }
+            try await traverse(2)
+            let elapsed = ProcessInfo.processInfo.systemUptime - began
+            XCTAssertFalse(fixture.window.isVisible)
+            XCTAssertEqual(source.count(where: { recorder.bodies[$0.id] != nil }), source.count)
+            XCTAssertEqual(source.count(where: { headers[$0.timestamp] != nil }), source.count)
+            let ordered = latencies.sorted()
+            let cpu = threadMS.sorted()
+            let worst = try XCTUnwrap(cpu.last)
+            // Catch multi-second layout loops without turning machine load or
+            // descheduling into a wall-clock performance gate.
+            XCTAssertLessThan(worst, 1000, "One scroll step consumed a full second on the main thread")
+            print("COLLAPSED_TOOL_SCROLL rows=\(source.count) bytes=\(bytes) viewport=\(viewport.viewportSize) steps=\(ordered.count) distance=\(distance) mountMS=\(mountMS) mounted=\(mounted) elapsed=\(elapsed) headers=\(headers.count)/\(headers.values.reduce(0, +)) bodies=\(recorder.bodies.values.reduce(0, +)) p50MS=\(ordered[ordered.count / 2]) p95MS=\(ordered[ordered.count * 95 / 100]) maxMS=\(ordered.last ?? 0) threadMS=\(cpu.reduce(0, +)) p50CPU=\(cpu[cpu.count / 2]) p95CPU=\(cpu[cpu.count * 95 / 100]) maxCPU=\(worst) cache=\(ToolCardProjectionCache.shared.metricsSnapshot())")
+        }
+
         private struct RevealViewport: Equatable {
             let clipViewID: ObjectIdentifier
             let documentID: ObjectIdentifier
@@ -343,7 +470,8 @@
                     previousProgress = progress
                     lastProgressAt = now
                 }
-                return now - lastProgressAt >= 0.25
+                // Include the 300 ms restore deadline and the programmatic settle pass.
+                return now - lastProgressAt >= 0.4
             }
             let viewport = try XCTUnwrap(previousProgress).viewport.viewportSize
             let rows = fixture.store.snapshot.presentation.visibleRows.count
@@ -512,6 +640,15 @@
             source[48].toolName = "bash"
             source[48].toolArgsJSON = "{}"
             source[48].toolResultJSON = "{\"output\":\"initial\",\"isRunning\":true}"
+            // The Bash card reads the live execution from its environment. SwiftUI
+            // can update that child without rebuilding the enclosing message bubble.
+            let bashID = source[48].id
+            var renderedOutput: String?
+            let previousProbe = BashResultCard.outputProbe
+            BashResultCard.outputProbe = { id, output in
+                if id == bashID { renderedOutput = output }
+            }
+            defer { BashResultCard.outputProbe = previousProbe }
             let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600, sourceItems: source)
             defer { fixture.window.contentView = nil
                 fixture.window.close()
@@ -520,10 +657,10 @@
             let tailID = fixture.source[49].id
             let ordinaryID = fixture.source[46].id
             let loginID = fixture.source[47].id
-            let bashID = fixture.source[48].id
             try await wait(fixture, seconds: 60, gate: "rich native witness") { self.hasRichWitness(userID, in: fixture) }
             try await wait(fixture, seconds: 5, gate: "settled error and bash bodies") {
-                recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage && recorder.bodies[bashID, default: 0] > 0
+                recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage
+                    && recorder.bodies[bashID, default: 0] > 0 && renderedOutput == "initial"
             }
             // A properly bound delayed save must not allocate another identity or replace
             // settled presentation rows. Exercise the same debounce path that exposed the
@@ -547,14 +684,19 @@
                 }
                 return ProcessInfo.processInfo.systemUptime - quietSince >= 0.22
             }
-            var next = fixture.store.snapshot
+            let next = fixture.store.snapshot
             let bash = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == bashID })
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == ordinaryID }?.text, source[46].text)
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == loginID }?.text, source[47].text)
-            var tail = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == tailID })
-            tail.text += " BASH_AND_ERROR_TAIL"
-            next = replacing(tail, in: next)
-            next.activeBashLiveExecutionByItemID[bashID] = .init(
+            // A projected conclusion is non-streaming. Editing it and copying it back
+            // into the source would make the next delta start a different row.
+            let tailIndex = try XCTUnwrap(session.items.firstIndex { $0.id == tailID })
+            let tail = session.items[tailIndex]
+            XCTAssertTrue(tail.isStreaming)
+            let expectedText = tail.text + " BASH_AND_ERROR_TAIL"
+            // Use the same owner for both changes. Updating the UI store alone lets a
+            // pending view-model publication overwrite the probe before SwiftUI draws.
+            session.setBashLiveExecution(.init(
                 executionKey: "synthetic-bash",
                 transcriptItemID: bashID,
                 toolName: "bash",
@@ -567,12 +709,19 @@
                 output: "updated output",
                 isSummaryOnly: false,
                 lastSignalAt: tail.timestamp
-            )
+            ))
             recorder.bodies = [:]
             recorder.counts = [:]
-            fixture.store.update(next)
-            try await wait(fixture, seconds: 5, gate: "tail and Bash refresh") {
-                recorder.latestBody[tailID]?.hasSuffix("BASH_AND_ERROR_TAIL") == true && recorder.bodies[bashID, default: 0] > 0
+            XCTAssertTrue(session.appendAssistantText(" BASH_AND_ERROR_TAIL", at: tailIndex))
+            vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
+            vm.updateBindingsFromSession(session)
+            try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
+                let current = fixture.store.snapshot
+                let live = current.activeBashLiveExecutionByItemID[bashID]?.executionKey
+                return "tail rendered=\(recorder.latestBody[tailID] == expectedText), live=\(live ?? "none"), Bash output=\(renderedOutput ?? "none")"
+            }) {
+                recorder.latestBody[tailID] == expectedText && renderedOutput == "updated output"
+                    && fixture.store.snapshot.activeBashLiveExecutionByItemID[bashID]?.output == "updated output"
             }
             XCTAssertEqual(recorder.bodies[ordinaryID, default: 0], 0)
             XCTAssertEqual(recorder.bodies[loginID, default: 0], 0)
@@ -585,7 +734,8 @@
             try await wait(fixture, seconds: 5, gate: "normal VM delta reaches attached native storage") {
                 recorder.attached(tailID, window: fixture.window).contains { $0.string.contains("NORMAL_VM_DELTA") }
             }
-            XCTAssertTrue(session.items.last?.text.hasSuffix("NORMAL_VM_DELTA") == true)
+            XCTAssertEqual(session.items.last?.id, tailID)
+            XCTAssertEqual(session.items.last?.text, expectedText + " NORMAL_VM_DELTA")
         }
 
         private enum Workload: String {
@@ -706,18 +856,33 @@
 
         private func makeFixture(
             turns: Int, recorder: Recorder, workload: Workload = .richConclusion,
-            deferMount: Bool = false, viewportHeight: CGFloat = 800, sourceItems: [AgentChatItem]? = nil
+            deferMount: Bool = false, viewportHeight: CGFloat = 800, sourceItems: [AgentChatItem]? = nil, isRunning: Bool = true
         ) async throws -> Fixture {
             _ = NSApplication.shared
             let state = WindowState(
                 agentModeViewModelFactory: { windowID, prompt, manager, server in
                     let vm = AgentModeViewModel(
                         testWindowID: windowID,
-                        codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
-                        claudeControllerFactory: { _, _, _, _ in MonitorFakeNativeController() },
-                        headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1) },
-                        acpProviderFactory: { _, _ in throw Refused.providerLaunch },
-                        acpControllerFactory: { _, _ in throw Refused.providerLaunch },
+                        codexControllerFactory: { _, _, _, _, _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked codexControllerFactory") }
+                            return LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                        },
+                        claudeControllerFactory: { _, _, _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked claudeControllerFactory") }
+                            return MonitorFakeNativeController()
+                        },
+                        headlessProviderFactory: { _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked headlessProviderFactory") }
+                            return AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1)
+                        },
+                        acpProviderFactory: { _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked acpProviderFactory") }
+                            throw Refused.providerLaunch
+                        },
+                        acpControllerFactory: { _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked acpControllerFactory") }
+                            throw Refused.providerLaunch
+                        },
                         connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
                         mcpRunRoutingCleaner: { _, _, _ in },
                         mcpServerEnabler: { false },
@@ -728,7 +893,10 @@
                     vm.workspaceManager = manager
                     return vm
                 },
-                contextBuilderProviderFactory: { _, _, _, _ in AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1) }
+                contextBuilderProviderFactory: { _, _, _, _ in
+                    if !isRunning { XCTFail("Browsing the transcript invoked contextBuilderProviderFactory") }
+                    return AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1)
+                }
             )
             ownedStates.append(state)
             await state.workspaceManager.awaitInitialized()
@@ -766,13 +934,13 @@
                     sequenceIndex: source[index].sequenceIndex - 1
                 ), at: index)
             }
-            session.runState = .running
+            session.runState = isRunning ? .running : .completed
             session.items = source
             session.nextSequenceIndex = (source.last?.sequenceIndex ?? -1) + 1
             vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
             vm.updateBindingsFromSession(session)
-            guard vm.ui.runInteraction.snapshot.runState == .running else {
-                throw GateFailure(description: "live fixture did not publish running interaction")
+            guard vm.ui.runInteraction.snapshot.runState == (isRunning ? .running : .completed) else {
+                throw GateFailure(description: "fixture did not publish the expected run state")
             }
 
             let login = CodexManagedLoginAction(

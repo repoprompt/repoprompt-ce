@@ -43,6 +43,11 @@ struct AgentToolCardRenderState: Equatable {
 }
 
 #if DEBUG
+    @MainActor
+    enum ToolCardHeaderProbe {
+        static var sink: ((Date?) -> Void)?
+    }
+
     extension EnvironmentValues {
         @Entry var collectsAgentToolCardRenderStates = false
     }
@@ -108,7 +113,6 @@ struct ToolCardContainer<Content: View>: View {
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
 
-    @Environment(\.colorScheme) private var colorScheme
     #if DEBUG
         @Environment(\.collectsAgentToolCardRenderStates) private var collectsRenderStates
     #endif
@@ -166,17 +170,14 @@ struct ToolCardContainer<Content: View>: View {
     }
 
     private var cardLayout: some View {
-        HStack {
-            cardBody
-            Spacer(minLength: 40)
-        }
+        cardBody.modifier(ToolCardChrome(status: status))
     }
 
+    @ViewBuilder
     private var cardBody: some View {
-        VStack(alignment: .leading, spacing: isExpanded ? 8 : 0) {
-            // Header row (always visible - serves as 1-line summary when collapsed)
-            // Entire row is clickable to expand/collapse when expandable
-            if isExpandable {
+        if isExpandable {
+            // Keep the same button (including keyboard focus) when disclosure changes.
+            VStack(alignment: .leading, spacing: 8) {
                 if headerTrailingView == nil {
                     Button(action: toggleExpansion) {
                         headerRow
@@ -185,19 +186,11 @@ struct ToolCardContainer<Content: View>: View {
                 } else {
                     expandableHeaderRowWithTrailingControl
                 }
-            } else {
-                headerRow
+                if isExpanded { ToolCardExpandedBody(makeContent: content) }
             }
-
-            // Content area (only shown when expanded)
-            if isExpanded, isExpandable {
-                content()
-            }
+        } else {
+            headerRow
         }
-        .padding(10)
-        .background(status.cardBackgroundColor(colorScheme: colorScheme))
-        .cornerRadius(12)
-        .contentShape(Rectangle())
     }
 
     private func toggleExpansion() {
@@ -228,7 +221,25 @@ struct ToolCardContainer<Content: View>: View {
         }
     }
 
+    var singleLineHeader: ToolCardSingleLineHeader? {
+        guard headerTrailingView == nil, detailText == nil, headerStatusText?.isEmpty != false,
+              status != .running, !managesOwnExpansion else { return nil }
+        return ToolCardSingleLineHeader(
+            iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle,
+            status: status, timestamp: showsTimestamp ? timestamp : nil
+        )
+    }
+
+    @ViewBuilder
     private var headerRow: some View {
+        if let singleLineHeader {
+            singleLineHeader.equatable()
+        } else {
+            detailedHeader
+        }
+    }
+
+    private var detailedHeader: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 headerLeadingContent
@@ -278,6 +289,68 @@ struct ToolCardContainer<Content: View>: View {
                 renderMode: debugRenderMode
             )
         ]
+    }
+}
+
+private struct ToolCardChrome: ViewModifier {
+    let status: ToolCardStatus
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        HStack {
+            content
+                .padding(10)
+                .background(status.cardBackgroundColor(colorScheme: colorScheme))
+                .cornerRadius(12)
+                .contentShape(Rectangle())
+            Spacer(minLength: 40)
+        }
+    }
+}
+
+/// A retained result has no payload to disclose. Keep it free of the item,
+/// binding, button and expanded content, with the same chrome as a full result.
+struct ToolCardSummaryRow: View, Equatable {
+    let header: ToolCardSingleLineHeader
+
+    var body: some View {
+        header.modifier(ToolCardChrome(status: header.status))
+    }
+}
+
+/// Keep the payload-sized Content value out of the collapsed row's view
+/// type. Only a disclosed row constructs the Markdown or tool-specific view.
+private struct ToolCardExpandedBody<Content: View>: View {
+    let makeContent: () -> Content
+
+    var body: some View {
+        makeContent()
+    }
+}
+
+/// The common transcript header has no disclosure state, action closures or
+/// payload. A lazy stack can compare it independently of the expandable body.
+/// Timestamp preferences and day changes still propagate through the environment.
+struct ToolCardSingleLineHeader: View, Equatable {
+    let iconName: String
+    let iconColor: Color
+    let title: String
+    let subtitle: String?
+    let status: ToolCardStatus
+    let timestamp: Date?
+
+    var body: some View {
+        #if DEBUG
+            let _ = ToolCardHeaderProbe.sink?(timestamp)
+        #endif
+        HStack(spacing: 6) {
+            toolCardHeaderLabels(iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle) {
+                StatusDot(status: status, size: 6)
+            }
+            Spacer()
+            if let timestamp { toolCardTimestamp(timestamp) }
+        }
+        .contentShape(Rectangle())
     }
 }
 
@@ -401,10 +474,15 @@ private func toolCardHeaderTrailing(_ custom: AnyView?, showsTimestamp: Bool, ti
     if let custom {
         custom
     } else if showsTimestamp, let timestamp {
-        MessageTimestampText(date: timestamp)
-            .font(.system(size: 10))
-            .foregroundColor(.secondary.opacity(0.7))
+        toolCardTimestamp(timestamp)
     }
+}
+
+@MainActor
+private func toolCardTimestamp(_ timestamp: Date) -> some View {
+    MessageTimestampText(date: timestamp)
+        .font(.system(size: 10))
+        .foregroundColor(.secondary.opacity(0.7))
 }
 
 @MainActor
@@ -416,21 +494,33 @@ private func toolCardHeaderLeading(
     @ViewBuilder status: () -> some View
 ) -> some View {
     HStack(spacing: 6) {
-        Image(systemName: iconName)
+        toolCardHeaderLabels(iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle, status: status)
+    }
+}
+
+@MainActor
+@ViewBuilder
+private func toolCardHeaderLabels(
+    iconName: String,
+    iconColor: Color,
+    title: String,
+    subtitle: String?,
+    @ViewBuilder status: () -> some View
+) -> some View {
+    Image(systemName: iconName)
+        .font(.system(size: 11))
+        .foregroundColor(iconColor)
+    Text(title)
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundColor(.primary)
+        .lineLimit(1)
+    status()
+    if let subtitle {
+        Text(subtitle)
             .font(.system(size: 11))
-            .foregroundColor(iconColor)
-        Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundColor(.primary)
+            .foregroundColor(.secondary)
             .lineLimit(1)
-        status()
-        if let subtitle {
-            Text(subtitle)
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
+            .truncationMode(.middle)
     }
 }
 

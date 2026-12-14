@@ -235,8 +235,19 @@ enum ToolCardRouter {
         case "app_settings":
             return AnyView(AppSettingsResultCard(item: item))
         default:
-            if NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) != nil {
-                return AnyView(NativeToolResultCard(item: item, normalizedToolName: key))
+            if let presentation = NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) {
+                let header = ToolCardSingleLineHeader(
+                    iconName: toolIcon(for: key ?? item.toolName),
+                    iconColor: ToolCardAccentResolver.color(for: key ?? item.toolName),
+                    title: presentation.summary.title,
+                    subtitle: nonEmptyToolCardSummary(presentation.summary.inlineSummaryText, fallbackStatusFor: item),
+                    status: ToolCardStatus.fromRenderStatus(presentation.summary.status),
+                    timestamp: item.timestamp
+                )
+                if !presentation.isExpandable, header.status != .running {
+                    return AnyView(ToolCardSummaryRow(header: header).equatable())
+                }
+                return AnyView(NativeToolResultCard(item: item, header: header, isExpandable: presentation.isExpandable))
             }
             return AnyView(UnknownToolResultCard(item: item, title: toolDisplayName(for: normalized ?? item.toolName)))
         }
