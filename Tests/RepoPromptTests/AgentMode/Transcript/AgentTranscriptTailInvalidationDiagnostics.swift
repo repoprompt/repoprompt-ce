@@ -635,6 +635,15 @@
             source[48].toolName = "bash"
             source[48].toolArgsJSON = "{}"
             source[48].toolResultJSON = "{\"output\":\"initial\",\"isRunning\":true}"
+            // The Bash card reads the live execution from its environment. SwiftUI
+            // can update that child without rebuilding the enclosing message bubble.
+            let bashID = source[48].id
+            var renderedOutput: String?
+            let previousProbe = BashResultCard.outputProbe
+            BashResultCard.outputProbe = { id, output in
+                if id == bashID { renderedOutput = output }
+            }
+            defer { BashResultCard.outputProbe = previousProbe }
             let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600, sourceItems: source)
             defer { fixture.window.contentView = nil
                 fixture.window.close()
@@ -643,10 +652,10 @@
             let tailID = fixture.source[49].id
             let ordinaryID = fixture.source[46].id
             let loginID = fixture.source[47].id
-            let bashID = fixture.source[48].id
             try await wait(fixture, seconds: 60, gate: "rich native witness") { self.hasRichWitness(userID, in: fixture) }
             try await wait(fixture, seconds: 5, gate: "settled error and bash bodies") {
-                recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage && recorder.bodies[bashID, default: 0] > 0
+                recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage
+                    && recorder.bodies[bashID, default: 0] > 0 && renderedOutput == "initial"
             }
             // A properly bound delayed save must not allocate another identity or replace
             // settled presentation rows. Exercise the same debounce path that exposed the
@@ -704,9 +713,9 @@
             try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
                 let current = fixture.store.snapshot
                 let live = current.activeBashLiveExecutionByItemID[bashID]?.executionKey
-                return "tail rendered=\(recorder.latestBody[tailID] == expectedText), live=\(live ?? "none"), Bash bodies=\(recorder.bodies[bashID, default: 0])"
+                return "tail rendered=\(recorder.latestBody[tailID] == expectedText), live=\(live ?? "none"), Bash output=\(renderedOutput ?? "none")"
             }) {
-                recorder.latestBody[tailID] == expectedText && recorder.bodies[bashID, default: 0] > 0
+                recorder.latestBody[tailID] == expectedText && renderedOutput == "updated output"
                     && fixture.store.snapshot.activeBashLiveExecutionByItemID[bashID]?.output == "updated output"
             }
             XCTAssertEqual(recorder.bodies[ordinaryID, default: 0], 0)
