@@ -735,7 +735,8 @@ extension WorkspaceManagerViewModel {
         expected expectedSessionID: UUID?,
         replacement sessionID: UUID?,
         forTabID tabID: UUID,
-        inWorkspaceID workspaceID: UUID? = nil
+        inWorkspaceID workspaceID: UUID? = nil,
+        restoreForegroundDraft: Bool = false
     ) -> Bool {
         for workspaceIndex in workspaces.indices where workspaces[workspaceIndex].consolidatedIntoWorkspaceID == nil
             && (workspaceID == nil || workspaces[workspaceIndex].id == workspaceID)
@@ -743,6 +744,7 @@ extension WorkspaceManagerViewModel {
             if let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tabID }) {
                 guard workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID == expectedSessionID else { return false }
                 workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID = sessionID
+                if restoreForegroundDraft, sessionID == nil { workspaces[workspaceIndex].composeTabs[tabIndex].isForegroundAgentDraft = true }
                 workspaces[workspaceIndex].composeTabs[tabIndex].lastModified = Date()
                 workspaces[workspaceIndex].dateModified = Date()
                 markWorkspaceDirty(workspaceID: workspaces[workspaceIndex].id)
@@ -752,6 +754,7 @@ extension WorkspaceManagerViewModel {
             if let stashedIndex = workspaces[workspaceIndex].stashedTabs.firstIndex(where: { $0.tab.id == tabID }) {
                 guard workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.activeAgentSessionID == expectedSessionID else { return false }
                 workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.activeAgentSessionID = sessionID
+                if restoreForegroundDraft, sessionID == nil { workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.isForegroundAgentDraft = true }
                 workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.lastModified = Date()
                 workspaces[workspaceIndex].dateModified = Date()
                 markWorkspaceDirty(workspaceID: workspaces[workspaceIndex].id)

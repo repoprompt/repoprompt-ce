@@ -368,7 +368,12 @@ extension AgentModeViewModel {
             )
         }
         if newSession.activeAgentSessionID == nil {
-            newSession.initializeUnboundConversation()
+            let draft = workspaceManager.flatMap { manager in
+                manager.activeWorkspaceID.flatMap { workspaceID in
+                    manager.composeTab(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
+                }
+            }
+            newSession.initializeUnboundConversation(isForegroundDraft: draft?.isForegroundAgentDraft == true)
         }
         seedSortMetadataForUnhydratedSession(newSession, tabID: tabID)
         installRuntimeSession(newSession)

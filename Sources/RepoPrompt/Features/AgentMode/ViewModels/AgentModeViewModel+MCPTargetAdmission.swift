@@ -465,7 +465,7 @@ extension AgentModeViewModel {
                 #endif
                 try Task.checkCancellation()
                 let boundSessionID = try await durablyEnsureSessionBoundToTab(
-                    hydrated,
+                    hydrated, recoveryClaim: claim,
                     intendedSessionID: intendedSessionID,
                     expectedWorkspaceID: expectedWorkspaceID,
                     freshCreation: creation
@@ -502,7 +502,7 @@ extension AgentModeViewModel {
                    tab.activeAgentSessionID == intendedSessionID, tab.hasDefaultName
                 {
                     let name = AgentSession.validatedName(trimmedSessionName)
-                    claim.retainExistingTabBinding(restoring: (name, tab.name))
+                    claim.retainProvisionalRename(applied: name, original: tab.name)
                     promptManager.renameComposeTab(tabID, to: name)
                 }
                 if parentSessionID != nil {
@@ -905,7 +905,7 @@ extension AgentModeViewModel {
     }
 
     private func durablyEnsureSessionBoundToTab(
-        _ session: TabSession,
+        _ session: TabSession, recoveryClaim: AgentProvisionalAdmissionClaim,
         intendedSessionID: UUID,
         expectedWorkspaceID: UUID,
         freshCreation: AgentSessionCreationClaim? = nil
@@ -945,11 +945,15 @@ extension AgentModeViewModel {
             classifyError: { $0 is MCPError ? .rejected : .threw },
             timing: timing
         ) {
-            guard ownsTarget(boundTo: nil) else {
+            guard ownsTarget(boundTo: nil),
+                  let original = workspaceManager.modelRoutingTab(workspaceID: expectedWorkspaceID, tabID: session.tabID)
+            else {
                 throw MCPError.invalidParams(
                     "The target tab changed before Agent session admission completed."
                 )
             }
+            // Capture the refreshed carrier before binding clears its foreground draft marker.
+            recoveryClaim.retainExistingTabBinding(wasForegroundDraft: original.isForegroundAgentDraft)
             guard let freshCreation, freshCreation.sessionID == intendedSessionID,
                   freshCreation.workspaceID == expectedWorkspaceID,
                   let installedBinding = installPersistentSessionBinding(
@@ -972,6 +976,7 @@ extension AgentModeViewModel {
                     rollbackProvisionalSessionBinding(
                         installedBinding,
                         transitionGeneration: installedTransitionGeneration,
+                        restoreForegroundDraft: original.isForegroundAgentDraft,
                         session: session,
                         workspaceID: expectedWorkspaceID,
                         workspaceManager: workspaceManager
@@ -1032,6 +1037,7 @@ extension AgentModeViewModel {
     private func rollbackProvisionalSessionBinding(
         _ installedBinding: AgentPersistentSessionBindingIdentity,
         transitionGeneration: UInt64,
+        restoreForegroundDraft: Bool,
         session: TabSession,
         workspaceID: UUID,
         workspaceManager: WorkspaceManagerViewModel
@@ -1046,7 +1052,8 @@ extension AgentModeViewModel {
                   expected: installedBinding.sessionID,
                   replacement: nil,
                   forTabID: session.tabID,
-                  inWorkspaceID: workspaceID
+                  inWorkspaceID: workspaceID,
+                  restoreForegroundDraft: restoreForegroundDraft
               )
         else { return }
 

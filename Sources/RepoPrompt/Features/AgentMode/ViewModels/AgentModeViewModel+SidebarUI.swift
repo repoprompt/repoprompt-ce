@@ -665,7 +665,8 @@ extension AgentModeViewModel {
                     worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
                     worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(
                         in: session.worktreeMergeOperations
-                    )
+                    ),
+                    isUnsentForegroundDraft: session.localConversationOrigin == .foregroundDraft
                 )
             }
         return AgentSessionSidebarContentFingerprint(
@@ -837,6 +838,10 @@ extension AgentModeViewModel {
                 }
                 var changed = false
                 if previousSession.activeAgentSessionID != currentSession.activeAgentSessionID { categories.insert("session.activeAgentSessionID")
+                    changed = true
+                }
+                if previousSession.isUnsentForegroundDraft != currentSession.isUnsentForegroundDraft {
+                    categories.insert("session.isUnsentForegroundDraft")
                     changed = true
                 }
                 if previousSession.parentSessionID != currentSession.parentSessionID { categories.insert("session.parentSessionID")

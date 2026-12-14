@@ -6,7 +6,7 @@ struct AgentChatOptionsMenuTarget: Equatable {
     let windowID: Int
     let workspaceID: UUID
     let tabID: UUID
-    let agentSessionID: UUID
+    let agentSessionID: UUID?
     let tabName: String
 }
 
@@ -28,6 +28,7 @@ enum AgentSessionHandoffPrompt {
 
     static func render(
         target: AgentChatOptionsMenuTarget,
+        agentSessionID: UUID,
         cliCommandName: String,
         instructions: String = ""
     ) -> String {
@@ -38,20 +39,34 @@ enum AgentSessionHandoffPrompt {
         Window ID: \(target.windowID)
         Workspace ID: \(target.workspaceID.uuidString)
         Context ID (compose tab): \(target.tabID.uuidString)
-        Agent session ID: \(target.agentSessionID.uuidString)
+        Agent session ID: \(agentSessionID.uuidString)
 
         MCP:
         1. Call `bind_context` with `{"op":"bind","window_id":\(target.windowID),"context_id":"\(target.tabID.uuidString)"}`.
-        2. Call `agent_manage` with `{"op":"extract_handoff","session_id":"\(target.agentSessionID.uuidString)"}`.
+        2. Call `agent_manage` with `{"op":"extract_handoff","session_id":"\(agentSessionID.uuidString)"}`.
         3. Consume the returned `<forked_session>` XML before continuing.
 
         CLI equivalent (`\(cliCommandName)`):
-        `\(cliCommandName) -w \(target.windowID) --context-id \(target.tabID.uuidString) -c agent_manage -j '{"op":"extract_handoff","session_id":"\(target.agentSessionID.uuidString)"}'`
+        `\(cliCommandName) -w \(target.windowID) --context-id \(target.tabID.uuidString) -c agent_manage -j '{"op":"extract_handoff","session_id":"\(agentSessionID.uuidString)"}'`
         """
         guard !instructions.isEmpty else {
             return prompt
         }
         return prompt + "\n\nAdditional instructions:\n" + instructions
+    }
+
+    static func render(
+        target: AgentChatOptionsMenuTarget,
+        cliCommandName: String,
+        instructions: String = ""
+    ) -> String? {
+        guard let agentSessionID = target.agentSessionID else { return nil }
+        return render(
+            target: target,
+            agentSessionID: agentSessionID,
+            cliCommandName: cliCommandName,
+            instructions: instructions
+        )
     }
 }
 
@@ -95,8 +110,10 @@ enum AgentChatShortcutAction: CaseIterable {
         switch self {
         case .pin: actions.togglePin(snapshot.target)
         case .rename: actions.rename(snapshot.target)
-        case .stash: actions.stash(snapshot.target)
-        case .handoff: actions.copyHandoffPrompt(snapshot.target)
+        case .stash:
+            if snapshot.target.agentSessionID != nil { actions.stash(snapshot.target) }
+        case .handoff:
+            if snapshot.target.agentSessionID != nil { actions.copyHandoffPrompt(snapshot.target) }
         case .copySessionID:
             if let target = snapshot.copySessionIDTarget { actions.copySessionID(target) }
         case .delete: actions.delete(snapshot.target)
@@ -162,18 +179,20 @@ enum AgentChatOptionsMenuPresenter {
             shortcutName: .renameAgentSession,
             handler: { actions.rename(target) }
         ))
-        menu.addItem(AgentChatOptionsMenuItem(
-            title: "Stash",
-            symbolName: "tray.and.arrow.down",
-            shortcutName: .stashAgentSession,
-            handler: { actions.stash(target) }
-        ))
-        menu.addItem(AgentChatOptionsMenuItem(
-            title: "Handoff",
-            symbolName: "arrow.right.doc.on.clipboard",
-            shortcutName: .handoffAgentSession,
-            handler: { actions.copyHandoffPrompt(target) }
-        ))
+        if target.agentSessionID != nil {
+            menu.addItem(AgentChatOptionsMenuItem(
+                title: "Stash",
+                symbolName: "tray.and.arrow.down",
+                shortcutName: .stashAgentSession,
+                handler: { actions.stash(target) }
+            ))
+            menu.addItem(AgentChatOptionsMenuItem(
+                title: "Handoff",
+                symbolName: "arrow.right.doc.on.clipboard",
+                shortcutName: .handoffAgentSession,
+                handler: { actions.copyHandoffPrompt(target) }
+            ))
+        }
         if let copySessionIDTarget = snapshot.copySessionIDTarget {
             menu.addItem(AgentChatOptionsMenuItem(
                 title: "Copy Session ID",

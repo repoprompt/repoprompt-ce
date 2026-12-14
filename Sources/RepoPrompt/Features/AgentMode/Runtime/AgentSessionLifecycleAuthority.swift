@@ -16,16 +16,29 @@ struct AgentProvisionalAdmissionIdentity: Equatable, Hashable {
 }
 
 final class AgentProvisionalAdmissionClaim: Equatable {
+    struct EmptyTabRestore: Hashable {
+        struct Rename: Hashable {
+            let applied: String
+            let original: String
+        }
+
+        var wasForegroundDraft = false
+        var rename: Rename?
+
+        func apply(to tab: inout ComposeTabState) {
+            tab.activeAgentSessionID = nil
+            tab.isForegroundAgentDraft = wasForegroundDraft
+            if let rename, tab.name == rename.applied { tab.name = rename.original }
+        }
+    }
+
     enum RecoveryMutation: Hashable {
         case removeTab
-        case clearBinding
-        case clearBindingRestoringName(appliedName: String, originalName: String)
+        case clearBinding(EmptyTabRestore)
 
         var isClearBinding: Bool {
-            switch self {
-            case .removeTab: false
-            case .clearBinding, .clearBindingRestoringName: true
-            }
+            if case .clearBinding = self { return true }
+            return false
         }
     }
 
@@ -47,13 +60,16 @@ final class AgentProvisionalAdmissionClaim: Equatable {
     private(set) var recoveryMutation: RecoveryMutation = .removeTab
 
     @MainActor
-    func retainExistingTabBinding(restoring name: (applied: String, original: String)? = nil) {
+    func retainExistingTabBinding(wasForegroundDraft: Bool = false) {
         guard state == .provisional else { return }
-        if let name {
-            recoveryMutation = .clearBindingRestoringName(appliedName: name.applied, originalName: name.original)
-        } else {
-            recoveryMutation = .clearBinding
-        }
+        recoveryMutation = .clearBinding(.init(wasForegroundDraft: wasForegroundDraft))
+    }
+
+    @MainActor
+    func retainProvisionalRename(applied: String, original: String) {
+        guard state == .provisional, case var .clearBinding(restore) = recoveryMutation else { return }
+        restore.rename = .init(applied: applied, original: original)
+        recoveryMutation = .clearBinding(restore)
     }
 
     init(identity: AgentProvisionalAdmissionIdentity) {
