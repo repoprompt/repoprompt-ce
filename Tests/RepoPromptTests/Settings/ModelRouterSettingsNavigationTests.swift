@@ -27,6 +27,17 @@ final class ModelRouterSettingsNavigationTests: XCTestCase {
 }
 
 @MainActor
+final class ExperimentalSettingsNavigationTests: XCTestCase {
+    func testExperimentalIsInGeneralAndSearchableByButtonName() {
+        XCTAssertEqual(SettingsTab.experimental.title, "Experimental")
+        XCTAssertEqual(SettingsTab.experimental.section, .general)
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("re-prompt"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("computer use"))
+        XCTAssertTrue(SettingsTab.experimental.searchTags.contains("code maps"))
+    }
+}
+
+@MainActor
 final class RouterAccordionNativeFocusTests: XCTestCase {
     func testNativeFirstResponderProbeRejectsUnrelatedTextField() throws {
         let fixture = try RouterAccordionFocusFixture()

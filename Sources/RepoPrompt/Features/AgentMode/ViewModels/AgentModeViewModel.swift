@@ -1430,6 +1430,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        observeRepromptModelCatalog()
         modelRouterRuntime?.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
@@ -1625,6 +1626,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
+            observeRepromptModelCatalog()
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()

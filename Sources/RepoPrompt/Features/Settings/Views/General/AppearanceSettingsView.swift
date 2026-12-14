@@ -55,13 +55,6 @@ struct AppearanceSettingsView: View {
         )
     }
 
-    private var experimentalAttributedTextEditorBinding: Binding<Bool> {
-        Binding(
-            get: { globalSettings.experimentalAttributedTextEditor() },
-            set: { globalSettings.setExperimentalAttributedTextEditor($0) }
-        )
-    }
-
     private var fileMentionPickerStyleBinding: Binding<FileMentionPickerStyle> {
         Binding(
             get: { globalSettings.fileMentionPickerStyle() },
@@ -179,13 +172,6 @@ struct AppearanceSettingsView: View {
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                                 .foregroundColor(.secondary)
                         }
-
-                        // Experimental toggle for the @-mention menu
-                        SettingToggle(
-                            title: "Enable @-Mention Menu (Experimental)",
-                            description: "Allows you to tag files directly in the compose prompt box using \"@file\" suggestions.",
-                            isOn: experimentalAttributedTextEditorBinding
-                        )
                     }
                 }
                 .padding(.horizontal, fontPreset.scaledClamped(16, max: 24))
