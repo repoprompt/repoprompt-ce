@@ -8,6 +8,7 @@ import RepoPromptDomainRuntime
 struct AgentSessionLaneRetirement {
     private struct Plan {
         let baseline: DomainWorkspaceSnapshot
+        let inventory: DomainWorkspaceCatalogSnapshot
         let workspace: WorkspaceModel
         let targets: Set<AgentSessionLaneArchiveTarget>
         let editorTabs: [UUID: ComposeTabState]
@@ -137,7 +138,7 @@ struct AgentSessionLaneRetirement {
         let latest = await activation.authority.snapshot()
         guard let rebased = latest.workspaces.first(where: { $0.document.workspaceID == workspaceID }),
               rebased.health.acceptsMutations, rebased.hasSamePlacement(as: baseline),
-              await canCheckDescendants(in: latest),
+              Self.sameStorage(in: latest, as: catalog), await canCheckDescendants(in: latest),
               Self.carrierTargets(ids, in: latest, workspaceID: workspaceID) == targets,
               let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation
               .decode([rebased]).models[workspaceID],
@@ -148,7 +149,7 @@ struct AgentSessionLaneRetirement {
         let editorTabs = Dictionary(archiveRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard archiveRows.count == tabIDs.count, editorTabs.count == tabIDs.count, editorsMatch(editorTabs) else { return nil }
         let plan = Plan(
-            baseline: rebased, workspace: workspace, targets: targets, editorTabs: editorTabs,
+            baseline: rebased, inventory: latest, workspace: workspace, targets: targets, editorTabs: editorTabs,
             disk: disk, descendants: descendants, writers: writers
         )
         return Self.writersStillMatch(plan) ? plan : nil
@@ -199,7 +200,11 @@ struct AgentSessionLaneRetirement {
         let working = await authority.store.replaceWorkingAgentCarrier(
             document: document, workspaceRevision: plan.baseline.revisions.workingRevision,
             origin: origin, operationID: UUID(), validatesOrigin: { @MainActor in
-                guard ownsWorkspace, Self.writersStillMatch(plan), reservePresentation(tabIDs),
+                let current = await authority.snapshot()
+                guard Self.sameStorage(in: current, as: plan.inventory),
+                      await canCheckDescendants(in: current),
+                      Self.carrierTargets(plan.descendants.union([command.identity.sessionID]), in: current, workspaceID: command.identity.workspaceID) == plan.targets,
+                      ownsWorkspace, Self.writersStillMatch(plan), reservePresentation(tabIDs),
                       editorsMatch(plan.editorTabs)
                 else { return false }
                 let records = AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: plan.disk)
@@ -246,6 +251,19 @@ struct AgentSessionLaneRetirement {
             case .unavailable, .conflicting:
                 false
             }
+        }
+    }
+
+    /// A recovered peer or a relocated storage directory was not covered by the disk scan.
+    /// Changes to tab selection or document revisions alone do not invalidate it.
+    private static func sameStorage(in current: DomainWorkspaceCatalogSnapshot, as scanned: DomainWorkspaceCatalogSnapshot) -> Bool {
+        guard current.runtimeIdentity == scanned.runtimeIdentity,
+              current.unavailableWorkspaceIDs == scanned.unavailableWorkspaceIDs,
+              current.workspaces.count == scanned.workspaces.count else { return false }
+        let placements = Dictionary(uniqueKeysWithValues: scanned.workspaces.map { ($0.document.workspaceID, $0) })
+        return current.workspaces.allSatisfy { entry in
+            guard let previous = placements[entry.document.workspaceID] else { return false }
+            return entry.hasSamePlacement(as: previous)
         }
     }
 

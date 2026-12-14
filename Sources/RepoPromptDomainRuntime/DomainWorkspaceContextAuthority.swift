@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RepoPromptWorkspaceCore
 
@@ -34,8 +35,21 @@ package struct DomainWorkspaceStore: Sendable {
         let documents = await authority.unavailableDocumentURLs(for: ids)
         guard documents.count == ids.count else { return false }
         func isAbsent(_ url: URL) -> Bool {
+            // ENOENT can also mean an ancestor is a dangling symlink. Walk to an
+            // accessible directory and reconfirm the missing component under it.
+            var child = url
             var info = stat()
-            return lstat(url.path, &info) != 0 && errno == ENOENT
+            while lstat(child.path, &info) != 0, errno == ENOENT {
+                let parent = child.deletingLastPathComponent()
+                guard parent.path != child.path else { return false }
+                if lstat(parent.path, &info) == 0 {
+                    guard access(parent.path, R_OK | X_OK) == 0 else { return false }
+                    return lstat(child.path, &info) != 0 && errno == ENOENT
+                }
+                guard errno == ENOENT else { return false }
+                child = parent
+            }
+            return false
         }
         return documents.allSatisfy { document in
             isAbsent(document) && isAbsent(document.deletingLastPathComponent().appendingPathComponent("AgentSessions"))
@@ -886,7 +900,8 @@ actor DomainWorkspaceContextAuthority {
     func unavailableDocumentURLs(for ids: Set<UUID>) -> [URL] {
         ids.compactMap { id in
             guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
-                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL else { return nil }
+                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL,
+                  entry.fileURL.lastPathComponent == "workspace.json" else { return nil }
             return entry.fileURL
         }
     }
