@@ -249,7 +249,7 @@ extension WorkspaceManagerViewModel {
             }
             let finalURL = try await saveWorkspaceToFileAsync(current, preserveDiskRepoPathsIfUnchangedSinceBaseline: false, source: source, rootEditContext: context)
             await workspaceDiskWriter.flush(url: finalURL)
-            if source == .rootAdd, domainWorkspaceAuthorityClient == nil {
+            if source == .rootAdd || source == .rootRelocate, domainWorkspaceAuthorityClient == nil {
                 await rebuildAndSaveIndexAsync()
                 await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
             }
@@ -391,6 +391,49 @@ extension WorkspaceManagerViewModel {
             guard let ticket = requestRootReconciliation(workspaceID: workspace.id) else { throw rootFailure(.workspaceUnavailable) }
             _ = try await awaitRootReconciliationCompletion(ticket: ticket)
         }
+    }
+
+    enum RelocationError: LocalizedError {
+        case staleRoot, invalidFolder, duplicateFolder
+
+        var errorDescription: String? {
+            switch self {
+            case .staleRoot: "The workspace changed or the original folder is available again. Check the folder list and try again."
+            case .invalidFolder: "Choose an existing folder you can open."
+            case .duplicateFolder: "This folder is already in the workspace. Choose a different folder."
+            }
+        }
+    }
+
+    func relocateFolder(_ oldPath: String, to replacement: URL, workspaceID: UUID) async throws {
+        guard let paths = workspace(withID: workspaceID)?.repoPaths,
+              let index = paths.firstIndex(of: oldPath) else { throw RelocationError.staleRoot }
+        guard replacement.isFileURL, let path = StandardizedPath.canonicalWorkspaceRootPath(replacement.path),
+              path == normalizedRootPath(replacement.path) else { throw RelocationError.invalidFolder }
+
+        var remaining = paths
+        remaining.remove(at: index)
+        let otherPaths = StandardizedPath.canonicalWorkspaceRootPaths(remaining)
+        let resolved = try await Task.detached(priority: .userInitiated) {
+            guard WorkspaceOpeningAvailability.isMissingFolder(oldPath) else { throw RelocationError.staleRoot }
+            let directory = replacement.resolvingSymlinksInPath()
+            let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isReadableKey])
+            guard values?.isDirectory == true, values?.isReadable == true else { throw RelocationError.invalidFolder }
+            let siblings = otherPaths.map { URL(fileURLWithPath: $0, isDirectory: true).resolvingSymlinksInPath().path }
+            return (directory.path, siblings)
+        }.value
+        try Task.checkCancellation()
+        guard workspace(withID: workspaceID)?.repoPaths == paths else { throw RelocationError.staleRoot }
+        for (candidate, siblings) in [(path, otherPaths), resolved] {
+            guard !siblings.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) else {
+                throw RelocationError.duplicateFolder
+            }
+            try validateNewRootPath(candidate, against: siblings)
+        }
+        var proposed = paths
+        proposed[index] = path
+        try await performExplicitRootEdit(proposedPaths: proposed, workspaceID: workspaceID, source: .rootRelocate)
+        refreshWorkspaceOpeningAvailability()
     }
 
     enum AddFolderError: LocalizedError {

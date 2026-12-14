@@ -14,6 +14,43 @@ import XCTest
             var oldSaveObserved = false
         }
 
+        func testRelocateMissingFolderPreservesWorkspaceAndRootOrder() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let old = fixture.rootPaths[0]
+                let moved = old + "-moved"
+                try FileManager.default.moveItem(atPath: old, toPath: moved)
+                try await fixture.perform("relocate first root") {
+                    try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: moved), workspaceID: before.model.id)
+                }
+                let after = try await fixture.capturePassive()
+                assertPassiveConvergence(after, paths: [moved, fixture.rootPaths[1]])
+                XCTAssertEqual(after.disk.id, before.disk.id)
+                XCTAssertEqual(after.disk.name, before.disk.name)
+                XCTAssertEqual(after.disk.composeTabs.map(\.id), before.disk.composeTabs.map(\.id))
+            }
+        }
+
+        func testRelocateFolderRejectsMissingFileAndDuplicateDestinationsWithoutSaving() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let before = try await fixture.capturePassive()
+                let old = fixture.rootPaths[0]
+                let sibling = fixture.rootPaths[1]
+                try FileManager.default.moveItem(atPath: old, toPath: old + "-moved")
+                for path in [old + "-missing", sibling + "/README.md", sibling] {
+                    do {
+                        try await fixture.manager.relocateFolder(old, to: URL(fileURLWithPath: path), workspaceID: before.model.id)
+                        XCTFail("Accepted an invalid replacement: \(path)")
+                    } catch let error as WorkspaceManagerViewModel.RelocationError {
+                        XCTAssertEqual(error, path == sibling ? .duplicateFolder : .invalidFolder)
+                    }
+                }
+                let after = try await fixture.capturePassive()
+                XCTAssertEqual(after.model.repoPaths, before.model.repoPaths)
+                XCTAssertEqual(after.disk.repoPaths, before.disk.repoPaths)
+            }
+        }
+
         func testPassiveCheckpointDetectsOmittedActionReconciliationBeforeSeparateAdmissionRepairsIt() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
                 let before = try await fixture.capturePassive()

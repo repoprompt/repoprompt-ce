@@ -316,6 +316,9 @@ struct ManageWorkspacesView: View {
                             },
                             onSetColor: { color in
                                 workspaceManager.setWorkspaceColor(ws, color: color)
+                            },
+                            onRelocate: { path, url in
+                                try await workspaceManager.relocateFolder(path, to: url, workspaceID: ws.id)
                             }
                         )
                     }
