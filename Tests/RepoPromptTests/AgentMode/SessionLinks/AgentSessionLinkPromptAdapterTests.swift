@@ -2297,7 +2297,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 .accepted
             )
             fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: observer)
-            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
 
             fixture.session.beginRunAttempt(source: "test.codex.auth.message-only-replay")
             _ = await fixture.coordinator.test_sendCodexNativeMessage(
@@ -2350,7 +2350,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 .accepted
             )
             fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: observer)
-            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
 
             fixture.session.beginRunAttempt(source: "test.codex.auth.message-revoked-replay")
             _ = await fixture.coordinator.test_sendCodexNativeMessage(
@@ -2362,7 +2362,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains("Revoked message for replay"))
 
             // Revoke live proof before auth recovery replay.
-            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in false }
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in nil }
             await fixture.coordinator.test_handleCodexNativeEvent(
                 .errorNotification(.init(message: "external auth is active", willRetry: false, threadID: nil, turnID: nil, itemID: nil)),
                 session: fixture.session,

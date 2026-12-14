@@ -1779,9 +1779,14 @@ extension AgentSessionLinkPassiveStatusNoticeTests {
             items: [.init(targetSessionID: source.targetSessionID, displayName: nil, capabilityNames: ["read"], reference: source.reference)]
         )
         func claim(_ observer: DomainAgentSessionLinkEndpointIdentity, eligible: Bool) -> AgentSessionLinkOutboundPromptClaim? {
-            AgentSessionLinkOutboundPromptClaimStore().claim(
-                dispatchID: .codexNativeSend(UUID()), epoch: .init(endpoint: observer, allowsSupplement: eligible),
-                inventory: inventory, passiveNotices: snapshot, render: AgentSessionLinkPrompts.rendered
+            let input = AgentSessionLinkPromptEligibility.Input(
+                isChildSession: false, isMCPControlled: false, isMCPOriginated: false, roleAllowsOutboundMonitoring: eligible
+            )
+            return AgentSessionLinkOutboundPromptClaimStore().claim(
+                dispatchID: .codexNativeSend(UUID()),
+                epoch: .init(endpoint: observer, allowsSupplement: AgentSessionLinkPromptEligibility.allowsSupplement(input)),
+                inventory: AgentSessionLinkPromptEligibility.effectiveInventory(inventory, input: input),
+                passiveNotices: snapshot, render: AgentSessionLinkPrompts.rendered
             )
         }
         let rebound = endpoint(sessionID: observerSessionID, generation: 2)

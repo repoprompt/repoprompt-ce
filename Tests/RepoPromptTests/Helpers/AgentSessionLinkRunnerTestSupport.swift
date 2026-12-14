@@ -5,9 +5,22 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
+
+/// Fixed-identity transport fixtures only. Authority and withdrawal tests use the issuing actor.
+extension AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent {
+    var fixtureWithdrawal: DomainOverseerMessageWithdrawal {
+        .init(
+            grant: .init(
+                id: reference.linkID, generation: reference.generation, observer: observerEndpoint,
+                target: sourceEndpoint, createdAt: .distantPast, capabilities: []
+            ),
+            fence: .init(), consent: nil, now: { .distantPast }
+        )
+    }
+}
 
 /// Context fixtures must use the real admitted claim, including pending-restoration claims;
 /// a fabricated identity would hide precisely the routing failures these tests exercise.
@@ -405,7 +418,7 @@ final class AgentSessionLinkRunnerHarness {
                     let allowMessages = await MainActor.run { harnessBox?.allowsOverseerMessages ?? false }
                     return await AgentSessionLinkProviderInputRelease.prove(
                         claim,
-                        overseerMessageProof: { _ in allowMessages }
+                        overseerMessageProof: { allowMessages ? $0.fixtureWithdrawal : nil }
                     ) { _ in false }
                 },
                 handoffAgentSessionLinkProviderInput: { session, dispatchID, claim, proof in

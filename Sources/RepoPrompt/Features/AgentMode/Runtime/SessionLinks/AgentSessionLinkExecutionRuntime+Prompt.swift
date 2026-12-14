@@ -1006,18 +1006,20 @@ extension AgentSessionLinkExecutionRuntime {
         }, overseerMessageProof: { message in
             guard self.sessions[session.tabID] === session,
                   !session.isExcludedFromOverseerMessages
-            else { return false }
+            else { return nil }
             #if DEBUG
                 if let overseerProof = self.test_agentSessionLinkOverseerMessageProof {
-                    return await overseerProof(message) && !session.isExcludedFromOverseerMessages
+                    let withdrawal = await overseerProof(message)
+                    return session.isExcludedFromOverseerMessages ? nil : withdrawal
                 }
             #endif
-            let active = await AgentSessionLinkRuntimeBridge.shared.proveOverseerMessageLinkActive(
+            let withdrawal = await AgentSessionLinkRuntimeBridge.shared.proveOverseerMessageLinkActive(
                 observer: message.observerEndpoint,
                 reference: message.reference,
                 source: message.sourceEndpoint
             )
-            return active && self.sessions[session.tabID] === session && !session.isExcludedFromOverseerMessages
+            guard self.sessions[session.tabID] === session, !session.isExcludedFromOverseerMessages else { return nil }
+            return withdrawal
         }) { decoration in
             guard let observer = claim?.observerEndpoint,
                   self.sessions[session.tabID] === session else { return false }
@@ -1178,7 +1180,7 @@ extension AgentSessionLinkExecutionRuntime {
         _ message: AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent,
         for session: TabSession
     ) -> Bool {
-        guard commands.isAvailable(),
+        guard commands.isAvailable(), !AgentSessionLinkRuntimeBridge.shared.isFrozenForTermination,
               sessions[session.tabID] === session,
               !session.isExcludedFromOverseerMessages,
               let context = agentSessionLinkPromptContext(for: session),

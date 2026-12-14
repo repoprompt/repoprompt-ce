@@ -9,13 +9,13 @@ package enum AgentSessionLinkProviderInputRelease {
         package let claim: AgentSessionLinkOutboundPromptClaim?
         fileprivate let authorized: Bool
         fileprivate let managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
-        fileprivate let overseerMessageAuthorized: Bool
+        fileprivate let withdrawal: DomainOverseerMessageWithdrawal?
 
         package func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
             Proof(
                 claim: replacement, authorized: authorized && replacement?.localInput == claim?.localInput,
                 managedAuthorizations: managedAuthorizations,
-                overseerMessageAuthorized: overseerMessageAuthorized && replacement?.overseerMessage == claim?.overseerMessage
+                withdrawal: replacement?.overseerMessage == claim?.overseerMessage ? withdrawal : nil
             )
         }
 
@@ -35,11 +35,17 @@ package enum AgentSessionLinkProviderInputRelease {
 
         fileprivate func permitsOverseerMessage(
             _ candidate: AgentSessionLinkOutboundPromptClaim,
-            allowsOverseerMessages: Bool
+            allowed: Bool,
+            stillAuthorized: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) -> Bool
         ) -> Bool {
             guard let message = candidate.overseerMessage else { return true }
-            guard !Task.isCancelled, allowsOverseerMessages, overseerMessageAuthorized else { return false }
-            return claim?.overseerMessage == message
+            guard !Task.isCancelled, allowed, let withdrawal,
+                  claim?.overseerMessage == message, candidate.observerEndpoint == message.observerEndpoint,
+                  stillAuthorized(message), !Task.isCancelled
+            else { return false }
+            return withdrawal.messageStillLive(
+                reference: message.reference, observer: message.observerEndpoint, source: message.sourceEndpoint
+            )
         }
     }
 
@@ -75,7 +81,7 @@ package enum AgentSessionLinkProviderInputRelease {
     package static func prove(
         _ claim: AgentSessionLinkOutboundPromptClaim?,
         managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
-        overseerMessageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> Bool = { _ in false },
+        overseerMessageProof: (AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent) async -> DomainOverseerMessageWithdrawal? = { _ in nil },
         readProof: (AgentSessionLinkLocalInputDecoration) async -> Bool
     ) async -> Proof {
         var managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
@@ -86,10 +92,10 @@ package enum AgentSessionLinkProviderInputRelease {
                 (.init(reference: .init(linkID: $0.lease.linkID, generation: $0.lease.linkGeneration), target: $0.lease.target), $0)
             }, uniquingKeysWith: { first, _ in first })
         }
-        let overseerMessageAuthorized: Bool = if let message = claim?.overseerMessage {
+        let withdrawal: DomainOverseerMessageWithdrawal? = if let message = claim?.overseerMessage {
             await overseerMessageProof(message)
         } else {
-            true
+            nil
         }
         let authorized: Bool = if let decoration = claim?.localInput {
             await readProof(decoration)
@@ -100,7 +106,7 @@ package enum AgentSessionLinkProviderInputRelease {
             claim: claim,
             authorized: authorized && !Task.isCancelled,
             managedAuthorizations: managedAuthorizations,
-            overseerMessageAuthorized: overseerMessageAuthorized && !Task.isCancelled
+            withdrawal: Task.isCancelled ? nil : withdrawal
         )
     }
 
@@ -121,10 +127,10 @@ package enum AgentSessionLinkProviderInputRelease {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: requiresLaneBatch, disclosedLocalInputs: false)
         }
         var releasedClaim: AgentSessionLinkOutboundPromptClaim? = claim
-        if let message = claim.overseerMessage {
-            let permitted = allowsOverseerMessages
-                && (proof?.permitsOverseerMessage(claim, allowsOverseerMessages: allowsOverseerMessages) ?? false)
-                && isOverseerMessageStillAuthorized(message)
+        if claim.overseerMessage != nil {
+            let permitted = proof?.permitsOverseerMessage(
+                claim, allowed: allowsOverseerMessages, stillAuthorized: isOverseerMessageStillAuthorized
+            ) == true
             if !permitted {
                 let stripped = claim.strippingOverseerMessage
                 if requiresLaneBatch {
@@ -184,9 +190,10 @@ package enum AgentSessionLinkProviderInputRelease {
         if let candidate = chosen, !proof.permitsManagedMetadata(candidate) {
             return ReleasedDispatchContext(claim: nil, fragment: nil, mustAbortDispatch: original.dispatchID.isAutoWakeFamily, disclosedLocalInputs: false)
         }
-        if let candidate = chosen, let message = candidate.overseerMessage {
-            let permitted = proof.permitsOverseerMessage(candidate, allowsOverseerMessages: allowsOverseerMessages)
-                && isOverseerMessageStillAuthorized(message)
+        if let candidate = chosen, candidate.overseerMessage != nil {
+            let permitted = proof.permitsOverseerMessage(
+                candidate, allowed: allowsOverseerMessages, stillAuthorized: isOverseerMessageStillAuthorized
+            )
             if !permitted {
                 let stripped = candidate.strippingOverseerMessage
                 if original.dispatchID.isAutoWakeFamily {

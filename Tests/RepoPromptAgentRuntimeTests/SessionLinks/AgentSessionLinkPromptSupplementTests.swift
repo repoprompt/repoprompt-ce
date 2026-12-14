@@ -3388,6 +3388,24 @@ extension AgentSessionLinkPromptRendererTests {
     }
 
     @MainActor
+    private func messageLink(
+        observer: DomainAgentSessionLinkEndpointIdentity, target: DomainAgentSessionLinkEndpointIdentity
+    ) async throws -> (DomainAgentSessionLinkAuthority, DomainAgentSessionLinkReference) {
+        let authority = DomainAgentSessionLinkAuthority(identity: .init(
+            runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast
+        ))
+        let observation = DomainAgentSessionObservationSnapshot(
+            sessionID: target.sessionID, displayName: "T", providerDisplayName: nil, status: .idle,
+            board: .empty, idleForSend: true, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+            visibleRowCount: 0, lastActivityAt: .distantPast
+        )
+        guard case let .reserved(reservation, _) = await authority.reserveLink(observer: observer, target: target),
+              case let .activated(activation) = await authority.activateLink(
+                  reservation: reservation, initialSnapshot: observation, sourcePublicationSequence: 1
+              ) else { throw DomainAgentSessionLinkError.noActiveLink }
+        return (authority, .init(linkID: activation.grant.id, generation: activation.grant.generation))
+    }
+
     func testOverseerMessageComputerUseWallHandoffAndAcceptedReplayStripping() async throws {
         let observer = DomainAgentSessionLinkEndpointIdentity(
             windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
@@ -3397,7 +3415,7 @@ extension AgentSessionLinkPromptRendererTests {
             windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
             persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
         )
-        let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 3)
+        let (authority, ref) = try await messageLink(observer: observer, target: target)
         var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
         reducer.enable(
             samples: [.init(reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "T", status: .idle, idleForSend: true)],
@@ -3429,7 +3447,7 @@ extension AgentSessionLinkPromptRendererTests {
         // Async proof failure -> ordinary turn strips message & receipt, preserves membership
         let failedProof = await AgentSessionLinkProviderInputRelease.prove(
             ordinaryClaim,
-            overseerMessageProof: { _ in false },
+            overseerMessageProof: { _ in nil },
             readProof: { _ in false }
         )
         let ordinaryReleased = AgentSessionLinkProviderInputRelease.handoff(
@@ -3450,7 +3468,9 @@ extension AgentSessionLinkPromptRendererTests {
         // Accepted replay when Computer Use arms -> strips message cleanly while preserving ordinary membership
         let okProof = await AgentSessionLinkProviderInputRelease.prove(
             ordinaryClaim,
-            overseerMessageProof: { _ in true },
+            overseerMessageProof: { message in
+                await authority.overseerMessageWithdrawal(observer: message.observerEndpoint, reference: message.reference, source: message.sourceEndpoint)
+            },
             readProof: { _ in false }
         )
         let replayOrdinary = AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
@@ -3511,7 +3531,7 @@ extension AgentSessionLinkPromptRendererTests {
             windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
             persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
         )
-        let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 4)
+        let (authority, ref) = try await messageLink(observer: observer, target: target)
         var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
         reducer.enable(
             samples: [.init(reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "T", status: .running)],
@@ -3558,7 +3578,9 @@ extension AgentSessionLinkPromptRendererTests {
 
         let okProof = await AgentSessionLinkProviderInputRelease.prove(
             wakeClaim,
-            overseerMessageProof: { _ in true },
+            overseerMessageProof: { message in
+                await authority.overseerMessageWithdrawal(observer: message.observerEndpoint, reference: message.reference, source: message.sourceEndpoint)
+            },
             readProof: { _ in false }
         )
         let replayAbort = AgentSessionLinkProviderInputRelease.handoffAcceptedReplay(
@@ -3593,6 +3615,67 @@ extension AgentSessionLinkPromptRendererTests {
         XCTAssertFalse(ordinaryReplay.fragment?.contains("Required message") == true)
         XCTAssertTrue(ordinaryReplay.fragment?.contains("<change ") == true)
         XCTAssertNil(ordinaryReplay.claim?.overseerMessage)
+    }
+
+    func testRequiredReplayCannotReuseWithdrawnOrReplacedMessageProof() async throws {
+        let observer = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let target = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let (authority, ref) = try await messageLink(observer: observer, target: target)
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+        reducer.enable(samples: [.init(
+            reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "T", status: .running
+        )], linkSetRevision: 1)
+        let start = ContinuousClock.now
+        func enqueue(_ instant: ContinuousClock.Instant) throws -> AgentSessionLinkOutboundPromptClaim {
+            XCTAssertEqual(reducer.enqueueOverseerMessage(
+                reference: ref, sourceEndpoint: target, linkSetRevision: 1, body: "Same bytes", nowMonotonic: instant
+            ), .accepted)
+            return try XCTUnwrap(AgentSessionLinkOutboundPromptClaimStore().claimOutcome(
+                dispatchID: .autoWake(wakeID: UUID()), epoch: .init(endpoint: observer, allowsSupplement: true),
+                inventory: .init(observerSessionID: observer.sessionID, linkSetRevision: 1, items: [
+                    .init(targetSessionID: target.sessionID, displayName: "T", capabilityNames: ["poll"], reference: ref)
+                ]), passiveNotices: reducer.snapshot, render: AgentSessionLinkPrompts.rendered
+            ).claim)
+        }
+        typealias Release = AgentSessionLinkProviderInputRelease
+        func prove(_ claim: AgentSessionLinkOutboundPromptClaim) async -> Release.Proof {
+            await Release.prove(claim, overseerMessageProof: { _ in
+                await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: target)
+            }) { _ in false }
+        }
+        func replay(_ claim: AgentSessionLinkOutboundPromptClaim, _ proof: Release.Proof) -> Release.ReleasedDispatchContext {
+            Release.handoffAcceptedReplay(
+                claim, proof: proof, isCurrent: true, requiresLaneBatch: true, allowsOverseerMessages: true,
+                isOverseerMessageStillAuthorized: { _ in true },
+                wakeClaimSupportsAdmission: { $0.overseerMessage != nil || $0.passive?.receipt.deliveredStatuses.isEmpty == false }
+            )
+        }
+        let first = try enqueue(start)
+        let proof = await prove(first)
+        XCTAssertNotNil(replay(first, proof.replacingClaim(first)).claim?.overseerMessage)
+        XCTAssertTrue(replay(first, proof.replacingClaim(nil).replacingClaim(first)).mustAbortDispatch)
+        let receipt = try XCTUnwrap(first.passive?.receipt)
+        reducer.apply(receipt)
+        reducer.reconcile(samples: [.init(
+            reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "T", status: .idle
+        )], linkSetRevision: 1, deliverable: true)
+        let next = try enqueue(start.advanced(by: .seconds(10)))
+        XCTAssertNil(replay(next, proof.replacingClaim(next)).claim?.overseerMessage)
+        let fresh = await prove(next)
+        XCTAssertNotNil(replay(next, fresh).claim?.overseerMessage)
+        _ = await authority.revoke(linkID: ref.linkID, generation: ref.generation, reason: .userRequested)
+        XCTAssertTrue(replay(first, proof).mustAbortDispatch, "Membership alone cannot admit a wake")
+        let remaining = replay(next, fresh)
+        XCTAssertFalse(remaining.mustAbortDispatch)
+        XCTAssertEqual(remaining.claim?.passive?.receipt.deliveredStatuses.count, 1)
+        XCTAssertEqual(remaining.claim?.passive?.receipt.deliveredOverseerMessageOccurrences, [])
+        XCTAssertNil(remaining.claim?.overseerMessage)
     }
 
     func testSharedOverseerMessageSelectionMatchesBetweenBudgetingAndRenderingForRequiredOccurrence() throws {

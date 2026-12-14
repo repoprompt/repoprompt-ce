@@ -313,13 +313,9 @@ extension AgentSessionLinkRuntimeBridge {
         observer: DomainAgentSessionLinkEndpointIdentity,
         reference: DomainAgentSessionLinkReference,
         source: DomainAgentSessionLinkEndpointIdentity
-    ) async -> Bool {
-        guard !isFrozenForTermination,
-              let grant = await authority.activeGrant(for: reference)
-        else {
-            return false
-        }
-        return grant.observer == observer && grant.target == source
+    ) async -> DomainOverseerMessageWithdrawal? {
+        guard !isFrozenForTermination else { return nil }
+        return await authority.overseerMessageWithdrawal(observer: observer, reference: reference, source: source)
     }
 
     /// Removes stale exact endpoints before inverse selector cardinality is evaluated.

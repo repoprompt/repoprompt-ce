@@ -261,7 +261,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             return false
         }
         defer { session.selfCompactNoteOwnerIsCurrent = nil }
-        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         runtime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
         let wake = try XCTUnwrap(session.oversight.pendingAutoWake)
         wake.task?.cancel()

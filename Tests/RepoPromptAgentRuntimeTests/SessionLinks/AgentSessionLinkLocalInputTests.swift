@@ -72,9 +72,9 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         var renderCount = 0
 
-        init(count: Int = 1) {
+        init(count: Int = 1, issued: [DomainAgentSessionLinkReference]? = nil) {
             targets = (0 ..< count).map { AgentSessionLinkLocalInputTests.endpoint($0 + 1) }
-            references = (0 ..< count).map { .init(linkID: AgentSessionLinkLocalInputTests.id($0 + 500), generation: 1) }
+            references = issued ?? (0 ..< count).map { .init(linkID: AgentSessionLinkLocalInputTests.id($0 + 500), generation: 1) }
             indexes = Array(repeating: Index(), count: count)
             notices = Notices(observerEndpoint: observer, queueEpoch: AgentSessionLinkLocalInputTests.id(999))
             notices.enable(samples: samples(.running), linkSetRevision: 1)
@@ -286,6 +286,75 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
             XCTAssertFalse(released.disclosedLocalInputs)
             XCTAssertEqual(released.fragment, claim.fragment)
             if mode < 2 { XCTAssertTrue(h.notices.canConsumeLocalInputs([range])) }
+        }
+    }
+
+    func testMessageWithdrawalAtFinalLocalCheckDoesNotConsumeIndependentRead() async throws {
+        for withdraw in [false, true] {
+            let observer = Self.endpoint(90)
+            let authority = DomainAgentSessionLinkAuthority(identity: .init(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Self.at
+            ))
+            var scopes = DomainDelegationScopeAuthority()
+            let scope = try scopes.grant(.init(
+                granteeSessionID: observer.sessionID, kind: .session(targetSessionID: Self.endpoint(1).sessionID),
+                capabilities: [.observe, .control, .restructure], guardrails: .init()
+            ), scopeID: UUID(), now: Self.at).get()
+            let consent = DomainDelegationScopeLinkConsent()
+            consent.replace([scope.grant])
+            let installed = await authority.installScopeConsent(consent)
+            XCTAssertTrue(installed)
+            var refs: [DomainAgentSessionLinkReference] = []
+            for i in 1 ... 2 {
+                let target = Self.endpoint(i)
+                let observation = DomainAgentSessionObservationSnapshot(
+                    sessionID: target.sessionID, displayName: "Lane", providerDisplayName: nil, status: .idle,
+                    board: .empty, idleForSend: true, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+                    visibleRowCount: 0, lastActivityAt: Self.at
+                )
+                guard case let .reserved(reservation, _) = await authority.reserveLink(
+                    observer: observer, target: target, capabilities: [.read, .poll], sourceScopeID: i == 1 ? scope.id : nil
+                ), case let .activated(activation) = await authority.activateLink(
+                    reservation: reservation, initialSnapshot: observation, sourcePublicationSequence: 1
+                ) else { return XCTFail("Expected two exact links") }
+                refs.append(.init(linkID: activation.grant.id, generation: activation.grant.generation))
+            }
+            let h = Harness(count: 2, issued: refs)
+            h.retain("Read sibling", target: 1)
+            h.edge()
+            XCTAssertEqual(h.notices.enqueueOverseerMessage(
+                reference: refs[0], sourceEndpoint: h.targets[0], linkSetRevision: 1, body: "Withdrawable"
+            ), .accepted)
+            let claim = try XCTUnwrap(h.claim(.headlessRun(runID: UUID())).claim)
+            let decoration = try XCTUnwrap(claim.localInput)
+            XCTAssertEqual(decoration.requirements.map(\.offer.range.reference), [refs[1]])
+            let proof = await AgentSessionLinkProviderInputRelease.prove(claim, overseerMessageProof: { message in
+                await authority.overseerMessageWithdrawal(observer: observer, reference: message.reference, source: message.sourceEndpoint)
+            }) { _ in
+                await authority.validateReadDisclosures([.init(observer: observer, target: h.targets[1], reference: refs[1])])
+            }
+            var consumptions = 0
+            let released = AgentSessionLinkProviderInputRelease.handoff(
+                original: claim, proof: proof, allowsOverseerMessages: true,
+                isOverseerMessageStillAuthorized: { _ in
+                    if withdraw { consent.replace([]) }
+                    return true // The inventory has not caught up.
+                },
+                current: { h.claim(claim.dispatchID) }, isPending: h.store.isPending,
+                consume: { input in
+                    consumptions += 1
+                    return h.notices.consumeLocalInputs(input.requirements.map(\.offer.range))
+                }
+            )
+            let passive = try XCTUnwrap(released.claim?.passive)
+            XCTAssertEqual(released.fragment?.contains("Withdrawable"), !withdraw)
+            XCTAssertEqual(released.fragment?.contains("Read sibling"), !withdraw)
+            XCTAssertEqual(consumptions, withdraw ? 0 : 1)
+            XCTAssertEqual(passive.deliveredOverseerMessageLinks.count, withdraw ? 0 : 1)
+            XCTAssertEqual(passive.receipt.deliveredOverseerMessageOccurrences.count, withdraw ? 0 : 1)
+            XCTAssertEqual(passive.receipt.deliveredStatuses.count, 2)
+            h.notices.apply(passive.receipt)
+            XCTAssertEqual(h.notices.pendingOverseerMessageCount, withdraw ? 1 : 0)
         }
     }
 

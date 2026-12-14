@@ -7413,7 +7413,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         rePreparing.task = nil
         fixture.session.oversight.pendingAutoWake = rePreparing
         let runtime = fixture.viewModel.linkExecutionRuntime
-        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: reClaim)
         XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: reClaim.dispatchID))
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [])
@@ -7462,7 +7462,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 unacknowledgedOverflowCount: 0, overflowProduced: 0, autoWakeLanes: lanes
             ), to: endpoint)
         }
-        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         func failAfterHandoff(_ message: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage) async throws {
             let attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
             if !attempt.isManual { XCTAssertEqual(attempt.requiredOverseerMessageOccurrence, message.occurrence) }
@@ -7516,6 +7516,168 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         return snapshot
     }
 
+    func testOverseerMessageReleaseRechecksRevocationDuringReadBeforeInventoryRefresh() async throws {
+        for revoke in [false, true] {
+            let fixture = try makeFixture(fenceProviderLaunch: true)
+            let session = fixture.session
+            session.runState = .running
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            let observer = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+            let source = Self.laneTargetEndpoint(0)
+            let authority = DomainAgentSessionLinkAuthority(identity: .init(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast
+            ))
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority)
+            let observation = DomainAgentSessionObservationSnapshot(
+                sessionID: source.sessionID, displayName: "Worker", providerDisplayName: nil,
+                status: .idle, board: .empty, idleForSend: true, pendingInteractionKind: nil,
+                latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: .distantPast
+            )
+            guard case let .reserved(reservation, _) = await authority.reserveLink(
+                observer: observer, target: source, capabilities: [.poll, .read]
+            ), case let .activated(activation) = await authority.activateLink(
+                reservation: reservation, initialSnapshot: observation, sourcePublicationSequence: 1
+            ) else { return XCTFail("Expected an exact link without Manage") }
+            let ref = DomainAgentSessionLinkReference(linkID: activation.grant.id, generation: activation.grant.generation)
+            let inventory = AgentSessionLinkPromptInventory(
+                observerSessionID: observer.sessionID, linkSetRevision: 1,
+                items: [.init(targetSessionID: source.sessionID, displayName: "Worker", capabilityNames: ["poll", "read"], reference: ref)]
+            )
+            runtime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+            var notices = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            func sample(_ status: AgentSessionLinkPassiveStatusNotices.Status) -> AgentSessionLinkPassiveStatusNotices.Sample {
+                .init(reference: ref, targetEndpoint: source, targetSessionID: source.sessionID, displayName: "Worker", status: status)
+            }
+            notices.enable(samples: [sample(.running)], linkSetRevision: 1)
+            var index = AgentSessionLinkRetainedLocalInputIndex()
+            notices.reconcileLocalInputSources([.init(reference: ref, target: source, snapshot: index.snapshot)])
+            index.settle(.user("Local correction", sequenceIndex: 1, userInputOrigin: .localComposer), at: 1)
+            notices.reconcile(samples: [sample(.idle)], linkSetRevision: 1, deliverable: true)
+            let offer = try XCTUnwrap(notices.localInputOffer(for: .init(reference: ref, target: source, snapshot: index.snapshot)))
+            XCTAssertEqual(notices.enqueueOverseerMessage(
+                reference: ref, sourceEndpoint: source, linkSetRevision: 1, body: "Exact private update"
+            ), .accepted)
+            runtime.agentSessionLinkPublishPassiveStatusNotices(notices.snapshot, to: observer)
+            runtime.test_agentSessionLinkLocalInputDecoration = { AgentSessionLinkPrompts.decorateLocalInputs($0, offers: [offer]) }
+            runtime.test_agentSessionLinkOverseerMessageProof = { message in
+                await bridge.proveOverseerMessageLinkActive(
+                    observer: message.observerEndpoint, reference: message.reference, source: message.sourceEndpoint
+                )
+            }
+            let gate = TestReleaseFence(name: "Outstanding Read after exact overseer proof")
+            runtime.test_agentSessionLinkLocalInputReadProof = { _ in
+                await gate.enterAndWait()
+                let readable = await authority.validateReadDisclosures([.init(observer: observer, target: source, reference: ref)])
+                XCTAssertEqual(readable, !revoke)
+                return readable
+            }
+            let id = AgentSessionLinkPromptDispatchID.headlessRun(runID: UUID())
+            let claim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: session, dispatchID: id))
+            XCTAssertTrue(claim.managedMetadataRequirements.isEmpty)
+            XCTAssertNotNil(claim.localInput)
+            let message = try XCTUnwrap(claim.overseerMessage)
+            XCTAssertEqual(message.reference, ref)
+            XCTAssertEqual(message.sourceEndpoint, source)
+            XCTAssertEqual(message.observerEndpoint, observer)
+            XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: id))
+            let proving = Task { @MainActor in await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim) }
+            defer {
+                gate.release()
+                proving.cancel()
+            }
+            guard await gate.waitUntilEntered() else { return XCTFail("Read proof never suspended") }
+            if revoke {
+                guard case .revoked = await authority.revoke(linkID: ref.linkID, generation: ref.generation, reason: .userRequested)
+                else { return XCTFail("Expected revocation before projection reconciliation") }
+            }
+            gate.release()
+            let proof = await proving.value
+            XCTAssertEqual(runtime.agentSessionLinkEffectivePromptInventory(for: session), inventory)
+            let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: id, claim: claim, proof: proof)
+            XCTAssertFalse(released.mustAbortDispatch)
+            XCTAssertEqual(released.fragment?.contains("Exact private update"), !revoke)
+            XCTAssertEqual(released.claim?.overseerMessage, revoke ? nil : message)
+            XCTAssertEqual(released.claim?.passive?.receipt.deliveredOverseerMessageOccurrences, revoke ? [] : [message.occurrence])
+            guard !revoke else { continue }
+
+            // Moving the grant lookup after Read is insufficient: an accepted replay can also
+            // lose its grant after proof, without any visible change in the local inventory.
+            let accepted = try XCTUnwrap(released.claim).baselineOnly
+            runtime.agentSessionLinkPromptClaimStore.accept(accepted)
+            let replayProof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: accepted)
+            func replay() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext {
+                runtime.agentSessionLinkHandoffAcceptedReplay(
+                    for: session, claim: accepted, proof: replayProof, requiresLaneBatch: false
+                )
+            }
+            XCTAssertEqual(replay().claim?.overseerMessage, message)
+            guard case .revoked = await authority.revoke(linkID: ref.linkID, generation: ref.generation, reason: .userRequested)
+            else { return XCTFail("Expected revocation after replay proof") }
+            let withdrawn = replay()
+            XCTAssertFalse(withdrawn.mustAbortDispatch)
+            XCTAssertNil(withdrawn.claim?.overseerMessage)
+            XCTAssertEqual(withdrawn.fragment?.contains("Exact private update"), false)
+            XCTAssertEqual(withdrawn.claim?.passive?.receipt.deliveredOverseerMessageOccurrences, [])
+        }
+    }
+
+    func testIdleWakeSwitchReservesOneLateMessageAtAntigravityCarrierLimit() async throws {
+        let fixture = try makeFixture(fenceProviderLaunch: true)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let session = fixture.session
+        session.selectedAgent = .antigravity
+        session.selectedModelRaw = "model-a"
+        session.providerSessionID = "existing-thread"
+        let snapshot = try publishWakeWithStatusAndMessage(fixture)
+        session.runState = .idle
+        let wake = try XCTUnwrap(session.oversight.pendingAutoWake)
+        let claim = try reserveQuietWake(fixture)
+        defer { runtime.cancelAgentSessionLinkAutoWake(for: snapshot.observerEndpoint, reason: .eligibilityLost) }
+        let message = try XCTUnwrap(claim.overseerMessage)
+        let instructions = runtime.providerSwitchInstructionStrings(session)
+        XCTAssertTrue(instructions.last?.contains("Still owed") == true)
+        // The final instruction slot is replaced by late reserves, not charged to the prefix.
+        let limit = AgentProviderHandover.antigravityCarrierAllowance(composedInput: "", instructions: instructions)
+            - message.renderedBytes - "\n\n".utf8.count
+        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
+        func history(_ count: Int) throws -> String {
+            let request = AgentChatItem.user(String(repeating: "x", count: count), sequenceIndex: 0)
+            let turn = AgentTranscriptTurn(
+                request: .init(from: request), responseSpans: [], conclusionActivityID: nil,
+                terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp
+            )
+            let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
+            return AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        }
+        let overhead = try history(1).utf8.count - 1
+        guard limit > overhead else { return XCTFail("Expected space for retained history") }
+        for extra in [0, 1] {
+            let payload = try history(limit - overhead + extra)
+            XCTAssertEqual(payload.utf8.count, limit + extra)
+            session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
+            let result = await runtime.providerSwitchSendAdmission(
+                session: session, input: "", skipsAugmentation: true, supplementalInput: claim.fragment, autoWakeID: wake.wakeID
+            )
+            if extra == 0 {
+                let preparation = try XCTUnwrap(try result.get())
+                XCTAssertTrue(preparation.initialThreadInput.isEmpty)
+                XCTAssertEqual(preparation.pendingOverseerMessageBytes, message.renderedBytes)
+            } else {
+                guard case .failure(.providerHandoverDoesNotFit) = result else {
+                    return XCTFail("Expected the physical carrier ceiling to reject one extra byte")
+                }
+            }
+        }
+        // Only continuation wakes pass an already decorated input. An active session cannot
+        // carry a new ready handover, even when its payload would exceed the byte limit.
+        session.runState = .waitingForUser
+        let continuation = await runtime.providerSwitchSendAdmission(
+            session: session, input: claim.fragment, skipsAugmentation: true,
+            inputAlreadyIncludesSupplement: true, autoWakeID: wake.wakeID
+        )
+        guard case .failure(.targetNotIdle) = continuation else { return XCTFail("Expected the active-run fence before budgeting") }
+    }
+
     func testMessageStrippedAtRawHeadlessHandoffIsNotSuppressedAfterFailure() async throws {
         let fixture = try makeFixture(fenceProviderLaunch: true)
         let runtime = fixture.viewModel.linkExecutionRuntime
@@ -7530,7 +7692,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let claim = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: rawID))
         XCTAssertEqual(claim.dispatchID, .autoWake(wakeID: wake.wakeID))
         XCTAssertEqual(claim.overseerMessage?.occurrence, message.occurrence)
-        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
         XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: rawID))
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [])
@@ -7565,14 +7727,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let steer = AgentSessionLinkPromptDispatchID.acpActiveSteering(runAttemptID: runAttemptID)
 
         // Keep the first transport unsettled while a second handoff shares its wake identity.
-        runtime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
         XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: prompt))
         let first = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: prompt, claim: claim, proof: proof)
         XCTAssertEqual(first.claim?.overseerMessage?.occurrence, message.occurrence)
         XCTAssertEqual(session.oversight.pendingAutoWake?.attemptedFingerprint?.overseerMessageOccurrences, [message.occurrence])
 
-        runtime.test_agentSessionLinkOverseerMessageProof = { _ in false }
+        runtime.test_agentSessionLinkOverseerMessageProof = { _ in nil }
         let next = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: session, dispatchID: steer))
         XCTAssertEqual(next.dispatchID, claim.dispatchID)
         let denied = await runtime.agentSessionLinkProveProviderInput(for: session, claim: next)
@@ -7636,7 +7798,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         ))
         XCTAssertNotNil(claim.strippingOverseerMessage?.passive, "claim must carry a hitchhiking status row")
 
-        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
 
         // While eligible, production admission supports both fresh handoff and accepted replay.
@@ -7799,7 +7961,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         reducer.apply(receipt)
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: endpoint)
 
-        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
 
         // Arm Computer Use -> stripped replay must survive despite the wake's own interval stamp.
@@ -7899,7 +8061,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(postReceiptSnap, to: endpoint)
 
-        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
 
         // Arm Computer Use -> stripped replay must still admit the accepted overflow-only claim even though unacknowledgedOverflowCount is now 0.
@@ -8011,7 +8173,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(postReceiptSnap, to: endpoint)
 
-        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in true }
+        fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
         let proof = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
 
         // Arm Computer Use -> stripped replay must fail closed because idle -> running is never routine-wake eligible even on a selected lane.
