@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RepoPromptWorkspaceCore
 
@@ -28,6 +29,35 @@ package struct DomainWorkspaceStore: Sendable {
 
     package func snapshot() async -> DomainWorkspaceCatalogSnapshot {
         await authority.readySnapshot()
+    }
+
+    /// A stale registration with neither a workspace document nor session storage cannot
+    /// contribute a carrier or a persisted child. Probe off the authority actor and only
+    /// for explicit retirement checks. Permission errors and ambiguous locations block.
+    package func unavailableSessionStorageIsAbsent(for ids: Set<UUID>) async -> Bool {
+        guard !ids.isEmpty else { return true }
+        let documents = await authority.unavailableDocumentURLs(for: ids)
+        guard documents.count == ids.count else { return false }
+        func isAbsent(_ url: URL) -> Bool {
+            // ENOENT can also mean an ancestor is a dangling symlink. Walk to an
+            // accessible directory and reconfirm the missing component under it.
+            var child = url
+            var info = stat()
+            while lstat(child.path, &info) != 0, errno == ENOENT {
+                let parent = child.deletingLastPathComponent()
+                guard parent.path != child.path else { return false }
+                if lstat(parent.path, &info) == 0 {
+                    guard access(parent.path, R_OK | X_OK) == 0 else { return false }
+                    return lstat(child.path, &info) != 0 && errno == ENOENT
+                }
+                guard errno == ENOENT else { return false }
+                child = parent
+            }
+            return false
+        }
+        return documents.allSatisfy { document in
+            isAbsent(document) && isAbsent(document.deletingLastPathComponent().appendingPathComponent("AgentSessions"))
+        }
     }
 
     /// Lightweight catalog read backed by `workspace-catalog-cache.json` + `stat()` validation.
@@ -880,6 +910,15 @@ actor DomainWorkspaceContextAuthority {
         )
         readRegistrations[document.workspaceID] = registration
         return registration
+    }
+
+    func unavailableDocumentURLs(for ids: Set<UUID>) -> [URL] {
+        ids.compactMap { id in
+            guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
+                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL,
+                  entry.fileURL.lastPathComponent == "workspace.json" else { return nil }
+            return entry.fileURL
+        }
     }
 
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {
