@@ -73,6 +73,19 @@ struct DomainWorkspaceAuthorityClient {
         await store.canonicalWorkspaceSnapshot(workspaceID)
     }
 
+    func withCanonicalWorkspacePublication(
+        _ workspaceID: UUID,
+        validate: @Sendable () async -> Bool,
+        publish: @MainActor @Sendable (DomainWorkspaceSnapshot?) -> Bool
+    ) async -> Bool {
+        await store.withCanonicalWorkspacePublication(workspaceID) { snapshot, fence in
+            guard await validate(), !Task.isCancelled else { return false }
+            return await MainActor.run {
+                fence.publishIfCurrent { publish(snapshot) }
+            }
+        }
+    }
+
     func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
         await store.agentAdmissionSnapshot(workspaceID)
     }

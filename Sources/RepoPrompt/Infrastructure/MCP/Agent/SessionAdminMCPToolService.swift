@@ -33,6 +33,10 @@ struct SessionAdminMCPToolService {
     let resolveObserverEndpoint: ObserverEndpointResolver
     let scopes: () -> DelegationScopeRuntime
     let administration: () -> any AgentSessionAdministrationService
+    var openWorkspace: (UUID, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value = { _, _, _, _ in
+        throw Self.unavailableError
+    }
+
     var resolveCanonicalObserverEndpoint: ((MCPRequestMetadata) async -> Endpoint?)?
     var now: () -> Date = Date.init
     var isToolEnabled: () -> Bool = { ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin) }
@@ -73,6 +77,18 @@ struct SessionAdminMCPToolService {
             }
         }
 
+        if op == "open_workspace" {
+            let metadata = await captureRequestMetadata()
+            let window = try requireTargetWindow()
+            let endpoint = try await resolveCaller(metadata: metadata, window: window)
+            guard Set(args.keys) == ["op", "workspace"],
+                  let selector = args["workspace"]?.stringValue,
+                  let id = UUID(uuidString: selector)
+            else {
+                throw MCPError.invalidParams("Use an exact saved workspace UUID in workspace; no other arguments are accepted.")
+            }
+            return try await openWorkspace(id, endpoint, window, metadata)
+        }
         let endpoint = try await resolveCaller()
         let caller = DomainAgentSessionCallerIdentity.agentSession(endpoint.sessionID)
         let value: Value = switch op {
@@ -103,7 +119,10 @@ struct SessionAdminMCPToolService {
             }
             return endpoint
         }
-        let window = try requireTargetWindow()
+        return try await resolveCaller(metadata: metadata, window: requireTargetWindow())
+    }
+
+    private func resolveCaller(metadata: MCPRequestMetadata, window: WindowState) async throws -> Endpoint {
         guard !window.isClosing,
               let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
                   metadata: metadata,
@@ -562,6 +581,10 @@ struct SessionAdminMCPToolService {
                 "tool": .string("session_admin"), "op": .string(op),
                 "scope_capabilities": capabilitiesValue(required)
             ]
+            if op == "open_workspace" {
+                row.removeValue(forKey: "scope_capabilities")
+                row["authority"] = .string("full_access_or_one_time_workspace_approval")
+            }
             if op == "archive" || op == "retire" {
                 row["when_running_also_requires"] = capabilitiesValue([.control])
             }

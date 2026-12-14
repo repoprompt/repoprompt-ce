@@ -27,6 +27,243 @@ import XCTest
     final class NewWindowInitialSelectionTests: XCTestCase {
         private typealias Fixture = NewWindowInitialSelectionFixture
 
+        func testCorrelatedOpenChecksAdmissionBeforeCallingTheOpener() async throws {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("open-admission-\(UUID()).json"),
+                openMainWindow: { _ in XCTFail("A revoked request must never dispatch a SwiftUI open") },
+                discardPendingIntent: { _ in }
+            )
+            do {
+                _ = try await manager.openNewMainWindow(admitDispatch: { false })
+                XCTFail("Expected cancellation at the dispatch boundary")
+            } catch is CancellationError {}
+        }
+
+        func testAgentOpenAcceptsLegacySavedWorkspaceAtLookupAndPublication() async throws {
+            var destination = Fixture.model(id: Fixture.requestedID, name: "Legacy saved project")
+            // Use an existing macOS directory outside the test runner's temporary tree.
+            destination.repoPaths = ["/Users"]
+            destination.isEphemeral = false
+            destination.isSavedWorkspace = nil
+
+            XCTAssertTrue(WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(destination))
+            try await Fixture.run(seeds: [Fixture.standardSeeds[0], destination]) { f in
+                let manager = f.makeManager()
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let snapshot = await client.canonicalWorkspaceSnapshot(destination.id)
+                let metadata = try XCTUnwrap(snapshot?.document.metadata)
+                XCTAssertNil(metadata.isSavedWorkspace)
+                XCTAssertEqual(metadata.repoPaths, destination.repoPaths)
+
+                // Pass the model gate even if it regresses, so this also tests the canonical gate independently.
+                var candidate = destination
+                candidate.isSavedWorkspace = true
+                var didPublish = false
+                let eligible = await manager.agentOpenDestinationIsEligible(candidate) {
+                    didPublish = true
+                    return true
+                }
+                XCTAssertTrue(eligible)
+                XCTAssertTrue(didPublish)
+            }
+        }
+
+        func testAgentOpenRejectsTemporaryAndExcludedDestinations() {
+            let exclusions: [(String, (inout WorkspaceModel) -> Void)] = [
+                ("ephemeral", { $0.isEphemeral = true }),
+                ("explicitly unsaved", { $0.isSavedWorkspace = false }),
+                ("legacy temporary root", { $0.repoPaths = ["/tmp/project"] }),
+                ("legacy RepoPrompt worktree", { $0.repoPaths = ["/Users/test/.repoprompt-worktrees/project"] }),
+                ("legacy Codex worktree", { $0.repoPaths = ["/Users/test/.codex/worktrees/project"] }),
+                ("system", { $0.isSystemWorkspace = true }),
+                ("hidden", { $0.isHiddenInMenus = true }),
+                ("consolidated", { $0.consolidatedIntoWorkspaceID = Fixture.defaultID })
+            ]
+            for (label, exclude) in exclusions {
+                var workspace = Fixture.model(id: Fixture.requestedID, name: "Legacy saved project")
+                workspace.repoPaths = ["/Users/test/project"]
+                exclude(&workspace)
+                XCTAssertFalse(WorkspaceManagerViewModel.qualifiesAsAgentOpenDestination(workspace), label)
+            }
+        }
+
+        func testAgentOpenRefusesWorkspaceHiddenAfterReloadBeforePublication() async throws {
+            let seeds = Fixture.standardSeeds.map { workspace in
+                var saved = workspace
+                if saved.id == Fixture.requestedID { saved.isSavedWorkspace = true }
+                return saved
+            }
+            try await Fixture.run(seeds: seeds) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let destination = try XCTUnwrap(manager.workspaces.first { $0.id == Fixture.requestedID })
+                let eligible = await manager.agentOpenDestinationIsEligible(destination)
+                XCTAssertTrue(eligible)
+
+                let entered = Signal("agent open reached active workspace publication")
+                let gate = f.makeGate()
+                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
+                    guard id == destination.id else { return }
+                    entered.fire()
+                    await gate.wait()
+                }
+                defer {
+                    manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+                    gate.release()
+                }
+                let recorder = f.makeRecorder(manager: manager)
+                let opening = f.startOwned {
+                    await manager.requestWorkspaceSwitch(to: destination, silent: true, requiresEligibleAgentDestination: true)
+                }
+                try await f.wait(entered)
+                let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                let snapshot = await client.canonicalWorkspaceSnapshot(destination.id)
+                let record = try XCTUnwrap(snapshot)
+                var hidden = destination
+                hidden.isHiddenInMenus = true
+                let document = try DomainWorkspaceAuthorityClient.document(for: hidden, fileURL: record.document.fileURL)
+                let result = try await client.saveFailClosed(
+                    document, expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(result.saved?.disposition, .applied)
+                gate.release()
+                let switchResult = await opening.value
+                XCTAssertEqual(switchResult, .blocked("Saved workspace is unavailable."))
+                XCTAssertNotEqual(manager.activeWorkspaceID, destination.id)
+                XCTAssertFalse(recorder.emittedIDs.contains(destination.id))
+
+                manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+                let ordinarySwitch = await manager.requestWorkspaceSwitch(to: destination, silent: true)
+                XCTAssertTrue(ordinarySwitch.didSwitch, "Ordinary switches still allow an explicitly selected hidden workspace")
+                XCTAssertEqual(manager.activeWorkspaceID, destination.id)
+            }
+        }
+
+        func testAgentOpenRefusesRootRemovedWhilePublicationGateIsHeld() async throws {
+            var destination = Fixture.model(id: Fixture.requestedID, name: "Saved project")
+            destination.isSavedWorkspace = true
+            try await Fixture.run(seeds: [Fixture.standardSeeds[0], destination], beforeRuntimeStart: { f in
+                let root = f.base.appendingPathComponent("repo", isDirectory: true)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                var rooted = destination
+                rooted.repoPaths = [root.path]
+                try f.writeDocument(rooted)
+            }) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                await manager.awaitInitialized()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                let requested = try XCTUnwrap(manager.workspace(withID: destination.id))
+                let root = try XCTUnwrap(requested.repoPaths.first)
+                let ready = Signal("agent open reached catalog gate")
+                let held = Signal("catalog gate occupied")
+                let enter = f.makeGate()
+                let release = f.makeGate()
+                var attempts = 0
+                manager.agentOpenPublicationBoundaryForTesting = { id, entering in
+                    guard id == requested.id, entering else { return }
+                    attempts += 1
+                    guard attempts == 2 else { return }
+                    ready.fire()
+                    await enter.wait()
+                }
+                defer {
+                    manager.agentOpenPublicationBoundaryForTesting = nil
+                    enter.release()
+                    release.release()
+                }
+                var listenerCalls = 0
+                let token = manager.addWorkspaceDidSwitchListener(label: "Agent open removed root test") { workspace in
+                    if workspace?.id == requested.id { listenerCalls += 1 }
+                }
+                defer { manager.removeWorkspaceDidSwitchListener(token) }
+                let opening = f.startOwned {
+                    await manager.requestWorkspaceSwitch(to: requested, silent: true, requiresEligibleAgentDestination: true)
+                }
+                try await f.wait(ready)
+                let store = try XCTUnwrap(f.runtime).workspaceStore
+                let holder = f.startOwned {
+                    await store.withCanonicalWorkspacePublication(requested.id) { _, _ in
+                        await held.fire()
+                        await release.wait()
+                    }
+                }
+                try await f.wait(held)
+                let queued = Signal("agent open queued behind catalog gate")
+                let queuedExpectation = queued.expectation
+                await store.testSetCanonicalPublicationQueued { queuedExpectation.fulfill() }
+                enter.release()
+                try await f.wait(queued)
+                await store.testSetCanonicalPublicationQueued(nil)
+                try FileManager.default.removeItem(atPath: root)
+                release.release()
+                await holder.value
+                let result = await opening.value
+                XCTAssertEqual(result, .blocked("Saved workspace is unavailable."))
+                XCTAssertEqual(listenerCalls, 0)
+                XCTAssertNotEqual(manager.activeWorkspaceID, requested.id)
+            }
+        }
+
+        func testAgentOpenOrdersListenerPublicationAgainstHide() async throws {
+            for hideBeforePublication in [true, false] {
+                var destination = Fixture.model(id: Fixture.requestedID, name: "Saved project")
+                destination.isSavedWorkspace = true
+                try await Fixture.run(seeds: [Fixture.standardSeeds[0], destination]) { f in
+                    let window = f.makeWindow()
+                    let manager = window.workspaceManager
+                    await manager.awaitInitialized()
+                    try await f.awaitCaughtUpWithCatalogBaseline(window)
+                    let requested = try XCTUnwrap(manager.workspace(withID: destination.id))
+                    let reached = Signal("agent open reached listener publication boundary")
+                    let gate = f.makeGate()
+                    var publicationAttempts = 0
+                    manager.agentOpenPublicationBoundaryForTesting = { id, entering in
+                        guard id == requested.id else { return }
+                        if entering { publicationAttempts += 1 }
+                        guard publicationAttempts == 2, entering == hideBeforePublication else { return }
+                        reached.fire()
+                        await gate.wait()
+                    }
+                    var listenerCalls = 0
+                    let token = manager.addWorkspaceDidSwitchListener(label: "Agent open ordering test") { workspace in
+                        if workspace?.id == requested.id {
+                            XCTAssertTrue(DomainWorkspacePublicationFence.isHeldForTesting)
+                            listenerCalls += 1
+                        }
+                    }
+                    defer {
+                        manager.removeWorkspaceDidSwitchListener(token)
+                        manager.agentOpenPublicationBoundaryForTesting = nil
+                        gate.release()
+                    }
+                    let opening = f.startOwned {
+                        await manager.requestWorkspaceSwitch(to: requested, silent: true, requiresEligibleAgentDestination: true)
+                    }
+                    try await f.wait(reached)
+                    XCTAssertEqual(listenerCalls, hideBeforePublication ? 0 : 1)
+                    let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
+                    let snapshot = await client.canonicalWorkspaceSnapshot(requested.id)
+                    let record = try XCTUnwrap(snapshot)
+                    var hidden = requested
+                    hidden.isHiddenInMenus = true
+                    let document = try DomainWorkspaceAuthorityClient.document(for: hidden, fileURL: record.document.fileURL)
+                    let saved = try await client.saveFailClosed(
+                        document, expectedWorkspaceRevision: record.revisions.workingRevision,
+                        expectedContentDigest: record.document.contentDigest
+                    )
+                    XCTAssertEqual(saved.saved?.disposition, .applied)
+                    gate.release()
+                    let result = await opening.value
+                    XCTAssertEqual(result, hideBeforePublication ? .blocked("Saved workspace is unavailable.") : .switched)
+                    XCTAssertEqual(listenerCalls, hideBeforePublication ? 0 : 1)
+                }
+            }
+        }
+
         // MARK: Workspace links
 
         func testWorkspaceLinkWaitsForRestoringWindowBeforeOpeningAnother() async throws {
@@ -2096,6 +2333,7 @@ import XCTest
                 await manager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
                 hydration.gate.release()
                 try await f.wait(recoveryEntered)
+                XCTAssertFalse(manager.hasCommittedRequestedWorkspaceSwitch, "Fallback recovery does not own the requested destination")
 
                 let teardown = f.startOwned { await window.tearDown() }
                 f.markTornDown(window)

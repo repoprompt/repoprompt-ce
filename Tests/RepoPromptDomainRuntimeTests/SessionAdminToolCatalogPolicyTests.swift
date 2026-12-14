@@ -118,9 +118,10 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         }
         XCTAssertTrue(MCPDomainSessionAdminToolDefinition.implementedOperations.isSubset(of: Set(MCPDomainSessionAdminToolDefinition.operations)))
         // Every catalog op that is an authority action has exactly one scope identity.
-        for op in MCPDomainSessionAdminToolDefinition.operations where !["confirmation_status", "undo"].contains(op) {
+        for op in MCPDomainSessionAdminToolDefinition.operations where !["confirmation_status", "undo", "open_workspace"].contains(op) {
             XCTAssertNotNil(DomainAgentSessionTargetOperation(rawValue: "session_admin.\(op)"), op)
         }
+        XCTAssertNil(DomainAgentSessionTargetOperation(rawValue: "session_admin.open_workspace"))
     }
 
     func testCleanupCapabilityAndInventoryGuidanceIsAdvertisedConcisely() throws {

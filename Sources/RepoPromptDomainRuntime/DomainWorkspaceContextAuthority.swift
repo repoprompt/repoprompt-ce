@@ -15,6 +15,24 @@ package enum DomainExternalReloadActivity: Equatable {
     }
 #endif
 
+/// Protects one publication from canonical replacements that do not take the catalog gate.
+package final class DomainWorkspacePublicationFence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+
+    fileprivate func invalidate() {
+        lock.withLock { current = false }
+    }
+
+    package func publishIfCurrent(_ publish: () -> Bool) -> Bool {
+        lock.withLock { current && publish() }
+    }
+
+    #if DEBUG
+        @TaskLocal package static var isHeldForTesting = false
+    #endif
+}
+
 package struct DomainWorkspaceStore: Sendable {
     private let authority: DomainWorkspaceContextAuthority
 
@@ -212,6 +230,10 @@ package struct DomainWorkspaceStore: Sendable {
     }
 
     #if DEBUG
+        package func testSetCanonicalPublicationQueued(_ handler: (@Sendable () -> Void)?) async {
+            await authority.testSetCanonicalPublicationQueued(handler)
+        }
+
         package func testSetBeforeBootstrapPersistence(_ hook: (@Sendable () async -> Void)?) async {
             await authority.testSetBeforeBootstrapPersistence(hook)
         }
@@ -273,6 +295,15 @@ package struct DomainWorkspaceStore: Sendable {
     /// Read a bounded set of canonical membership carriers in one actor turn.
     package func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) async -> [UUID: DomainWorkspaceSnapshot] {
         await authority.canonicalWorkspaceSnapshots(workspaceIDs)
+    }
+
+    /// Orders a bounded root probe and synchronous publication against canonical mutations.
+    /// Do not call back into the workspace store while the gate is held.
+    package func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?, DomainWorkspacePublicationFence) async -> Result
+    ) async -> Result {
+        await authority.withCanonicalWorkspacePublication(workspaceID, publish)
     }
 
     package func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
@@ -604,6 +635,7 @@ actor DomainWorkspaceContextAuthority {
 
     @discardableResult
     private func removeCanonicalRecord(_ id: UUID) -> WorkspaceRecord? {
+        invalidateCanonicalPublication(for: id)
         guard let previous = records.removeValue(forKey: id) else { return nil }
         workspaceExecutionRevisionFloor[id] = max(
             workspaceExecutionRevisionFloor[id, default: 0],
@@ -683,6 +715,44 @@ actor DomainWorkspaceContextAuthority {
         records[workspaceID].map(makeSnapshot)
     }
 
+    private var canonicalPublication: (UUID, DomainWorkspacePublicationFence)?
+
+    private func invalidateCanonicalPublication(for workspaceID: UUID) {
+        if let (id, fence) = canonicalPublication, id == workspaceID { fence.invalidate() }
+    }
+
+    #if DEBUG
+        private var canonicalPublicationQueued: (@Sendable () -> Void)?
+
+        func testSetCanonicalPublicationQueued(_ handler: (@Sendable () -> Void)?) {
+            canonicalPublicationQueued = handler
+        }
+    #endif
+
+    func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?, DomainWorkspacePublicationFence) async -> Result
+    ) async -> Result {
+        #if DEBUG
+            await acquireCatalogMutation(onQueued: canonicalPublicationQueued)
+        #else
+            await acquireCatalogMutation()
+        #endif
+        let fence = DomainWorkspacePublicationFence()
+        canonicalPublication = (workspaceID, fence)
+        defer {
+            fence.invalidate()
+            canonicalPublication = nil
+            releaseCatalogMutation()
+        }
+        let snapshot = canonicalWorkspaceSnapshot(workspaceID)
+        #if DEBUG
+            return await DomainWorkspacePublicationFence.$isHeldForTesting.withValue(true) { await publish(snapshot, fence) }
+        #else
+            return await publish(snapshot, fence)
+        #endif
+    }
+
     /// Read and evidence are captured in one actor turn. Routing overlays never participate.
     func agentAdmissionSnapshot(_ workspaceID: UUID) -> DomainWorkspaceAdmissionSnapshot {
         let snapshot = canonicalWorkspaceSnapshot(workspaceID)
@@ -727,6 +797,7 @@ actor DomainWorkspaceContextAuthority {
             ? current?.diagnosticDirtyOrigin : nil
         replacement.diagnosticLastSave = current?.diagnosticLastSave
         updateWorkspaceLocationIndex(previous: current, next: replacement)
+        if current?.document != replacement.document { invalidateCanonicalPublication(for: workspaceID) }
         records[workspaceID] = replacement
     }
 
@@ -3366,13 +3437,14 @@ actor DomainWorkspaceContextAuthority {
         subscribers.removeValue(forKey: token)
     }
 
-    private func acquireCatalogMutation() async {
+    private func acquireCatalogMutation(onQueued: (@Sendable () -> Void)? = nil) async {
         guard catalogMutationInProgress else {
             catalogMutationInProgress = true
             return
         }
         await withCheckedContinuation { continuation in
             catalogMutationWaiters.append(continuation)
+            onQueued?()
         }
     }
 

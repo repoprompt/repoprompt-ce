@@ -1002,13 +1002,14 @@ class WindowStatesManager: ObservableObject {
     /// - Returns: The newly created `WindowState`
     /// - Throws: `WindowOpenError.openerUnavailable` if no opener is installed
     func openNewMainWindow(
-        matchingRestoreWorkspaceID: UUID? = nil
+        matchingRestoreWorkspaceID: UUID? = nil,
+        requestID: UUID = UUID(),
+        admitDispatch: (@MainActor () -> Bool)? = nil
     ) async throws -> WindowState {
         try Task.checkCancellation()
         // Capture existing window IDs to identify the new one
         let excludeWindowIDs = Set(allWindows.map(\.windowID))
         let waiterID = UUID()
-        let requestID = UUID()
         let intent = MainWindowOpenIntent.mcp(requestID: requestID)
 
         // Wait for the new window to be registered
@@ -1033,6 +1034,10 @@ class WindowStatesManager: ObservableObject {
 
                 // Trigger window creation via SwiftUI
                 do {
+                    guard admitDispatch?() != false else {
+                        cancelWindowOpenWaiter(id: waiterID, error: CancellationError())
+                        return
+                    }
                     try triggerMainWindowOpen(intent: intent)
                 } catch {
                     self.cancelWindowOpenWaiter(id: waiterID, error: error)

@@ -255,6 +255,7 @@ extension WorkspaceManagerViewModel {
     /// Call `removeWorkspaceDidSwitchListener(_:)` with the returned token when
     /// the owning object is torn down. This keeps listener arrays from retaining
     /// dead weak-capture closures across repeated window/view-model lifetimes.
+    /// Agent opens notify listeners under the catalog lock. Schedule store work in a separate task.
     @discardableResult
     func addWorkspaceDidSwitchListener(label: String, _ listener: @escaping (WorkspaceModel?) -> Void) -> UUID {
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)

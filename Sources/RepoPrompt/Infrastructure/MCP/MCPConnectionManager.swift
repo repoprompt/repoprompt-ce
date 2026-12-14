@@ -11,6 +11,7 @@ import Foundation
 import Logging
 import MCP
 import Ontology
+import os
 import OSLog
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -1093,8 +1094,25 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { pendingPolicyApplicationIDByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
-    var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] = [:] {
-        willSet { revokeBecomeOverseerActivationProofs { runRoutingAuthorityGenerationByRunID[$0.runID] != newValue[$0.runID] } }
+    private let runRoutingAuthorityGenerations = OSAllocatedUnfairLock(initialState: [UUID: UInt64]())
+    var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] {
+        get { runRoutingAuthorityGenerations.withLock { $0 } }
+        set {
+            let oldValue = runRoutingAuthorityGenerationByRunID
+            revokeBecomeOverseerActivationProofs { oldValue[$0.runID] != newValue[$0.runID] }
+            runRoutingAuthorityGenerations.withLock { $0 = newValue }
+        }
+    }
+
+    /// Share the actor's generation owner, not a cached projection. The callback may only claim
+    /// dispatch; do not run SwiftUI or other application code under this lock.
+    nonisolated func claimWorkspaceOpenDispatch(
+        token: AgentSessionLinkRunCatalogRouteToken,
+        claim: @Sendable () -> Bool
+    ) -> Bool {
+        runRoutingAuthorityGenerations.withLock { generations in
+            generations[token.runID] == token.routingAuthorityGeneration && claim()
+        }
     }
 
     var revocationFenceGenerationByRunID: [UUID: UInt64] = [:] {

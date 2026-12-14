@@ -17,10 +17,16 @@ public enum WorkspaceApprovalOperation: String, Codable, Sendable, CaseIterable 
     case deleteWorkspace = "delete_workspace"
     case addFolder = "add_folder"
     case removeFolder = "remove_folder"
+    case openWorkspace = "open_workspace"
+
+    var allowsStandingApproval: Bool {
+        self != .openWorkspace
+    }
 
     /// Human-readable action verb for display.
     var actionVerb: String {
         switch self {
+        case .openWorkspace: "open"
         case .createWorkspace: "create"
         case .deleteWorkspace: "delete"
         case .addFolder: "add a folder to"
@@ -31,6 +37,7 @@ public enum WorkspaceApprovalOperation: String, Codable, Sendable, CaseIterable 
     /// Human-readable operation name for display.
     var displayName: String {
         switch self {
+        case .openWorkspace: "Open Workspace"
         case .createWorkspace: "Create Workspace"
         case .deleteWorkspace: "Delete Workspace"
         case .addFolder: "Add Folder"
@@ -41,6 +48,7 @@ public enum WorkspaceApprovalOperation: String, Codable, Sendable, CaseIterable 
     /// Icon name for the operation.
     var iconName: String {
         switch self {
+        case .openWorkspace: "macwindow"
         case .createWorkspace: "folder.badge.plus"
         case .deleteWorkspace: "folder.badge.minus"
         case .addFolder: "folder.fill.badge.plus"
@@ -51,7 +59,7 @@ public enum WorkspaceApprovalOperation: String, Codable, Sendable, CaseIterable 
     /// Risk level for the operation.
     var riskLevel: WorkspaceApprovalRiskLevel {
         switch self {
-        case .createWorkspace: .low
+        case .openWorkspace, .createWorkspace: .low
         case .deleteWorkspace: .high
         case .addFolder: .medium
         case .removeFolder: .medium
@@ -131,6 +139,8 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     /// Human-readable summary of what's being requested.
     public var summary: String {
         switch operation {
+        case .openWorkspace:
+            return "Open workspace \"\(workspaceName ?? "unknown")\" (\(workspaceID?.uuidString ?? "unknown"))"
         case .createWorkspace:
             let name = workspaceName ?? "unnamed"
             return "Create workspace \"\(name)\""
@@ -151,6 +161,8 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     /// Detailed description of the operation for the approval dialog.
     public var detailedDescription: String {
         switch operation {
+        case .openWorkspace:
+            "Open or reuse this saved workspace window. This does not grant session access."
         case .createWorkspace:
             "A new workspace named \"\(workspaceName ?? "unnamed")\" will be created."
         case .deleteWorkspace:

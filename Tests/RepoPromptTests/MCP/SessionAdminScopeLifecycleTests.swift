@@ -2039,6 +2039,59 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         }
     }
 
+    func testOneTimeWorkspaceApprovalRejectsInjectedStandingDecision() async {
+        for allowsStanding in [false, true] {
+            let broker = DomainMutationApprovalBroker()
+            await broker.registerPresenter(DomainMutationApprovalPresenter(
+                present: { request in
+                    await broker.resolve(requestID: request.id, approved: true, alwaysAllow: true)
+                    return true
+                },
+                dismiss: { _ in }
+            ))
+            let result = await broker.request(DomainMutationApprovalRequest(
+                principalSummary: "test", toolName: "session_admin", action: "open_workspace", risk: .low,
+                summary: "test", windowID: 1, deadline: Date().addingTimeInterval(30),
+                allowsStandingApproval: allowsStanding
+            ))
+            XCTAssertEqual(result, allowsStanding ? .approved(alwaysAllow: true) : .denied)
+            await broker.shutdown()
+        }
+    }
+
+    func testOpenWorkspaceUsesExactUUIDAndRejectsSiblingOperationArguments() async throws {
+        let fixture = Fixture()
+        let endpoint = fixture.makeEndpoint(session: UUID())
+        fixture.endpoint = endpoint
+        var service = fixture.service
+        let workspace = UUID()
+        var opened: [UUID] = []
+        service.openWorkspace = { id, caller, window, _ in
+            XCTAssertEqual(caller, endpoint)
+            XCTAssertTrue(window === fixture.window)
+            opened.append(id)
+            return .object(["status": .string("opened")])
+        }
+        for args: [String: Value] in [
+            ["op": .string("open_workspace"), "workspace": .string("/tmp/some-folder")],
+            ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString), "scope_id": .string(UUID().uuidString)]
+        ] {
+            do {
+                _ = try await service.execute(args: args)
+                XCTFail("Expected exact argument refusal")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("Use an exact saved workspace UUID"), "\(error)")
+            }
+        }
+        XCTAssertTrue(opened.isEmpty)
+        _ = try await service.execute(args: ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString.lowercased())])
+        XCTAssertEqual(opened, [workspace])
+        let status = try await fixture.call(["op": .string("scope_status")])
+        let row = status["operation_catalog"]?.arrayValue?.compactMap(\.objectValue).first { $0["op"] == .string("open_workspace") }
+        XCTAssertEqual(row?["authority"], .string("full_access_or_one_time_workspace_approval"))
+        XCTAssertNil(row?["scope_capabilities"])
+    }
+
     // MARK: - App adapter schema
 
     /// The app catalog reprojects every canonical schema through `Tool(canonicalizing:)`, whose

@@ -14,6 +14,113 @@ import SwiftUI
 
 @MainActor
 extension WorkspaceManagerViewModel {
+    static func qualifiesAsAgentOpenDestination(_ workspace: WorkspaceModel) -> Bool {
+        !workspace.isTemporaryWorkspace && !workspace.isSystemWorkspace
+            && !workspace.isHiddenInMenus && workspace.consolidatedIntoWorkspaceID == nil
+    }
+
+    private static let agentOpenDirectoryProbe = WorkspaceRootDirectoryProbe()
+
+    static func agentOpenRootsExist(_ paths: [String]) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if paths.isEmpty { return true }
+        let probe = agentOpenDirectoryProbe
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                do { return try await probe.run(paths: paths, attemptID: UUID(), checkpoint: nil) == nil }
+                catch { return false }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return false
+            }
+            let eligible = await group.next() ?? false
+            group.cancelAll()
+            return eligible && !Task.isCancelled
+        }
+    }
+
+    func agentOpenDestinationIsEligible(
+        _ workspace: WorkspaceModel,
+        publish: @MainActor @Sendable () -> Bool = { true }
+    ) async -> Bool {
+        let id = workspace.id
+        let paths = workspace.repoPaths
+        guard !Task.isCancelled, Self.qualifiesAsAgentOpenDestination(workspace) else {
+            return false
+        }
+        if let client = domainWorkspaceAuthorityClient {
+            #if DEBUG
+                await agentOpenPublicationBoundaryForTesting?(id, true)
+            #endif
+            // The bounded, off-main probe starts only after the catalog gate is held.
+            let published = await client.withCanonicalWorkspacePublication(id, validate: { await Self.agentOpenRootsExist(paths) }) { snapshot in
+                guard let metadata = snapshot?.document.metadata,
+                      metadata.workspaceID == id, metadata.repoPaths == paths,
+                      !self.pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
+                      !metadata.isTemporaryWorkspace, !metadata.isSystemWorkspace,
+                      !metadata.isHiddenInMenus, metadata.consolidatedIntoWorkspaceID == nil else { return false }
+                return publish()
+            }
+            #if DEBUG
+                await agentOpenPublicationBoundaryForTesting?(id, false)
+            #endif
+            return published
+        }
+        let current = try? await Self.loadWorkspaceFromFileAsync(
+            at: workspaceFileURL(for: workspace), scheduleNormalizationWriteback: false
+        )
+        guard let current, current.id == id, current.repoPaths == paths,
+              !pendingConsolidatedRestoreIDs.contains(id), !Task.isCancelled,
+              Self.qualifiesAsAgentOpenDestination(current), await Self.agentOpenRootsExist(paths), !Task.isCancelled else { return false }
+        return publish()
+    }
+
+    private func publishAgentOpenDestination(
+        _ workspace: WorkspaceModel,
+        matching requested: WorkspaceModel,
+        operationID: UUID,
+        publish: @MainActor @Sendable () -> Void
+    ) async -> WorkspaceSwitchResult? {
+        let accepted = workspace.id == requested.id && workspace.repoPaths == requested.repoPaths
+        if accepted, await agentOpenDestinationIsEligible(workspace, publish: {
+            guard self.cancellationResult(
+                operationID: operationID, targetWorkspace: requested, boundary: "publishing active workspace"
+            ) == nil else { return false }
+            publish()
+            return true
+        }) {
+            return nil
+        }
+        return cancellationResult(operationID: operationID, targetWorkspace: requested, boundary: "publishing active workspace")
+            ?? .blocked("Saved workspace is unavailable.")
+    }
+
+    private func commitWorkspaceSwitchAndNotifyListeners(_ operationID: UUID, workspace activeWS: WorkspaceModel, reason: String) {
+        markWorkspaceSwitchCommitted(operationID)
+        let listenerNotifySpan = StartupPhaseLog.begin(.switchListenerNotify, window: promptViewModel.windowID)
+        #if DEBUG
+            let listenerStartMS = restorePerfRecorder.timestampMSIfEnabled()
+        #endif
+        notifyWorkspaceDidSwitch(activeWorkspace)
+        listenerNotifySpan.end()
+        #if DEBUG
+            if let listenerStartMS {
+                restorePerfRecorder.event(
+                    "workspaceSwitch.listeners",
+                    fields: debugWorkspaceOpenTraceFields().merging([
+                        "reason": reason,
+                        "restored": "\(reason == "restore")",
+                        "workspaceID": restorePerfRecorder.shortID(activeWS.id),
+                        "listenerCount": "\(workspaceDidSwitchListeners.count)",
+                        "duration": restorePerfRecorder.formatElapsedMS(since: listenerStartMS)
+                    ], uniquingKeysWith: { _, new in new })
+                )
+            }
+        #endif
+        logWorkspaceSwitch("notifyWorkspaceDidSwitch fired workspace=\"\(activeWS.name)\"")
+    }
+
     @discardableResult
     func switchWorkspace(
         to newWorkspace: WorkspaceModel,
@@ -147,7 +254,8 @@ extension WorkspaceManagerViewModel {
         saveState: Bool,
         reason: String,
         operationID: UUID,
-        deletionToken: WorkspaceDeletionCancellationToken? = nil
+        deletionToken: WorkspaceDeletionCancellationToken? = nil,
+        requiresEligibleAgentDestination: Bool = false
     ) async -> WorkspaceSwitchResult {
         guard !newWorkspace.isSystemWorkspace else {
             return .blocked("Legacy system workspace \"\(newWorkspace.name)\" cannot be opened.")
@@ -332,11 +440,7 @@ extension WorkspaceManagerViewModel {
         }
 
         func publishActiveWorkspace(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult? {
-            guard let awaitWorkspaceFileResources else {
-                setActiveWorkspaceID(workspace.id)
-                return nil
-            }
-            if activeWorkspaceID != workspace.id, !rootsUnloadedBeforeFolderLoad {
+            if awaitWorkspaceFileResources != nil, activeWorkspaceID != workspace.id, !rootsUnloadedBeforeFolderLoad {
                 await fileManager.detachAllRootFolderPresentations()
                 rootsUnloadedBeforeFolderLoad = true
                 markWorkspaceSwitchRootsUnloaded(operationID)
@@ -344,7 +448,14 @@ extension WorkspaceManagerViewModel {
             if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "detaching previous file resources") {
                 return cancellation
             }
-            setActiveWorkspaceID(workspace.id)
+            if requiresEligibleAgentDestination {
+                if let refusal = await publishAgentOpenDestination(workspace, matching: newWorkspace, operationID: operationID, publish: {
+                    self.setActiveWorkspaceID(workspace.id)
+                }) { return refusal }
+            } else {
+                setActiveWorkspaceID(workspace.id)
+            }
+            guard let awaitWorkspaceFileResources else { return nil }
             guard await awaitWorkspaceFileResources(workspace.id) else { return .cancelled("Workspace activation was superseded.") }
             return cancellationResult(operationID: operationID, targetWorkspace: workspace, boundary: "attaching workspace runtime")
         }
@@ -685,30 +796,13 @@ extension WorkspaceManagerViewModel {
         // Publishing the activated workspace to listeners is the switch commit boundary.
         // Cancellation observed after this point cannot turn a committed activation into
         // a cancelled result.
-        markWorkspaceSwitchCommitted(operationID)
-        let listenerNotifySpan = StartupPhaseLog.begin(.switchListenerNotify, window: promptViewModel.windowID)
-
-        // Notify listeners that workspace switched.
-        #if DEBUG
-            let listenerStartMS = restorePerfRecorder.timestampMSIfEnabled()
-        #endif
-        notifyWorkspaceDidSwitch(activeWorkspace)
-        listenerNotifySpan.end()
-        #if DEBUG
-            if let listenerStartMS {
-                restorePerfRecorder.event(
-                    "workspaceSwitch.listeners",
-                    fields: debugWorkspaceOpenTraceFields().merging([
-                        "reason": reason,
-                        "restored": "\(reason == "restore")",
-                        "workspaceID": restorePerfRecorder.shortID(activeWS.id),
-                        "listenerCount": "\(workspaceDidSwitchListeners.count)",
-                        "duration": restorePerfRecorder.formatElapsedMS(since: listenerStartMS)
-                    ], uniquingKeysWith: { _, new in new })
-                )
-            }
-        #endif
-        logWorkspaceSwitch("notifyWorkspaceDidSwitch fired workspace=\"\(activeWS.name)\"")
+        if requiresEligibleAgentDestination {
+            if let refusal = await publishAgentOpenDestination(activeWS, matching: newWorkspace, operationID: operationID, publish: {
+                self.commitWorkspaceSwitchAndNotifyListeners(operationID, workspace: activeWS, reason: reason)
+            }) { return refusal }
+        } else {
+            commitWorkspaceSwitchAndNotifyListeners(operationID, workspace: activeWS, reason: reason)
+        }
 
         // Give post-switch listeners one turn to enqueue their own restore work
         // before exposing the main UI again.

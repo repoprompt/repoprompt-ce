@@ -18,7 +18,7 @@ package enum MCPDomainSessionAdminToolDefinition {
         "fork", "set_model", "set_effort",
         "worktree_create", "worktree_bind", "worktree_unbind", "worktree_release", "worktree_inventory",
         "merge_preview", "merge_apply",
-        "confirmation_status", "undo"
+        "confirmation_status", "undo", "open_workspace"
     ]
 
     /// Operations implemented end to end: the scope lifecycle (Lane A), the organizing ops (Lane B:
@@ -32,7 +32,7 @@ package enum MCPDomainSessionAdminToolDefinition {
         "fork", "set_model", "set_effort",
         "worktree_create", "worktree_bind", "worktree_unbind", "worktree_release", "worktree_inventory",
         "merge_preview", "merge_apply",
-        "confirmation_status", "undo"
+        "confirmation_status", "undo", "open_workspace"
     ]
 
     /// Preserve the shared operation identities for later lanes, but never advertise reserved ops.
@@ -60,6 +60,8 @@ package enum MCPDomainSessionAdminToolDefinition {
         - `release_scope`: give up one of your scopes with `scope_id` (revokes its nested scopes too), or cancel your own pending request with `request_id`. Selectors are exclusive. A granted request requires releasing its actual scope; canceling a request grants no authority.
         - `confirmation_status`: read one of your batch cards by `confirmation_id`.
 
+        - `open_workspace`: open a saved workspace in a new window, or reuse one already showing it. Pass its UUID as `workspace`. With Overseer Full Access off, opening requires one-time approval. Does not change your window or grant session access. No `idempotency_key`.
+
         **Inventory** (observe; scope members only): `inventory` (filter, limit; history-backed and may be incomplete), `get` (session_id), `tree` (session_id? root), `links` (session_id?). `total_complete` describes the selected records/filter; `history_complete` describes the selected history coverage. Global endpoint/link/orphan coverage is separate. An incomplete zero never proves an empty workspace. Organization fields are omitted when `organization_complete` is false and unknown fields never match pin/group/archive filters.
         **Organize** (organize): `rename` (name), `set_pin` (pinned), `reorder_pins` (order + expected_order CAS), `set_group` (group; empty string ungroups), `reorder_groups` (workspace, order + expected_order CAS), `archive`, `unarchive`. Reversible calls return an `undo_token` for `undo`. Only sessions in a workspace an open window shows can be changed; others report `workspace_not_loaded`.
         **Release** (restructure): `release` unlinks links among scope members and clears their Auto-wake; `retire` also stops (control) and archives.
@@ -73,7 +75,7 @@ package enum MCPDomainSessionAdminToolDefinition {
         - `worktree_create` (`repo_root`, `branch`, `base_ref`, `bind`), `worktree_bind` (`worktree`, `apply`: now|next_boundary), `worktree_unbind`, `worktree_release` (card; unbind + mark stale), `worktree_inventory` (`idle_days`), `merge_preview` (`merge_target`), `merge_apply` (`operation_id`; the user reviews it).
         - Default repository for `worktree_create` and relative `worktree_bind` selectors comes from the **target** session, never yours: its sole worktree binding's checkout, or with no bindings its workspace's declared PRIMARY root (no fallback to another root). With several bindings pass `repo_root` or an identifying `worktree` (`@id:<worktree_id>`, `@branch:<branch>`, name, or path); bare `@main`, `@current`, `@wt`, and `@main:<branch>` are relative to that default and do not choose one. A deferred bind picks its default when it applies, not when queued. `worktree_unbind`, `worktree_release`, and `worktree_inventory` act by binding identity, and merge ops use the target's bound source and saved endpoints, so none of them chooses a default.
 
-        **Rules**: Except under the user's unrestricted full-access grant, `retire` and bulk ops over the scope threshold (default 25) return `pending_confirmation` for one user card. When the user approves, the call is applied to the ticked items; read `applied_result` with `confirmation_status`. A repeat must be unchanged (same op, arguments, and `idempotency_key`, plus `confirmation_id`); changed arguments need a new card, and `confirmation_mismatch` lists the approved items. `retire` needs organize + restructure; running targets also need control and are otherwise listed as `requires_control`, never stopped. Recoverable denials: `scope_capability_missing`, `scope_guardrail_exceeded`, `scope_expired`, `confirmation_required`. Deleting sessions, removing worktrees, keys, permission modes, settings, and app control are human-only. Mutating calls take `idempotency_key`, except `undo`, which accepts only `op` and `undo_token` (no `scope_id`, `idempotency_key`, or `preview`).
+        **Rules**: Except under the user's unrestricted full-access grant, `retire` and bulk ops over the scope threshold (default 25) return `pending_confirmation` for one user card. When the user approves, the call is applied to the ticked items; read `applied_result` with `confirmation_status`. A repeat must be unchanged (same op, arguments, and `idempotency_key`, plus `confirmation_id`); changed arguments need a new card, and `confirmation_mismatch` lists the approved items. `retire` needs organize + restructure; running targets also need control and are otherwise listed as `requires_control`, never stopped. Recoverable denials: `scope_capability_missing`, `scope_guardrail_exceeded`, `scope_expired`, `confirmation_required`. Deleting sessions, removing worktrees, keys, permission modes, settings, and app control are human-only. Scoped mutations take `idempotency_key`, except `undo`, which accepts only `op` and `undo_token` (no `scope_id`, `idempotency_key`, or `preview`).
         """,
         inputSchema: .object([
             "type": .string("object"),
@@ -91,7 +93,7 @@ package enum MCPDomainSessionAdminToolDefinition {
                 ]),
                 "workspace": .object([
                     "type": .string("string"),
-                    "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID.")
+                    "description": .string("[request_scope] Workspace UUID for kind=workspace; default and limited to this session's workspace. [reorder_groups] Workspace UUID. [open_workspace] Exact saved workspace UUID.")
                 ]),
                 "capabilities": .object([
                     "type": .string("array"),

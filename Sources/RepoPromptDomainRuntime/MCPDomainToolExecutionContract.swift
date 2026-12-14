@@ -173,7 +173,7 @@ package enum MCPToolExecutionContractCatalog {
             case "worktree_create", "worktree_bind", "worktree_unbind", "worktree_release", "worktree_inventory", "merge_preview", "merge_apply":
                 return .workspaceLifecycleCancellable
             case "rename", "set_pin", "reorder_pins", "set_group", "reorder_groups", "archive", "unarchive",
-                 "link", "unlink", "reparent", "adopt", "release", "retire", "fork", "set_model", "set_effort", "undo":
+                 "link", "unlink", "reparent", "adopt", "release", "retire", "fork", "set_model", "set_effort", "undo", "open_workspace":
                 return .lifecycleManagedCancellable
             default:
                 return baseContract
