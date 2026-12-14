@@ -1,6 +1,6 @@
 import Foundation
 
-public enum AIModel: Equatable, Hashable {
+public enum AIModel: Equatable, Hashable, Sendable {
     /// OpenAI Models
     case gpt41
 

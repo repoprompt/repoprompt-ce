@@ -126,7 +126,8 @@ extension AgentSessionRuntimeHost {
     }
 
     func readHostSelectedGitArtifact(
-        requested: String, translated: String, start: Int?, count: Int?, lookup: WorkspaceLookupContext
+        requested: String, translated: String, start: Int?, count: Int?, lookup: WorkspaceLookupContext,
+        worktreeScope: ToolResultDTOs.WorktreeScopeDTO? = nil
     ) async throws -> ToolResultDTOs.ReadFileReply? {
         let paths = Set([requested, translated].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
         let usesAlias = paths.contains { $0 == "_git_data" || $0.hasPrefix("_git_data/") }
@@ -150,8 +151,9 @@ extension AgentSessionRuntimeHost {
         else { throw denied }
         let prepared = await WorkspaceInteractiveReadProcessor.prepareOffActor(content)
         do {
-            let reply = try await MCPReadFileToolProjection.makeBaseReply(
-                preparedContent: prepared, startLine1Based: start, lineCount: count, displayPath: alias
+            let reply = try await MCPReadFileToolProjection.makeReply(
+                preparedContent: prepared, startLine1Based: start, lineCount: count, displayPath: alias,
+                worktreeScope: worktreeScope
             )
             try await origin.requireCurrent()
             return reply.reply

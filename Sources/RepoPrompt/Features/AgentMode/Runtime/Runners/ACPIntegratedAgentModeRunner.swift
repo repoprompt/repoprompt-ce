@@ -408,6 +408,7 @@ final class ACPIntegratedAgentModeRunner {
         operation: @escaping @MainActor (ACPIntegratedAgentModeRunner, AgentTabSession) async -> Void
     ) -> Task<Void, Never> {
         Task { [weak self, weak session] in
+            defer { providerLaunchInput?.dispatchObservation?.finish() }
             guard let session else { return }
             defer {
                 if receipt.disposition(for: session) != .claimLost {
