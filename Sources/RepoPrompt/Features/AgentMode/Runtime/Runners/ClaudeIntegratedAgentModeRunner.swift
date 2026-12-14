@@ -813,18 +813,26 @@ final class ClaudeIntegratedAgentModeRunner {
                 if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: ownership, kind: .interaction, stage: .waitingForInteraction)
                 }
-                session.pendingApproval = request
+                let previousHead = session.pendingApproval
+                session.enqueuePendingApproval(request)
                 session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                 session.setRunningStatus(nil, source: nil)
                 session.runState = .waitingForApproval
+                if session.pendingApproval != previousHead {
+                    hooks.interactions.publishPendingApprovalChange(session)
+                }
                 hooks.bindingObservation.updateBindings(session)
             case let .approvalCancelled(requestID):
-                if session.pendingApproval?.requestID == .claudeControl(requestID) {
-                    session.pendingApproval = nil
-                    if session.runState == .waitingForApproval {
+                let previousHead = session.pendingApproval
+                if session.removePendingApproval(requestID: .claudeControl(requestID)) != nil {
+                    let wasWaitingForApproval = session.runState == .waitingForApproval
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                    if session.pendingApproval != previousHead {
+                        hooks.interactions.publishPendingApprovalChange(session)
+                    }
+                    if wasWaitingForApproval, session.runState == .running {
                         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                         session.setRunningStatus("Thinking…", source: .transport)
-                        session.runState = .running
                     }
                     hooks.bindingObservation.updateBindings(session)
                 }

@@ -1331,7 +1331,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             turnID: "turn",
             itemID: "fresh"
         )
-        session.pendingApproval = permission
+        session.enqueuePendingApproval(permission)
         // Let queued main-thread observation work settle. A linked session must leave a new
         // provider permission pending until an explicit one-time response.
         await withCheckedContinuation { continuation in
@@ -1596,7 +1596,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             turnID: "turn",
             itemID: "pending-before-enable"
         )
-        session.pendingApproval = approval
+        session.enqueuePendingApproval(approval)
         let readTarget = try await authorizedTarget(
             bridge,
             operation: .monitorPoll,
@@ -1658,7 +1658,31 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             turnID: "turn",
             itemID: "revoked-mid-call"
         )
-        session.pendingApproval = later
+        session.enqueuePendingApproval(later)
+        let queued = AgentApprovalRequest(
+            requestID: .codex(.fixture(.int(203))),
+            method: "item/commandExecution/requestApproval",
+            kind: .commandExecution,
+            threadID: "thread",
+            turnID: "turn",
+            itemID: "queued-behind-head"
+        )
+        session.enqueuePendingApproval(queued)
+        let queuedResponse = try await bridge.respondToInteraction(
+            target: sendTarget,
+            request: interactionRequest(queued.id, ["response": .string("accept")])
+        )
+        XCTAssertEqual(
+            queuedResponse,
+            .responded(.submitted(kind: .approval, decision: "accept")),
+            "an exact queued approval remains answerable while the FIFO head stays visible"
+        )
+        try await AsyncTestWait.waitUntil("queued provider response") {
+            await MainActor.run { controller.recorder.events.count == 2 }
+        }
+        XCTAssertEqual(controller.recorder.events, ["201:accept", "203:accept"])
+        XCTAssertEqual(session.pendingApproval, later, "the non-head response must not consume the visible head")
+        XCTAssertEqual(session.pendingApprovals, [later])
         let replacementTarget = makeCandidate(
             windowID: target.windowID,
             sessionID: target.sessionID,
@@ -1673,7 +1697,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             request: interactionRequest(later.id, ["response": .string("accept")])
         )
         XCTAssertEqual(turnedOver, .responded(.unavailable), "the final fence rejects endpoint turnover")
-        XCTAssertEqual(controller.recorder.events, ["201:accept"])
+        XCTAssertEqual(controller.recorder.events, ["201:accept", "203:accept"])
         XCTAssertEqual(session.pendingApproval, later)
         host.candidates = [observer, target]
         // Revocation landing at the final fence applies nothing and leaves the prompt manual.
@@ -1689,7 +1713,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             request: interactionRequest(later.id, ["response": .string("accept")])
         )
         XCTAssertEqual(revoked, .responded(.unavailable))
-        XCTAssertEqual(controller.recorder.events, ["201:accept"])
+        XCTAssertEqual(controller.recorder.events, ["201:accept", "203:accept"])
         XCTAssertEqual(session.pendingApproval, later)
         let afterStop = await bridge.authorizeTarget(
             operation: .monitorRespond,
@@ -1752,7 +1776,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         }
 
         let restricted = acpApproval("no-once", oneTimeAllowAvailable: false)
-        session.pendingApproval = restricted
+        session.enqueuePendingApproval(restricted)
         let readTarget = try await authorizedTarget(bridge, operation: .monitorPoll, observer: observer, target: target)
         let projected = await bridge.pendingInteractionsForObservation(leases: [readTarget.lease])
         let inspection = try XCTUnwrap(projected?[target.sessionID])
@@ -1780,7 +1804,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         }
 
         let open = acpApproval("once", oneTimeAllowAvailable: true)
-        session.pendingApproval = open
+        session.clearPendingApprovals()
+        session.enqueuePendingApproval(open)
         let reprojected = await bridge.pendingInteractionsForObservation(leases: [readTarget.lease])
         XCTAssertEqual(reprojected?[target.sessionID]?.interaction?.options.map(\.label), ["accept", "decline", "cancel"])
         XCTAssertNil(reprojected?[target.sessionID]?.manualOnlyReason)
@@ -7998,6 +8023,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         _ fixture: Fixture,
         _ status: DomainAgentSessionLinkStatus,
         pendingInteraction: DomainAgentSessionLinkPendingInteractionKind? = nil,
+        pendingApprovalID: UUID? = nil,
         preview: String? = nil,
         at seconds: TimeInterval
     ) async {
@@ -8009,6 +8035,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             board: .empty,
             idleForSend: status == .idle && pendingInteraction == nil,
             pendingInteractionKind: pendingInteraction,
+            pendingApprovalID: pendingApprovalID,
             latestVisibleAssistantPreview: preview,
             visibleRowCount: Int(seconds),
             lastActivityAt: Date(timeIntervalSince1970: seconds)
@@ -8197,6 +8224,42 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertGreaterThan(idle.changeSequence, awaiting.changeSequence)
         let idleRow = try XCTUnwrap(fixture.host.publishedProps[fixture.observer.sessionID]?.outbound.first)
         XCTAssertEqual(idleRow.status, .idle)
+    }
+
+    func testApprovalPromotionWithSameCoarseStateAdvancesObservation() async throws {
+        let fixture = makeFixture()
+        guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
+        await fixture.bridge.test_settleProjections()
+        let firstApprovalID = UUID()
+        let secondApprovalID = UUID()
+
+        await publishStatus(
+            fixture,
+            .awaitingUser,
+            pendingInteraction: .approval,
+            pendingApprovalID: firstApprovalID,
+            at: 300
+        )
+        let firstState = await pollState(fixture)
+        let first = try XCTUnwrap(firstState)
+        XCTAssertEqual(first.snapshot.pendingApprovalID, firstApprovalID)
+
+        await publishStatus(
+            fixture,
+            .awaitingUser,
+            pendingInteraction: .approval,
+            pendingApprovalID: secondApprovalID,
+            at: 300
+        )
+        let secondState = await pollState(fixture)
+        let second = try XCTUnwrap(secondState)
+        XCTAssertEqual(second.snapshot.pendingInteractionKind, .approval)
+        XCTAssertEqual(second.snapshot.pendingApprovalID, secondApprovalID)
+        XCTAssertGreaterThan(
+            second.changeSequence,
+            first.changeSequence,
+            "same-kind approval promotion is a real observation change, not a no-op refresh"
+        )
     }
 
     // MARK: - Cross-window tool advertisement isolation

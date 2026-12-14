@@ -2723,6 +2723,36 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         await session.codexController?.shutdown()
     }
 
+    func testQueuedNonHeadApprovalMatchingNewTurnPreventsStaleInteractionCleanup() {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let coordinator = makeCoordinator(scope: scope)
+        let session = AgentTabSession(tabID: UUID())
+        func approval(_ turnID: String, receipt: Int) -> AgentApprovalRequest {
+            AgentApprovalRequest(
+                requestID: .codex(.fixture(.int(receipt))),
+                method: "item/commandExecution/requestApproval",
+                kind: .commandExecution,
+                threadID: "thread",
+                turnID: turnID,
+                itemID: "item-\(receipt)"
+            )
+        }
+        let staleHead = approval("turn-old", receipt: 1)
+        let matchingNonHead = approval("turn-new", receipt: 2)
+        session.enqueuePendingApproval(staleHead)
+        session.enqueuePendingApproval(matchingNonHead)
+
+        coordinator.clearStaleCodexPendingInteractionsForNewTurn("turn-new", session: session)
+        XCTAssertEqual(
+            session.pendingApprovals,
+            [staleHead, matchingNonHead],
+            "A non-head approval scoped to the new turn must prevent wholesale stale cleanup"
+        )
+
+        coordinator.clearStaleCodexPendingInteractionsForNewTurn("turn-unrelated", session: session)
+        XCTAssertTrue(session.pendingApprovals.isEmpty)
+    }
+
     func testProductionAttachmentPublishesNativeEffectsButRejectsRecycledTab() async {
         let viewModel = AgentModeViewModel(
             testWindowID: -902, testWorkspacePath: nil, shouldManageCodexTooling: false,
@@ -2951,7 +2981,7 @@ final class AgentProviderResponseCommandTests: XCTestCase {
         func install(on session: AgentTabSession, receipt: CodexServerRequestReceipt = .fixture(.int(1)), id: UUID? = UUID()) -> UUID {
             switch self {
             case .approval:
-                session.pendingApproval = .init(id: id, requestID: .codex(receipt), method: "item/commandExecution/requestApproval", kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "item")
+                session.enqueuePendingApproval(.init(id: id, requestID: .codex(receipt), method: "item/commandExecution/requestApproval", kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "item"))
             case .permissions:
                 session.pendingPermissionsRequest = .init(id: id, receipt: receipt, method: "item/permissions/requestApproval", threadID: "thread", turnID: "turn", itemID: "item", cwd: "/tmp", permissionsJSON: "{}")
             case .elicitation:

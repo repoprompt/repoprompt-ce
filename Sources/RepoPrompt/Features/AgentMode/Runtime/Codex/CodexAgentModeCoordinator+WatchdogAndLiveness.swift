@@ -239,7 +239,7 @@ extension CodexAgentModeCoordinator {
             || !session.queuedMCPElicitationRequests.isEmpty
             || session.pendingUserInputRequest != nil
             || !session.queuedUserInputRequests.isEmpty
-        session.pendingApproval = nil
+        session.clearPendingApprovals()
         if session.hasActiveCodexHookGateOperation {
             session.resetCodexHookGateBinding()
         }
@@ -252,7 +252,7 @@ extension CodexAgentModeCoordinator {
     }
 
     private func pendingCodexInteractionMatches(turnID: String, session: AgentTabSession) -> Bool {
-        session.pendingApproval?.turnID == turnID
+        session.pendingApprovals.contains { $0.turnID == turnID }
             || session.pendingPermissionsRequest?.turnID == turnID
             || session.pendingMCPElicitationRequest?.turnID == turnID
             || session.queuedMCPElicitationRequests.contains { $0.turnID == turnID }

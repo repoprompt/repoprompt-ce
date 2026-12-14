@@ -238,8 +238,14 @@ final class AgentModeProviderBindingService {
                         await controller.setAutoApproveAllToolPermissions(false)
                         try await controller.setSessionMode(sessionModeID)
                         await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                        if runtime.acceptsPendingACPApprovalWhenActivated, let pendingApproval = session.pendingApproval {
-                            await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
+                        if runtime.acceptsPendingACPApprovalWhenActivated {
+                            for pendingApproval in session.pendingApprovals {
+                                guard case .acp = pendingApproval.requestID,
+                                      session.removePendingApproval(id: pendingApproval.id) != nil
+                                else { continue }
+                                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                                await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
+                            }
                         }
                     } catch {
                         if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) failed to apply \(providerName) session mode=\(sessionModeID) error=\(error.localizedDescription)") }
@@ -253,8 +259,14 @@ final class AgentModeProviderBindingService {
                 guard session.runState.isActive, let controller = session.acpController else { continue }
                 Task { @MainActor in
                     await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                    if runtime.autoApproveAllACPToolPermissions, let pendingApproval = session.pendingApproval {
-                        await controller.respondToPendingPermissionRequestForFullAccess(id: pendingApproval.requestID.displayValue)
+                    if runtime.autoApproveAllACPToolPermissions {
+                        for pendingApproval in session.pendingApprovals {
+                            guard case .acp = pendingApproval.requestID else { continue }
+                            let responded = await controller.respondToPendingPermissionRequestForFullAccess(id: pendingApproval.requestID.displayValue)
+                            if responded, session.removePendingApproval(id: pendingApproval.id) != nil {
+                                AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+                            }
+                        }
                     }
                     if session.tabID == currentTabID {
                         updateActiveBindings(session)

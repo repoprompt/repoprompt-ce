@@ -932,7 +932,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
             let supportsScopedApproval = profile == .userConfigured
             for available in [false, true] {
                 let request = approval(available: available)
-                context.session.pendingApproval = request
+                context.session.enqueuePendingApproval(request)
                 context.session.runState = .waitingForApproval
                 XCTAssertEqual(request.supportsPlainApprove, available)
                 let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
@@ -972,7 +972,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
                     (.acceptWithExecpolicyAmendment("remember"), supportsScopedApproval),
                     (.decline, true)
                 ] {
-                    context.session.pendingApproval = request
+                    context.session.enqueuePendingApproval(request)
                     context.session.runState = .waitingForApproval
                     let submitted = viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision)
                     XCTAssertEqual(submitted, supported)
@@ -999,7 +999,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         context.session.permissionProfile = .userConfigured
         for available in [false, true] {
             let request = approval(available: available, sessionApprovalScope: .oneTime)
-            context.session.pendingApproval = request
+            context.session.enqueuePendingApproval(request)
             context.session.runState = .waitingForApproval
             for (response, amendment): (String, String?) in [
                 ("accept_for_session", nil), ("always_allow", nil), ("approve_for_session", nil),
@@ -1079,7 +1079,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
             }
             for profile: AgentProviderPermissionProfile in [.mcpSafeDefaults, .userConfigured] {
                 context.session.permissionProfile = profile
-                context.session.pendingApproval = request
+                context.session.enqueuePendingApproval(request)
                 context.session.runState = .waitingForApproval
                 let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
                 let expectedOptions = profile == .mcpSafeDefaults
@@ -1101,6 +1101,43 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         }
     }
 
+    func testQueuedACPApprovalRespondsByExactIDAndPromotesFIFOHead() async throws {
+        let context = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "ACP queued approvals", workspaceSwitchReason: "acpQueuedApprovalTests",
+            clientName: "acp-queued-approval-tests", unusedStartRunMessage: "No provider starts"
+        )
+        addTeardownBlock { @MainActor in await context.cleanup() }
+        let viewModel = context.window.agentModeViewModel
+        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: XCTUnwrap(context.session.activeAgentSessionID)))
+        let first = approval(available: true, providerRequestID: "first")
+        let second = approval(available: true, providerRequestID: "second")
+        let third = approval(available: true, providerRequestID: "third")
+        for request in [first, second, third] {
+            context.session.enqueuePendingApproval(request)
+        }
+        context.session.runState = .waitingForApproval
+        XCTAssertEqual(
+            viewModel.mcpRuntime.mcpPendingInteraction(for: context.session)?.id,
+            first.id,
+            "the singular MCP projection remains the FIFO head"
+        )
+
+        XCTAssertTrue(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: second.id, decision: .decline))
+        XCTAssertEqual(context.session.pendingApprovals, [first, third], "An exact non-head response must not consume the visible head")
+        XCTAssertEqual(context.session.pendingApproval, first)
+        XCTAssertEqual(context.session.runState, .waitingForApproval)
+
+        XCTAssertTrue(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: first.id, decision: .decline))
+        XCTAssertEqual(context.session.pendingApprovals, [third], "Consuming the head promotes the FIFO successor")
+        XCTAssertEqual(context.session.pendingApproval, third)
+        XCTAssertEqual(context.session.runState, .waitingForApproval)
+
+        XCTAssertTrue(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: third.id, decision: .decline))
+        XCTAssertTrue(context.session.pendingApprovals.isEmpty)
+        XCTAssertNil(context.session.pendingApproval)
+        XCTAssertEqual(context.session.runState, .running)
+    }
+
     func testOtherProvidersKeepPlainApproveAndUnknownACPAvailabilityFailsClosed() {
         let request = AgentApprovalRequest(
             requestID: .codex(.fixture(.int(1))), method: "requestApproval", kind: .commandExecution,
@@ -1110,9 +1147,13 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         XCTAssertFalse(approval(available: nil).supportsPlainApprove)
     }
 
-    private func approval(available: Bool?, sessionApprovalScope: AgentApprovalSessionScope? = nil) -> AgentApprovalRequest {
+    private func approval(
+        available: Bool?,
+        sessionApprovalScope: AgentApprovalSessionScope? = nil,
+        providerRequestID: String = "permission"
+    ) -> AgentApprovalRequest {
         AgentApprovalRequest(
-            requestID: .acp("permission"), method: "session/request_permission", kind: .commandExecution,
+            requestID: .acp(providerRequestID), method: "session/request_permission", kind: .commandExecution,
             threadID: "thread", turnID: "turn", itemID: "item", command: "ls",
             plainApproveAvailable: available, sessionApprovalScope: sessionApprovalScope
         )
@@ -1465,7 +1506,8 @@ final class CodexApprovalChoiceTests: XCTestCase {
     }
 
     private func install(_ request: AgentApprovalRequest, in context: AgentRunMCPControlledSessionContext) {
-        context.session.pendingApproval = request
+        context.session.clearPendingApprovals()
+        context.session.enqueuePendingApproval(request)
         context.session.runState = .waitingForApproval
     }
 

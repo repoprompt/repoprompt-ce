@@ -954,15 +954,22 @@ extension ClaudeAgentModeCoordinator {
         }
 
         var permissionIDs = controllerListeners[session.tabID]?.pendingApprovalIDs ?? []
-        if let approval = session.pendingApproval, case let .claudeControl(id) = approval.requestID {
-            session.pendingApproval = nil
-            if session.runState == .waitingForApproval {
+        let removedApprovals = session.removePendingApprovals { approval in
+            if case .claudeControl = approval.requestID { return true }
+            return false
+        }
+        for approval in removedApprovals {
+            if case let .claudeControl(id) = approval.requestID, !permissionIDs.contains(id) {
+                permissionIDs.append(id)
+            }
+        }
+        if !removedApprovals.isEmpty {
+            AgentSessionInteractionRuntime.reconcileInteractiveRunState(session)
+            if session.runState == .running {
                 session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
                 session.setRunningStatus("Thinking…", source: .transport)
-                session.runState = .running
-                hostCapabilities.requestUIRefresh(session, true)
             }
-            if !permissionIDs.contains(id) { permissionIDs.append(id) }
+            hostCapabilities.requestUIRefresh(session, true)
         }
         for id in permissionIDs {
             controllerListeners[session.tabID]?.subscription?.cancelPendingApproval(id)

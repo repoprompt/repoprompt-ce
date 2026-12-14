@@ -734,7 +734,13 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         try context.agentMode.requireCurrentMCPWorkspaceTarget(
             target, expectedWorkspaceID: expectedWorkspaceID
         )
-        guard let interaction = context.agentMode.mcpRuntime.mcpPendingInteraction(for: session),
+        let exactApproval = session.pendingApproval(matching: interactionID)
+        let interaction: AgentRunMCPSnapshot.Interaction? = if let exactApproval {
+            context.agentMode.mcpRuntime.mcpApprovalInteraction(for: exactApproval, session: session)
+        } else {
+            context.agentMode.mcpRuntime.mcpPendingInteraction(for: session)
+        }
+        guard let interaction,
               interaction.id == interactionID,
               interaction.kind != .instruction
         else {
@@ -743,7 +749,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         let summary = AgentModeRemoteSessionQueryService.projectInteraction(
             interaction,
             createdAt: session.lastActivityAt,
-            supportsPlainApproval: session.pendingApproval?.supportsPlainApprove ?? true,
+            supportsPlainApproval: exactApproval?.supportsPlainApprove ?? session.pendingApproval?.supportsPlainApprove ?? true,
             macOnlyApprovalID: session.pendingWorktreeMergeReview?.id ?? session.pendingPermissionsRequest?.id,
             requiresLocalUserInput: session.pendingUserInputRequest?.questions.contains(where: \.isLegacyMCPToolApproval) == true
         )
