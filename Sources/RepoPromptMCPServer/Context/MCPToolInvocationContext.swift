@@ -109,6 +109,8 @@ package struct ToolInvocationContext: Sendable {
     package let codexCallID: String?
     package let codexThreadID: String?
     package let publicationHandoff: MCPToolPublicationHandoff?
+    /// Outer end-to-end tool-call budget captured at `tools/call` ingress.
+    package let budget: MCPToolCallBudget?
 
     package init(
         origin: Origin,
@@ -120,7 +122,8 @@ package struct ToolInvocationContext: Sendable {
         claudeToolUseID: String? = nil,
         codexCallID: String? = nil,
         codexThreadID: String? = nil,
-        publicationHandoff: MCPToolPublicationHandoff? = nil
+        publicationHandoff: MCPToolPublicationHandoff? = nil,
+        budget: MCPToolCallBudget? = nil
     ) {
         self.origin = origin
         self.invocationID = invocationID
@@ -132,6 +135,7 @@ package struct ToolInvocationContext: Sendable {
         self.codexCallID = codexCallID
         self.codexThreadID = codexThreadID
         self.publicationHandoff = publicationHandoff
+        self.budget = budget
     }
 
     package static func candidateClaudeToolUseID(_ value: MCP.Value?) -> String? {
@@ -173,7 +177,8 @@ package struct ToolInvocationContext: Sendable {
             claudeToolUseID: claudeToolUseID,
             codexCallID: codexCallID,
             codexThreadID: codexThreadID,
-            publicationHandoff: publicationHandoff
+            publicationHandoff: publicationHandoff,
+            budget: budget
         )
     }
 

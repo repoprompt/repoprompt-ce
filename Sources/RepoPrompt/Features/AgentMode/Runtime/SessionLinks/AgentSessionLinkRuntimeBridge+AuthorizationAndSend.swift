@@ -670,6 +670,7 @@ extension AgentSessionLinkRuntimeBridge {
         requests: [DomainAgentSessionLinkWaitRequest],
         until predicate: DomainAgentSessionLinkWaitPredicate,
         timeoutSeconds: TimeInterval,
+        deadline: ContinuousClock.Instant? = nil,
         observerInput: DomainAgentSessionLinkWaitInput? = nil
     ) async -> DomainAgentSessionLinkWaitResult {
         if let observerInput {
@@ -682,7 +683,7 @@ extension AgentSessionLinkRuntimeBridge {
             }
         }
         return await authority.wait(
-            requests: requests, until: predicate, timeoutSeconds: timeoutSeconds,
+            requests: requests, until: predicate, timeoutSeconds: timeoutSeconds, deadline: deadline,
             observerInput: observerInput, onAdmission: onAdmission
         )
     }

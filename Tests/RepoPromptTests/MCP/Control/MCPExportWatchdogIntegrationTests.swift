@@ -1614,6 +1614,10 @@ import XCTest
             try await checkWarmLink(.verified)
         }
 
+        func testAntigravityWarmLinkDoesNotReuseCompletedTurnTicket() async throws {
+            try await checkWarmLink(.verified, ticketOnOriginalSocket: true)
+        }
+
         func testAntigravityWarmLinkRejectsUnverifiedHelper() async throws {
             try await checkWarmLink(.unverified)
         }
@@ -1704,7 +1708,7 @@ import XCTest
             }
         }
 
-        private func checkWarmLink(_ scenario: WarmLinkCase) async throws {
+        private func checkWarmLink(_ scenario: WarmLinkCase, ticketOnOriginalSocket: Bool = false) async throws {
             try await withReadyRunCatalogAgent(antigravityVerification: scenario != .unverified) { manager, agent, receipt, first in
                 let socket = agent.endpoint
                 let owner = agent.host.route
@@ -1717,6 +1721,10 @@ import XCTest
                 for _ in 0 ..< 2 {
                     let result = try await callLink()
                     XCTAssertTrue(result.contains(denial), result)
+                }
+                if ticketOnOriginalSocket {
+                    let ticket = try XCTUnwrap(receipt.runBindingTicket)
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: socket.connectionID)
                 }
                 let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
                 session.runState = scenario == .failedTurn ? .failed : .completed
@@ -1768,6 +1776,14 @@ import XCTest
                         XCTAssertTrue(armed)
                         XCTAssertTrue(try XCTUnwrap(current).hasSameClientIncarnation(as: first))
                         XCTAssertGreaterThan(next.routingAuthorityGeneration, first.routingAuthorityGeneration)
+                        if ticketOnOriginalSocket {
+                            let previous = try XCTUnwrap(receipt.runBindingTicket)
+                            XCTAssertNotEqual(try XCTUnwrap(next.runBindingTicket), previous)
+                            let acceptsOldTicket = await manager.ticketReconnectPolicy(
+                                for: socket.clientName, connectionID: socket.connectionID, ticket: previous
+                            ) != nil
+                            XCTAssertFalse(acceptsOldTicket)
+                        }
                     } else {
                         XCTAssertNil(current)
                         XCTAssertNil(owner.runRouteBindings.connectionID(forRunID: run))

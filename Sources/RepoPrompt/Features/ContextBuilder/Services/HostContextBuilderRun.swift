@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 
 /// The discovery child stages its prompt and selection here. Its parent connection and writer
@@ -27,6 +28,7 @@ class HostContextBuilderRun {
     private(set) var closedDiscovery = false
     private(set) var admittedConnectionID: UUID?
     private(set) var detachedConnectionID: UUID?
+    private(set) var routeSession: MCPRunRouteSession?
     let teardown = ContextBuilderTeardownPublicationCoordinator()
     private(set) var usedOutput = false
 
@@ -74,6 +76,7 @@ class HostContextBuilderRun {
               !receipt.isConsumed, route.runRouteBindings.connectionID(forRunID: id) == connectionID else { return }
         admittedConnectionID = connectionID
         detachedConnectionID = nil
+        routeSession?.recordAdmitted(connectionID: connectionID)
     }
 
     func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool {
@@ -82,6 +85,7 @@ class HostContextBuilderRun {
             return false
         }
         detachedConnectionID = connectionID
+        routeSession?.recordDetached(connectionID: connectionID)
         let outcome: ContextBuilderTeardownPublicationOutcome = if close.initiator == .peer, close.reason == MCPTransportTerminalCause.peerEOF.rawValue { .peerEOFDetached }
         else if delivery?.acceptedRequestsFullyResponded == true { .detachedAfterResponseDeliveryDrained(reason: close.reason) }
         else { .detachedWithoutOrderlyPeerEOF(reason: close.reason) }
@@ -105,6 +109,7 @@ extension HostContextBuilderRun {
     func perform(
         _ request: MCPContextBuilderRequest,
         destination: OracleExportDestination?, contextSource: @escaping MCPHostRouteResources.ProviderContextSource,
+        callBudget: MCPToolCallBudget? = nil,
         makeProvider: @MainActor (MCPRunRoutingCleanupReceipt, @escaping @MainActor @Sendable () async throws -> MCPRunRoutingCleanupReceipt) -> HeadlessAgentProvider,
         commitCarrier: @MainActor () async throws -> Void,
         validateCommit: @escaping @MainActor @Sendable (Bool) async throws -> Void,
@@ -135,16 +140,25 @@ extension HostContextBuilderRun {
             )
         )
         try await requireCurrent()
+        if let deadline = callBudget?.discoveryDeadline, deadline <= .now {
+            throw MCPError.invalidRequest("Context Builder has no client call budget left for discovery. Retry context_builder.")
+        }
         await progress("discovering", "Starting Context Builder discovery")
         let lease = try await ContextBuilderExecutionService.startDiscovery(
             runID: id, agent: authority.agentKind, routeID: route.identity.routeID, tabID: tab.id,
-            behavior: behavior, routingOwner: route, contextSource: contextSource
+            behavior: behavior, routingOwner: route, contextSource: contextSource, discoveryDeadline: callBudget?.discoveryDeadline
         )
         guard let receipt = await lease.originatingRoutingCleanupReceipts()?.last, receipt.routeOwner === route, receipt.runID == id else {
             await lease.failAndCleanup()
             throw MCPFileToolAuthorityFailure.superseded
         }
         policyID = receipt.policyID
+        routeSession = MCPRunRouteSession(
+            runID: id,
+            policyID: receipt.policyID,
+            runBindingTicket: receipt.runBindingTicket
+        )
+        defer { routeSession?.close() }
         let initialTab = tab
         let provider = makeProvider(receipt) { [self] in
             try await requireCurrent()
@@ -157,15 +171,28 @@ extension HostContextBuilderRun {
             policyID = next.policyID
             admittedConnectionID = nil
             detachedConnectionID = nil
+            routeSession = MCPRunRouteSession(
+                runID: id,
+                policyID: next.policyID,
+                runBindingTicket: next.runBindingTicket
+            )
             return next
         }
         let disposal = ProviderDisposal(provider)
         var failure: String?
+        var discoveryBudgetReached = false
         do {
             try await withTaskCancellationHandler {
                 try await requireCurrent()
-                let output = try await consume(provider, message: message, lease: lease, disposal: disposal)
-                try await finalize(output: output, commitCarrier: commitCarrier)
+                let consumed = try await consume(
+                    provider,
+                    message: message,
+                    lease: lease,
+                    disposal: disposal,
+                    callBudget: callBudget
+                )
+                discoveryBudgetReached = consumed.budgetReached
+                try await finalize(output: consumed.output, commitCarrier: commitCarrier)
             } onCancel: { Task { @MainActor in await disposal.join() } }
         } catch {
             await lease.failAndCleanup()
@@ -196,23 +223,42 @@ extension HostContextBuilderRun {
         )
         var reply: ChatSendReply?
         var prompt = effectivePrompt
-        switch disposition {
-        case .contextOnly: break
-        case let .failed(message): throw MCPError.invalidParams(message)
-        case let .generate(mode, resolvedPrompt):
-            prompt = resolvedPrompt
-            guard let execution = authority.configuration.generatedResponseAuthority.execution else {
-                throw MCPError.invalidParams(ContextBuilderExecutionService.missingConfiguredOracleModelMessage)
+        var budgetHandoffHint: String?
+        if discoveryBudgetReached {
+            budgetHandoffHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                modeLabel: request.responseType?.generationLabel,
+                modeName: request.responseType?.headlessMode?.mcpModeName,
+                discoveryBudgetReached: true
+            )
+        } else {
+            switch disposition {
+            case .contextOnly: break
+            case let .failed(message): throw MCPError.invalidParams(message)
+            case let .generate(mode, resolvedPrompt):
+                prompt = resolvedPrompt
+                guard let execution = authority.configuration.generatedResponseAuthority.execution else {
+                    throw MCPError.invalidParams(ContextBuilderExecutionService.missingConfiguredOracleModelMessage)
+                }
+                if let remainingSafe = callBudget?.remainingSafeSeconds(),
+                   remainingSafe < TimeInterval(MCPTimeoutPolicy.contextBuilderMinimumOracleGenerationBudgetSeconds)
+                {
+                    budgetHandoffHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                        modeLabel: request.responseType?.generationLabel ?? "response",
+                        modeName: mode.mcpModeName,
+                        discoveryBudgetReached: false
+                    )
+                } else {
+                    await progress("generating", "Generating " + (request.responseType?.generationLabel ?? "response"))
+                    reply = try await generate(execution, mode, prompt)
+                }
             }
-            await progress("generating", "Generating " + (request.responseType?.generationLabel ?? "response"))
-            reply = try await generate(execution, mode, prompt)
         }
         try await validateResult()
         let formatted = ToolOutputFormatter.formatSelectionReplyToString(rendered.selectionReply(status: "ok", invalid: [], autoEnabled: tab.selection.codemapAutoEnabled)) + (rendered.tokenStatsNote.map { "\n" + $0 } ?? "")
         func result(_ export: OracleExportFile?) -> Value {
             ContextBuilderToolResult(
                 tabID: tab.id.uuidString,
-                status: failure.map { "failed: " + $0 } ?? "completed",
+                status: failure.map { "failed: " + $0 } ?? (discoveryBudgetReached ? "completed_partial_budget" : "completed"),
                 prompt: prompt,
                 fileCount: tab.selection.selectedPaths.count,
                 totalTokens: rendered.tokenAccounting?.status == "incomplete" ? nil : rendered.selection?.totalTokens,
@@ -231,7 +277,7 @@ extension HostContextBuilderRun {
                     modeLabel: request.responseType?.generationLabel ?? "response",
                     chatID: $0.shortId,
                     oracleCount: $0.oracleGroup?.result.oracleCount
-                ) },
+                ) } ?? budgetHandoffHint,
                 oracleExportPath: export?.path,
                 oracleExportInstruction: export?.instruction
             ).toMCPValue()
@@ -276,18 +322,40 @@ extension HostContextBuilderRun {
 
     private enum ProviderStreamFailure: Error { case failed(String) }
 
-    private func consume(_ provider: HeadlessAgentProvider, message: AgentMessage, lease: MCPBootstrapLease, disposal: ProviderDisposal) async throws -> String? {
+    private enum ConsumeRaceOutcome {
+        case completed(String?)
+        case budgetReached
+    }
+
+    private func consume(
+        _ provider: HeadlessAgentProvider,
+        message: AgentMessage,
+        lease: MCPBootstrapLease,
+        disposal: ProviderDisposal,
+        callBudget: MCPToolCallBudget? = nil
+    ) async throws -> (output: String?, budgetReached: Bool) {
         // PID-owned discovery releases the global gate during acquisition. Keep this lease
         // available for one-shot policy replacement until the provider finishes its last attempt.
-        try await withThrowingTaskGroup(of: String?.self) { group in
+        try await withThrowingTaskGroup(of: ConsumeRaceOutcome.self) { group in
             group.addTask { [self] in
                 while true {
                     try await Task.sleep(for: .seconds(2))
                     try await requireCurrent()
                 }
             }
+            if let safeDeadline = callBudget?.discoveryDeadline {
+                guard safeDeadline > .now else {
+                    throw MCPError.invalidRequest("Context Builder has no client call budget left for discovery. Retry context_builder.")
+                }
+                group.addTask {
+                    try await ContinuousClock().sleep(until: safeDeadline)
+                    return .budgetReached
+                }
+            }
             group.addTask { @MainActor [self] in
                 do {
+                    try Task.checkCancellation()
+                    if let deadline = callBudget?.discoveryDeadline, deadline <= .now { return .budgetReached }
                     let stream = try await provider.streamAgentMessage(message, runID: id)
                     var output = ContextBuilderAssistantOutputAccumulator()
                     for try await event in stream {
@@ -295,21 +363,41 @@ extension HostContextBuilderRun {
                         if event.type == "content" { output.append(event.text ?? "", messageID: event.contentMessageID) }
                         if event.type == "final_content", let text = event.text { output.replace(with: text) }
                     }
-                    return output.fullOutput()
+                    return .completed(output.fullOutput())
                 } catch is CancellationError { throw CancellationError() }
                 catch let error as MCPFileToolAuthorityFailure { throw error }
                 catch { throw ProviderStreamFailure.failed(error.localizedDescription) }
             }
             defer { group.cancelAll() }
             do {
-                guard let output = try await group.next() else { throw CancellationError() }
-                if await lease.currentRoutingTerminalOutcome()?.routed != true,
+                guard let raceOutcome = try await group.next() else { throw CancellationError() }
+                let output: String?
+                let budgetReached: Bool
+                switch raceOutcome {
+                case let .completed(streamOutput):
+                    output = streamOutput
+                    budgetReached = false
+                case .budgetReached:
+                    group.cancelAll()
+                    await disposal.join()
+                    output = nil
+                    budgetReached = true
+                }
+                let committedViaSession = routeSession?.hasCommittedRoute == true
+                if committedViaSession, let committedConnectionID = routeSession?.lastCommittedConnectionID {
+                    await lease.recordCommittedRoute(connectionID: committedConnectionID)
+                }
+                if !committedViaSession,
+                   await lease.currentRoutingTerminalOutcome()?.routed != true,
                    await lease.resolveRouteAuthorityAtProviderCompletion() != .committed
                 {
+                    if budgetReached {
+                        throw MCPError.invalidRequest("Context Builder discovery reached the client call budget before its MCP route connected. Retry context_builder.")
+                    }
                     throw MCPError.invalidRequest("Context Builder discovery finished without its MCP route")
                 }
                 guard await lease.releaseWhenRoutedIndefinitely().routed else { throw MCPFileToolAuthorityFailure.superseded }
-                return output
+                return (output: output, budgetReached: budgetReached)
             } catch {
                 group.cancelAll()
                 await disposal.join()

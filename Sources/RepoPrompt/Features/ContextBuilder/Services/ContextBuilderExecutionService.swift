@@ -14,7 +14,8 @@ enum ContextBuilderExecutionService {
 
     static func startDiscovery(
         runID: UUID, agent: AgentProviderKind, routeID: Int, tabID: UUID?, behavior: ContextBuilderRunBehavior,
-        routingOwner: MCPHostRouteResources? = nil, contextSource: MCPHostRouteResources.ProviderContextSource? = nil
+        routingOwner: MCPHostRouteResources? = nil, contextSource: MCPHostRouteResources.ProviderContextSource? = nil,
+        discoveryDeadline: ContinuousClock.Instant? = nil
     ) async throws -> MCPBootstrapLease {
         let spec = AgentRunSpec(
             type: .discover, runID: runID, agentKind: agent, modelString: nil, windowID: routeID,
@@ -23,7 +24,12 @@ enum ContextBuilderExecutionService {
         return try await AgentRunCoordinator.shared.prepareAndInstallPolicy(
             spec, tabID: tabID, additionalTools: behavior.allowClarifyingQuestions ? DiscoverMCPToolPolicy.grantedTools : nil,
             reason: "discover-run", gateID: runID
-        ) { MCPBootstrapLease(spec: $0, perfRecorder: $1, routingOwner: routingOwner, originatingContextSource: contextSource) }
+        ) { spec, recorder in
+            MCPBootstrapLease(
+                spec: spec, perfRecorder: recorder, routingOwner: routingOwner,
+                originatingContextSource: contextSource, acquisitionDeadline: discoveryDeadline
+            )
+        }
     }
 
     static func discoverySelection(availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, settingsManager: GlobalSettingsStore) -> AgentModelCatalog.NormalizedAgentSelection? {
@@ -210,6 +216,22 @@ enum ContextBuilderExecutionService {
             return continuation
         }
         return reminder + "\n\nOptional later follow-up: " + continuation
+    }
+
+    nonisolated static func budgetHandoffFollowUpHint(
+        modeLabel: String?,
+        modeName: String?,
+        discoveryBudgetReached: Bool
+    ) -> String {
+        if discoveryBudgetReached {
+            if let modeLabel, let modeName {
+                return "Context Builder reached the client call budget during discovery, committed the selection gathered so far, and skipped synchronous \(modeLabel) generation so the client would not abort the call. Inspect the committed selection or continue with ask_oracle(mode: \"\(modeName)\", new_chat: true)."
+            }
+            return "Context Builder reached the client call budget during discovery and committed the selection gathered so far so the client would not abort the call. Inspect the committed selection or rerun context_builder to refine it."
+        }
+        let resolvedLabel = modeLabel ?? "response"
+        let resolvedMode = modeName ?? "plan"
+        return "Context Builder discovery completed and committed its selection, but remaining client call budget was below the threshold for synchronous \(resolvedLabel) generation. Continue directly with ask_oracle(mode: \"\(resolvedMode)\", new_chat: true) using the committed context."
     }
 
     nonisolated static func responseDisposition(

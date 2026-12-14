@@ -5,6 +5,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptCodexProvider
+import RepoPromptMCPServer
 import RepoPromptProcess
 import RepoPromptSettingsCore
 
@@ -39,7 +40,8 @@ final class AgentRuntimeProviderService {
         @Sendable func callbacks(_ receipt: MCPRunRoutingCleanupReceipt?) -> HeadlessExpectedPIDCallbacks {
             .init(
                 register: { await ServerNetworkManager.shared.registerExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) },
-                clear: { await ServerNetworkManager.shared.clearExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) }
+                clear: { await ServerNetworkManager.shared.clearExpectedAgentPID($0, for: $1, runID: $2, registration: receipt) },
+                runBindingTicket: receipt?.runBindingTicket
             )
         }
         let expectedPID = callbacks(discoveryRegistration)
@@ -69,6 +71,9 @@ final class AgentRuntimeProviderService {
             )
             var processConfig = CLIProcessConfiguration(
                 command: config.commandName,
+                environment: expectedPID.runBindingTicket.map {
+                    [MCPBootstrapProtocol.runBindingTicketEnvironmentKey: $0]
+                } ?? [:],
                 environmentFilter: ProviderEnvironmentFiltering.cliFilter(for: config.runtimeVariant.agentKind),
                 enableDebugLogging: Self.enableDebugLogging,
                 captureStdoutTailBytes: 128 * 1024,

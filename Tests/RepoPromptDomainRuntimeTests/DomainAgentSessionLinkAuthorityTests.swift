@@ -2487,18 +2487,38 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
     func testTimeoutConversionSaturatesBelowUInt64MaxInsteadOfTrapping() {
         // `Double(UInt64.max)` rounds up to exactly 2^64, so clamping seconds against it and then
         // multiplying yields a Double that traps on conversion. These inputs all reach that path.
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(.infinity), 0)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(.nan), 0)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(0), 0)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(-5), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(.infinity), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(.nan), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(0), 0)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(-5), 0)
         XCTAssertEqual(
-            DomainAgentSessionLinkAuthority.timeoutNanoseconds(.greatestFiniteMagnitude),
+            DomainAgentWaitTimeout.nanoseconds(.greatestFiniteMagnitude),
             UInt64.max
         )
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(Double(UInt64.max)), UInt64.max)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(1e300), UInt64.max)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(1), 1_000_000_000)
-        XCTAssertEqual(DomainAgentSessionLinkAuthority.timeoutNanoseconds(0.0000000001), 1)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(Double(UInt64.max)), UInt64.max)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(1e300), UInt64.max)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(1), 1_000_000_000)
+        XCTAssertEqual(DomainAgentWaitTimeout.nanoseconds(0.0000000001), 1)
+    }
+
+    func testExpiredIngressDeadlinePollsWithoutReservingTheWaiter() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let target = makeEndpoint(windowID: 2)
+        try await activateLink(authority, observer: observer, target: target, status: .running)
+        let lease = try await authority.authorize(
+            operation: .monitorWait,
+            observerEndpoint: observer,
+            targetSessionID: target.sessionID
+        ).get()
+
+        let result = await authority.wait(
+            requests: [DomainAgentSessionLinkWaitRequest(lease: lease, cursor: nil)],
+            timeoutSeconds: 1,
+            deadline: ContinuousClock.now.advanced(by: .seconds(-1))
+        )
+        XCTAssertEqual(result.outcome, .timedOut)
+        XCTAssertEqual(result.targets.map(\.sessionID), [target.sessionID])
     }
 
     func testWaitWithAnAbsurdTimeoutParksInsteadOfTrapping() async throws {

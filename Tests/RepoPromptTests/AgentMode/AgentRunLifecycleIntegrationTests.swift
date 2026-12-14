@@ -59,6 +59,27 @@ final class HeadlessAgentConnectionGateDeadlineTests: XCTestCase {
         await gate.cancelAll()
     }
 
+    func testClientDeadlineBoundsAnOccupiedGateAndRefusesExpiredIdleAcquisition() async {
+        let gate = HeadlessAgentConnectionGate()
+        let owner = UUID()
+        _ = await gate.acquire(owner)
+        let cutoff = ContinuousClock.now + .milliseconds(20)
+        let blocked = await gate.acquireWithDiagnostics(UUID(), deadline: .seconds(60), until: cutoff)
+        XCTAssertFalse(blocked.acquired)
+        XCTAssertTrue(blocked.timedOut)
+        let held = await gate.snapshot()
+        XCTAssertEqual(held.activeConnectionID, owner)
+        XCTAssertEqual(held.queueDepth, 0)
+
+        await gate.completeConnection(owner)
+        let late = await gate.acquireWithDiagnostics(UUID(), until: cutoff)
+        XCTAssertFalse(late.acquired)
+        XCTAssertTrue(late.timedOut)
+        let idle = await gate.snapshot()
+        XCTAssertNil(idle.activeConnectionID)
+        XCTAssertEqual(idle.queueDepth, 0)
+    }
+
     func testCancellationDoesNotBecomeTimeoutOrReleaseOwner() async throws {
         let gate = HeadlessAgentConnectionGate()
         let owner = UUID()

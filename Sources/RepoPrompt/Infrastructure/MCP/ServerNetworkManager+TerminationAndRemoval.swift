@@ -455,6 +455,25 @@ extension ServerNetworkManager {
         let routeOwner: MCPHostRouteResources?
     }
 
+    /// A displaced child may outlive both its mapping and the replacement task.
+    /// Drain only the exact registration's discovery sockets. A successor may
+    /// already be using the same provider session, so never block that session.
+    func drainWindowDiscoveryChildren(ownedBy receipt: MCPRunRoutingCleanupReceipt) async {
+        guard receipt.managerIdentity == ObjectIdentifier(self), receipt.routeOwner?.identity.kind == .legacyWindow else { return }
+        let children = runCleanupOwnershipByConnectionID.compactMap { id, owner in
+            owner.policyID == receipt.policyID ? runCatalogSocketIncarnation(for: id) : nil
+        }
+        for child in children {
+            let id = child.connectionID
+            guard runCatalogSocketIsCurrent(child),
+                  runCleanupOwnershipByConnectionID[id]?.policyID == receipt.policyID,
+                  runPurposeByConnection[id] == .discoverRun,
+                  runIDByConnectionID[id] == receipt.runID || displacedRunTeardownByConnectionID[id]?.socket == child
+            else { continue }
+            await softDisconnectConnection(id, reason: .runCompleted, message: "discovery registration ended")
+        }
+    }
+
     func schedulePendingPolicyConnectionReplacement(
         _ token: MCPServerViewModel.PendingPolicyRunIDMappingToken,
         windowID: Int,
@@ -1013,6 +1032,7 @@ extension ServerNetworkManager {
         runCatalogListSuccessByConnectionID.removeValue(forKey: id)
         bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
         bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
+        bootstrapRunBindingTicketByConnectionID.removeValue(forKey: id)
         agentsMapApprovedPeers.removeValue(forKey: id)
         automaticAgentAdmissions.removeValue(forKey: id)
         connectionTasks.removeValue(forKey: id)

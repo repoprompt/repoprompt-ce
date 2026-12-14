@@ -787,6 +787,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     var bootstrapClaimedPIDByConnectionID: [UUID: Int] = [:]
     var bootstrapObservedPeerPIDByConnectionID: [UUID: Int] = [:]
+    var bootstrapRunBindingTicketByConnectionID: [UUID: String] = [:]
     var agentsMapApprovedPeers: [UUID: DirectClientPeer] = [:]
     var agentsMapDirectSendService: AgentsMapDirectSendService?
 
@@ -798,6 +799,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct AutomaticAgentAdmission {
         enum Source {
             case pendingPolicy(key: String, id: UUID)
+            case pendingTicket(key: String, id: UUID, ticket: String)
             case liveToken(String)
         }
 
@@ -980,6 +982,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         /// One-shot policies stay queued but unavailable while route installation awaits.
         var reservationConnectionID: UUID?
         var deferredTransport: DeferredTransport?
+        /// Optional one-time run-binding ticket for deterministic app-managed child binding (v3).
+        var runBindingTicket: String?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
     }
 
@@ -1019,6 +1023,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// matching run policy remains live, that token is pinned to the run and may only reconnect
     /// to the same run. A different run must use a fresh helper/token.
     struct LiveRunAffinity {
+        struct TicketOwner {
+            let policyID: UUID
+            let helperPID: Int
+        }
+
+        var ticketOwner: TicketOwner?
         let windowID: Int
         let runID: UUID
         let purpose: MCPRunPurpose

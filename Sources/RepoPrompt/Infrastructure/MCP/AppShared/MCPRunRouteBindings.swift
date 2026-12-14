@@ -32,6 +32,7 @@ final class MCPRunRouteBindings {
         let previousWindowID: Int?
         let previousCleanupOwnership: MCPRunRoutingCleanupReceipt.MappingOwnership?
         let displacedCleanupOwnership: MCPRunRoutingCleanupReceipt.MappingOwnership?
+        var detachedDiscovery: DetachedContextBuilderTabContext?
         var promotedContext: MCPTabContextSnapshot?
         var promotedContextClientName: String?
         var promotedContextWindowID: Int?

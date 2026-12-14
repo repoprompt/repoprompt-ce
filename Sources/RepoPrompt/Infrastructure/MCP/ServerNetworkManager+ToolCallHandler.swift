@@ -173,6 +173,13 @@ extension ServerNetworkManager {
         // never arguments, paths, or result bodies). No admission behavior change.
         let evidenceClock = ContinuousClock()
         let evidenceArrival = evidenceClock.now
+        let ingressClientName = await clientIdentifier(forConnection: connectionID)
+        let toolCallBudget = MCPToolCallBudget(
+            ingressInstant: evidenceArrival,
+            clientHardAbortSeconds: MCPTimeoutPolicy.clientHardAbortSeconds(
+                forCanonicalClientFamily: MCPClientIdentity.canonicalFamilyID(ingressClientName)
+            )
+        )
         let evidenceClass = MCPToolConcurrencyEvidenceClass(
             admissionClass: MCPDomainToolCatalog.admissionClass(for: toolName)
         )
@@ -645,7 +652,23 @@ extension ServerNetworkManager {
             )
             : nil
         // One absolute deadline bounds both queue waits (connection lane, then window lease).
-        let admissionDeadline = promptExportExecutionEnvelope?.admissionDeadline ?? mutationCall?.preWriteWaitDeadline
+        // Non-exclusive calls (`.control` and read lanes) also receive a bounded admission wait
+        // clamped to any tighter client-safe completion deadline so calls cannot queue indefinitely.
+        let nonExclusiveAdmissionDeadline: MCPDomainAdmissionDeadline? = if promptExportExecutionEnvelope == nil, mutationCall == nil {
+            MCPDomainAdmissionDeadline(
+                instant: executionWatchdogEnvironment.now() + toolCallBudget.remainingAdmissionDuration(
+                    defaultBudget: MCPTimeoutPolicy.nonExclusiveAdmissionWaitBudget,
+                    now: evidenceClock.now
+                ),
+                now: executionWatchdogEnvironment.now,
+                sleep: executionWatchdogEnvironment.sleep
+            )
+        } else {
+            nil
+        }
+        let admissionDeadline = promptExportExecutionEnvelope?.admissionDeadline
+            ?? mutationCall?.preWriteWaitDeadline
+            ?? nonExclusiveAdmissionDeadline
         @Sendable func mutationWaitFailureResult(
             _ failure: MCPMutationRetryableFailure,
             settlement: String
@@ -752,12 +775,26 @@ extension ServerNetworkManager {
                     if mutationCall != nil {
                         return mutationWaitFailureResult(.admissionTimeout(), settlement: "admission_timeout")
                     }
-                    return promptExportAdmissionTimeoutResultIfExpired()
-                        ?? Self.executionContractToolErrorResult(
+                    if let promptExportTimeout = promptExportAdmissionTimeoutResultIfExpired() {
+                        return promptExportTimeout
+                    }
+                    if isPromptExport {
+                        return Self.executionContractToolErrorResult(
                             rawJSON: capturedRawJSON,
                             code: "tool_execution_admission_timeout",
                             message: "Tool '\(toolName)' could not enter its provider while preserving the export execution envelope."
                         )
+                    }
+                    return Self.executionContractToolErrorResult(
+                        rawJSON: capturedRawJSON,
+                        code: "tool_execution_admission_timeout",
+                        message: "Tool '\(toolName)' timed out waiting for connection lane admission. Retry the call.",
+                        metadata: [
+                            "retryable": .bool(true),
+                            "tool": .string(toolName),
+                            "lane": .string(callLane.rawValue)
+                        ]
+                    )
                 },
                 cancellationResult: {
                     endLaneQueue(.cancelled)
@@ -1083,6 +1120,17 @@ extension ServerNetworkManager {
                                 if deadlineExpired, mutationCall != nil {
                                     return mutationWaitFailureResult(.admissionTimeout(), settlement: "admission_timeout")
                                 }
+                                if deadlineExpired, !isPromptExport {
+                                    return Self.executionContractToolErrorResult(
+                                        rawJSON: capturedRawJSON,
+                                        code: "tool_execution_admission_timeout",
+                                        message: "Tool '\(toolName)' timed out waiting for resource admission. Retry the call.",
+                                        metadata: [
+                                            "retryable": .bool(true),
+                                            "tool": .string(toolName)
+                                        ]
+                                    )
+                                }
                                 return Self.executionContractToolErrorResult(rawJSON: capturedRawJSON, code: code, message: message)
                             }
                             @Sendable func endLeaseHold() {
@@ -1166,7 +1214,8 @@ extension ServerNetworkManager {
                                 claudeToolUseID: candidateClaudeToolUseID,
                                 codexCallID: candidateCodexCallID,
                                 codexThreadID: candidateCodexThreadID,
-                                publicationHandoff: publicationHandoff
+                                publicationHandoff: publicationHandoff,
+                                budget: toolCallBudget
                             )
                             if let runID = observerRunIDForCallbacksFinal {
                                 let observerState = EditFlowPerf.begin(
