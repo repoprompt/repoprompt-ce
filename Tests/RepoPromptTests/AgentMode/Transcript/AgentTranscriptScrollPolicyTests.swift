@@ -936,11 +936,14 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         feed.holdWitness = true
         let started = ContinuousClock.now
         feed.command = .bottom(UUID())
-        try await waitForLayout([pane]) { feed.heldWitness != nil }
-        XCTAssertTrue(feed.gate.isInFlight)
-        XCTAssertEqual(feed.completed, 0)
         try await waitForLayout([pane]) { feed.settled == 1 }
-        XCTAssertGreaterThanOrEqual(started.duration(to: .now), Reveal.deadline)
+        // A busy main actor can process the deadline before the next layout poll.
+        // Assert what was true at the first held frame and at the actual finish.
+        let held = try XCTUnwrap(feed.firstHeldState)
+        XCTAssertTrue(held.inFlight)
+        XCTAssertEqual(held.completed, 0)
+        let fallback = try XCTUnwrap(feed.deadlineFinish)
+        XCTAssertGreaterThanOrEqual(started.duration(to: fallback), Reveal.deadline)
         try XCTUnwrap(feed.heldWitness)()
         XCTAssertEqual(feed.completed, 1)
         XCTAssertFalse(feed.gate.isInFlight)
@@ -1328,6 +1331,8 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         var finish: (() -> Void)?
         var holdWitness = false
         var heldWitness: (() -> Void)?
+        var firstHeldState: (inFlight: Bool, completed: Int)?
+        var deadlineFinish: ContinuousClock.Instant?
         var completed = 0
         var settled = 0
 
@@ -1410,7 +1415,10 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                     guard let frame, frame.requestID == feed.requestID, frame.isVisible(in: AgentTranscriptBottomRevealTests.viewport) else { return }
                     let complete = { apply(.row(frame, viewport: AgentTranscriptBottomRevealTests.viewport), proxy: proxy) }
                     if feed.holdWitness {
-                        feed.heldWitness = feed.heldWitness ?? complete
+                        if feed.heldWitness == nil {
+                            feed.firstHeldState = (feed.gate.isInFlight, feed.completed)
+                            feed.heldWitness = complete
+                        }
                     } else {
                         complete()
                     }
@@ -1459,6 +1467,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             case .reveal: driver.revealBottomEntry(id: feed.mountedID(at: pending.entryID))
             case .finish:
                 guard let finish = feed.finish else { return }
+                if case .deadline = event { feed.deadlineFinish = .now }
                 feed.finish = nil
                 feed.pending = nil
                 driver.scrollToBottom(animated: false)
