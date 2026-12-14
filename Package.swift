@@ -80,7 +80,7 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptWorkspaceCore",
     "RepoPromptShared",
     .product(name: "RepoPromptRemoteProtocol", package: remoteNetworkingPackage),
-    "RepoPromptC", "CSwiftPCRE2", "CCodexZstdDecoder",
+    "RepoPromptC", "CSwiftPCRE2",
     "Sparkle",
     .product(name: "Logging", package: "swift-log"),
     .product(name: "KeyboardShortcuts", package: "KeyboardShortcuts"),
@@ -242,7 +242,7 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptCodexProvider",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
+            dependencies: ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
             path: "Sources/RepoPromptCodexProvider",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),

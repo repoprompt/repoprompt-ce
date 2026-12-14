@@ -33,7 +33,7 @@ def one_match(path: str, pattern: str) -> str:
 
 pins = {
     "CodexRuntimeAuthority.bundledVersion": one_match(
-        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/Shared/CodexRuntimeAuthority.swift",
+        "Sources/RepoPromptCodexProvider/CodexRuntimeAuthority.swift",
         r"static let bundledVersion\s*=\s*Version\(major:\s*(\d+),\s*minor:\s*(\d+),\s*patch:\s*(\d+)\)",
     ),
     "Scripts/codex_runtime_artifact.py": one_match(

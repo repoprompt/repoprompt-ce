@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptProcess
 
 /// Feeds the Codex runtime menu in Settings with executables detected on this Mac.
