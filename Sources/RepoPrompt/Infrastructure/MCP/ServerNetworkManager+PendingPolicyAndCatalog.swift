@@ -336,10 +336,20 @@ extension ServerNetworkManager {
         for clientName: String, connectionID: UUID, ticket: String
     ) -> ClientConnectionPolicy? {
         guard let sessionKey = connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID],
-              connectionIDBySessionToken[sessionKey] == connectionID,
-              let affinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey),
+              connectionIDBySessionToken[sessionKey] == connectionID
+        else { return nil }
+        return ticketReconnectPolicy(
+            for: clientName, sessionKey: sessionKey,
+            observedHelperPID: bootstrapObservedPeerPIDByConnectionID[connectionID], ticket: ticket
+        )
+    }
+
+    func ticketReconnectPolicy(
+        for clientName: String, sessionKey: String, observedHelperPID: Int?, ticket: String
+    ) -> ClientConnectionPolicy? {
+        guard let affinity = preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey),
               let owner = affinity.ticketOwner,
-              bootstrapObservedPeerPIDByConnectionID[connectionID] == owner.helperPID,
+              observedHelperPID == owner.helperPID,
               admittedPolicyRunIDs.contains(affinity.runID),
               let state = runPolicyStateByRunID[affinity.runID],
               let receipt = state.cleanupReceipt, receipt.policyID == owner.policyID,

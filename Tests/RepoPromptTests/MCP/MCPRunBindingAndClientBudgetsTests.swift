@@ -284,6 +284,38 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
         XCTAssertEqual(replayOutcome, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
     }
 
+    func testBootstrapInstructionsFollowTheTicketWhenSameClientHelpersArriveInReverseOrder() async throws {
+        let manager = ServerNetworkManager.shared
+        let client = "parallel-purpose-\(UUID().uuidString)"
+        let window = 987_655
+        let discoverID = UUID()
+        let agentID = UUID()
+        addTeardownBlock {
+            for id in [discoverID, agentID] {
+                await manager.revokeClientConnectionPolicy(for: client, windowID: window, runID: id)
+            }
+            await manager.debugClearPersistedRoutingState(for: client)
+        }
+        func install(_ id: UUID, purpose: MCPRunPurpose) async throws -> String {
+            let receipt = await manager.installClientConnectionPolicy(
+                for: client, windowID: window, restrictedTools: ["edit_file"], oneShot: true,
+                runID: id, purpose: purpose, requiresExpectedAgentPID: true, prunesOnlyAfterSettlement: true
+            )
+            return try XCTUnwrap(receipt?.runBindingTicket)
+        }
+        let discover = try await install(discoverID, purpose: .discoverRun)
+        let agent = try await install(agentID, purpose: .agentModeRun)
+        for (ticket, expected) in [(agent, MCPRunPurpose.agentModeRun), (discover, .discoverRun), (UUID().uuidString, .unknown)] {
+            let purpose = await manager.purposeForNewBootstrapConnection(
+                clientName: client, sessionToken: UUID().uuidString,
+                runBindingTicket: ticket, observedKernelPeerPID: Int(getpid())
+            )
+            XCTAssertEqual(purpose, expected)
+        }
+        let pending = await manager.debugPendingPolicySnapshot(for: client)
+        XCTAssertEqual(pending.map(\.runID), [discoverID, agentID])
+    }
+
     func testTicketReconnectRequiresTheOriginalLiveHelperAndCurrentRegistration() async throws {
         let manager = ServerNetworkManager.shared
         let runID = UUID()
@@ -321,6 +353,14 @@ final class MCPRunBindingAndClientBudgetsTests: XCTestCase {
 
         let initial = await connect(token, pid: helperPID)
         XCTAssertEqual(initial, .applied(runID: runID))
+        let ownerPurpose = await manager.purposeForNewBootstrapConnection(
+            clientName: client, sessionToken: token, runBindingTicket: ticket, observedKernelPeerPID: helperPID
+        )
+        XCTAssertEqual(ownerPurpose, .discoverRun)
+        let foreignPurpose = await manager.purposeForNewBootstrapConnection(
+            clientName: client, sessionToken: token, runBindingTicket: ticket, observedKernelPeerPID: helperPID + 1
+        )
+        XCTAssertEqual(foreignPurpose, .unknown)
         let differentProcess = await connect(token, pid: helperPID + 1)
         XCTAssertEqual(differentProcess, .rejected(runID: nil, reason: "invalid_run_binding_ticket"))
         let differentToken = await connect(UUID().uuidString, pid: helperPID)

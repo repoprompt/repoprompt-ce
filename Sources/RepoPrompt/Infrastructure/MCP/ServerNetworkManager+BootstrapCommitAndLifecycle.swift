@@ -78,6 +78,7 @@ extension ServerNetworkManager {
                 sessionToken: sessionToken,
                 clientPid: clientPid,
                 observedKernelPeerPID: processIdentity.observedKernelPID,
+                runBindingTicket: processIdentity.runBindingTicket,
                 clientName: clientName,
                 clientFD: committedFD
             )
@@ -363,13 +364,14 @@ extension ServerNetworkManager {
         connectionID: UUID,
         sessionToken: String,
         clientPid: Int,
-        observedKernelPeerPID: Int? = nil,
+        observedKernelPeerPID: Int?,
+        runBindingTicket: String?,
         clientName: String?,
         clientFD: Int32
     ) throws -> BootstrapSocketConnectionManager {
         let purpose = purposeForNewBootstrapConnection(
-            clientName: clientName,
-            sessionToken: sessionToken
+            clientName: clientName, sessionToken: sessionToken,
+            runBindingTicket: runBindingTicket, observedKernelPeerPID: observedKernelPeerPID
         )
 
         // Do not block first-frame MCP startup on MainActor/global settings during bootstrap.
@@ -482,10 +484,24 @@ extension ServerNetworkManager {
         windowCountAtConnectionTime[connectionID] = count
     }
 
-    private func purposeForNewBootstrapConnection(
-        clientName: String?,
-        sessionToken: String
+    func purposeForNewBootstrapConnection(
+        clientName: String?, sessionToken: String,
+        runBindingTicket: String?, observedKernelPeerPID: Int?
     ) -> MCPRunPurpose {
+        // Initialize instructions are fixed before admission. A ticketed helper must never
+        // inherit the oldest same-client policy while another run is starting.
+        if let runBindingTicket {
+            guard let clientName, !clientName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .unknown }
+            pruneExpiredPolicies(for: clientName)
+            if let entry = pendingPolicyEntry(matchingRunBindingTicket: runBindingTicket, for: clientName) {
+                return entry.policy.reservationConnectionID == nil ? entry.policy.purpose : .unknown
+            }
+            return ticketReconnectPolicy(
+                for: clientName, sessionKey: sessionToken,
+                observedHelperPID: observedKernelPeerPID, ticket: runBindingTicket
+            )?.purpose ?? .unknown
+        }
+
         if let existingConnectionID = existingConnectionID(forSessionToken: sessionToken),
            let existingPurpose = runPurposeByConnection[existingConnectionID],
            existingPurpose != .unknown
@@ -596,6 +612,13 @@ extension ServerNetworkManager {
                     }
 
                     let bootstrapClientName = self.pendingConnections[connectionID]
+                    guard Self.directSendIdentityMatches(
+                        bootstrap: bootstrapClientName, initialized: clientInfo.name,
+                        hasRunBindingTicket: self.bootstrapRunBindingTicketByConnectionID[connectionID] != nil
+                    ) else {
+                        self.pendingConnections.removeValue(forKey: connectionID)
+                        return false
+                    }
                     self.pendingConnections[connectionID] = clientInfo.name
                     self.emitDashboardUpdate()
 
@@ -616,6 +639,12 @@ extension ServerNetworkManager {
                     let approved = await approvalHandler(connectionID, clientInfo)
                     guard self.isCurrentConnection(connectionID, lifecycleGeneration: expectedLifecycleGeneration) else { return false }
                     connectionLog("Approval handler returned \(approved) for \(connectionID)")
+                    if clientInfo.name == AgentsMapDirectSend.clientName || clientInfo.name == ExternalClientSend.clientName {
+                        // This one-shot connection does not bind a window or warm the tool catalog.
+                        self.pendingConnections.removeValue(forKey: connectionID)
+                        return approved && bootstrapClientName == clientInfo.name
+                            && self.agentsMapApprovedPeers[connectionID]?.clientName == clientInfo.name
+                    }
                     if approved {
                         #if DEBUG
                             let diagnosticPolicy = self.oldestPendingPolicyEntry(for: clientInfo.name) { policy in
@@ -847,6 +876,7 @@ extension ServerNetworkManager {
             bootstrapClaimedPIDByConnectionID.removeValue(forKey: id)
             bootstrapObservedPeerPIDByConnectionID.removeValue(forKey: id)
             bootstrapRunBindingTicketByConnectionID.removeValue(forKey: id)
+            agentsMapApprovedPeers.removeValue(forKey: id)
             automaticAgentAdmissions.removeValue(forKey: id)
             #if DEBUG
                 debugDomainPeerIdentityByConnectionID.removeValue(forKey: id)
@@ -951,6 +981,8 @@ extension ServerNetworkManager {
         preassignedConnections.removeAll()
         policyGenerationByConnectionID.removeAll()
         pendingPoliciesByClient.removeAll()
+        bootstrapRunBindingTicketByConnectionID.removeAll()
+        agentsMapApprovedPeers.removeAll()
         expectedAgentPIDsByClient.removeAll()
         expectedAgentPIDsByRunID.removeAll()
         runPolicyStateByRunID.removeAll()

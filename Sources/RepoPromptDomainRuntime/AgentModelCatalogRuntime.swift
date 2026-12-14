@@ -59,7 +59,8 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
     private let activation = NSCondition()
     private var activationState = 0 // 0: cold, 1: installing, 2: installed
     #if DEBUG
-        private let activationWaiterArrived = DispatchSemaphore(value: 0)
+        private let activationWaiterCondition = NSCondition()
+        private var activationWaiterArrivals = 0
     #endif
     private let acpSlotLock = NSLock()
     private var acpSlot: ACPRegistry?
@@ -110,7 +111,10 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
             #if DEBUG
                 if !reportedWaiter {
                     reportedWaiter = true
-                    activationWaiterArrived.signal()
+                    activationWaiterCondition.lock()
+                    activationWaiterArrivals += 1
+                    activationWaiterCondition.signal()
+                    activationWaiterCondition.unlock()
                 }
             #endif
             activation.wait()
@@ -136,7 +140,18 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
 
     #if DEBUG
         package func test_waitForActivationWaiter() -> Bool {
-            activationWaiterArrived.wait(timeout: .now() + 5) == .success
+            let deadline = Date().addingTimeInterval(5)
+            activationWaiterCondition.lock()
+            defer { activationWaiterCondition.unlock() }
+            while activationWaiterArrivals == 0 {
+                // A waiter can arrive between timeout and lock reacquisition.
+                // Consume that arrival exactly once through the common success path.
+                if !activationWaiterCondition.wait(until: deadline), activationWaiterArrivals == 0 {
+                    return false
+                }
+            }
+            activationWaiterArrivals -= 1
+            return true
         }
 
         package var test_initializedSlots: (acp: Bool, codex: Bool) {

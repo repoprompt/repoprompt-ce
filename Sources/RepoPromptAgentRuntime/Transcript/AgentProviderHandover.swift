@@ -270,7 +270,7 @@ package enum AgentProviderHandover {
 
     package static func isZeroEffectfulToolControlTurn(_ turn: AgentTranscriptTurn) -> Bool {
         guard isSettled(turn), let request = turn.request,
-              request.userInputOrigin == nil, request.crossSessionAttribution == nil,
+              request.userInputOrigin == nil, !request.hasNonLocalProvenance,
               let limitText = request.text.components(separatedBy: "at most about ").last?
               .components(separatedBy: " words.").first,
               let limit = Int(limitText), summaryRequest(wordLimit: limit) == request.text,
@@ -279,7 +279,10 @@ package enum AgentProviderHandover {
               turn.retentionTier == .full,
               turn.summary?.toolCount ?? 0 == 0,
               turn.responseSpans.allSatisfy({ ($0.collapsedSummary?.hiddenToolCardCount ?? 0) == 0 }),
-              !turn.allActivities.contains(where: { $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult })
+              !turn.allActivities.contains(where: {
+                  $0.toolExecution != nil || $0.itemKind == .toolCall || $0.itemKind == .toolResult
+                      || ($0.itemKind == .user && $0.hasNonLocalProvenance)
+              })
         else { return false }
         return true
     }
@@ -292,7 +295,7 @@ package enum AgentProviderHandover {
     private static func projectTurn(_ turn: AgentTranscriptTurn, index: Int) throws -> Turn {
         var elements: [String] = []
         if let request = turn.request {
-            try elements.append(userMessage(request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution))
+            try elements.append(userMessage(request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution, external: request.externalInputMetadata))
         }
         let activities = turn.allActivities
         let compacted = turn.retentionTier != .full
@@ -319,7 +322,7 @@ package enum AgentProviderHandover {
             case .thinking:
                 continue
             case .user:
-                try ordered.append((activity.sequenceIndex, userMessage(activity.text, origin: activity.userInputOrigin, attribution: activity.crossSessionAttribution)))
+                try ordered.append((activity.sequenceIndex, userMessage(activity.text, origin: activity.userInputOrigin, attribution: activity.crossSessionAttribution, external: activity.externalInputMetadata)))
             case .assistant, .assistantInline:
                 if compacted, activity.id == turn.conclusionActivityID || representedTexts.contains(activity.text) { continue }
                 ordered.append((activity.sequenceIndex, "<message role=\"assistant\">\(escaped(activity.text))</message>"))
@@ -348,7 +351,11 @@ package enum AgentProviderHandover {
         return Turn(index: index, settled: isSettled(turn), elements: elements, hasTools: hasTools, hasImages: images)
     }
 
-    private static func userMessage(_ text: String, origin: AgentUserInputOrigin?, attribution: AgentCrossSessionAttribution?) throws -> String {
+    private static func userMessage(_ text: String, origin: AgentUserInputOrigin?, attribution: AgentCrossSessionAttribution?, external: AgentExternalInputMetadata?) throws -> String {
+        if let external {
+            let context = external.context.map { "<context>\(escaped($0))</context>" } ?? ""
+            return "<message role=\"user\" from=\"external_client\">\(context)\(escaped(text))</message>"
+        }
         let from = if let attribution {
             " from=\"session:\(attribution.sourceSessionID.uuidString)\""
         } else if origin == .localComposer {

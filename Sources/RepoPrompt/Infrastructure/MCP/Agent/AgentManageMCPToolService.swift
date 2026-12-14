@@ -1066,6 +1066,7 @@ struct AgentManageMCPToolService {
         let transcriptInfo = try await resolveTranscript(
             reference: sessionReference,
             workspace: workspace,
+            targetWindow: targetWindow,
             agentModeVM: agentModeVM
         )
         let totalTurns = transcriptInfo.transcript.turns.count
@@ -1087,8 +1088,8 @@ struct AgentManageMCPToolService {
                 AgentTranscriptIO.buildSpartanLogXML(from: slicedTranscript)
             )
         ]
-        if let name = transcriptInfo.name, !name.isEmpty {
-            result["name"] = .string(name)
+        if !transcriptInfo.name.isEmpty {
+            result["name"] = .string(transcriptInfo.name)
         }
         return .object(result)
     }
@@ -1143,7 +1144,7 @@ struct AgentManageMCPToolService {
 
         let agentModeVM = targetWindow.agentModeViewModel
         // Authorize *before* touching the target, for the same reason as `get_log`:
-        // `resolveHandoffSession` hydrates a live session or loads its full persisted transcript.
+        // `resolveTranscript` hydrates a live session or loads its full persisted transcript.
         try await authorizeSessionReference(
             operation: .manageExtractHandoff,
             reference: sessionReference,
@@ -1152,7 +1153,7 @@ struct AgentManageMCPToolService {
             agentModeVM: agentModeVM,
             workspace: workspace
         )
-        let sessionInfo = try await resolveHandoffSession(
+        let sessionInfo = try await resolveTranscript(
             reference: sessionReference,
             workspace: workspace,
             targetWindow: targetWindow,

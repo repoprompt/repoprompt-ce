@@ -78,6 +78,46 @@ final class MCPCLIConnectionFailureClassificationTests: XCTestCase {
 
     // MARK: - Bootstrap handshake classification (follow-up to #1598)
 
+    func testSilentBootstrapUsesDedicatedAbsoluteDeadline() async throws {
+        let directory = try makePrivateDirectory()
+        let socketURL = directory.appendingPathComponent("s.sock")
+        let listener = try Self.bindSocket(at: socketURL, listen: true)
+        defer { Darwin.close(listener) }
+        let session = InteractiveMCPClientSession(sessionToken: "test", clientName: AgentsMapDirectSend.clientName)
+        let start = ContinuousClock.now
+        do {
+            let fd = try await session.test_performBootstrapHandshake(
+                socketURL: socketURL, deadline: start.advanced(by: .milliseconds(50))
+            )
+            Darwin.close(fd)
+            XCTFail("A silent bootstrap peer must not be accepted")
+        } catch InteractiveSessionError.bootstrapResponseTimeout {
+            XCTAssertLessThan(start.duration(to: .now), .seconds(2))
+        }
+    }
+
+    func testLegacyBootstrapResponseDoesNotAdvertiseAgentsMap() throws {
+        let old = try JSONDecoder().decode(
+            MCPBootstrapResponse.self, from: Data(#"{"type":"accepted"}"#.utf8)
+        )
+        XCTAssertNil(old.agentsMapDirectSendVersion)
+        let advertised = MCPBootstrapResponse.accepted(agentsMapDirectSendVersion: 1)
+        let roundTrip = try JSONDecoder().decode(
+            MCPBootstrapResponse.self, from: JSONEncoder().encode(advertised)
+        )
+        XCTAssertEqual(roundTrip.agentsMapDirectSendVersion, 1)
+    }
+
+    func testExternalClientBootstrapCapabilityIsIndependentOfLegacy() throws {
+        let old = try JSONDecoder().decode(MCPBootstrapResponse.self, from: Data(#"{"type":"accepted","agentsMapDirectSendVersion":1}"#.utf8))
+        XCTAssertEqual(old.agentsMapDirectSendVersion, 1)
+        XCTAssertNil(old.externalClientSendVersion)
+        let advertised = MCPBootstrapResponse.accepted(externalClientSendVersion: 1)
+        let decoded = try JSONDecoder().decode(MCPBootstrapResponse.self, from: JSONEncoder().encode(advertised))
+        XCTAssertEqual(decoded.externalClientSendVersion, 1)
+        XCTAssertNil(decoded.agentsMapDirectSendVersion)
+    }
+
     func testHandshakeWithoutBootstrapDirectoryIsAppNotRunning() async {
         let directory = Self.scratchDirectoryURL()
         let error = await Self.handshakeError(socketURL: directory.appendingPathComponent("s.sock"))

@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 package struct DomainWindowDescriptor: Codable, Equatable {
     package let windowID: Int
@@ -192,7 +191,6 @@ package enum DomainRunLaunchTokenError: Error, Equatable {
     case staleContextRevision(expected: UInt64, actual: UInt64)
     case runContextConflict
     case incompleteOracleIdentity
-    case randomGenerationFailed
 }
 
 package actor DomainRoutingCoordinator {
@@ -636,9 +634,10 @@ package actor DomainRoutingCoordinator {
         {
             throw DomainRunLaunchTokenError.runContextConflict
         }
+        var generator = SystemRandomNumberGenerator()
         var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw DomainRunLaunchTokenError.randomGenerationFailed
+        for index in bytes.indices {
+            bytes[index] = UInt8.random(in: UInt8.min ... UInt8.max, using: &generator)
         }
         let material = Data(bytes).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
