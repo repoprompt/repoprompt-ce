@@ -1104,6 +1104,37 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
+    func testGlobalRegistrationWaitsForCanonicalToolPreparation() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let globals = AppGlobalMCPServiceComposition.shared
+            let gate = RouteInvocationGate()
+            let registration = Task { @MainActor in
+                try await MCPCanonicalToolSchemaCache.$beforeFirstUseForTesting.withValue({
+                    await gate.enter()
+                }) {
+                    try await globals.ensureRegistered()
+                }
+            }
+            do {
+                try await AsyncTestWait.waitUntil("global registration reached catalog preparation") { await gate.didEnter() }
+            } catch {
+                await gate.release()
+                _ = await registration.result
+                throw error
+            }
+            let pending = globals.registrationScopeStateForTesting
+            XCTAssertEqual(pending.status, .registering)
+            XCTAssertTrue(pending.handles.isEmpty)
+            await gate.release()
+            try await registration.value
+            let ready = globals.registrationScopeStateForTesting
+            XCTAssertEqual(ready.status, .registered)
+            XCTAssertEqual(ready.handles.count, 2)
+        }
+    }
+
+    @MainActor
     func testIndependentRouteCatalogIsReadyWithoutPresentationUntilClosed() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {

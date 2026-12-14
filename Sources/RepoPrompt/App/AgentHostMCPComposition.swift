@@ -10,6 +10,9 @@ extension AgentSessionRuntimeHost {
     /// its exact root lease; two activations sharing a route can reuse the same catalog, never
     /// each other's lease or run adapter.
     func registerHostCatalog(service: MCPService) async throws {
+        // An independent host can start before global registration. Recheck its lease after the wait.
+        await MCPCanonicalToolSchemaCache.prepareForUse()
+        try Task.checkCancellation()
         guard let activation = workspaceActivation, activation.owns(scope: scope, route: route),
               let workspaceID = activation.key.owner.workspaceID, activation.workspaceLease?.rootsAreCurrent == true
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }

@@ -80,6 +80,28 @@ enum MCPCanonicalToolSchemaCache {
         return result
     }()
 
+    /// All entry points join one process-wide task. Only creating the task is synchronous
+    /// so a main-actor consumer never waits on the catalog's static initializer (REPOPROMPT-1GW).
+    private static let preparation = Task.detached(priority: .utility) {
+        _ = MCPDomainCanonicalToolDefinitions.warmUp()
+        _ = schemasByName.count
+    }
+
+    static func startPreparing() {
+        _ = preparation
+    }
+
+    #if DEBUG
+        @TaskLocal static var beforeFirstUseForTesting: (@Sendable () async -> Void)?
+    #endif
+
+    static func prepareForUse() async {
+        await preparation.value
+        #if DEBUG
+            await beforeFirstUseForTesting?()
+        #endif
+    }
+
     static func schema(for definition: MCPDomainToolDefinition) throws -> JSONSchema {
         if let canonical = MCPDomainCanonicalToolDefinitions.definition(named: definition.name),
            canonical.inputSchema == definition.inputSchema,
