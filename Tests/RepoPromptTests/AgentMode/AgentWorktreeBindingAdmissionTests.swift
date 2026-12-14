@@ -1916,24 +1916,46 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testCancelledUnlimitedMergeReviewSettlesItsOwnerAndReleasesExclusion() async throws {
-        let fixture = try await durableFixture()
+        let fixture: DurableFixture
+        do {
+            fixture = try await durableMergeReviewFixture()
+        } catch is CancellationError {
+            XCTFail("Worktree fixture setup was cancelled before starting the review")
+            return
+        }
         defer { fixture.git.cleanup() }
         let dataService = AgentSessionDataService()
         await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
         fixture.viewModel.test_setAgentSessionSaver { payload, workspace, count in
             try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
         }
-        let preview = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+        let preview: GitWorktreeMergePreview
+        do {
+            preview = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+        } catch is CancellationError {
+            XCTFail("Git preview was cancelled before starting the review")
+            return
+        }
         let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
         let runtime = command.writer.scope.worktrees
         let admission = try runtime.admit(command)
         let applying = Task { @MainActor in
             try await runtime.applyMerge(admission: admission, operationID: preview.operationID, review: true, timeoutSeconds: 0)
         }
-        try await AsyncTestWait.waitUntil("unlimited review shown") { fixture.session.pendingWorktreeMergeReview != nil }
-        XCTAssertEqual(fixture.session.runState, .waitingForApproval)
-        applying.cancel()
-        try await AsyncTestWait.waitUntil("cancelled review settled") { runtime.mergeOwners.isEmpty }
+        do {
+            try await AsyncTestWait.waitUntil("unlimited review shown") { fixture.session.pendingWorktreeMergeReview != nil }
+            XCTAssertEqual(fixture.session.runState, .waitingForApproval)
+            applying.cancel()
+            try await AsyncTestWait.waitUntil("cancelled review settled") { runtime.mergeOwners.isEmpty }
+        } catch {
+            // Settle the unlimited owner before cleanup can remove the two worktrees.
+            applying.cancel()
+            command.writer.scope.installedInteractions?.cancelPendingWorktreeMergeReview(
+                for: fixture.session, reason: "Review fixture teardown after a failed wait"
+            )
+            _ = await applying.result
+            throw error
+        }
         do { _ = try await applying.value
             XCTFail("Cancelled review must not apply")
         } catch {}
@@ -1944,12 +1966,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testAcceptedReviewFailureBeforeIntentRestoresActionablePreview() async throws {
-        let gitParent: URL? = if ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"] != nil {
-            try WorkspaceTestProcessSandbox.validate().appendingPathComponent("tmp", isDirectory: true)
-        } else {
-            nil
-        }
-        let fixture = try await durableFixture(gitParentDirectory: gitParent)
+        let fixture = try await durableMergeReviewFixture()
         defer { fixture.git.cleanup() }
         let dataService = AgentSessionDataService()
         await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
@@ -2045,6 +2062,15 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
                 originRunAttemptID: originRunAttemptID, beforeRecord: beforeRecord
             )
         }
+    }
+
+    private func durableMergeReviewFixture() async throws -> DurableFixture {
+        let gitParent: URL? = if ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"] != nil {
+            try WorkspaceTestProcessSandbox.validate().appendingPathComponent("tmp", isDirectory: true)
+        } else {
+            nil
+        }
+        return try await durableFixture(gitParentDirectory: gitParent)
     }
 
     private func durableFixture(windowID: Int = -991, gitParentDirectory: URL? = nil) async throws -> DurableFixture {
