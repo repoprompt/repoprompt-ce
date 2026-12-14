@@ -77,6 +77,8 @@ struct ChatSendResultCard: View {
     }
 
     var body: some View {
+        let userInfo = oracleToolResultPopoverUserInfo(item: item, openContext: oracleOpenContext)
+        let action = agentOraclePopoverAction(userInfo: userInfo)
         StaticToolCardContainer(
             iconName: toolIcon(for: item.toolName),
             iconColor: ToolCardAccentResolver.color(for: item.toolName),
@@ -84,7 +86,7 @@ struct ChatSendResultCard: View {
             subtitle: summary,
             status: status,
             timestamp: item.timestamp,
-            onTap: agentOraclePopoverAction(userInfo: oracleToolResultPopoverUserInfo(item: item, openContext: oracleOpenContext))
+            headerInteraction: action.map { .tap($0) } ?? .none
         ) {
             EmptyView()
         }

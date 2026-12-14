@@ -1,5 +1,7 @@
+import AppKit
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import SwiftUI
 import XCTest
 
 final class AgentControlToolCardPresentationTests: XCTestCase {
@@ -260,5 +262,159 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         }
         XCTAssertEqual(ToolCardRouter.callSubtitle(for: "agent_session_link", argsJSON: #"{"op":"list"}"#), "list")
         XCTAssertNil(ToolCardRouter.callSubtitle(for: "agent_session_link", argsJSON: "invalid"))
+    }
+
+    func testSingleTargetSubtitleSegmentsMakeOnlyTheNameLink() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        let segments = presentation.subtitleSegments(displayName: "  Lane A  ")
+
+        XCTAssertEqual(segments.plainText, "send ·")
+        let link = try XCTUnwrap(segments.link)
+        XCTAssertEqual(link.sessionID, firstID)
+        XCTAssertEqual(link.label, "Lane A")
+        XCTAssertEqual(presentation.subtitle(displayName: "  Lane A  "), "send · Lane A")
+    }
+
+    func testSingleTargetSubtitleSegmentFallsBackToShortIdentifier() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        for displayName in [nil, "   "] {
+            let link = try XCTUnwrap(presentation.subtitleSegments(displayName: displayName).link)
+            XCTAssertEqual(link.sessionID, firstID)
+            XCTAssertEqual(link.label, AgentMonitorSessionIDFormatter.short(firstID))
+        }
+    }
+
+    func testSubtitleSegmentsStayPlainWithoutASingleTarget() throws {
+        let multi = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"wait","session_ids":["\#(firstID)","\#(secondID)"]}"#
+        ))
+        let multiSegments = multi.subtitleSegments(displayName: "Lane A")
+        XCTAssertNil(multiSegments.link)
+        XCTAssertEqual(multiSegments.plainText, "wait · Lane A (+1)")
+
+        let pendingCreate = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"create_lane","session_name":"Proposed"}"#
+        ))
+        let createSegments = pendingCreate.subtitleSegments()
+        XCTAssertNil(createSegments.link)
+        XCTAssertEqual(createSegments.plainText, "create_lane · Proposed")
+
+        let targetless = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"list"}"#))
+        let targetlessSegments = targetless.subtitleSegments()
+        XCTAssertNil(targetlessSegments.link)
+        XCTAssertEqual(targetlessSegments.plainText, "list")
+    }
+
+    func testCreateLaneLinkUsesReceiptNameAndLiveRename() throws {
+        let completed = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"create_lane","session_name":"Proposed"}"#,
+            resultJSON: #"{"structuredContent":{"result":"created","session_id":"\#(firstID)","session_name":"Actual"}}"#
+        ))
+        let initialLink = try XCTUnwrap(completed.subtitleSegments().link)
+        XCTAssertEqual(initialLink.label, "Actual")
+
+        let renamedLink = try XCTUnwrap(completed.subtitleSegments(displayName: "Renamed").link)
+        XCTAssertEqual(renamedLink.label, "Renamed")
+
+        let blankLiveNameLink = try XCTUnwrap(completed.subtitleSegments(displayName: "  ").link)
+        XCTAssertEqual(blankLiveNameLink.label, "Actual")
+    }
+
+    func testSubtitleLinkTooltipAndAccessibilityStrings() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        let link = try XCTUnwrap(presentation.subtitleSegments(displayName: "Lane A").link)
+
+        XCTAssertEqual(link.tooltip, "Open session “Lane A” (\(firstID.uuidString))")
+        XCTAssertEqual(link.accessibilityLabel, "Open linked agent session Lane A")
+        XCTAssertEqual(link.accessibilityValue, "Session ID \(firstID.uuidString)")
+    }
+
+    func testSubtitleLinkTreatsLiteralSeparatorAndMarkdownCharactersAsPlainText() throws {
+        let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(
+            argsJSON: #"{"op":"send","session_id":"\#(firstID)"}"#
+        ))
+        let label = "Alpha · *Beta*"
+        let segments = presentation.subtitleSegments(displayName: label)
+
+        XCTAssertEqual(segments.link?.label, label)
+        XCTAssertEqual(presentation.subtitle(displayName: label), "send · \(label)")
+    }
+}
+
+@MainActor
+final class AgentSessionLinkToolCardActivationTests: XCTestCase {
+    private final class ActivationRecorder {
+        var press: (() -> Void)?
+        var navigatedIDs: [UUID] = []
+    }
+
+    private struct ActivationStyle: PrimitiveButtonStyle {
+        let recorder: ActivationRecorder
+        let mounted: XCTestExpectation
+
+        func makeBody(configuration: Configuration) -> some View {
+            PlainButtonStyle().makeBody(configuration: configuration)
+                .onAppear {
+                    recorder.press = { configuration.trigger() }
+                    mounted.fulfill()
+                }
+        }
+    }
+
+    func testPendingCardNameActivationNavigatesToExplicitTargetOnce() async throws {
+        let target = UUID()
+        let item = AgentChatItem.toolCall(name: "agent_session_link", argsJSON: #"{"op":"send","session_id":"\#(target)"}"#)
+        try await assertNameActivation(item, target: target)
+    }
+
+    func testCompletedCardNameActivationNavigatesWithoutTogglingDisclosure() async throws {
+        let target = UUID()
+        let item = AgentChatItem.toolResult(
+            name: "agent_session_link",
+            argsJSON: #"{"op":"send","session_id":"\#(target)"}"#,
+            resultJSON: #"{"session_id":"\#(UUID())"}"#,
+            isError: false
+        )
+        try await assertNameActivation(item, target: target)
+    }
+
+    private func assertNameActivation(_ item: AgentChatItem, target: UUID) async throws {
+        let recorder = ActivationRecorder()
+        let mounted = expectation(description: "Session name Button mounted in the routed card")
+        let navigated = expectation(description: "Session name Button requested navigation")
+        let scope = AgentTranscriptDisclosureScope(store: AgentTranscriptUIStore(), workspaceID: nil, tabID: UUID(), itemID: item.id)
+        let card = item.kind == .toolCall ? ToolCardRouter.callView(for: item) : ToolCardRouter.resultView(for: item)
+        let host = NSHostingView(
+            rootView: card
+                .environment(\.agentSessionLinkButtonStyle, ActivationStyle(recorder: recorder, mounted: mounted))
+                .environment(\.navigateToLoadedAgentSession) { id in
+                    recorder.navigatedIDs.append(id)
+                    navigated.fulfill()
+                }
+                .environment(\.agentTranscriptDisclosureScope, scope)
+                .frame(width: 640, alignment: .leading)
+        )
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 200), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            recorder.press = nil
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [mounted], timeout: 3)
+        let press = try XCTUnwrap(recorder.press)
+        XCTAssertFalse(scope.hasChoice(for: "UnknownToolResultCard"))
+        press()
+        await fulfillment(of: [navigated], timeout: 3)
+        XCTAssertEqual(recorder.navigatedIDs, [target])
+        XCTAssertFalse(scope.hasChoice(for: "UnknownToolResultCard"), "Name activation must not toggle disclosure")
     }
 }
