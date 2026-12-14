@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared

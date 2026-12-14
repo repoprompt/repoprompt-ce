@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import Logging
 import RepoPromptAgentRuntime
+import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptProcess

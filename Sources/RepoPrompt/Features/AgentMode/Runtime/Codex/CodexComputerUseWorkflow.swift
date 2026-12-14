@@ -1,6 +1,7 @@
 import Foundation
 import OSLog
 import RepoPromptAgentRuntime
+import RepoPromptCodexProvider
 import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore

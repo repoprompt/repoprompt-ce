@@ -572,7 +572,7 @@ def render_report(
             "",
             "Version-coupled surfaces requiring one reviewed rotation change include:",
             "- `Vendor/Codex/manifest.json` and `Scripts/codex_runtime_artifact.py`.",
-            "- `Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/Shared/CodexRuntimeAuthority.swift` and its focused tests.",
+            "- `Sources/RepoPromptCodexProvider/CodexRuntimeAuthority.swift` and its focused tests.",
             "- `Scripts/Fixtures/codex-app-server-contract.json` and `.github/workflows/ci.yml`.",
             "- `docs/releasing.md`, `Scripts/codex_vendor_guardrails.sh`, and Codex legal inventory files.",
             "",

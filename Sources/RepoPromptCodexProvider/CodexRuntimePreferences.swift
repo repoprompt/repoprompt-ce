@@ -5,33 +5,38 @@ import Foundation
 /// An absent selection is retained as `.inherited` only so Settings can explain that a legacy
 /// environment override was ignored. Runtime resolution treats absence as bundled; the runtime
 /// authority owns executable validation, while this type only normalizes and stores user choice.
-enum CodexRuntimePreferences {
-    enum Selection: Equatable {
+package enum CodexRuntimePreferences {
+    package enum Selection: Equatable {
         case inherited
         case bundled
         case external(path: String)
         case invalidExternalPreference
     }
 
-    struct RuntimeSelectionProjection: Equatable {
-        let active: Selection
-        let pending: Selection
+    package struct RuntimeSelectionProjection: Equatable {
+        package let active: Selection
+        package let pending: Selection
 
-        var changesAfterRelaunch: Bool {
+        package init(active: Selection, pending: Selection) {
+            self.active = active
+            self.pending = pending
+        }
+
+        package var changesAfterRelaunch: Bool {
             !CodexRuntimePreferences.areSemanticallyEquivalent(active, pending)
         }
     }
 
     /// Returns the process-active choice from the single runtime authority. Pending choices only
     /// become active in the next process, including when Settings opens before any client.
-    static var activeSelection: Selection {
+    package static var activeSelection: Selection {
         CodexRuntimeAuthority.currentLaunchSnapshot().selection
     }
 
     private static let selectionModeKey = "codexRuntimeSelectionMode"
     private static let executablePathKey = "codexRuntimeExecutablePath"
 
-    static func selection(defaults: UserDefaults = .standard) -> Selection {
+    package static func selection(defaults: UserDefaults = .standard) -> Selection {
         switch defaults.string(forKey: selectionModeKey) {
         case "bundled":
             .bundled
@@ -43,14 +48,14 @@ enum CodexRuntimePreferences {
         }
     }
 
-    static func runtimeSelectionProjection(
+    package static func runtimeSelectionProjection(
         active: Selection = activeSelection,
         pending: Selection = selection()
     ) -> RuntimeSelectionProjection {
         RuntimeSelectionProjection(active: active, pending: pending)
     }
 
-    static func areSemanticallyEquivalent(_ lhs: Selection, _ rhs: Selection) -> Bool {
+    package static func areSemanticallyEquivalent(_ lhs: Selection, _ rhs: Selection) -> Bool {
         switch (lhs, rhs) {
         case (.inherited, .bundled), (.bundled, .inherited):
             true
@@ -59,7 +64,7 @@ enum CodexRuntimePreferences {
         }
     }
 
-    static func setSelection(_ selection: Selection, defaults: UserDefaults = .standard) {
+    package static func setSelection(_ selection: Selection, defaults: UserDefaults = .standard) {
         switch selection {
         case .inherited:
             defaults.removeObject(forKey: selectionModeKey)
