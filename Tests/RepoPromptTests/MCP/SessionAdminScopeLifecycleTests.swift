@@ -5144,6 +5144,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         var rejectedArchiveSessionIDs: Set<UUID> = []
         /// Models the production carrier rejecting a write while its mutation context is closed.
         var rejectedRenameSessionIDs: Set<UUID> = []
+        var carrierTabs: [UUID: UUID] = [:]
         /// Run state of the same session in another window (production aggregates every window).
         var otherWindowRunStates: [UUID: DomainDelegationScopeTargetState] = [:]
         /// Runs inside each per-session stash, at its suspension point before the commit-time check.
@@ -5155,7 +5156,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             group: String? = nil, archived: Bool = false, run: DomainDelegationScopeTargetState = .idle
         ) {
             states[id] = AgentSessionOrganizeState(
-                sessionID: id, workspaceID: workspace, tabID: UUID(), name: name, isArchived: archived,
+                sessionID: id, workspaceID: workspace, tabID: carrierTabs[id] ?? UUID(), name: name, isArchived: archived,
                 isPinned: pinned, pinnedOrder: pinnedOrder, sidebarGroup: group, sidebarGroupOrder: group == nil ? nil : 0,
                 runState: run
             )
@@ -5413,6 +5414,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             tabBindings.sessions[tab] = overseer
             frontDoor.registerOrganizingHandlers(backend: organizer, links: links)
             provenance.add(overseer, parent: nil, workspace: workspace)
+            organizer.carrierTabs[overseer] = tab
             organizer.add(overseer, workspace: workspace, name: "Overseer")
         }
 
@@ -5631,6 +5633,23 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         XCTAssertEqual(rejectedItem["status"], .string("failed"))
         XCTAssertEqual(rejectedItem["reason"], .string("mutation_rejected"))
         XCTAssertEqual(fixture.organizer.states[caller]?.name, "Original")
+    }
+
+    func testUnscopedSelfRenameRejectsAStaleCallerTab() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        fixture.organizer.carrierTabs[caller] = UUID()
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Moved")
+        for preview in [true, false] {
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string("New"),
+                "preview": .bool(preview)
+            ])
+            let row = try XCTUnwrap(reply["items"]?.arrayValue?.single?.objectValue)
+            XCTAssertEqual(row["reason"], .string("session_moved"))
+            if preview { XCTAssertEqual(row["title"], .string(caller.uuidString)) }
+            XCTAssertEqual(fixture.organizer.states[caller]?.name, "Moved")
+        }
     }
 
     func testUnscopedSelfRenameIdempotencyReplaysAndConflicts() async throws {

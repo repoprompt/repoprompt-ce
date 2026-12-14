@@ -1139,9 +1139,22 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let fixture = try await Fixture.make()
             do {
-                let reply = try await fixture.call("rename", [
-                    "session_id": .string("self"), "name": .string("Inherent caller name")
-                ])
+                let session = fixture.window.agentModeViewModel.session(for: fixture.callerTab.id)
+                let original = session.subscriptionAccountBinding
+                defer { session.subscriptionAccountBinding = original }
+                let arguments: [String: Value] = [
+                    "session_id": .string("self"), "name": .string("Inherent caller name"),
+                    "idempotency_key": .string("carrier-write")
+                ]
+                session.subscriptionAccountBinding = .detached
+                let rejected = try await fixture.call("rename", arguments)
+                XCTAssertEqual(rejected["changed_count"], .int(0))
+                XCTAssertEqual(rejected["items"]?.arrayValue?.first?.objectValue?["reason"], .string("mutation_rejected"))
+                let unchanged = try fixture.workspace()
+                XCTAssertEqual(unchanged.composeTabs.first { $0.id == fixture.callerTab.id }?.name, fixture.callerTab.name)
+                session.subscriptionAccountBinding = original
+                let reply = try await fixture.call("rename", arguments)
+                XCTAssertNotEqual(reply["idempotent_replay"], .bool(true))
                 XCTAssertEqual(reply["result"], .string("applied"))
                 XCTAssertEqual(reply["changed_count"], .int(1))
                 XCTAssertNil(reply["undo_token"], "inherent self-rename has no scope generation for undo")
@@ -1163,6 +1176,26 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
 
     private func windowSelection(_ window: WindowState) -> UUID? {
         window.promptManager.activeComposeTabID
+    }
+
+    func testRenameUndoConfirmsNormalizedSidebarTitle() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let fixture = try await Fixture.make()
+            do {
+                fixture.window.promptManager.renameComposeTab(fixture.targetTab.id, to: "Previous  title")
+                let before = try fixture.workspace()
+                XCTAssertEqual(before.composeTabs.first { $0.id == fixture.targetTab.id }?.name, "Previous  title")
+                let rename = try await fixture.call("rename", ["name": .string("Agent title")])
+                let undo = try await fixture.undo(rename)
+                XCTAssertEqual(undo["result"], .string("undone"))
+                XCTAssertEqual(undo["changed_count"], .int(1))
+                try fixture.assertTarget(name: "Previous title", pinned: false, group: nil)
+                await fixture.cleanup()
+            } catch {
+                await fixture.cleanup()
+                throw error
+            }
+        }
     }
 
     func testRenameUndoPreservesLaterSidebarEditInsteadOfClobberingIt() async throws {

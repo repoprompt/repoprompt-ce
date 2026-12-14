@@ -403,7 +403,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
 
     // MARK: - Inherent self-rename
 
-    /// Exact `session_id` equality is the whole authorization boundary. This is deliberately narrower
+    /// Exact session and caller tab identity are both required. This is deliberately narrower
     /// than ordinary administration: no targets/filter combinators, no confirmation token, no scope
     /// synthesis, and no undo token (undo tokens are scope-generation-bound). It reuses the organizing
     /// backend so replicated carriers and loaded-state checks fail closed exactly like scoped rename.
@@ -432,6 +432,8 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         let before = backend.state(of: callerSessionID)
         let inactive: AgentSessionAdminItemResult? = if before == nil {
             .init(sessionID: callerSessionID, status: .skipped, reason: "workspace_not_loaded")
+        } else if before?.tabID != request.callerTabID {
+            .init(sessionID: callerSessionID, status: .skipped, reason: "session_moved")
         } else if before?.isArchived == true {
             .init(sessionID: callerSessionID, status: .skipped, reason: "archived")
         } else if before?.name == name {
@@ -442,7 +444,8 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
 
         if request.preview {
             var item = inactive?.value.objectValue ?? ["session_id": .string(callerSessionID.uuidString)]
-            item["title"] = .string(before?.name ?? callerSessionID.uuidString)
+            let title = before?.tabID == request.callerTabID ? before?.name : nil
+            item["title"] = .string(title ?? callerSessionID.uuidString)
             item["effect"] = .string(inactive == nil ? "Rename to \u{201C}\(name)\u{201D}" : "No change")
             return .completed(.object([
                 "result": .string("preview"),
