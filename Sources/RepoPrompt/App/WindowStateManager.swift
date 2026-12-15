@@ -1,6 +1,5 @@
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
-import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -15,6 +14,7 @@ import RepoPromptShared
 import Combine
 import Foundation
 import KeyboardShortcuts
+import RepoPromptDomainRuntime
 import SwiftUI
 
 struct WindowSessionSnapshot: Codable, Equatable {
