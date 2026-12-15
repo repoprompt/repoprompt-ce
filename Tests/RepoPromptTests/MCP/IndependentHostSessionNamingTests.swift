@@ -5,7 +5,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptShared
-import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 #if DEBUG
@@ -640,6 +640,26 @@ import XCTest
     @MainActor
     final class IndependentHostContextCommitProjectionTests: XCTestCase {
         func testHostContextCommitSurvivesOwningWindowProjectionAndSave() async throws {
+            try await verifyProjection(.discovery)
+        }
+
+        func testSelectionOnlyCommitPreservesEditsMadeDuringPersistence() async throws {
+            try await verifyProjection(.selectionWhileEditing)
+        }
+
+        func testDiscoveryPreservesAChangedEditorWhileAdoptingItsSelection() async throws {
+            try await verifyProjection(.discoveryWhileEditing)
+        }
+
+        func testOverlappingSelectionCannotEraseThePendingDiscoveryCommit() async throws {
+            try await verifyProjection(.overlap)
+        }
+
+        private enum Update {
+            case discovery, selectionWhileEditing, discoveryWhileEditing, overlap
+        }
+
+        private func verifyProjection(_ update: Update) async throws {
             try await MCPSharedServerTestLease.shared.withLease { _ in
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
                 let runtime = AppDomainRuntimeComposition.shared.runtime
@@ -722,47 +742,127 @@ import XCTest
                     session.installRunID(UUID())
                     attempts.append((session, session.beginRunAttempt(source: "host context commit projection")))
 
-                    // The production host commit used by context_builder discovery.
                     let newPrompt = "Prompt written by context_builder discovery"
                     let newSelection = StoredSelection(selectedPaths: ["/fixture/Sources/Discovered.swift"])
-                    // Settle the window's own unsaved fixture state so only the host commit differs.
-                    _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    let editing = update == .selectionWhileEditing || update == .discoveryWhileEditing
+                    let typedText = "Still typing this prompt"
+                    let typedName = "Custom window name"
+                    let coordinator = try XCTUnwrap(window.workspaceManager.selectionCoordinator)
+                    window.workspaceManager.markWorkspaceDirty(workspaceID: workspace.id)
+                    let initialSave = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    XCTAssertEqual(initialSave.workspaceID, workspace.id, initialSave.diagnosticCategory)
                     await window.workspaceManager.debugDrainScheduledSaves()
                     events.removeAll()
                     let rawSnapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
                     let snapshot = try XCTUnwrap(rawSnapshot)
                     let command = try XCTUnwrap(SessionAdminWindows.command(for: sessionID))
-                    let receipt = try await activation.commitHostContext(
-                        selection: newSelection, previous: tab.selection, prompt: newPrompt,
-                        in: snapshot, command: command, connectionID: UUID(), validatesOrigin: { true }
-                    )
-                    XCTAssertNotNil(receipt)
-                    let committed = try await canonicalTab()
-                    XCTAssertEqual(committed.tab.promptText, newPrompt)
-
-                    try await AsyncTestWait.waitUntil("presenting window adopts the host commit") {
-                        windowTab()?.promptText == newPrompt
+                    let before = try await canonicalTab().tab
+                    let mirrorsBefore = coordinator.selectionMirrorDebugSnapshot().workersCreated
+                    var validations = 0
+                    var competingWrite: Task<Void, Never>?
+                    let validate: @MainActor @Sendable () async -> Bool = {
+                        validations += 1
+                        // The second check is inside the mutation gate, before durable IO.
+                        // The editor has advanced beyond the tab's last captured text.
+                        if update == .overlap, validations == 2 {
+                            // Hold the first write inside the authority gate until a second
+                            // writer has read exactly the same canonical snapshot.
+                            let admitted = XCTestExpectation(description: "second writer saw the original snapshot")
+                            competingWrite = Task { @MainActor in
+                                do {
+                                    _ = try await activation.commitHostSelection(
+                                        StoredSelection(selectedPaths: ["/fixture/Later.swift"]),
+                                        replacing: before.selection, in: snapshot, command: command, connectionID: UUID(),
+                                        validatesOrigin: {
+                                            admitted.fulfill()
+                                            return true
+                                        }
+                                    )
+                                    XCTFail("Both writes used the same revision")
+                                } catch AgentHostWorkspaceResources.Failure.contextChanged {
+                                    // The first write owns this revision.
+                                } catch {
+                                    XCTFail("Unexpected overlapping write error: \(error)")
+                                }
+                            }
+                            let status = await XCTWaiter.fulfillment(of: [admitted], timeout: 3)
+                            XCTAssertEqual(status, .completed)
+                        }
+                        if editing, validations == 2, var current = windowTab() {
+                            current.name = typedName
+                            current.contextOverrides.useOverridePrompt = true
+                            current.contextOverrides.overridePromptText = "Window override"
+                            window.workspaceManager.updateComposeTabStoredOnly(current, inWorkspaceID: workspace.id)
+                            window.promptManager.promptText = typedText
+                        }
+                        return true
                     }
-                    XCTAssertEqual(windowTab()?.selection, newSelection)
-                    XCTAssertEqual(window.promptManager.promptText, newPrompt, "The presented tab's editor shows the committed prompt")
-                    XCTAssertFalse(
-                        events.contains { $0.reason == "stale_projection_reconciled" },
-                        "A host commit is not projection damage"
-                    )
 
-                    // The window's next save (the app's autosave) must not write a stale payload back.
-                    _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    let receipt: DomainWorkspaceSnapshot? = if update == .selectionWhileEditing {
+                        try await activation.commitHostSelection(
+                            newSelection, replacing: before.selection, in: snapshot, command: command,
+                            connectionID: UUID(), validatesOrigin: validate
+                        )
+                    } else {
+                        try await activation.commitHostContext(
+                            selection: newSelection, previous: before.selection, prompt: newPrompt, clearsPromptOverride: true,
+                            in: snapshot, command: command, connectionID: UUID(), validatesOrigin: validate
+                        )
+                    }
+                    XCTAssertNotNil(receipt)
+                    if update == .overlap {
+                        let attempted = try XCTUnwrap(competingWrite)
+                        await attempted.value
+                    }
+                    XCTAssertGreaterThanOrEqual(validations, 2)
+                    let committed = try await canonicalTab()
+                    XCTAssertEqual(committed.tab.promptText, update == .selectionWhileEditing ? before.promptText : newPrompt)
+
+                    try await AsyncTestWait.waitUntil("presenting window mirrors the host selection") {
+                        let mirror = coordinator.selectionMirrorDebugSnapshot()
+                        return windowTab()?.selection == newSelection && mirror.workersCreated > mirrorsBefore
+                            && mirror.workersExited == mirror.workersCreated
+                            && !window.workspaceManager.isSnapshotCommitSuspended(forTabID: tab.id)
+                    }
+                    XCTAssertEqual(window.promptManager.promptText, editing ? typedText : newPrompt)
+                    XCTAssertEqual(windowTab()?.promptText, editing ? typedText : newPrompt, "A capture suspended by the file mirror must still preserve the editor")
+                    if editing {
+                        XCTAssertEqual(windowTab()?.name, typedName)
+                        XCTAssertEqual(windowTab()?.contextOverrides.overridePromptText, "Window override")
+                    } else {
+                        XCTAssertEqual(windowTab()?.promptText, newPrompt)
+                        XCTAssertFalse(events.contains { $0.reason == "stale_projection_reconciled" })
+                    }
+
+                    // Require a real autosave. A skipped or rejected capture would leave the
+                    // host's canonical bytes untouched even if the editor were still stale.
+                    window.workspaceManager.markWorkspaceDirty(workspaceID: workspace.id)
+                    let nextSave = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    XCTAssertEqual(nextSave.workspaceID, workspace.id, String(describing: nextSave))
+                    if case .persisted = nextSave {} else { XCTFail("Expected a durable save, got \(nextSave)") }
                     await window.workspaceManager.debugDrainScheduledSaves()
                     let afterSave = try await canonicalTab()
-                    XCTAssertEqual(afterSave.tab.promptText, newPrompt)
+                    let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: fileURL))
+                    let savedTab = try XCTUnwrap(disk.composeTabs.first { $0.id == tab.id })
+                    XCTAssertEqual(savedTab.promptText, afterSave.tab.promptText)
+                    XCTAssertEqual(savedTab.name, afterSave.tab.name)
+                    XCTAssertEqual(savedTab.selection, afterSave.tab.selection)
+                    XCTAssertEqual(savedTab.contextOverrides, afterSave.tab.contextOverrides)
+                    XCTAssertEqual(afterSave.tab.promptText, editing ? typedText : newPrompt)
                     XCTAssertEqual(afterSave.tab.selection, newSelection)
-                    XCTAssertEqual(afterSave.contextRevision, committed.contextRevision, "Review mode requires an unchanged context revision")
+                    if editing {
+                        XCTAssertEqual(afterSave.tab.name, typedName)
+                        XCTAssertTrue(afterSave.tab.contextOverrides.useOverridePrompt)
+                        XCTAssertEqual(afterSave.tab.contextOverrides.overridePromptText, "Window override")
+                    } else {
+                        XCTAssertEqual(afterSave.contextRevision, committed.contextRevision, "Review mode requires an unchanged context revision")
+                    }
 
                     // Adoption is one-shot: a later unsaved window edit still wins over the same canonical bytes.
                     var edited = try XCTUnwrap(windowTab())
                     edited.promptText = "Unsaved window edit"
                     window.workspaceManager.updateComposeTabStoredOnly(edited)
-                    XCTAssertNil(activation.unadoptedHostContextCommit(for: edited), "An adopted commit must not be offered again")
+                    XCTAssertNil(activation.hostContextWrites(for: edited.id), "An adopted commit must not be offered again")
                 } catch {
                     await cleanup()
                     throw error

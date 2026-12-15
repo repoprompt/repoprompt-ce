@@ -805,15 +805,19 @@ extension WorkspaceManagerViewModel {
               active.activeComposeTabID == tabID
         else { return }
 
-        beginApplyingTabContext(forTabID: tabID)
-        defer { endApplyingTabContext(forTabID: tabID) }
+        // A coordinated mirror already fences the transient file UI. Keep editor
+        // saves available while the selection loads. An uncoordinated apply still
+        // needs the full suspension to avoid capturing a partial selection.
+        let suspendTab = selectionCoordinator?.isApplyingSelectionMirror != true
+        if suspendTab { beginApplyingTabContext(forTabID: tabID) }
+        defer { if suspendTab { endApplyingTabContext(forTabID: tabID) } }
         await fileManager.applyStoredSelection(selection)
         promptViewModel.tokenCountingViewModel.markDirty(.selection)
     }
 
     /// Publishes canonical selection for the exact tab; only the active tab updates the file UI.
     @MainActor
-    func applyStoredSelectionMirrorForReadFileAutoSelection(
+    func applyStoredSelectionMirror(
         for identity: WorkspaceSelectionIdentity
     ) async -> WorkspaceSelectionCoordinator.SelectionMirrorOutcome {
         guard !Task.isCancelled else { return .cancelled }

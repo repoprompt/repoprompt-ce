@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptApp
 @testable import RepoPromptWorkspaceContext
@@ -6,6 +7,42 @@ import XCTest
 #if DEBUG
     @MainActor
     final class WorkspaceReadSelectionMirrorTests: XCTestCase {
+        func testSelectionMirrorAllowsSavingThePresentedPromptWithTheCanonicalSelection() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let active = try XCTUnwrap(manager.activeWorkspace)
+                let tabID = try XCTUnwrap(active.activeComposeTabID)
+                manager.promptViewModel.loadComposeTabsFromWorkspace(active, syncPromptText: true)
+                XCTAssertEqual(manager.promptViewModel.activeComposeTabID, tabID)
+                let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: tabID)
+                let selection = StoredSelection(selectedPaths: [fixture.rootPaths[0] + "/README.md"])
+                var tab = try XCTUnwrap(manager.composeTab(for: identity))
+                tab.selection = selection
+                XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: identity.workspaceID))
+                let coordinator = WorkspaceSelectionCoordinator(workspaceManager: manager, store: fixture.files.workspaceFileContextStore)
+                manager.attachSelectionCoordinator(coordinator)
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == identity.workspaceID })
+                let text = "Edit while files are loading"
+                var observedMirror = false
+                var capture: ComposeTabState?
+                // Observe the first physical change synchronously, before the file UI settles.
+                let observation = fixture.files.$codemapAutoEnabled.dropFirst().sink { _ in
+                    guard coordinator.isApplyingSelectionMirror, !observedMirror else { return }
+                    observedMirror = true
+                    manager.promptViewModel.promptText = text
+                    capture = manager.captureActiveTabSnapshotForWorkspaceIndex(index, publishWorkingCapture: false)
+                }
+                defer { observation.cancel() }
+                let outcome = await manager.applyStoredSelectionMirror(for: identity)
+                XCTAssertEqual(outcome, .converged)
+                XCTAssertTrue(observedMirror)
+                let saved = try XCTUnwrap(capture)
+                XCTAssertEqual(saved.promptText, text)
+                XCTAssertEqual(saved.selection, selection)
+                XCTAssertEqual(manager.composeTab(for: identity)?.promptText, text)
+            }
+        }
+
         func testFocusChangeDuringMirrorPreservesIdentityAndCancellation() async throws {
             enum Transition: CaseIterable {
                 case background, backgroundSelectionChanged, activeSelectionABA, removed, cancelled
@@ -43,7 +80,7 @@ import XCTest
                         await gate.wait()
                     }
                     defer { manager.selectionMirrorWillApply = nil }
-                    let mirror = Task { await manager.applyStoredSelectionMirrorForReadFileAutoSelection(for: identity) }
+                    let mirror = Task { await manager.applyStoredSelectionMirror(for: identity) }
                     do {
                         try await fixture.awaitGateEvent(entered)
                         let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == identity.workspaceID })

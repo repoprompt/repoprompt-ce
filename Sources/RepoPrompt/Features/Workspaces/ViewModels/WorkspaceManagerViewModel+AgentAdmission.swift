@@ -939,7 +939,7 @@ extension WorkspaceManagerViewModel {
             {
                 promptViewModel.refreshComposeTabsFromWorkspace(refreshed)
             }
-            presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [])
+            presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [:])
             WorkspaceFileDecodeCache.shared.invalidate(url: snapshot.document.fileURL)
         }
 

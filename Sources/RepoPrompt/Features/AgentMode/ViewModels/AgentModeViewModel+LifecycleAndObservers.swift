@@ -684,7 +684,8 @@ extension AgentModeViewModel {
                     return nil
                 }
                 let liveSession: AgentTabSession?
-                var hostContextCommit: AgentSessionLifecycleAuthority.HostContextCommit?
+                var hostContextWrites: AgentSessionLifecycleAuthority.HostContextWrites?
+                var presentedHostPrompt: String?
                 if let sessionID, runtimeHost.workspaceActivation == nil, let local = sessions[tab.id],
                    local.activeAgentSessionID == sessionID, !local.qualifiedRestorationReadiness.isCreating
                 {
@@ -701,9 +702,17 @@ extension AgentModeViewModel {
                     // this window's selected workspace cannot override the actual presenter.
                     guard activation.lifecycleProjectionOwner === sessionIndexStore else { return nil }
                     liveSession = writer.session
-                    hostContextCommit = activation.unadoptedHostContextCommit(for: tab)
-                    if hostContextCommit != nil, !owners.contains(where: { $0 === activation }) {
-                        owners.append(activation)
+                    hostContextWrites = activation.hostContextWrites(for: tab.id)
+                    if hostContextWrites != nil {
+                        if !owners.contains(where: { $0 === activation }) { owners.append(activation) }
+                        if let workspaceManager, !workspaceManager.isSwitchingWorkspace,
+                           ownedWorkspaceID == workspace.id,
+                           let selected = workspaceManager.promptViewModel.presentedComposeTabSelection,
+                           selected.workspaceID == workspace.id, selected.tabID == tab.id,
+                           !workspaceManager.isSnapshotCommitSuspended(forTabID: tab.id)
+                        {
+                            presentedHostPrompt = workspaceManager.promptViewModel.promptText
+                        }
                     }
                 } else {
                     liveSession = nil
@@ -726,7 +735,7 @@ extension AgentModeViewModel {
                     isActive: workspace.activeComposeTabID == tab.id,
                     isPinned: tab.isPinned,
                     hasActiveRun: liveSession?.runState.isActive == true,
-                    hostContextCommit: hostContextCommit
+                    hostContextWrites: hostContextWrites, presentedHostPrompt: presentedHostPrompt
                 )
             }
         }

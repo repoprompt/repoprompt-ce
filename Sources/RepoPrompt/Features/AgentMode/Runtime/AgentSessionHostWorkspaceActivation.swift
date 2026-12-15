@@ -47,10 +47,7 @@ final class AgentSessionHostWorkspaceActivation {
     private var savedPrompt: (text: String, clearsOverride: Bool)?
     private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
-    /// Canonical context commits the presenting window has not adopted yet, by tab. The window's
-    /// lifecycle projection otherwise reads them as damage to its live carrier and writes its
-    /// stale payload back over them.
-    private var unadoptedHostContextCommitsByTabID: [UUID: AgentSessionLifecycleAuthority.HostContextCommit] = [:]
+    private var hostContextWritesByTabID: [UUID: AgentSessionLifecycleAuthority.HostContextWrites] = [:]
     private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
 
@@ -378,6 +375,7 @@ final class AgentSessionHostWorkspaceActivation {
               !workspace.composeTabsDecodeWasLossy,
               let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+        let previousTab = workspace.composeTabs[index]
         if let title { workspace.composeTabs[index].name = title }
         workspace.composeTabs[index].selection = selection
         if let prompt {
@@ -390,9 +388,11 @@ final class AgentSessionHostWorkspaceActivation {
         let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: snapshot.document.fileURL)
         // Register before the write: the window can observe the publication before this resumes.
         let commit = AgentSessionLifecycleAuthority.HostContextCommit(
-            sessionID: command.identity.sessionID, committedTab: workspace.composeTabs[index]
+            previousTab: previousTab, committedTab: workspace.composeTabs[index]
         )
-        unadoptedHostContextCommitsByTabID[tabID] = commit
+        guard hostContextWritesByTabID[tabID, default: .init()].begin(commit) else {
+            throw AgentHostWorkspaceResources.Failure.contextChanged
+        }
         let outcome = await authority.store.replaceWorkingContext(
             document: document, workspaceRevision: snapshot.revisions.workingRevision, contextRevision: context.revisions.workingRevision,
             connectionID: connectionID, validatesOrigin: validatesOrigin
@@ -401,28 +401,24 @@ final class AgentSessionHostWorkspaceActivation {
         guard outcome.errorCode == nil, let after = outcome.workspace,
               after.document.contentDigest == document.contentDigest
         else {
-            if unadoptedHostContextCommitsByTabID[tabID]?.id == commit.id {
-                unadoptedHostContextCommitsByTabID.removeValue(forKey: tabID)
-            }
+            hostContextWritesByTabID[tabID]?.finish(commit.id, succeeded: false)
+            if hostContextWritesByTabID[tabID]?.isEmpty == true { hostContextWritesByTabID[tabID] = nil }
             throw AgentHostWorkspaceResources.Failure.contextChanged
         }
+        hostContextWritesByTabID[tabID]?.finish(commit.id, succeeded: true)
         return after
     }
 
-    /// The newest host commit for `tab` that its presenting window still has to adopt. A window
-    /// payload that already shows it settles the commit, so later local edits stay protected.
-    func unadoptedHostContextCommit(for tab: ComposeTabState) -> AgentSessionLifecycleAuthority.HostContextCommit? {
-        guard let commit = unadoptedHostContextCommitsByTabID[tab.id] else { return nil }
-        guard !commit.matches(tab) else {
-            unadoptedHostContextCommitsByTabID.removeValue(forKey: tab.id)
-            return nil
-        }
-        return commit
+    func hostContextWrites(for tabID: UUID) -> AgentSessionLifecycleAuthority.HostContextWrites? {
+        hostContextWritesByTabID[tabID]
     }
 
     func settleHostContextCommits(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        unadoptedHostContextCommitsByTabID = unadoptedHostContextCommitsByTabID.filter { !ids.contains($0.value.id) }
+        for tabID in hostContextWritesByTabID.keys {
+            hostContextWritesByTabID[tabID]?.settle(ids)
+            if hostContextWritesByTabID[tabID]?.isEmpty == true { hostContextWritesByTabID[tabID] = nil }
+        }
     }
 
     enum HostTabNameCommitResult: Equatable {

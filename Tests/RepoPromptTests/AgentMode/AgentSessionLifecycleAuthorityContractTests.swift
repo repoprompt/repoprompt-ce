@@ -705,12 +705,15 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         hostCommitted.name = "Review PR"
         hostCommitted.promptText = "Discovery prompt"
         hostCommitted.selection = StoredSelection(selectedPaths: ["/repo/Discovered.swift"])
-        let commit = AgentSessionLifecycleAuthority.HostContextCommit(sessionID: session, committedTab: hostCommitted)
+        let commit = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: local, committedTab: hostCommitted)
+        var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(writes.begin(commit))
+        writes.finish(commit.id, succeeded: true)
         var projected = current
         projected.composeTabs = [hostCommitted]
 
         var committedClaim = claim(local, in: current)
-        committedClaim.hostContextCommit = commit
+        committedClaim.hostContextWrites = writes
         let adopted = AgentSessionLifecycleAuthority().reconcileProjection(
             projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [committedClaim]
         )
@@ -730,15 +733,133 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         XCTAssertTrue(repaired.adoptedHostContextCommitIDs.isEmpty)
 
         // A commit made for another session binding never projects through.
-        let foreign = AgentSessionLifecycleAuthority.HostContextCommit(sessionID: UUID(), committedTab: hostCommitted)
+        var otherSession = hostCommitted
+        otherSession.activeAgentSessionID = UUID()
+        let foreign = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: otherSession, committedTab: otherSession)
+        var foreignWrites = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(foreignWrites.begin(foreign))
         var foreignClaim = claim(local, in: current)
-        foreignClaim.hostContextCommit = foreign
+        foreignClaim.hostContextWrites = foreignWrites
         projected.composeTabs = [hostCommitted]
         let rejected = AgentSessionLifecycleAuthority().reconcileProjection(
             projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [foreignClaim]
         )
         XCTAssertEqual(try XCTUnwrap(rejected.workspaces.first).composeTabs, [local])
         XCTAssertTrue(rejected.adoptedHostContextCommitIDs.isEmpty)
+    }
+
+    func testHostSelectionAndDefaultRenameCanBeProjectedTogetherInEitherOrder() throws {
+        let local = ComposeTabState(name: "T1", activeAgentSessionID: UUID())
+        let selection = StoredSelection(selectedPaths: ["/repo/Discovery.swift"])
+        for renamedFirst in [true, false] {
+            var before = local
+            if renamedFirst { before.name = "Review" }
+            var after = before
+            after.selection = selection
+            let commit = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: before, committedTab: after)
+            var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+            XCTAssertTrue(writes.begin(commit))
+            writes.finish(commit.id, succeeded: true)
+            var canonical = after
+            canonical.name = "Review"
+
+            for title in ["T1", "My manual title"] {
+                var window = local
+                window.name = title
+                let current = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [window], activeComposeTabID: window.id)
+                var projected = current
+                projected.composeTabs = [canonical]
+                var live = claim(window, in: current)
+                live.hostContextWrites = writes
+                let result = AgentSessionLifecycleAuthority().reconcileProjection(
+                    projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [live]
+                )
+                let tab = try XCTUnwrap(result.workspaces.first?.composeTabs.first)
+                XCTAssertEqual(tab.name, window.hasDefaultName ? canonical.name : title)
+                XCTAssertEqual(tab.selection, selection)
+                XCTAssertEqual(result.adoptedHostContextCommitIDs, [commit.id])
+            }
+            var unrelated = canonical
+            unrelated.promptText = "Unrelated payload"
+            XCTAssertNil(writes.matching(unrelated))
+        }
+    }
+
+    func testHostContextAdoptsOnlyFieldsTheWindowHasNotChanged() {
+        let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
+        var updated = original
+        updated.selection = StoredSelection(selectedPaths: ["/repo/Host.swift"])
+        updated.promptText = "Host"
+        updated.name = "Generated title"
+        var local = original
+        local.promptText = "Window edit"
+        local.name = "Manual title"
+        local.contextOverrides.overridePromptText = "Local override"
+        let commit = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: original, committedTab: updated)
+        let merged = commit.applying(to: local)
+        local.selection = updated.selection
+        XCTAssertEqual(merged, local)
+
+        local = original
+        local.selection = StoredSelection(selectedPaths: ["/repo/Window.swift"])
+        let promptOnly = commit.applying(to: local)
+        updated.selection = local.selection
+        XCTAssertEqual(promptOnly, updated)
+    }
+
+    func testRejectedOverlappingHostWriteCannotRetireASuccessfulCommit() {
+        let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
+        var saved = original
+        saved.promptText = "Saved"
+        var rejected = saved
+        rejected.promptText = "Rejected"
+        let first = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: original, committedTab: saved)
+        let second = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: saved, committedTab: rejected)
+        var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(writes.begin(first))
+        XCTAssertFalse(writes.begin(second))
+        writes.finish(second.id, succeeded: false)
+        XCTAssertEqual(writes.matching(saved)?.id, first.id)
+        writes.finish(first.id, succeeded: true)
+
+        // A second attempt can now run. Even while it is pending the prior
+        // publication remains recognizable, including after a failed compare-and-swap.
+        XCTAssertTrue(writes.begin(second))
+        XCTAssertEqual(writes.matching(saved)?.id, first.id)
+        writes.finish(second.id, succeeded: false)
+        XCTAssertNil(writes.matching(rejected))
+        XCTAssertEqual(writes.matching(saved)?.id, first.id)
+        writes.settle([first.id])
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testConsecutiveHostProjectionsCanArriveBeforeOrAfterCompletion() throws {
+        let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
+        var first = original
+        first.promptText = "First"
+        var second = first
+        second.selection = StoredSelection(selectedPaths: ["/repo/Second.swift"])
+        let a = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: original, committedTab: first)
+        let b = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: first, committedTab: second)
+        var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(writes.begin(a))
+        writes.finish(a.id, succeeded: true)
+        XCTAssertTrue(writes.begin(b))
+
+        var separate = writes
+        separate.settle([a.id])
+        XCTAssertNil(separate.matching(first))
+        XCTAssertEqual(try XCTUnwrap(separate.matching(second)).applying(to: first), second)
+        separate.settle([b.id])
+        separate.finish(b.id, succeeded: true)
+        XCTAssertTrue(separate.isEmpty, "A late completion must not revive an adopted write")
+
+        XCTAssertEqual(try XCTUnwrap(writes.matching(second)).applying(to: original), second)
+        writes.finish(b.id, succeeded: true)
+        XCTAssertEqual(try XCTUnwrap(writes.matching(second)).applying(to: original), second)
+        XCTAssertNil(writes.matching(first))
+        writes.settle([b.id])
+        XCTAssertTrue(writes.isEmpty)
     }
 
     private func claim(_ tab: ComposeTabState, in workspace: WorkspaceModel) -> AgentSessionLifecycleAuthority.ProtectionClaim {

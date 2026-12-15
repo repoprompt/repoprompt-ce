@@ -1591,7 +1591,7 @@ extension MCPServerViewModel {
             return .converged
         }
         guard let workspaceManager, let workspaceID = key.workspaceID else { return .invalidated }
-        return await workspaceManager.applyStoredSelectionMirrorForReadFileAutoSelection(
+        return await workspaceManager.applyStoredSelectionMirror(
             for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
         )
     }
