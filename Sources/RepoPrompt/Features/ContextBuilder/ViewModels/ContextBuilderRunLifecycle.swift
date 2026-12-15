@@ -79,6 +79,8 @@ final class ContextBuilderRunRecord {
     let activityReporter: ContextBuilderMCPActivityReporter?
     let workspaceContext: ContextBuilderWorkspaceContext?
     let mcpConfiguration: ContextBuilderMCPRunConfiguration?
+    let discoveryDeadline: ContinuousClock.Instant?
+    private(set) var discoveryBudgetReached = false
 
     var providerModelOverride: String? {
         let raw = AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw(modelRaw, for: agentKind)
@@ -120,6 +122,7 @@ final class ContextBuilderRunRecord {
         modelParameterSelections: [ACPModelParameterSelection] = [],
         workspaceContext: ContextBuilderWorkspaceContext? = nil,
         mcpConfiguration: ContextBuilderMCPRunConfiguration? = nil,
+        discoveryDeadline: ContinuousClock.Instant? = nil,
         continuation: CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>? = nil,
         restoreConfiguration: (() -> Void)? = nil,
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
@@ -135,10 +138,44 @@ final class ContextBuilderRunRecord {
         self.modelParameterSelections = modelParameterSelections
         self.workspaceContext = workspaceContext
         self.mcpConfiguration = mcpConfiguration
+        self.discoveryDeadline = discoveryDeadline
         self.continuation = continuation
         self.restoreConfiguration = restoreConfiguration
         self.progressReporter = progressReporter
         self.activityReporter = activityReporter
+    }
+
+    /// Only a client deadline may end discovery early with a partial selection. Join
+    /// the provider reader before checking ownership and entering the normal commit.
+    func runDiscoveryStream(
+        routeIsCurrent: () async -> Bool,
+        operation: @escaping @MainActor () async throws -> ContextBuilderRunTerminalOutcome
+    ) async throws -> ContextBuilderRunTerminalOutcome {
+        try Task.checkCancellation()
+        guard let deadline = discoveryDeadline else { return try await operation() }
+        guard deadline > .now else { return .failed("No client call budget remains for discovery. Retry context_builder.") }
+        let outcome = try await withThrowingTaskGroup(of: ContextBuilderRunTerminalOutcome?.self) { group in
+            group.addTask { @MainActor in
+                try Task.checkCancellation()
+                guard deadline > .now else { return nil }
+                return try await operation()
+            }
+            group.addTask {
+                try await ContinuousClock().sleep(until: deadline)
+                return nil
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
+        }
+        try Task.checkCancellation()
+        if let outcome { return outcome }
+        let routed = await routeIsCurrent()
+        try Task.checkCancellation()
+        guard routed else {
+            return .failed("Context Builder reached the client call budget before its MCP route connected. Retry context_builder.")
+        }
+        discoveryBudgetReached = true
+        return .completed
     }
 
     func reportProgress(_ phase: ContextBuilderMCPProgressPhase) async {

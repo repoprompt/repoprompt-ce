@@ -3,6 +3,7 @@
     import Combine
     import Darwin
     @testable import RepoPromptApp
+    import RepoPromptCodexProvider
     @testable import RepoPromptDesignSystem
     import RepoPromptSettingsCore
     import SwiftUI
@@ -172,8 +173,369 @@
             XCTAssertGreaterThanOrEqual(long.rows, short.rows * 8, "The long fixture must expose its history to the renderer")
             XCTAssertEqual(long.viewport.width, short.viewport.width, accuracy: 0.5)
             XCTAssertEqual(long.viewport.height, short.viewport.height, accuracy: 0.5)
-            XCTAssertLessThanOrEqual(long.built, short.built + 5)
-            XCTAssertLessThanOrEqual(long.measured, short.measured + 5)
+            // The short history is small enough for exact layout, which builds every row. The long one
+            // must stay lazy and build only what is near the viewport.
+            XCTAssertTrue(TranscriptRowStackPolicy.usesExactLayout(rowCount: short.rows))
+            XCTAssertFalse(TranscriptRowStackPolicy.usesExactLayout(rowCount: long.rows))
+            XCTAssertGreaterThan(short.built, long.built)
+            XCTAssertGreaterThan(short.measured, long.measured)
+            XCTAssertLessThanOrEqual(long.built, 10)
+            XCTAssertLessThanOrEqual(long.measured, 10)
+        }
+
+        /// Reproduce a settled, tool-heavy transcript, including stored summaries, expandable
+        /// results and a specialized route. Keep the window hidden and dispatch through AppKit.
+        private static func collapsedToolResult(_ index: Int) -> AgentChatItem {
+            let read = index.isMultiple(of: 4)
+            let name = read ? "read_file" : "list_files"
+            let title = read ? "Read File" : "List Files"
+            let subtitle = read ? "Fixture\(index).swift • Lines 1-20 of 80" : "Fixture directory \(index) • 12 entries"
+            let raw = index % 4 == 1 ? """
+            {"status":"success","summary":"\(subtitle)","entries":["File.swift","Model.swift","View.swift"]}
+            """ : """
+            {"summary_only":true,"status":"success","summary_text":"\(subtitle)","render_summary":{"schema_version":1,"tool_name":"\(name)","title":"\(title)","subtitle":"\(subtitle)","status":"success"}}
+            """
+            return AgentChatItem(
+                id: id(index), timestamp: Date(timeIntervalSince1970: 1_800_000_000 + Double(index)),
+                kind: .toolResult, text: raw, toolName: name, toolInvocationID: id(index + 500),
+                toolArgsJSON: #"{"path":"Sources/Fixture\#(index)"}"#, toolResultJSON: raw,
+                toolIsError: false, sequenceIndex: index
+            )
+        }
+
+        func testCollapsedToolCardScrollTraversal() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1")
+            let source = (0 ..< 240).map { Self.collapsedToolResult($0) }
+            let tail = AgentChatItem(
+                id: Self.id(source.count), timestamp: Date(timeIntervalSince1970: 1_800_000_240),
+                kind: .assistant, text: "Finished listing fixture directories.", sequenceIndex: source.count
+            )
+            let recorder = Recorder()
+            var headers: [Date: Int] = [:]
+            let oldSink = AgentTranscriptTailRenderProbe.sink
+            let oldHeader = ToolCardHeaderProbe.sink
+            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
+            ToolCardHeaderProbe.sink = { date in
+                if let date { headers[date, default: 0] += 1 }
+            }
+            defer {
+                AgentTranscriptTailRenderProbe.sink = oldSink
+                ToolCardHeaderProbe.sink = oldHeader
+            }
+            let fixture = try await makeFixture(
+                turns: 1, recorder: recorder, mount: .uncompressed, sourceItems: source + [tail], isRunning: false
+            )
+            defer {
+                fixture.window.contentView = nil
+                fixture.window.close()
+            }
+            XCTAssertEqual(fixture.store.snapshot.renderEntries?.entries.count(where: { $0.item?.kind == .toolResult }), source.count)
+            let started = ProcessInfo.processInfo.systemUptime
+            fixture.window.contentView = fixture.host
+            // AppKit may replace its first clip during the initial layout. Wait
+            // for the current tail and clip to agree before moving the document.
+            await Self.runLoopTurn()
+            try await wait(fixture, seconds: 15, gate: "mounted idle transcript tail") {
+                recorder.attached(tail.id, window: fixture.window).contains { $0.enclosingScrollView != nil }
+            }
+            var transcriptScrollView: NSScrollView?
+            var observedBottom: RevealViewport?
+            var stableSince = ProcessInfo.processInfo.systemUptime
+            let diagnostic = {
+                "tailViews=\(recorder.attached(tail.id, window: fixture.window).count) " +
+                    "lastViewport=\(String(describing: observedBottom)) bottomGap=\(String(describing: observedBottom?.bottomGap))"
+            }
+            try await wait(fixture, seconds: 15, gate: "initial bottom anchor", diagnostics: diagnostic) {
+                guard let view = recorder.attached(tail.id, window: fixture.window).first(where: { !$0.visibleRect.isEmpty }),
+                      let scroll = view.enclosingScrollView,
+                      let viewport = RevealViewport(scrollView: scroll, window: fixture.window)
+                else {
+                    observedBottom = nil
+                    return false
+                }
+                if viewport != observedBottom {
+                    observedBottom = viewport
+                    stableSince = ProcessInfo.processInfo.systemUptime
+                }
+                guard abs(viewport.bottomGap) <= 32 else { return false }
+                transcriptScrollView = scroll
+                return ProcessInfo.processInfo.systemUptime - stableSince >= 0.4
+            }
+            let scrollView = try XCTUnwrap(transcriptScrollView)
+            let mountMS = (ProcessInfo.processInfo.systemUptime - started) * 1000
+            let viewport = try XCTUnwrap(RevealViewport(scrollView: scrollView, window: fixture.window))
+            let document = try XCTUnwrap(scrollView.documentView)
+            let clip = scrollView.contentView
+            let awayFromBottom: CGFloat = document.isFlipped ? -1 : 1
+            let bytes = try JSONEncoder().encode(source).count
+            let mounted = headers.count
+            let began = ProcessInfo.processInfo.systemUptime
+            var latencies: [Double] = []
+            var threadMS: [Double] = []
+            var distance: CGFloat = 0
+            func traverse(_ laps: Int) async throws {
+                for _ in 0 ..< laps {
+                    for direction in [awayFromBottom, -awayFromBottom] {
+                        let startY = clip.bounds.minY
+                        for _ in 0 ..< source.count {
+                            let origin = clip.bounds.origin
+                            let minY = document.bounds.minY
+                            let maxY = max(minY, document.bounds.maxY - clip.bounds.height)
+                            let targetY = min(max(origin.y + direction * floor(clip.bounds.height / 2), minY), maxY)
+                            guard abs(targetY - origin.y) > 1 else { break }
+                            let stepStarted = ProcessInfo.processInfo.systemUptime
+                            let cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                            clip.scroll(to: NSPoint(x: origin.x, y: targetY))
+                            scrollView.reflectScrolledClipView(clip)
+                            await withCheckedContinuation { continuation in
+                                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                                    continuation.resume()
+                                }
+                                CFRunLoopWakeUp(CFRunLoopGetMain())
+                            }
+                            fixture.host.layoutSubtreeIfNeeded()
+                            threadMS.append(Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu) / 1_000_000)
+                            latencies.append((ProcessInfo.processInfo.systemUptime - stepStarted) * 1000)
+                        }
+                        let displacement = (clip.bounds.minY - startY) * direction
+                        distance += displacement
+                        XCTAssertGreaterThan(displacement, viewport.viewportSize.height * 4)
+                        let final = try XCTUnwrap(RevealViewport(scrollView: scrollView, window: fixture.window))
+                        let edge = direction > 0 ? final.documentBounds.maxY - final.visible.maxY : final.visible.minY - final.documentBounds.minY
+                        XCTAssertLessThanOrEqual(abs(edge), 2)
+                        XCTAssertEqual(fixture.state.agentModeViewModel.ui.runInteraction.snapshot.runState, .completed)
+                    }
+                }
+            }
+            try await traverse(2)
+            let elapsed = ProcessInfo.processInfo.systemUptime - began
+            XCTAssertFalse(fixture.window.isVisible)
+            XCTAssertEqual(source.count(where: { recorder.bodies[$0.id] != nil }), source.count)
+            XCTAssertEqual(source.count(where: { headers[$0.timestamp] != nil }), source.count)
+            let ordered = latencies.sorted()
+            let cpu = threadMS.sorted()
+            let worst = try XCTUnwrap(cpu.last)
+            // Catch multi-second layout loops without turning machine load or
+            // descheduling into a wall-clock performance gate.
+            XCTAssertLessThan(worst, 1000, "One scroll step consumed a full second on the main thread")
+            print("COLLAPSED_TOOL_SCROLL rows=\(source.count) bytes=\(bytes) viewport=\(viewport.viewportSize) steps=\(ordered.count) distance=\(distance) mountMS=\(mountMS) mounted=\(mounted) elapsed=\(elapsed) headers=\(headers.count)/\(headers.values.reduce(0, +)) bodies=\(recorder.bodies.values.reduce(0, +)) p50MS=\(ordered[ordered.count / 2]) p95MS=\(ordered[ordered.count * 95 / 100]) maxMS=\(ordered.last ?? 0) threadMS=\(cpu.reduce(0, +)) p50CPU=\(cpu[cpu.count / 2]) p95CPU=\(cpu[cpu.count * 95 / 100]) maxCPU=\(worst) cache=\(ToolCardProjectionCache.shared.metricsSnapshot())")
+        }
+
+        /// Issue #2105 reproduces with a few hundred retained tool results but only a few dozen
+        /// visible entries. Resize the same settled view before scrolling across dissimilar rows.
+        func testScrollingSettledTranscriptKeepsDocumentHeightConstant() async throws {
+            let source = Self.transcriptItems()
+            let recorder = Recorder()
+            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
+            let fixture = try await makeFixture(
+                turns: Self.toolCounts.count, recorder: recorder, mount: .restored,
+                viewportHeight: 860, sourceItems: source, isRunning: false
+            )
+            let window = fixture.window
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+            let snapshot = fixture.store.snapshot
+            let entries = try XCTUnwrap(snapshot.renderEntries?.entries.count)
+            XCTAssertTrue(TranscriptRowStackPolicy.usesExactLayout(rowCount: entries))
+            let toolResults = fixture.state.agentModeViewModel.activeSession?.transcript.allActivities.filter { $0.itemKind == .toolResult } ?? []
+            XCTAssertEqual(toolResults.count, 278)
+            XCTAssertEqual(Set(toolResults.compactMap { $0.toolExecution?.toolName }), Set(Self.toolNames))
+            XCTAssertTrue(toolResults.allSatisfy { $0.toolExecution?.resultJSON?.contains("summary_only") == true })
+            XCTAssertGreaterThanOrEqual(snapshot.presentation.visibleBlocks.count(where: { $0.kind == .standaloneTool }), 8)
+
+            let last = try XCTUnwrap(source.last?.id)
+            window.contentView = fixture.host
+            var sizes: [CGFloat] = []
+            var transcript: NSScrollView?
+            for width: CGFloat in [1250, 840, 1250] {
+                window.setContentSize(NSSize(width: width, height: 860))
+                var previous: RevealViewport?
+                var lastChange = ProcessInfo.processInfo.systemUptime
+                try await wait(fixture, seconds: 15, gate: "settled mixed transcript at \(width)") {
+                    guard let scroll = recorder.attached(last, window: window).first?.enclosingScrollView,
+                          let viewport = RevealViewport(scrollView: scroll, window: window) else { return false }
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if viewport != previous {
+                        previous = viewport
+                        lastChange = now
+                    }
+                    if sizes.isEmpty, abs(viewport.bottomGap) > 32 { return false }
+                    transcript = scroll
+                    return now - lastChange >= 0.5
+                }
+                let scrollView = try XCTUnwrap(transcript)
+                let viewport = try XCTUnwrap(previous)
+                let height = viewport.documentBounds.height
+                XCTAssertGreaterThan(height, viewport.viewportSize.height * 3)
+                sizes.append(height)
+                try await traverseMixedRows(scrollView, height: height, entries: entries)
+            }
+            XCTAssertGreaterThan(sizes[1], sizes[0], "Narrower text must wrap onto additional lines")
+            XCTAssertEqual(sizes[2], sizes[0], accuracy: 1, "Returning to the original width must restore the document height")
+        }
+
+        private func traverseMixedRows(_ scrollView: NSScrollView, height: CGFloat, entries: Int) async throws {
+            let document = try XCTUnwrap(scrollView.documentView)
+            let isFlipped = document.isFlipped
+            var heights = height ... height
+            var worstStep: UInt64 = 0
+            var steps = 0
+            for delta in [60, -60] {
+                let towardMin = (delta > 0) == isFlipped
+                func gap() -> CGFloat {
+                    let visible = scrollView.documentVisibleRect
+                    return towardMin ? visible.minY - document.bounds.minY : document.bounds.maxY - visible.maxY
+                }
+                let initial = gap()
+                try sendWheel(0, phase: .began, to: scrollView)
+                while gap() > 1, steps < 2000 {
+                    let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                    try sendWheel(delta, phase: .changed, to: scrollView)
+                    await Self.runLoopTurn()
+                    worstStep = max(worstStep, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start)
+                    // Give AppKit idle time to prefetch between wheel events.
+                    try await Task.sleep(for: .milliseconds(4))
+                    let updated = document.bounds.height
+                    heights = min(heights.lowerBound, updated) ... max(heights.upperBound, updated)
+                    steps += 1
+                }
+                try sendWheel(0, phase: .ended, to: scrollView)
+                await Self.runLoopTurn()
+                XCTAssertLessThanOrEqual(abs(gap()), 1, "The wheel gesture did not reach its edge")
+                XCTAssertGreaterThan(initial - gap(), scrollView.contentSize.height, "The transcript must actually move")
+            }
+            print("TRANSCRIPT_SCROLL entries=\(entries) width=\(scrollView.contentSize.width) heights=\(heights) steps=\(steps) worstCPUms=\(Double(worstStep) / 1_000_000)")
+            XCTAssertLessThan(steps, 2000)
+            XCTAssertEqual(heights.lowerBound, height, accuracy: 1)
+            XCTAssertEqual(heights.upperBound, height, accuracy: 1)
+            XCTAssertLessThan(worstStep, 1_000_000_000, "One wheel event consumed a second of main-thread CPU")
+        }
+
+        func testGrowingPastExactLayoutLimitKeepsSelectedRowMounted() async throws {
+            let limit = TranscriptRowStackPolicy.exactLayoutRowLimit
+            let selected = limit - 1
+            let source = (0 ... limit).map { index in
+                AgentChatItem(
+                    id: Self.id(index), timestamp: Date(timeIntervalSince1970: 1_800_000_000 + Double(index)),
+                    kind: .user, text: index == selected ? Self.rich(index) : "Row \(index)", sequenceIndex: index
+                )
+            }
+            let recorder = Recorder()
+            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
+            let fixture = try await makeFixture(
+                turns: 1, recorder: recorder, mount: .uncompressed, sourceItems: Array(source.prefix(limit)), isRunning: false
+            )
+            defer {
+                fixture.window.contentView = nil
+                fixture.window.close()
+            }
+            let collapsed = revealSnapshot(from: fixture.store.snapshot, source: Array(source.prefix(limit)), expanded: false)
+            fixture.store.update(collapsed)
+            fixture.window.contentView = fixture.host
+            let id = source[selected].id
+            XCTAssertEqual(fixture.store.snapshot.renderEntries?.entries.count, limit)
+            // Select in the visible tail after the native scroll has finished
+            // revealing it. A measured offscreen text view can still be recycled.
+            var stable = 0
+            try await wait(fixture, seconds: 15, gate: "visible selection witness") {
+                guard self.hasRichWitness(id, in: fixture),
+                      let view = recorder.attached(id, window: fixture.window).first,
+                      let scroll = view.enclosingScrollView,
+                      let viewport = RevealViewport(scrollView: scroll, window: fixture.window),
+                      viewport.bottomGap <= 31, !view.visibleRect.isEmpty
+                else {
+                    stable = 0
+                    return false
+                }
+                stable += 1
+                return stable >= 3
+            }
+            let view = try XCTUnwrap(recorder.attached(id, window: fixture.window).first)
+            let range = NSRange(location: 1, length: 4)
+            view.setSelectedRange(range)
+            let next = revealSnapshot(from: collapsed, source: source, expanded: false)
+            XCTAssertEqual(next.renderEntries?.entries.count, limit + 1)
+            fixture.store.update(next)
+            let last = try XCTUnwrap(source.last?.id)
+            try await wait(fixture, seconds: 15, gate: "mounted overflow row") {
+                recorder.bodies[last] != nil
+            }
+            XCTAssertTrue(recorder.attached(id, window: fixture.window).contains { $0 === view })
+            XCTAssertEqual(view.selectedRange(), range)
+
+            let older = AgentChatItem(
+                id: Self.id(limit + 5), timestamp: Date(timeIntervalSince1970: 1_799_999_999),
+                kind: .user, text: "Older request", sequenceIndex: 0
+            )
+            var earlier = [older] + source
+            earlier[earlier.count - 1].text = "History visible"
+            let revealed = revealSnapshot(from: next, source: earlier, expanded: true)
+            fixture.store.update(revealed)
+            try await wait(fixture, seconds: 15, gate: "prepended history without remount") {
+                recorder.latestBody[last] == "History visible"
+            }
+            XCTAssertTrue(recorder.attached(id, window: fixture.window).contains { $0 === view })
+            XCTAssertEqual(view.selectedRange(), range)
+        }
+
+        private static let toolNames = ["read_file", "apply_edits", "file_search", "bash", "agent_explore", "get_file_tree", "file_actions"]
+        /// Tool results per turn. The final turn's newest results stay presented as standalone cards.
+        private static let toolCounts = [75, 27, 90, 36, 19, 7, 24]
+
+        private func sendWheel(_ deltaY: Int, phase: CGScrollPhase, to scrollView: NSScrollView) throws {
+            let event = try XCTUnwrap(CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(deltaY), wheel2: 0, wheel3: 0
+            ))
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+            try scrollView.scrollWheel(with: XCTUnwrap(NSEvent(cgEvent: event)))
+        }
+
+        private static func runLoopTurn() async {
+            await withCheckedContinuation { continuation in
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                    continuation.resume()
+                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
+        }
+
+        /// Long requests and answers around runs of collapsed tool results, as a restored session has them.
+        private static func transcriptItems() -> [AgentChatItem] {
+            var items: [AgentChatItem] = []
+            func append(_ kind: AgentChatItemKind, _ text: String, tool: String? = nil) {
+                let index = items.count
+                items.append(AgentChatItem(
+                    id: id(index), timestamp: Date(timeIntervalSince1970: 1_800_000_000 + Double(index)), kind: kind, text: text,
+                    toolName: tool, toolInvocationID: tool.map { _ in id(100_000 + index) },
+                    toolResultJSON: tool.map { summaryJSON(tool: $0, index: index) },
+                    toolIsError: tool.map { _ in false }, sequenceIndex: index
+                ))
+            }
+            for (turn, toolCount) in toolCounts.enumerated() {
+                append(.user, paragraphs([7, 2, 4, 3, 1, 1, 2][turn]))
+                append(.assistant, "Reading the synthetic sources first.")
+                for tool in 0 ..< toolCount {
+                    if tool > 0, tool % 25 == 0 { append(.assistant, "Checked another group of synthetic files.") }
+                    append(.toolResult, "", tool: toolNames[(turn + tool) % toolNames.count])
+                }
+                append(.assistant, paragraphs([14, 9, 12, 8, 5, 4, 10][turn]))
+            }
+            return items
+        }
+
+        private static func paragraphs(_ count: Int) -> String {
+            (0 ..< count).map { index in
+                "Synthetic paragraph \(index). " + String(repeating: "The placement of this row depends on its height. ", count: 3 + index * 5 % 9)
+            }.joined(separator: "\n\n")
+        }
+
+        private static func summaryJSON(tool: String, index: Int) -> String {
+            """
+            {"status":"success","summary_only":true,"render_summary":{"schema_version":1,"tool_name":"\(tool)","title":"Synthetic \(tool)","subtitle":"Synthetic\(index).swift","status":"success"}}
+            """
         }
 
         private struct RevealViewport: Equatable {
@@ -212,7 +574,8 @@
 
         private func revealSnapshot(
             from initial: AgentTranscriptUISnapshot,
-            source: [AgentChatItem]
+            source: [AgentChatItem],
+            expanded: Bool = true
         ) -> AgentTranscriptUISnapshot {
             var snapshot = initial
             // Supply an intentionally uncompressed presentation. The production retention policy
@@ -229,7 +592,7 @@
                 tabID: presentation.tabID, revision: presentation.revision + 1,
                 visibleBlocks: blocks, workingBlocks: blocks,
                 visibleRows: source, workingRows: source,
-                isTranscriptWindowExpanded: true, bindingsHydrated: presentation.bindingsHydrated,
+                isTranscriptWindowExpanded: expanded, bindingsHydrated: presentation.bindingsHydrated,
                 hydratedPersistentBinding: presentation.hydratedPersistentBinding,
                 hydratedBindingTransitionGeneration: presentation.hydratedBindingTransitionGeneration,
                 metadata: presentation.metadata
@@ -247,7 +610,7 @@
             let recorder = Recorder()
             AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
             defer { AgentTranscriptTailRenderProbe.sink = nil }
-            let fixture = try await makeFixture(turns: turns, recorder: recorder, deferMount: true, sourceItems: source)
+            let fixture = try await makeFixture(turns: turns, recorder: recorder, mount: .uncompressed, sourceItems: source)
             defer {
                 fixture.window.contentView = nil
                 fixture.window.close()
@@ -338,10 +701,11 @@
                     previousProgress = progress
                     lastProgressAt = now
                 }
-                return now - lastProgressAt >= 0.25
+                // Include the 300 ms restore deadline and the programmatic settle pass.
+                return now - lastProgressAt >= 0.4
             }
             let viewport = try XCTUnwrap(previousProgress).viewport.viewportSize
-            let rows = fixture.store.snapshot.presentation.visibleRows.count
+            let rows = try XCTUnwrap(fixture.store.snapshot.renderEntries?.entries.count)
             let built = recorder.bodies.count
             let measured = recorder.measuredRowCount
             let sizes = recorder.counts.values.reduce(0) { $0 + ($1["size"] ?? 0) }
@@ -507,6 +871,15 @@
             source[48].toolName = "bash"
             source[48].toolArgsJSON = "{}"
             source[48].toolResultJSON = "{\"output\":\"initial\",\"isRunning\":true}"
+            // The Bash card reads the live execution from its environment. SwiftUI
+            // can update that child without rebuilding the enclosing message bubble.
+            let bashID = source[48].id
+            var renderedOutput: String?
+            let previousProbe = BashResultCard.outputProbe
+            BashResultCard.outputProbe = { id, output in
+                if id == bashID { renderedOutput = output }
+            }
+            defer { BashResultCard.outputProbe = previousProbe }
             let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600, sourceItems: source)
             defer { fixture.window.contentView = nil
                 fixture.window.close()
@@ -515,10 +888,10 @@
             let tailID = fixture.source[49].id
             let ordinaryID = fixture.source[46].id
             let loginID = fixture.source[47].id
-            let bashID = fixture.source[48].id
             try await wait(fixture, seconds: 60, gate: "rich native witness") { self.hasRichWitness(userID, in: fixture) }
             try await wait(fixture, seconds: 5, gate: "settled error and bash bodies") {
-                recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage && recorder.bodies[bashID, default: 0] > 0
+                recorder.latestBody[ordinaryID] == "Ordinary settled error" && recorder.latestBody[loginID] == CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage
+                    && recorder.bodies[bashID, default: 0] > 0 && renderedOutput == "initial"
             }
             // A properly bound delayed save must not allocate another identity or replace
             // settled presentation rows. Exercise the same debounce path that exposed the
@@ -542,14 +915,19 @@
                 }
                 return ProcessInfo.processInfo.systemUptime - quietSince >= 0.22
             }
-            var next = fixture.store.snapshot
+            let next = fixture.store.snapshot
             let bash = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == bashID })
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == ordinaryID }?.text, source[46].text)
             XCTAssertEqual(next.presentation.visibleRows.first { $0.id == loginID }?.text, source[47].text)
-            var tail = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == tailID })
-            tail.text += " BASH_AND_ERROR_TAIL"
-            next = replacing(tail, in: next)
-            next.activeBashLiveExecutionByItemID[bashID] = .init(
+            // A projected conclusion is non-streaming. Editing it and copying it back
+            // into the source would make the next delta start a different row.
+            let tailIndex = try XCTUnwrap(session.items.firstIndex { $0.id == tailID })
+            let tail = session.items[tailIndex]
+            XCTAssertTrue(tail.isStreaming)
+            let expectedText = tail.text + " BASH_AND_ERROR_TAIL"
+            // Use the same owner for both changes. Updating the UI store alone lets a
+            // pending view-model publication overwrite the probe before SwiftUI draws.
+            session.setBashLiveExecution(.init(
                 executionKey: "synthetic-bash",
                 transcriptItemID: bashID,
                 toolName: "bash",
@@ -562,12 +940,19 @@
                 output: "updated output",
                 isSummaryOnly: false,
                 lastSignalAt: tail.timestamp
-            )
+            ))
             recorder.bodies = [:]
             recorder.counts = [:]
-            fixture.store.update(next)
-            try await wait(fixture, seconds: 5, gate: "tail and Bash refresh") {
-                recorder.latestBody[tailID]?.hasSuffix("BASH_AND_ERROR_TAIL") == true && recorder.bodies[bashID, default: 0] > 0
+            XCTAssertTrue(session.appendAssistantText(" BASH_AND_ERROR_TAIL", at: tailIndex))
+            vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation, publishActivePresentation: false)
+            vm.updateBindingsFromSession(session)
+            try await wait(fixture, seconds: 5, gate: "tail and Bash refresh", diagnostics: {
+                let current = fixture.store.snapshot
+                let live = current.activeBashLiveExecutionByItemID[bashID]?.executionKey
+                return "tail rendered=\(recorder.latestBody[tailID] == expectedText), live=\(live ?? "none"), Bash output=\(renderedOutput ?? "none")"
+            }) {
+                recorder.latestBody[tailID] == expectedText && renderedOutput == "updated output"
+                    && fixture.store.snapshot.activeBashLiveExecutionByItemID[bashID]?.output == "updated output"
             }
             XCTAssertEqual(recorder.bodies[ordinaryID, default: 0], 0)
             XCTAssertEqual(recorder.bodies[loginID, default: 0], 0)
@@ -580,7 +965,8 @@
             try await wait(fixture, seconds: 5, gate: "normal VM delta reaches attached native storage") {
                 recorder.attached(tailID, window: fixture.window).contains { $0.string.contains("NORMAL_VM_DELTA") }
             }
-            XCTAssertTrue(session.items.last?.text.hasSuffix("NORMAL_VM_DELTA") == true)
+            XCTAssertEqual(session.items.last?.id, tailID)
+            XCTAssertEqual(session.items.last?.text, expectedText + " NORMAL_VM_DELTA")
         }
 
         private enum Workload: String {
@@ -699,20 +1085,37 @@
             throw GateFailure(description: failure)
         }
 
+        private enum Mount { case sidebar, uncompressed, restored }
+
         private func makeFixture(
             turns: Int, recorder: Recorder, workload: Workload = .richConclusion,
-            deferMount: Bool = false, viewportHeight: CGFloat = 800, sourceItems: [AgentChatItem]? = nil
+            mount: Mount = .sidebar, viewportHeight: CGFloat = 800, sourceItems: [AgentChatItem]? = nil, isRunning: Bool = true
         ) async throws -> Fixture {
             _ = NSApplication.shared
             let state = WindowState(
                 agentModeViewModelFactory: { windowID, prompt, manager, server in
                     let vm = AgentModeViewModel(
                         testWindowID: windowID,
-                        codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
-                        claudeControllerFactory: { _, _, _, _ in MonitorFakeNativeController() },
-                        headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1) },
-                        acpProviderFactory: { _, _ in throw Refused.providerLaunch },
-                        acpControllerFactory: { _, _ in throw Refused.providerLaunch },
+                        codexControllerFactory: { _, _, _, _, _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked codexControllerFactory") }
+                            return LifecycleNoopCodexController(recorder: LifecycleRecorder())
+                        },
+                        claudeControllerFactory: { _, _, _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked claudeControllerFactory") }
+                            return MonitorFakeNativeController()
+                        },
+                        headlessProviderFactory: { _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked headlessProviderFactory") }
+                            return AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1)
+                        },
+                        acpProviderFactory: { _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked acpProviderFactory") }
+                            throw Refused.providerLaunch
+                        },
+                        acpControllerFactory: { _, _ in
+                            if !isRunning { XCTFail("Browsing the transcript invoked acpControllerFactory") }
+                            throw Refused.providerLaunch
+                        },
                         connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
                         mcpRunRoutingCleaner: { _, _, _ in },
                         mcpServerEnabler: { false },
@@ -723,7 +1126,10 @@
                     vm.workspaceManager = manager
                     return vm
                 },
-                contextBuilderProviderFactory: { _, _, _, _ in AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1) }
+                contextBuilderProviderFactory: { _, _, _, _ in
+                    if !isRunning { XCTFail("Browsing the transcript invoked contextBuilderProviderFactory") }
+                    return AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1)
+                }
             )
             ownedStates.append(state)
             await state.workspaceManager.awaitInitialized()
@@ -747,7 +1153,7 @@
             session.hasLoadedPersistedState = true
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             session.markCurrentBindingHydrated()
-            session.isTranscriptWindowExpanded = true
+            session.isTranscriptWindowExpanded = mount != .restored
             var source = sourceItems ?? Self.items(turns: turns)
             if workload == .shortNarration {
                 let index = source.count - 1
@@ -761,22 +1167,22 @@
                     sequenceIndex: source[index].sequenceIndex - 1
                 ), at: index)
             }
-            session.runState = .running
+            session.runState = isRunning ? .running : .completed
             session.items = source
             session.nextSequenceIndex = (source.last?.sequenceIndex ?? -1) + 1
-            vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+            vm.refreshDerivedTranscriptState(for: session, reason: mount == .restored ? .manualRefresh : .liveMutation)
             vm.updateBindingsFromSession(session)
-            guard vm.ui.runInteraction.snapshot.runState == .running else {
-                throw GateFailure(description: "live fixture did not publish running interaction")
+            guard vm.ui.runInteraction.snapshot.runState == (isRunning ? .running : .completed) else {
+                throw GateFailure(description: "fixture did not publish the expected run state")
             }
 
             let login = CodexManagedLoginAction(
                 ownerID: ObjectIdentifier(vm),
                 browser: { _ in throw Refused.providerLaunch }, deviceCode: { _ in throw Refused.providerLaunch }
             )
-            let store = deferMount ? AgentTranscriptUIStore() : vm.ui.transcript
+            let store = mount == .uncompressed ? AgentTranscriptUIStore() : vm.ui.transcript
             let parent: AnyView
-            if deferMount {
+            if mount != .sidebar {
                 // Publish once, before constructing the view. A retained-history snapshot followed
                 // by a full replacement gives the lazy stack two different initial scroll targets.
                 let initial = vm.ui.transcript.snapshot
@@ -785,7 +1191,9 @@
                 else {
                     throw GateFailure(description: "reveal requires a hydrated transcript for the selected tab")
                 }
-                store.update(revealSnapshot(from: initial, source: source))
+                if mount == .uncompressed {
+                    store.update(revealSnapshot(from: initial, source: source))
+                }
                 parent = AnyView(AgentModeChatDetailView(
                     agentModeVM: vm, transcriptUI: store, runInteractionUI: vm.ui.runInteraction,
                     statusPillsUI: vm.ui.statusPills, openContextDrawerFiles: {},
@@ -810,7 +1218,7 @@
             host.sizingOptions = []
             host.frame = window.contentLayoutRect
             host.autoresizingMask = [.width, .height]
-            if !deferMount {
+            if mount == .sidebar {
                 window.contentView = host
                 // Never order the window, activate the app, reassign rootView, or force drawing.
                 host.layoutSubtreeIfNeeded()

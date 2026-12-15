@@ -1374,9 +1374,15 @@ private actor ComposerRoutingBackend: DecisionService {
 }
 
 private final class ComposerRoutingCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
+    struct Submission: Equatable {
+        let text: String
+        let attachments: [AgentFileAttachment]
+        let expectedTurnID: String?
+    }
+
     private let lock = NSLock()
     private var models: [String?] = []
-    private var userTexts: [String] = []
+    private var submissions: [Submission] = []
     private var active = false
     private let stream = AsyncStream<CodexNativeSessionController.Event>.makeStream()
     var hasActiveThread: Bool {
@@ -1391,16 +1397,16 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
         lock.withLock { models }
     }
 
-    var submittedUserTexts: [String] {
-        lock.withLock { userTexts }
+    var submittedTurns: [Submission] {
+        lock.withLock { submissions }
     }
 
     func steerUserTurn(
         text: String,
-        attachments _: [AgentFileAttachment],
+        attachments: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
-        lock.withLock { userTexts.append(text) }
+        lock.withLock { submissions.append(.init(text: text, attachments: attachments, expectedTurnID: expectedTurnID)) }
         return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
     }
 
@@ -1417,14 +1423,14 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
 
     func startUserTurn(
         text: String,
-        attachments _: [AgentFileAttachment],
+        attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort _: String?,
         serviceTier _: String?
     ) async throws -> CodexTurnStartReceipt {
         lock.withLock {
             models.append(model)
-            userTexts.append(text)
+            submissions.append(.init(text: text, attachments: attachments, expectedTurnID: nil))
         }
         return CodexTurnStartReceipt(provisionalSubmissionID: "scope-preference-test")
     }
@@ -2291,7 +2297,7 @@ private extension AgentModeViewModel {
             : nil
         return AgentComposerProps(
             computerUse: computerUseComposerProps(session: session),
-            imageAttachmentNotice: imageAttachmentNotice,
+            imageAttachmentNotice: session?.imageAttachmentNotice,
             submitDisabledReason: composerSubmitDisabledReason(tabID: tabID, session: session),
             currentTabID: tabID,
             submitTarget: submitTarget,
@@ -2369,7 +2375,11 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
                     vm.updateBindingsFromSession(session)
                     settings.setAutoEffortEnabled(managed, commit: false)
                     settings.setModelRouterEnabled(managed, commit: false)
-                    XCTAssertEqual(vm.makeComposerProps(), vm.referenceCurrentComposerProps(), "\(agent) / \(state) / managed \(managed)")
+                    var expected = vm.referenceCurrentComposerProps()
+                    // The pre-queue projection has no queue capability. This fixture
+                    // has no ACP controller and no Codex Computer Use or compaction.
+                    expected.canQueueWhileRunning = state == .running && (agent == .claudeCode || agent == .codexExec)
+                    XCTAssertEqual(vm.makeComposerProps(), expected, "\(agent) / \(state) / managed \(managed)")
                     XCTAssertEqual(vm.makeStatusPillsSnapshot(), vm.referenceCurrentStatusSnapshot(), "Status \(agent) / \(state) / managed \(managed)")
                 }
             }
@@ -2399,9 +2409,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         vm.storeDraftText(for: foregroundID, "foreground untouched")
         actions.storeDraft(targetID, "newer typing", 0)
         vm.restoreComposerDraft(tabID: targetID, text: "rejected message\nnewer typing", message: "attachment refused", strategy: .replaceAlways)
-        vm.reportImageAttachmentBlocked(.agentBusy, tabID: targetID)
+        target.runState = .running
+        vm.reportAttachmentFailures(tabID: targetID, [.init(fileName: "image.png", reason: "Unreadable")])
         let props = AgentComposerProjection.props(vm: vm, subject: subject)
         XCTAssertEqual(props.imageAttachmentNotice?.tabID, targetID)
+        if let notice = props.imageAttachmentNotice {
+            actions.acknowledgeAttachmentNotice(notice)
+            XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: subject).imageAttachmentNotice)
+        }
         XCTAssertNil(AgentComposerProjection.props(vm: vm, subject: .tab(foregroundID)).imageAttachmentNotice)
         XCTAssertEqual(props.draftRestorationEvent?.tabID, targetID)
         XCTAssertEqual(props.draftRestorationEvent?.text, "rejected message\nnewer typing")
@@ -2678,7 +2693,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
 
@@ -2776,6 +2791,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
     /// before a pre-dispatch refusal must record an explicit `.notDispatched` diagnostic rather than
     /// failing silently.
     func testCanonicalMidTurnCodexComposerInputStreamingRefusalRecordsNotDispatchedDiagnostic() async throws {
+        try await assertStreamingRefusal(files: [])
+    }
+
+    func testCanonicalMidTurnCodexStopRestoresUnsentFileAboveNewerDraftAfterStreaming() async throws {
+        try await assertStreamingRefusal(files: [.init(source: .url("https://example.invalid/unsent.png"))])
+    }
+
+    private func assertStreamingRefusal(files: [AgentFileAttachment]) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalMidTurnCodexRefusal-\(UUID().uuidString)", isDirectory: true)
         let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
@@ -2840,7 +2863,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
         try await AsyncTestWait.waitUntil("project codex workspace") {
@@ -2874,6 +2897,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         // Hold Codex's serial dispatch gate so the mid-turn submission queues behind the active turn.
         let predecessorTicket = session.codexDispatchSerialGate.issueTicket()
         defer { session.codexDispatchSerialGate.finish(predecessorTicket) }
+        session.pendingFileAttachments = files
         let prompt = "Mid-turn Codex follow-up"
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex composer publishes submit target") {
@@ -2891,6 +2915,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertEqual(submission, .submitted)
         XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
 
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         // Simulate active-run streaming advancing `sourceItemsRevision` while the mid-turn input
         // is queued on the serial gate, then invalidate scheduled starts to force pre-dispatch refusal.
         let revisionBeforeStreaming = session.sourceItemsRevision
@@ -2911,9 +2936,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Refused mid-turn input must surface an explicit notDispatched diagnostic"
         )
+        XCTAssertEqual(session.pendingFileAttachments, files)
         XCTAssertEqual(
             agent.draftRuntime.text(for: sourceTab.id),
-            "Later unsent draft typing",
+            files.isEmpty ? "Later unsent draft typing" : prompt + "\nLater unsent draft typing",
             "Failed rollback must never clobber later user draft typing"
         )
         let compactedTranscript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .idle)
@@ -2927,6 +2953,28 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
     /// must dispatch the second input physically exactly once (no fictitious owner-change refusal)
     /// while keeping the composer claim free for subsequent user input.
     func testCanonicalMidTurnCodexQueuedInputReleasesComposerAndDispatchesExactlyOnce() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: false)
+    }
+
+    func testCanonicalMidTurnCodexComposerSteersNewFileOnceAndPreservesOriginalReservation() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true)
+    }
+
+    func testCodexBootstrapRefusalRestoresUnwrittenFileWithoutReplacingActiveReservation() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false)
+    }
+
+    func testCodexCancelledDuringBootstrapRestoresUnattemptedSerialFiles() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, bootstrapReady: false, cancelDuringSetup: true)
+    }
+
+    func testCodexCancelledInsideCoordinatorBeforeWriteRestoresSerialFiles() async throws {
+        try await assertCanonicalMidTurnCodexDispatch(withAttachment: true, cancelBeforeWrite: true)
+    }
+
+    private func assertCanonicalMidTurnCodexDispatch(
+        withAttachment: Bool, bootstrapReady: Bool = true, cancelDuringSetup: Bool = false, cancelBeforeWrite: Bool = false
+    ) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalMidTurnCodexPositive-\(UUID().uuidString)", isDirectory: true)
         let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
@@ -2991,7 +3039,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let created = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(created.disposition, .applied)
         try await AsyncTestWait.waitUntil("project codex row 1 workspace") {
@@ -3014,6 +3062,25 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let session = await agent.ensureSessionReady(tabID: sourceTab.id, expectedWorkspaceID: workspace.id)
         session.selectedAgent = .codexExec
 
+        var observerCancellations = 0
+        if cancelBeforeWrite {
+            host.codexCoordinator.testCodexSendObserverWaitEntered = {
+                observerCancellations += 1
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        defer { host.codexCoordinator.testCodexSendObserverWaitEntered = nil }
+        var bootstrapAttempts = 0
+        if !bootstrapReady {
+            agent.test_initializeRunService(mcpServerEnabler: {
+                bootstrapAttempts += 1
+                if cancelDuringSetup {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return true
+                }
+                return false
+            })
+        }
         let controller = ComposerRoutingCodexController()
         _ = try await controller.startOrResume(existing: nil, baseInstructions: "", model: "gpt-5.4", reasoningEffort: nil, serviceTier: nil)
         session.codexController = controller
@@ -3049,6 +3116,26 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             _ = session.endRunAttempt(ifCurrent: ownership, source: "codex-row1-positive")
         }
 
+        var files: [AgentFileAttachment] = []
+        if withAttachment {
+            let original = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+            let reservation = try XCTUnwrap(agent.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+            agent.attachmentRuntime.markAttachmentsConsumed(for: session, reservationID: reservation)
+            XCTAssertEqual(session.attachmentTurnState, .consumed(reservationID: reservation, attachments: [original]))
+
+            // Import a real managed copy and remove the source before dispatch.
+            let image = directory.appendingPathComponent("second.png")
+            let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+            try png.write(to: image)
+            await agent.attachFiles(tabID: session.tabID, urls: [image]).value
+            files = session.pendingFileAttachments
+            guard case let .localFile(path) = try XCTUnwrap(files.first).source else { return XCTFail("Expected managed image") }
+            XCTAssertNotEqual(path, image.path)
+            try FileManager.default.removeItem(at: image)
+            addTeardownBlock { try? FileManager.default.removeItem(atPath: path) }
+        }
+        let originalTurnState = session.attachmentTurnState
+
         // Hold Codex's serial dispatch gate while submitting the second input.
         let serialGate = session.codexDispatchSerialGate
         let predecessorTicket = serialGate.issueTicket()
@@ -3072,7 +3159,13 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             host.scope.linkExecution?.composerSubmitClaimIsCurrent(claim) ?? true,
             "Composer claim must be released immediately after handing the queued input to the active run"
         )
-        XCTAssertTrue(controller.submittedUserTexts.isEmpty)
+        XCTAssertTrue(controller.submittedTurns.isEmpty)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertEqual(session.attachmentTurnState, originalTurnState)
+        if !bootstrapReady || cancelBeforeWrite {
+            // Force a changed transcript so the receipt must classify the retained row.
+            session.appendItem(.assistant("Active turn is streaming", sequenceIndex: session.nextSequenceIndex))
+        }
 
         // Join the queued producer before checking the complete set of physical dispatches.
         let drainTicket = serialGate.issueTicket()
@@ -3088,8 +3181,26 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         serialGate.finish(predecessorTicket)
         try await AsyncTestWait.waitUntil("queued second input producer drains", timeout: 5) { drained }
         await drain.value
-        XCTAssertEqual(controller.submittedUserTexts, [secondPrompt])
-        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == secondPrompt }), 1)
+        if !bootstrapReady || cancelBeforeWrite {
+            XCTAssertEqual(observerCancellations, cancelBeforeWrite ? 1 : 0)
+            XCTAssertEqual(bootstrapAttempts, bootstrapReady ? 0 : 1)
+            XCTAssertTrue(controller.submittedTurns.isEmpty)
+            XCTAssertEqual(session.activeRunOwnership, ownership)
+            XCTAssertEqual(session.attachmentTurnState, originalTurnState)
+            XCTAssertEqual(session.pendingFileAttachments, files)
+            XCTAssertEqual(session.draftText, secondPrompt)
+            XCTAssertEqual(session.items.compactMap { $0.recoveryDiagnostic?.outcome }, ["notDispatched"])
+            XCTAssertEqual(session.items.filter { $0.kind == .user && $0.text == secondPrompt }.map(\.attachments), [files])
+            guard case let .localFile(path) = try XCTUnwrap(files.first).source else { return XCTFail("Expected file") }
+            XCTAssertFalse(try Data(contentsOf: URL(fileURLWithPath: path)).isEmpty)
+            return
+        }
+        let expectedText = AgentSessionProviderInputRuntime.renderProviderMessage(text: secondPrompt, attachments: files, agent: .codexExec)
+        XCTAssertEqual(controller.submittedTurns, [.init(text: expectedText, attachments: files, expectedTurnID: "row1-active-turn")])
+        XCTAssertEqual(session.items.filter { $0.kind == .user && $0.text == secondPrompt }.map(\.attachments), [files])
+        XCTAssertEqual(session.activeRunOwnership, ownership)
+        XCTAssertEqual(session.attachmentTurnState, originalTurnState)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
         XCTAssertFalse(
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Valid mid-turn queued input must not suffer a fictitious owner-change refusal"
@@ -3169,7 +3280,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         for workspace in [workspaceA, workspaceB] {
             _ = try await authority.create(
-                workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+                workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
             )
         }
         try await AsyncTestWait.waitUntil("project MCP effort workspaces") {
@@ -3252,12 +3363,29 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
     /// Host A after a presenter workspace switch A -> B, and a waiting-instruction rollback after
     /// switching A -> B must mutate only Host A without touching Workspace B.
     func testCanonicalHostWaitingInstructionReplyCompletesAndRollsBackAcrossWorkspaceSwitch() async throws {
+        try await assertWaitingReplyRollback(.none)
+    }
+
+    func testDeniedWaitingReplyRestoresFileAlongsideNewerDraftOnOriginalHost() async throws {
+        try await assertWaitingReplyRollback(.image)
+    }
+
+    func testDeniedWaitingReplyRestoresTaggedFileAlongsideNewerDraftOnOriginalHost() async throws {
+        try await assertWaitingReplyRollback(.tagged)
+    }
+
+    private enum WaitingAttachment { case none, image, tagged }
+
+    private func assertWaitingReplyRollback(_ attachment: WaitingAttachment) async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("CanonicalWaitingReplySwitch-\(UUID().uuidString)", isDirectory: true)
         let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
         let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
         try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let path = "WaitingNote.swift"
+        let contents = "let waitingReplyMarker = 417"
+        if attachment == .tagged { try Data(contents.utf8).write(to: repoA.appendingPathComponent(path)) }
         let runtime = MCPDomainRuntime(configuration: .init(
             mode: .app, profileIdentifier: "canonical-waiting-\(UUID().uuidString)", storageDirectory: directory,
             workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
@@ -3324,10 +3452,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
 
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         _ = try await authority.create(
-            workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+            workspaceA, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
         )
         _ = try await authority.create(
-            workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+            workspaceB, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
         )
         try await AsyncTestWait.waitUntil("project waiting workspaces A and B") {
             window.workspaceManager.workspace(withID: workspaceA.id) != nil
@@ -3369,6 +3497,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             sessionA.instructionWaitID == waitID1 && sessionA.instructionContinuation != nil
         }
 
+        if attachment == .tagged { agent.addPendingTaggedFile(tabID: tabA.id, relativePath: path) }
         var target1: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("submit target 1 ready") {
             target1 = agent.makeComposerSubmitTarget(tabID: tabA.id, session: sessionA)
@@ -3382,7 +3511,10 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             return XCTFail("Failed to claim waiting reply 1")
         }
         let submit1 = await agent.executePresentedComposerSubmitAttempt(text: "reply for host A", claim: claim1)
-        XCTAssertEqual(submit1, .submitted)
+        guard submit1 == .submitted else {
+            sessionA.codexDispatchSerialGate.finish(gate1)
+            return XCTFail("Waiting reply was not admitted: \(submit1)")
+        }
 
         // Switch presenter A -> B while reply is queued on Host A's serial gate.
         let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "waitingB", silent: true)
@@ -3398,7 +3530,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         sessionA.codexDispatchSerialGate.finish(gate1)
         let response1 = try await waitingTask1.value
         _ = sessionA.endRunAttempt(ifCurrent: waitOwnership1, source: "waiting-reply-1")
-        XCTAssertEqual(response1.text, "reply for host A")
+        if attachment == .tagged {
+            let delivered = try XCTUnwrap(response1.text)
+            XCTAssertTrue(delivered.contains("reply for host A"))
+            XCTAssertTrue(delivered.contains(contents))
+            XCTAssertTrue(sessionA.pendingTaggedFileAttachments.isEmpty)
+        } else {
+            XCTAssertEqual(response1.text, "reply for host A")
+        }
         XCTAssertEqual(sessionB.draftText, "Workspace B draft")
         XCTAssertTrue(sessionB.items.isEmpty)
 
@@ -3425,6 +3564,11 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             sessionA.instructionWaitID == waitID2 && sessionA.instructionContinuation != nil
         }
 
+        let files = attachment == .image ? [AgentFileAttachment(source: .url("https://example.invalid/reply.png"))] : []
+        sessionA.pendingFileAttachments = files
+        if attachment == .tagged { agent.addPendingTaggedFile(tabID: tabA.id, relativePath: path) }
+        let tags = sessionA.pendingTaggedFileAttachments
+        XCTAssertEqual(tags.map(\.relativePath), attachment == .tagged ? [path] : [])
         let target2 = try XCTUnwrap(agent.makeComposerSubmitTarget(tabID: tabA.id, session: sessionA))
         let attempt2 = AgentComposerSubmitAttempt(
             id: UUID(), target: target2, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "rolled back reply"
@@ -3434,8 +3578,14 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             return XCTFail("Failed to claim waiting reply 2")
         }
         let submit2 = await agent.executePresentedComposerSubmitAttempt(text: "rolled back reply", claim: claim2)
-        XCTAssertEqual(submit2, .submitted)
-        XCTAssertTrue(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" })
+        guard submit2 == .submitted else {
+            sessionA.codexDispatchSerialGate.finish(gate2)
+            return XCTFail("Second waiting reply was not admitted: \(submit2)")
+        }
+        let row = try XCTUnwrap(sessionA.items.last { $0.kind == .user && $0.text == "rolled back reply" })
+        XCTAssertEqual(row.attachments, files)
+        XCTAssertEqual(row.taggedFileAttachments, tags)
+        XCTAssertTrue(sessionA.pendingTaggedFileAttachments.isEmpty)
 
         // Switch presenter A -> B and invalidate continuation on Host A before releasing gate2.
         let switchedB2 = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "waitingB2", silent: true)
@@ -3445,11 +3595,19 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         AgentSessionInteractionRuntime.cancelPendingInstruction(for: sessionA)
         _ = try? await waitingTask2.value
 
+        XCTAssertTrue(sessionA.pendingFileAttachments.isEmpty)
+        if attachment != .none { sessionA.draftText = "newer typing" }
         sessionA.codexDispatchSerialGate.finish(gate2)
-        try await AsyncTestWait.waitUntil("Host A rolls back rejected waiting reply") {
+        try await AsyncTestWait.waitUntil("Host A settles rejected waiting reply") {
             !sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }
-                && hostA.scope.drafts.text(for: tabA.id) == "rolled back reply"
+                || sessionA.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" }
         }
+        XCTAssertEqual(hostA.scope.drafts.text(for: tabA.id), attachment != .none ? "rolled back reply\nnewer typing" : "rolled back reply")
+        XCTAssertEqual(sessionA.pendingFileAttachments, files)
+        XCTAssertEqual(sessionA.pendingTaggedFileAttachments, tags)
+        XCTAssertTrue(sessionB.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(sessionB.pendingTaggedFileAttachments.isEmpty)
+        if attachment == .none { XCTAssertFalse(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }) }
         XCTAssertEqual(sessionB.draftText, "Workspace B draft", "Host A rollback must never overwrite Workspace B draft")
         XCTAssertTrue(sessionB.items.isEmpty)
         XCTAssertTrue(agent.repromptUIStore.recoveries.isEmpty, "Workspace B presenter must not receive Host A recovery UI")

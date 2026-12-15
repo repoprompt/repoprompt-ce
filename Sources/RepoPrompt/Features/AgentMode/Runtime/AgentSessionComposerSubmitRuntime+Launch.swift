@@ -53,6 +53,9 @@ extension AgentSessionComposerSubmitRuntime {
         }
         let provider = session.selectedAgent
         let model = session.selectedModelRaw
+        // Waiting replies use a delivery receipt without registering a startup producer.
+        // Record the actual transfer so a delayed refusal can restore files above newer typing.
+        var releasedFiles = false
         return owner.messageDelivery.submit(
             publicationFailure: stale,
             publish: {
@@ -83,7 +86,7 @@ extension AgentSessionComposerSubmitRuntime {
                 )
             },
             restore: { [self] turn, message in
-                restoreUnsentInput(turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation)
+                restoreUnsentInput(turn, claim: claim, message: message, rejectedPresentation: rejectedPresentation, releasedFiles: releasedFiles)
             },
             record: { [self] turn, kind, message in
                 recordInputDiagnostic(turn.publication, outcome: kind, message: message)
@@ -95,6 +98,9 @@ extension AgentSessionComposerSubmitRuntime {
 
                 let row = turn.publication.item
                 let route = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
+                if route == .followUp, !row.attachments.isEmpty || !row.taggedFileAttachments.isEmpty {
+                    return AgentSessionAttachmentRuntime.activeSendRefusalMessage
+                }
                 switch route {
                 case .codex, .start:
                     enqueueCanonicalStart(turn, claim: claim, host: host, stop: stop, receipt: receipt)
@@ -141,6 +147,7 @@ extension AgentSessionComposerSubmitRuntime {
                     let fileIDs = Set(row.taggedFileAttachments.map(\.id))
                     session.pendingFileAttachments.removeAll { imageIDs.contains($0.id) }
                     session.pendingTaggedFileAttachments.removeAll { fileIDs.contains($0.id) }
+                    releasedFiles = !imageIDs.isEmpty || !fileIDs.isEmpty
                 }
                 recordCanonicalInputAcceptance(request, row: row, session: session, host: host, links: links)
                 // A transcript projection can normalize the published row. Dispatch owns
@@ -270,7 +277,7 @@ extension AgentSessionComposerSubmitRuntime {
     /// A changed transcript/composer is retained instead of guessing which successor bytes to undo.
     @discardableResult
     private func rollbackCanonicalPublication(
-        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String
+        _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim, message: String, releasedFiles: Bool = false
     ) -> Bool {
         let owner = claim.scope
         let receipt = turn.publication
@@ -278,16 +285,34 @@ extension AgentSessionComposerSubmitRuntime {
         guard owner.submissions === self, receipt.command.writer.scope === owner, receipt.command.writer.ownsPersistentClaim,
               claim.attempt.id == receipt.attemptID,
               owner.membership(of: session)?.identity == receipt.membership.identity,
-              turn.userItemID == receipt.item.id,
-              session.sourceItemsRevision == receipt.expectedSourceRevision,
-              session.items.contains(receipt.item),
-              session.draftMutationGeneration == receipt.draftGeneration
-              || (
-                  session === claim.sourceSession && session.draftText.isEmpty
-                      && session.draftMutationGeneration == claim.cancellation.ownedDraftClearGeneration
-              ),
-              session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
+              turn.userItemID == receipt.item.id else { return false }
+        let draftIsCurrent = session.draftMutationGeneration == receipt.draftGeneration
+            || (
+                session === claim.sourceSession && session.draftText.isEmpty
+                    && session.draftMutationGeneration == claim.cancellation.ownedDraftClearGeneration
+            )
+        let canRemoveRow = draftIsCurrent && session.userWorkflowSelectionMutationGeneration == receipt.workflowGeneration
+            && session.sourceItemsRevision == receipt.expectedSourceRevision && session.items.contains(receipt.item)
+        // Streaming may invalidate row removal after the composer released the files.
+        // Restore unsent input only to its exact writer, retaining the diagnostic and newer edits.
+        guard canRemoveRow || (releasedFiles && receipt.command.writer.isCurrent)
         else { return false }
+        let savedHandover = turn.providerSwitchPreparation?.agent == .codexExec && session.pendingHandoff.providerSwitchDelivery == .sending
+        let handoffRevision = session.pendingHandoffRevision
+        func ownsUnsentTail() -> Bool {
+            guard let proof = session.pendingHandoff.providerSwitchDispatch, proof.acceptedInputID == turn.userItemID,
+                  proof.dispatchID == nil, proof.runID == nil, proof.stopFence.permitsStart(of: session),
+                  session.pendingHandoffRevision == handoffRevision, receipt.command.isCurrent,
+                  receipt.item.kind == .user, session.items.last == receipt.item,
+                  let tail = session.transcript.turns.last, tail.retentionTier == .full,
+                  tail.conclusionActivityID == nil, tail.quietLocal == nil,
+                  tail.request == AgentTranscriptRequestAnchor(from: receipt.item) else { return false }
+            // Import creates one empty span with the request, before any provider activity.
+            guard let span = tail.responseSpans.first else { return true }
+            return tail.responseSpans.count == 1 && span.activities.isEmpty && span.providerTurnID == nil
+                && span.quietLocal == nil && span.collapsedSummary == nil
+        }
+        guard !savedHandover || ownsUnsentTail() else { return false }
         // Preserve owed user data before row removal can synchronously notify a presenter.
         let originalDraftIsStillPresent = session.draftMutationGeneration == receipt.draftGeneration
             && session.draftText == turn.draftText
@@ -297,15 +322,21 @@ extension AgentSessionComposerSubmitRuntime {
             session: session, draftText: draft,
             attachments: turn.attachments, taggedFiles: turn.taggedFiles,
             workflow: turn.workflow, workflowMutationGeneration: turn.workflowMutationGeneration, message: message
-        ), owner.membership(of: session)?.identity == receipt.membership.identity,
+        ), canRemoveRow, owner.membership(of: session)?.identity == receipt.membership.identity,
         session.sourceItemsRevision == receipt.expectedSourceRevision,
         let index = session.items.firstIndex(of: receipt.item)
         else { return false }
         owner.turnTiming.rollbackAgentTurnUserAnchor(turn.anchorRollback, session: session)
         guard owner.membership(of: session)?.identity == receipt.membership.identity,
               session.sourceItemsRevision == receipt.expectedSourceRevision,
-              session.items.indices.contains(index), session.items[index] == receipt.item,
-              session.removeItem(at: index) != nil else { return false }
+              session.items.indices.contains(index), session.items[index] == receipt.item else { return false }
+        // The sending save already captured this optimistic request. Drop its full-detail
+        // seed before source removal triggers a rebuild that would restore it on reload.
+        if savedHandover {
+            guard ownsUnsentTail() else { return false }
+            session.transcript.turns.removeLast()
+        }
+        guard session.removeItem(at: index) != nil else { return false }
         guard owner.membership(of: session)?.identity == receipt.membership.identity else { return true }
         owner.presentation.requestUIRefresh(for: session, urgent: true)
         if owner.membership(of: session)?.identity == receipt.membership.identity { owner.persistence.scheduleSave(for: session) }
@@ -425,6 +456,18 @@ extension AgentSessionComposerSubmitRuntime {
                 }
             }
         }
+        if turn.providerSwitchPreparation?.agent == .codexExec, fallback?.isLocalUserInput == true,
+           let links = host.scope.linkExecution
+        {
+            startup.recoverRejectedCodexStart = { ownership, message in
+                guard turn.publication.command.isCurrent else { return }
+                await links.providerSwitchRecoverRejectedCodexStart(
+                    session: turn.publication.command.writer.session, ownership: ownership, inputID: turn.userItemID
+                ) {
+                    receipt.settle(.notDispatched(message))
+                }
+            }
+        }
         let recoversUnwrittenProviderSwitch = startup.recoverUnwrittenProviderSwitch != nil
         let outcome = await host.startCanonicalRequest(
             command: turn.publication.command, message: turn.message, attachments: turn.attachments,
@@ -457,9 +500,12 @@ extension AgentSessionComposerSubmitRuntime {
 
     private func restoreUnsentInput(
         _ turn: PreparedTurn, claim: AgentSessionComposerSubmitClaim,
-        message: String, rejectedPresentation: ((String) -> Void)?
+        message: String, rejectedPresentation: ((String) -> Void)?, releasedFiles: Bool = false
     ) -> Bool {
-        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message)
+        // Pending-start Stop has already recovered the input. A late receipt cannot
+        // reattach files the user removed after Stop.
+        if claim.cancellation.isWithdrawn { return true }
+        let restored = rollbackCanonicalPublication(turn, claim: claim, message: message, releasedFiles: releasedFiles)
         let session = turn.publication.command.writer.session
         session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: restored ? .rolledBack : .retained)
         if restored {

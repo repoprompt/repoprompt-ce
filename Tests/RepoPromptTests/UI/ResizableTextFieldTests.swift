@@ -1,6 +1,7 @@
 import AppKit
 import KeyboardShortcuts
 @testable import RepoPromptApp
+import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
 
@@ -430,6 +431,114 @@ final class ResizableTextFieldTests: XCTestCase {
         XCTAssertEqual(submits, 0)
     }
 
+    func testQueueReturnShortcutRespectsActiveIdleOverlayIMEAndCommandRemap() throws {
+        var queueCalls = 0
+        var isRunning = true
+        var overlayActive = false
+        var assigned: KeyboardShortcuts.Shortcut? = .init(.return, modifiers: .option)
+        let fixture = try ResizableTextFieldHostingFixture(
+            initialText: "follow up",
+            onQueueReturn: {
+                guard isRunning else { return false }
+                queueCalls += 1
+                return true
+            },
+            queueReturnMatcher: { event in assigned.map { LocalKeyboardShortcut.matches(event, $0) } ?? false }
+        )
+        defer { fixture.tearDown() }
+        fixture.textView.hasActiveOverlayProvider = { overlayActive }
+
+        // Active: Option+Return queues once; key repeat is suppressed.
+        try fixture.sendReturn(modifiers: .option)
+        try fixture.sendReturn(modifiers: .option, repeatKey: true)
+        XCTAssertEqual(queueCalls, 1)
+
+        // Active mention/slash overlay yields Option+Return without queuing.
+        overlayActive = true
+        try fixture.sendReturn(modifiers: .option)
+        XCTAssertEqual(queueCalls, 1)
+        overlayActive = false
+
+        // Active IME composition yields Option+Return without queuing.
+        fixture.beginMarkedText("かな")
+        try fixture.sendReturn(modifiers: .option)
+        XCTAssertEqual(queueCalls, 1)
+        fixture.completeMarkedText()
+
+        // Command-based remap dispatches through performKeyEquivalent and suppresses repeat.
+        assigned = .init(.return, modifiers: [.command, .option])
+        try fixture.sendReturn(modifiers: [.command, .option])
+        try fixture.sendReturn(modifiers: [.command, .option], repeatKey: true)
+        XCTAssertEqual(queueCalls, 2)
+
+        // Idle fallthrough: handler returns false so AppKit inserts newlines on BOTH initial
+        // keypress and key repeat instead of swallowing repeated Option+Return.
+        assigned = .init(.return, modifiers: .option)
+        isRunning = false
+        let textBeforeIdleOptionReturn = fixture.textView.string
+        fixture.textView.setSelectedRange(NSRange(location: textBeforeIdleOptionReturn.utf16.count, length: 0))
+        try fixture.sendReturn(modifiers: .option)
+        try fixture.sendReturn(modifiers: .option, repeatKey: true)
+        XCTAssertEqual(queueCalls, 2)
+        XCTAssertEqual(
+            fixture.textView.string,
+            textBeforeIdleOptionReturn + "\n\n",
+            "Idle Option+Return initial press and key repeat must both fall through to AppKit newline insertion"
+        )
+
+        // Overlay gating applies only to Queue; existing Rewrite (onCommandReturn) remains unaffected.
+        var overlayRewriteCalls = 0
+        var overlayActiveForRewrite = true
+        let rewriteOverlayFixture = try ResizableTextFieldHostingFixture(
+            initialText: "overlay rewrite",
+            onCommandReturn: {
+                overlayRewriteCalls += 1
+                return true
+            },
+            commandReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .init(.return, modifiers: .command)) }
+        )
+        defer { rewriteOverlayFixture.tearDown() }
+        rewriteOverlayFixture.textView.hasActiveOverlayProvider = { overlayActiveForRewrite }
+        try rewriteOverlayFixture.sendReturn(modifiers: .command)
+        XCTAssertEqual(overlayRewriteCalls, 1, "Overlay detection must not newly gate the existing Rewrite shortcut")
+        overlayActiveForRewrite = false
+
+        // Saved conflicting shortcut assignment: Rewrite (onCommandReturn) retains priority over Queue (onQueueReturn).
+        let originalRewrite = KeyboardShortcuts.getShortcut(for: .repromptDraft)
+        let originalQueue = KeyboardShortcuts.getShortcut(for: .queueMessage)
+        let originalMaster = GlobalSettingsStore.shared.enableKeyboardShortcuts()
+        defer {
+            KeyboardShortcuts.setShortcut(originalRewrite, for: .repromptDraft)
+            KeyboardShortcuts.setShortcut(originalQueue, for: .queueMessage)
+            GlobalSettingsStore.shared.setEnableKeyboardShortcuts(originalMaster)
+        }
+        GlobalSettingsStore.shared.setEnableKeyboardShortcuts(true)
+        let conflictingShortcut = KeyboardShortcuts.Shortcut(.return, modifiers: .command)
+        KeyboardShortcuts.setShortcut(conflictingShortcut, for: .repromptDraft)
+        KeyboardShortcuts.setShortcut(conflictingShortcut, for: .queueMessage)
+
+        var conflictRewriteCalls = 0
+        var conflictQueueCalls = 0
+        let conflictFixture = try ResizableTextFieldHostingFixture(
+            initialText: "conflict test",
+            onCommandReturn: {
+                conflictRewriteCalls += 1
+                return true
+            },
+            commandReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .repromptDraft) },
+            onQueueReturn: {
+                conflictQueueCalls += 1
+                return true
+            },
+            queueReturnMatcher: { event in LocalKeyboardShortcut.matches(event, .queueMessage) }
+        )
+        defer { conflictFixture.tearDown() }
+
+        try conflictFixture.sendReturn(modifiers: .command)
+        XCTAssertEqual(conflictRewriteCalls, 1, "Rewrite must win when queueMessage is assigned the same shortcut")
+        XCTAssertEqual(conflictQueueCalls, 0)
+    }
+
     func testNativeSnapshotTracksVisibleTextAndCompositionForTheRenderedIdentity() throws {
         let editor = TextFieldNativeEditor()
         let firstIdentity = AnyHashable(UUID())
@@ -543,6 +652,8 @@ private final class ResizableTextFieldHostingFixture {
     private let onReturn: () -> Void
     private let onCommandReturn: (() -> Bool)?
     private let commandReturnMatcher: ((NSEvent) -> Bool)?
+    private let onQueueReturn: (() -> Bool)?
+    private let queueReturnMatcher: ((NSEvent) -> Bool)?
     private let nativeEditor: TextFieldNativeEditor?
     private var nativeEditorIdentity: AnyHashable?
     private var isTornDown = false
@@ -559,6 +670,8 @@ private final class ResizableTextFieldHostingFixture {
         onReturn: @escaping () -> Void = {},
         onCommandReturn: (() -> Bool)? = nil,
         commandReturnMatcher: ((NSEvent) -> Bool)? = nil,
+        onQueueReturn: (() -> Bool)? = nil,
+        queueReturnMatcher: ((NSEvent) -> Bool)? = nil,
         nativeEditor: TextFieldNativeEditor? = nil,
         nativeEditorIdentity: AnyHashable? = nil
     ) throws {
@@ -570,6 +683,8 @@ private final class ResizableTextFieldHostingFixture {
         self.onReturn = onReturn
         self.onCommandReturn = onCommandReturn
         self.commandReturnMatcher = commandReturnMatcher
+        self.onQueueReturn = onQueueReturn
+        self.queueReturnMatcher = queueReturnMatcher
         self.nativeEditor = nativeEditor
         self.nativeEditorIdentity = nativeEditorIdentity
 
@@ -584,6 +699,8 @@ private final class ResizableTextFieldHostingFixture {
                 onReturn: onReturn,
                 onCommandReturn: onCommandReturn,
                 commandReturnMatcher: commandReturnMatcher,
+                onQueueReturn: onQueueReturn,
+                queueReturnMatcher: queueReturnMatcher,
                 nativeEditor: nativeEditor,
                 nativeEditorIdentity: nativeEditorIdentity
             )
@@ -636,6 +753,8 @@ private final class ResizableTextFieldHostingFixture {
             onReturn: onReturn,
             onCommandReturn: onCommandReturn,
             commandReturnMatcher: commandReturnMatcher,
+            onQueueReturn: onQueueReturn,
+            queueReturnMatcher: queueReturnMatcher,
             nativeEditor: nativeEditor,
             nativeEditorIdentity: self.nativeEditorIdentity
         )
@@ -727,6 +846,8 @@ private final class ResizableTextFieldHostingFixture {
         onReturn: @escaping () -> Void,
         onCommandReturn: (() -> Bool)?,
         commandReturnMatcher: ((NSEvent) -> Bool)?,
+        onQueueReturn: (() -> Bool)?,
+        queueReturnMatcher: ((NSEvent) -> Bool)?,
         nativeEditor: TextFieldNativeEditor?,
         nativeEditorIdentity: AnyHashable?
     ) -> CustomTextField {
@@ -744,6 +865,8 @@ private final class ResizableTextFieldHostingFixture {
             onBeginUserEditing: onBeginUserEditing,
             onCommandReturn: onCommandReturn,
             commandReturnMatcher: commandReturnMatcher,
+            onQueueReturn: onQueueReturn,
+            queueReturnMatcher: queueReturnMatcher,
             nativeEditor: nativeEditor,
             nativeEditorIdentity: nativeEditorIdentity,
             currentHeightPresetIndex: Binding(

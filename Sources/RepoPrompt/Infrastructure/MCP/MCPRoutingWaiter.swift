@@ -99,11 +99,17 @@ actor MCPRoutingWaiter {
 
     private struct WaitState {
         let generation = UUID()
+        let isOwned: Bool
         var continuations: [WaitingContinuation] = []
         var connectionObservationContinuations: [ConnectionObservationContinuation] = []
         var expiryTask: Task<Void, Never>?
         var terminalOutcome: MCPRoutingWaitOutcome?
+        var committedConnectionID: UUID?
         var firstConnectionObservation: Duration?
+
+        init(isOwned: Bool = false) {
+            self.isOwned = isOwned
+        }
     }
 
     private var waitersByRunID: [UUID: WaitState] = [:]
@@ -121,9 +127,14 @@ actor MCPRoutingWaiter {
 
     /// Starts a distinct bootstrap registration. Unlike legacy register, a successor must not
     /// inherit its predecessor's waiter generation merely because it reuses the run ID.
+    /// Owned registrations are explicitly cleaned up by their run/lease owner and are never
+    /// evicted by the legacy 120s `terminalStateTTL` while active.
     func registerOwned(runID: UUID) -> UUID {
         cleanup(runID: runID)
-        return register(runID: runID)
+        let state = WaitState(isOwned: true)
+        waitersByRunID[runID] = state
+        log.debug("registerOwned: runID=\(runID.uuidString)")
+        return state.generation
     }
 
     /// Ownership token for signals that may outlive cleanup and re-registration of a run.
@@ -359,10 +370,17 @@ actor MCPRoutingWaiter {
         waitersByRunID[runID]?.firstConnectionObservation != nil
     }
 
+    func committedConnectionID(runID: UUID, expectedGeneration: UUID? = nil) -> UUID? {
+        guard let state = waitersByRunID[runID],
+              expectedGeneration == nil || state.generation == expectedGeneration
+        else { return nil }
+        return state.committedConnectionID
+    }
+
     /// Nil retains legacy unqualified signaling. Asynchronous policy applications must
     /// capture a generation and skip publication entirely when no waiter was registered.
-    func notifyRouted(runID: UUID, generation: UUID? = nil) async {
-        guard await resolve(runID: runID, outcome: .routed, generation: generation) else { return }
+    func notifyRouted(runID: UUID, generation: UUID? = nil, connectionID: UUID? = nil) async {
+        guard await resolve(runID: runID, outcome: .routed, generation: generation, connectionID: connectionID) else { return }
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: runID,
@@ -386,12 +404,24 @@ actor MCPRoutingWaiter {
     // MARK: - Internal
 
     @discardableResult
-    private func resolve(runID: UUID, outcome: MCPRoutingWaitOutcome, generation: UUID? = nil) async -> Bool {
+    private func resolve(
+        runID: UUID,
+        outcome: MCPRoutingWaitOutcome,
+        generation: UUID? = nil,
+        connectionID: UUID? = nil
+    ) async -> Bool {
         guard var state = waitersByRunID[runID],
               generation == nil || generation == state.generation,
               state.terminalOutcome == nil else { return false }
         state.terminalOutcome = outcome
-        state.expiryTask = scheduleExpiry(runID: runID)
+        if outcome == .routed, let connectionID {
+            state.committedConnectionID = connectionID
+        }
+        // Owned registrations tie lifetime directly to their lease/run cleanup instead of a
+        // process-global TTL so runs exceeding 120s never lose their committed `.routed` state.
+        if !state.isOwned {
+            state.expiryTask = scheduleExpiry(runID: runID)
+        }
 
         let continuations = state.continuations
         let observers = state.connectionObservationContinuations
@@ -591,8 +621,12 @@ extension MCPRoutingWaiter {
         await shared.connectionWasObserved(runID: runID)
     }
 
-    static func notifyRouted(runID: UUID, generation: UUID? = nil) async {
-        await shared.notifyRouted(runID: runID, generation: generation)
+    static func committedConnectionID(runID: UUID, expectedGeneration: UUID? = nil) async -> UUID? {
+        await shared.committedConnectionID(runID: runID, expectedGeneration: expectedGeneration)
+    }
+
+    static func notifyRouted(runID: UUID, generation: UUID? = nil, connectionID: UUID? = nil) async {
+        await shared.notifyRouted(runID: runID, generation: generation, connectionID: connectionID)
     }
 
     static func notifyFailed(runID: UUID, generation: UUID? = nil) async {

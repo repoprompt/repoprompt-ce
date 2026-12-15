@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptShared
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 #if DEBUG
@@ -447,7 +448,12 @@ import XCTest
             XCTAssertFalse(ComposeTabState.isDefaultName("Existing empty tab"))
             XCTAssertFalse(ComposeTabState.isDefaultName("Fix tab naming"))
 
-            let defaultEmptyTab = ComposeTabState(id: UUID(), name: "T4", promptText: "Draft on T4")
+            let defaultEmptyTab: ComposeTabState = {
+                var tab = ComposeTabState(id: UUID(), name: "T4", promptText: "Draft on T4")
+                tab.isForegroundAgentDraft = true
+                tab.isPinned = true
+                return tab
+            }()
             let customEmptyTab = ComposeTabState(id: UUID(), name: "Existing empty tab", promptText: "Custom draft")
             let workspace = WorkspaceModel(
                 name: "Empty Tab Reuse Naming",
@@ -542,6 +548,8 @@ import XCTest
             let afterDefaultDiscard = try await Self.canonicalTab(tabID: defaultEmptyTab.id, in: workspace.id, authority: authority)
             XCTAssertNil(afterDefaultDiscard.activeAgentSessionID)
             XCTAssertEqual(afterDefaultDiscard.name, "T4")
+            XCTAssertTrue(afterDefaultDiscard.isForegroundAgentDraft)
+            XCTAssertTrue(afterDefaultDiscard.isPinned)
 
             // 2. Custom-named empty tab keeps its existing title on publish and discard.
             let customSessionID = UUID()
@@ -573,6 +581,7 @@ import XCTest
             _ = await customAdmission.discard(customClaim, ownsWriter: { true })
             let afterCustomDiscard = try await Self.canonicalTab(tabID: customEmptyTab.id, in: workspace.id, authority: authority)
             XCTAssertNil(afterCustomDiscard.activeAgentSessionID)
+            XCTAssertFalse(afterCustomDiscard.isForegroundAgentDraft)
             XCTAssertEqual(afterCustomDiscard.name, "Existing empty tab")
         }
 
@@ -620,6 +629,246 @@ import XCTest
             authority: DomainWorkspaceAuthorityClient
         ) async throws -> String {
             try await canonicalTab(tabID: tabID, in: workspaceID, authority: authority).name
+        }
+    }
+
+    /// A host-side context commit (context_builder discovery) writes the live session's tab
+    /// straight to the canonical store. The presenting window must adopt that content instead of
+    /// treating it as damage, restoring its stale payload (`stale_projection_reconciled`) and
+    /// saving it back over the commit, which advanced the context revision under a review-mode
+    /// context_builder run (`superseded`).
+    @MainActor
+    final class IndependentHostContextCommitProjectionTests: XCTestCase {
+        func testHostContextCommitSurvivesOwningWindowProjectionAndSave() async throws {
+            try await verifyProjection(.discovery)
+        }
+
+        func testSelectionOnlyCommitPreservesEditsMadeDuringPersistence() async throws {
+            try await verifyProjection(.selectionWhileEditing)
+        }
+
+        func testDiscoveryPreservesAChangedEditorWhileAdoptingItsSelection() async throws {
+            try await verifyProjection(.discoveryWhileEditing)
+        }
+
+        func testOverlappingSelectionCannotEraseThePendingDiscoveryCommit() async throws {
+            try await verifyProjection(.overlap)
+        }
+
+        private enum Update {
+            case discovery, selectionWhileEditing, discoveryWhileEditing, overlap
+        }
+
+        private func verifyProjection(_ update: Update) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+                let runtime = AppDomainRuntimeComposition.shared.runtime
+                let window = WindowState(domainRuntime: runtime)
+                WindowStatesManager.shared.registerWindowState(window)
+                let registration = try await AppDomainRuntimeComposition.shared.register(window.mcpServer.windowMCPToolCatalogService)
+                await window.workspaceManager.awaitInitialized()
+
+                let sessionID = UUID()
+                var tab = ComposeTabState(id: UUID(), name: "Review PR", activeAgentSessionID: sessionID)
+                tab.promptText = "Prompt before discovery"
+                var workspace = WorkspaceModel(name: "Host Context Commit Projection", repoPaths: [])
+                workspace.composeTabs = [tab]
+                workspace.activeComposeTabID = tab.id
+
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: window.windowID)
+                let fileURL = window.workspaceManager.workspaceFileURL(for: workspace)
+                var attempts: [(AgentTabSession, AgentRunOwnership)] = []
+                var createdWorkspace = false
+                var events: [AgentSessionLifecycleAuthority.Event] = []
+                AgentSessionLifecycleAuthority.setEventObserverForTesting { events.append($0) }
+
+                @MainActor
+                func cleanup() async {
+                    AgentSessionLifecycleAuthority.setEventObserverForTesting(nil)
+                    for (session, attempt) in attempts {
+                        _ = session.endRunAttempt(ifCurrent: attempt, source: "host context commit projection cleanup")
+                    }
+                    await window.agentModeViewModel.test_retireAndCancelFixture()
+                    await window.tearDown()
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    if createdWorkspace {
+                        _ = await authority.delete(workspaceID: workspace.id, expectedCatalogRevision: nil, expectedWorkspaceRevision: nil)
+                        let dir = fileURL.deletingLastPathComponent()
+                        if FileManager.default.fileExists(atPath: dir.path) {
+                            try? FileManager.default.removeItem(at: dir)
+                        }
+                    }
+                    await AppDomainRuntimeComposition.shared.unregister(registration.handle)
+                }
+
+                @MainActor
+                func canonicalTab() async throws -> (tab: ComposeTabState, contextRevision: UInt64?) {
+                    let rawSnapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let snapshot = try XCTUnwrap(rawSnapshot)
+                    let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                    let found = try XCTUnwrap(decoded.composeTabs.first { $0.id == tab.id })
+                    let revision = snapshot.contexts.first { $0.metadata.identity.contextID == tab.id }?.revisions.workingRevision
+                    return (found, revision)
+                }
+
+                @MainActor
+                func windowTab() -> ComposeTabState? {
+                    window.workspaceManager.workspace(withID: workspace.id)?.composeTabs.first { $0.id == tab.id }
+                }
+
+                do {
+                    let created = try await authority.create(workspace, fileURL: fileURL)
+                    XCTAssertEqual(created.disposition, .applied)
+                    createdWorkspace = true
+                    let persisted = AgentSession(
+                        id: sessionID, workspaceID: workspace.id, composeTabID: tab.id,
+                        name: tab.name, agentKind: AgentProviderKind.claudeCode.rawValue
+                    )
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+
+                    let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                    let refreshed = await projection.refreshForAgentAdmission()
+                    XCTAssertTrue(refreshed)
+                    let switched = await window.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+                    XCTAssertTrue(switched.didSwitch)
+
+                    let vm = window.agentModeViewModel
+                    let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    XCTAssertTrue(adopted)
+                    window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
+                    let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
+                    XCTAssertTrue(session.permitsBoundOperationAndSave)
+                    let activation = try XCTUnwrap(vm.runtimeHost.workspaceActivation, "session must run on the independent host")
+                    session.installRunID(UUID())
+                    attempts.append((session, session.beginRunAttempt(source: "host context commit projection")))
+
+                    let newPrompt = "Prompt written by context_builder discovery"
+                    let newSelection = StoredSelection(selectedPaths: ["/fixture/Sources/Discovered.swift"])
+                    let editing = update == .selectionWhileEditing || update == .discoveryWhileEditing
+                    let typedText = "Still typing this prompt"
+                    let typedName = "Custom window name"
+                    let coordinator = try XCTUnwrap(window.workspaceManager.selectionCoordinator)
+                    window.workspaceManager.markWorkspaceDirty(workspaceID: workspace.id)
+                    let initialSave = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    XCTAssertEqual(initialSave.workspaceID, workspace.id, initialSave.diagnosticCategory)
+                    await window.workspaceManager.debugDrainScheduledSaves()
+                    events.removeAll()
+                    let rawSnapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let snapshot = try XCTUnwrap(rawSnapshot)
+                    let command = try XCTUnwrap(SessionAdminWindows.command(for: sessionID))
+                    let before = try await canonicalTab().tab
+                    let mirrorsBefore = coordinator.selectionMirrorDebugSnapshot().workersCreated
+                    var validations = 0
+                    var competingWrite: Task<Void, Never>?
+                    let validate: @MainActor @Sendable () async -> Bool = {
+                        validations += 1
+                        // The second check is inside the mutation gate, before durable IO.
+                        // The editor has advanced beyond the tab's last captured text.
+                        if update == .overlap, validations == 2 {
+                            // Hold the first write inside the authority gate until a second
+                            // writer has read exactly the same canonical snapshot.
+                            let admitted = XCTestExpectation(description: "second writer saw the original snapshot")
+                            competingWrite = Task { @MainActor in
+                                do {
+                                    _ = try await activation.commitHostSelection(
+                                        StoredSelection(selectedPaths: ["/fixture/Later.swift"]),
+                                        replacing: before.selection, in: snapshot, command: command, connectionID: UUID(),
+                                        validatesOrigin: {
+                                            admitted.fulfill()
+                                            return true
+                                        }
+                                    )
+                                    XCTFail("Both writes used the same revision")
+                                } catch AgentHostWorkspaceResources.Failure.contextChanged {
+                                    // The first write owns this revision.
+                                } catch {
+                                    XCTFail("Unexpected overlapping write error: \(error)")
+                                }
+                            }
+                            let status = await XCTWaiter.fulfillment(of: [admitted], timeout: 3)
+                            XCTAssertEqual(status, .completed)
+                        }
+                        if editing, validations == 2, var current = windowTab() {
+                            current.name = typedName
+                            current.contextOverrides.useOverridePrompt = true
+                            current.contextOverrides.overridePromptText = "Window override"
+                            window.workspaceManager.updateComposeTabStoredOnly(current, inWorkspaceID: workspace.id)
+                            window.promptManager.promptText = typedText
+                        }
+                        return true
+                    }
+
+                    let receipt: DomainWorkspaceSnapshot? = if update == .selectionWhileEditing {
+                        try await activation.commitHostSelection(
+                            newSelection, replacing: before.selection, in: snapshot, command: command,
+                            connectionID: UUID(), validatesOrigin: validate
+                        )
+                    } else {
+                        try await activation.commitHostContext(
+                            selection: newSelection, previous: before.selection, prompt: newPrompt, clearsPromptOverride: true,
+                            in: snapshot, command: command, connectionID: UUID(), validatesOrigin: validate
+                        )
+                    }
+                    XCTAssertNotNil(receipt)
+                    if update == .overlap {
+                        let attempted = try XCTUnwrap(competingWrite)
+                        await attempted.value
+                    }
+                    XCTAssertGreaterThanOrEqual(validations, 2)
+                    let committed = try await canonicalTab()
+                    XCTAssertEqual(committed.tab.promptText, update == .selectionWhileEditing ? before.promptText : newPrompt)
+
+                    try await AsyncTestWait.waitUntil("presenting window mirrors the host selection") {
+                        let mirror = coordinator.selectionMirrorDebugSnapshot()
+                        return windowTab()?.selection == newSelection && mirror.workersCreated > mirrorsBefore
+                            && mirror.workersExited == mirror.workersCreated
+                            && !window.workspaceManager.isSnapshotCommitSuspended(forTabID: tab.id)
+                    }
+                    XCTAssertEqual(window.promptManager.promptText, editing ? typedText : newPrompt)
+                    XCTAssertEqual(windowTab()?.promptText, editing ? typedText : newPrompt, "A capture suspended by the file mirror must still preserve the editor")
+                    if editing {
+                        XCTAssertEqual(windowTab()?.name, typedName)
+                        XCTAssertEqual(windowTab()?.contextOverrides.overridePromptText, "Window override")
+                    } else {
+                        XCTAssertEqual(windowTab()?.promptText, newPrompt)
+                        XCTAssertFalse(events.contains { $0.reason == "stale_projection_reconciled" })
+                    }
+
+                    // Require a real autosave. A skipped or rejected capture would leave the
+                    // host's canonical bytes untouched even if the editor were still stale.
+                    window.workspaceManager.markWorkspaceDirty(workspaceID: workspace.id)
+                    let nextSave = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    XCTAssertEqual(nextSave.workspaceID, workspace.id, String(describing: nextSave))
+                    if case .persisted = nextSave {} else { XCTFail("Expected a durable save, got \(nextSave)") }
+                    await window.workspaceManager.debugDrainScheduledSaves()
+                    let afterSave = try await canonicalTab()
+                    let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: fileURL))
+                    let savedTab = try XCTUnwrap(disk.composeTabs.first { $0.id == tab.id })
+                    XCTAssertEqual(savedTab.promptText, afterSave.tab.promptText)
+                    XCTAssertEqual(savedTab.name, afterSave.tab.name)
+                    XCTAssertEqual(savedTab.selection, afterSave.tab.selection)
+                    XCTAssertEqual(savedTab.contextOverrides, afterSave.tab.contextOverrides)
+                    XCTAssertEqual(afterSave.tab.promptText, editing ? typedText : newPrompt)
+                    XCTAssertEqual(afterSave.tab.selection, newSelection)
+                    if editing {
+                        XCTAssertEqual(afterSave.tab.name, typedName)
+                        XCTAssertTrue(afterSave.tab.contextOverrides.useOverridePrompt)
+                        XCTAssertEqual(afterSave.tab.contextOverrides.overridePromptText, "Window override")
+                    } else {
+                        XCTAssertEqual(afterSave.contextRevision, committed.contextRevision, "Review mode requires an unchanged context revision")
+                    }
+
+                    // Adoption is one-shot: a later unsaved window edit still wins over the same canonical bytes.
+                    var edited = try XCTUnwrap(windowTab())
+                    edited.promptText = "Unsaved window edit"
+                    window.workspaceManager.updateComposeTabStoredOnly(edited)
+                    XCTAssertNil(activation.hostContextWrites(for: edited.id), "An adopted commit must not be offered again")
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
         }
     }
 #endif

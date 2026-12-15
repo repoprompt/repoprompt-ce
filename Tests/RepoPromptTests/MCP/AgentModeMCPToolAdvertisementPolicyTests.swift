@@ -181,6 +181,36 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
     #endif
 
     @MainActor
+    func testSessionAdminCatalogSeparatesWindowOpenFromIndependentRoutes() async throws {
+        #if DEBUG
+            let full = MCPDomainSessionAdminToolDefinition.definition
+            let canonical = try XCTUnwrap(full.inputSchema.objectValue?["properties"]?.objectValue)
+            let independent = MCPIndependentHostCapabilities.independentRouteToolSupport
+            let manager = ServerNetworkManager()
+            for support in [independent, .unrestricted, independent] {
+                let actual = try await manager.debugCachedToolSchema(
+                    definition: full, purpose: .agentModeRun, surface: .full, routeToolSupport: support
+                )
+                let fields = try XCTUnwrap(actual.objectValue?["properties"]?.objectValue)
+                let operations = try XCTUnwrap(fields["op"]?.objectValue?["enum"]?.arrayValue)
+                XCTAssertEqual(operations.contains(.string("open_workspace")), support == .unrestricted)
+                XCTAssertTrue(operations.contains(.string("request_scope")))
+                let unavailable: Set<String> = support == .unrestricted ? [] : ["workspace_id", "folder_path"]
+                XCTAssertEqual(Set(fields.keys), Set(canonical.keys).subtracting(unavailable))
+                for key in fields.keys where key != "workspace" && key != "op" {
+                    XCTAssertEqual(fields[key], canonical[key], "Changed unrelated session_admin argument: \(key)")
+                }
+                let guidance = support.project(full).description
+                XCTAssertTrue(guidance.contains("request_scope"))
+                XCTAssertEqual(guidance.contains("open_workspace"), support == .unrestricted)
+                let workspace = try XCTUnwrap(fields["workspace"]?.objectValue?["description"]?.stringValue)
+                XCTAssertTrue(workspace.contains("request_scope"))
+                XCTAssertEqual(workspace.contains("open_workspace"), support == .unrestricted)
+            }
+        #endif
+    }
+
+    @MainActor
     func testInterleavedPhysicalAndIndependentAgentManageSchemas() async throws {
         #if DEBUG
             let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
@@ -470,15 +500,15 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                     // Targeted bootstrap stays discoverable for eligible linked/activated roles;
                     // the excluded role and disabled experiment still must not receive it.
                     XCTAssertEqual(bootstrap, candidate && index < 4, role)
-                    if index == 2, candidate { XCTAssertEqual(operations(link), ["set_waiting_on", "request_attention", "create_lane"]) }
-                    if index < 2 || (index == 2 && !candidate) { XCTAssertGreaterThan(operations(link).count, 3, role) }
+                    if index == 2, candidate { XCTAssertEqual(operations(link), ["set_waiting_on", "request_attention", "message_overseer", "create_lane"]) }
+                    if index < 2 || (index == 2 && !candidate) { XCTAssertGreaterThan(operations(link).count, 4, role) }
                 }
                 let external = try await PersistentMCPTestEndpoint.make(label: "scale-external", networkManager: manager, clientName: "scale-external", requiredToolNames: [MCPWindowToolName.readFile])
                 connections.append(external)
                 await manager.debugSetAdditionalTools(for: external.connectionID, additionalTools: ["agent_session_link"])
                 let externalTools = try await definitions(external, wireCaptureName: "external")
                 try capture(externalTools, name: "external")
-                XCTAssertGreaterThan(operations(externalTools.first { $0["name"] as? String == "agent_session_link" }).count, 3)
+                XCTAssertGreaterThan(operations(externalTools.first { $0["name"] as? String == "agent_session_link" }).count, 4)
                 XCTAssertFalse(externalTools.contains { $0["name"] as? String == "become_overseer" })
             } catch {
                 await cleanup()

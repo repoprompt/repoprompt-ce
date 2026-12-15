@@ -9,15 +9,18 @@ package actor AgentSessionDiskWriter {
         package let sequence: UInt64
         package let observedFileSize: Int64
         package let observedFileModificationDate: Date?
+        let fileStamp: FileStamp?
 
         fileprivate init(
             sequence: UInt64,
             observedFileSize: Int64,
-            observedFileModificationDate: Date?
+            observedFileModificationDate: Date?,
+            fileStamp: FileStamp?
         ) {
             self.sequence = sequence
             self.observedFileSize = observedFileSize
             self.observedFileModificationDate = observedFileModificationDate
+            self.fileStamp = fileStamp
         }
     }
 
@@ -25,9 +28,11 @@ package actor AgentSessionDiskWriter {
         let sequence: UInt64
         let data: Data
         let protectsSubscriptionBinding: Bool
+        let location: WorkspaceSessionLocation?
+        let validate: @Sendable () throws -> Void
     }
 
-    private struct FileStamp: Equatable {
+    struct FileStamp: Equatable {
         let inode: UInt64
         let device: Int32
         let modifiedSeconds: Int
@@ -36,7 +41,7 @@ package actor AgentSessionDiskWriter {
         let changedNanoseconds: Int
         let size: Int64
 
-        static func read(_ url: URL) throws -> Self? {
+        static func read(_ url: URL, allowDirectory: Bool = true) throws -> Self? {
             var info = stat()
             guard lstat(url.path, &info) == 0 else {
                 if errno == ENOENT { return nil }
@@ -46,7 +51,7 @@ package actor AgentSessionDiskWriter {
             // Let the existing atomic writer report a destination directory as a write
             // failure. It is not a session payload to inspect, and a failed successor
             // must not change the earlier write's receipt or established error contract.
-            if kind == mode_t(S_IFDIR) { return nil }
+            if allowDirectory, kind == mode_t(S_IFDIR) { return nil }
             guard kind == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
             return Self(
                 inode: info.st_ino, device: info.st_dev,
@@ -58,6 +63,8 @@ package actor AgentSessionDiskWriter {
     }
 
     private struct BindingHeader: Decodable {
+        let id: UUID
+        let workspaceID: UUID?
         let subscriptionAccountBinding: AgentSessionSubscriptionBinding
     }
 
@@ -74,17 +81,25 @@ package actor AgentSessionDiskWriter {
     private var pendingByURL: [URL: PendingWrite] = [:]
     private var idleWaitersByURL: [URL: [CheckedContinuation<Void, Never>]] = [:]
     private var sequence: UInt64 = 0
-    private var knownLegacyFileStamps: [URL: FileStamp] = [:]
+    private struct ValidatedDestination {
+        let stamp: FileStamp
+        let workspaceID: UUID?
+    }
+
+    private var knownLegacyFileStamps: [URL: ValidatedDestination] = [:]
 
     #if DEBUG
         private var beforeWriteHook: (@Sendable (URL) async -> Void)?
     #endif
 
     /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
-    package func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false) async throws -> Receipt? {
+    package func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false, location: WorkspaceSessionLocation? = nil, isLoadRepair: Bool = false, validate: @escaping @Sendable () throws -> Void = {}) async throws -> Receipt? {
         let url = url.standardizedFileURL
+        // A repair observes older bytes. Never let it replace a queued save, even if
+        // the repair would later refuse to commit because those bytes changed.
+        if isLoadRepair, pendingByURL[url] != nil { throw AgentSessionDataService.StrictSaveError.superseded }
         sequence += 1
-        let write = Write(sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding)
+        let write = Write(sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding, location: location, validate: validate)
         return try await withCheckedThrowingContinuation { continuation in
             var pending = pendingByURL[url] ?? PendingWrite(
                 pendingWrite: nil,
@@ -168,11 +183,11 @@ package actor AgentSessionDiskWriter {
         }
     #endif
 
-    private static func receipt(sequence: UInt64, data: Data, url: URL) -> Receipt {
+    private static func receipt(sequence: UInt64, data: Data, url: URL, stamp: FileStamp? = nil) -> Receipt {
         let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: [.contentModificationDateKey])
         return Receipt(
             sequence: sequence, observedFileSize: Int64(data.count),
-            observedFileModificationDate: values?.contentModificationDate
+            observedFileModificationDate: values?.contentModificationDate, fileStamp: stamp
         )
     }
 
@@ -210,8 +225,9 @@ package actor AgentSessionDiskWriter {
                 }
             #endif
 
-            let cachedStamp = knownLegacyFileStamps[url]
-            let writeResult: Result<(Receipt, FileStamp?), Error> = await Task.detached(priority: .utility) {
+            let cached = knownLegacyFileStamps[url]
+            let cachedStamp = cached?.workspaceID == write.location?.workspaceID ? cached?.stamp : nil
+            let writeResult: Result<Receipt, Error> = await Task.detached(priority: .utility) {
                 do {
                     try AppProfileLocations.current.validateMetadataFile(url)
                     if write.protectsSubscriptionBinding,
@@ -219,20 +235,28 @@ package actor AgentSessionDiskWriter {
                     {
                         let existing = try Data(contentsOf: url, options: .mappedIfSafe)
                         let header = try JSONDecoder().decode(BindingHeader.self, from: existing)
+                        if let location = write.location {
+                            guard header.workspaceID == nil || header.workspaceID == location.workspaceID,
+                                  url.lastPathComponent == "AgentSession-\(header.id.uuidString).json"
+                            else {
+                                throw WorkspaceSessionLocation.Failure.unavailable
+                            }
+                        }
                         guard !header.subscriptionAccountBinding.blocksProviderOperations else {
                             throw ProtectedDestinationError.subscriptionAccountBinding
                         }
                     }
+                    try write.validate()
                     try write.data.write(to: url, options: .atomic)
                     let stamp = write.protectsSubscriptionBinding ? (try? FileStamp.read(url)) : nil
-                    return .success((Self.receipt(sequence: write.sequence, data: write.data, url: url), stamp))
+                    return .success(Self.receipt(sequence: write.sequence, data: write.data, url: url, stamp: stamp))
                 } catch {
                     return .failure(error)
                 }
             }.value
 
             switch writeResult {
-            case let .success((receipt, stamp)):
+            case let .success(receipt):
                 lastError = nil
                 lastReceipt = receipt
                 // Exact metadata avoids reparsing the transcript after our own writes. Bounded;
@@ -240,7 +264,7 @@ package actor AgentSessionDiskWriter {
                 if knownLegacyFileStamps.count >= 256, cachedStamp == nil {
                     knownLegacyFileStamps.removeAll(keepingCapacity: true)
                 }
-                knownLegacyFileStamps[url] = stamp
+                knownLegacyFileStamps[url] = receipt.fileStamp.map { ValidatedDestination(stamp: $0, workspaceID: write.location?.workspaceID) }
             case let .failure(error):
                 knownLegacyFileStamps.removeValue(forKey: url)
                 lastError = error

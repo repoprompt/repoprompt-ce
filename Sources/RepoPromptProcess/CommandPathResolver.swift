@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 #if DEBUG
-    private var commandPathResolverDebugLoggingEnabled = false
+    private let commandPathResolverDebugLoggingEnabled = false
 #endif
 
 private func commandPathResolverLog(_ message: @autoclosure () -> String) {

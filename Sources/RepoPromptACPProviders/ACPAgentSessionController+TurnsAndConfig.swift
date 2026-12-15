@@ -20,9 +20,15 @@ extension ACPAgentSessionController {
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
+        replacementToken: SteeringReplacementToken? = nil,
         acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
+        if provider.providerID == .antigravity {
+            antigravityIdleStartTurnID = !steeringActivePrompt && state == .sessionOpen
+                && activePromptTurnID == nil && antigravityOpenToolIDs.isEmpty && !antigravityToolInventoryUncertain
+                ? promptTurnID : nil
+        }
         if !steeringActivePrompt {
             activePromptRequestKey = nil
             suppressSessionLoadReplayUpdates = false
@@ -85,7 +91,12 @@ extension ACPAgentSessionController {
                     "sessionId": sessionID,
                     "prompt": promptBlocks
                 ],
-                promptDispatch: PromptDispatch(turnID: promptTurnID, overlaps: steeringActivePrompt, receipt: writeReceipt)
+                promptDispatch: PromptDispatch(
+                    turnID: promptTurnID,
+                    overlaps: steeringActivePrompt,
+                    receipt: writeReceipt,
+                    replacementToken: replacementToken
+                )
             )
             #if DEBUG
                 if isRawACPCaptureEnabled {
@@ -126,8 +137,11 @@ extension ACPAgentSessionController {
             // Latched when the response arrived; only the preserved branch below sets it again.
             lastPromptFailurePreservedSession = false
             // Local admission refused before construction or transport; the connection is intact.
-            if refusedUnsupportedImages || error is PromptTextBudgetExceeded {
-                if state == .promptRunning {
+            if refusedUnsupportedImages || error is PromptTextBudgetExceeded || writeReceipt?.isRevokedBeforeWrite == true {
+                if let replacementToken {
+                    abandonSteeringReplacement(token: replacementToken)
+                }
+                if !steeringActivePrompt, state == .promptRunning {
                     state = .sessionOpen
                 }
                 throw error
@@ -203,10 +217,17 @@ extension ACPAgentSessionController {
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
         retireSupersededPromptRequest(with: .acknowledgedSuccessor)
-        emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
+        var stop = messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)
+        if antigravityIdleStartTurnID == promptTurnID, stopReason == "end_turn",
+           antigravityOpenToolIDs.isEmpty, !antigravityToolInventoryUncertain
+        {
+            stop.antigravityQuietEvidence = .idleStartEndTurn
+        }
+        emit(.stream(stop))
         emitTerminal(
             state: terminalState(for: stopReason),
-            errorText: terminalErrorText(for: stopReason)
+            errorText: terminalErrorText(for: stopReason),
+            promptTurnID: promptTurnID
         )
         if state != .closing, state != .closed {
             state = .sessionOpen
@@ -771,6 +792,32 @@ extension ACPAgentSessionController {
         }
     }
 
+    /// Validate the owning run after a mode change, then check the provider's
+    /// live mode and the same pending approval immediately before writing.
+    package func respondToPendingPermissionAfterModeChange(
+        id: String, expectedID: UUID, authorize: @Sendable () async -> Bool
+    ) async -> Bool {
+        guard let key = permissionStorageKeyByApprovalID[id],
+              pendingPermissionRequests[key]?.request.id == expectedID,
+              await authorize(), state == .promptRunning,
+              permissionStorageKeyByApprovalID[id] == key,
+              let pending = pendingPermissionRequests[key], pending.request.id == expectedID
+        else { return false }
+        if provider.providerID == .cursor { return respondToPendingPermissionRequestForFullAccess(id: id) }
+        guard provider.providerID == .openCode,
+              sessionModeSnapshot?.currentValue == OpenCodeAgentConfig.managedFullAccessSessionModeID,
+              let option = preferredAllowOptionID(for: pending.options, sessionScoped: true)
+        else { return false }
+        do {
+            try sendPermissionSelectionResponse(id: pending.rpcID, optionID: option)
+            removePendingPermissionRequest(approvalID: id)
+            return true
+        } catch {
+            log("Failed to respond to pending OpenCode permission request: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// Applying full access to an already surfaced prompt uses the same per-request
     /// policy as a new request. Ineligible prompts remain available for manual approval.
     @discardableResult
@@ -853,6 +900,12 @@ extension ACPAgentSessionController {
     }
 
     package func cancelPrompt() async {
+        if let held = heldSteeringReplacement {
+            heldSteeringReplacement = nil
+            if let terminal = held.heldTerminal {
+                emitTerminal(state: terminal.state, errorText: terminal.errorText)
+            }
+        }
         guard sessionID != nil else { return }
         do {
             try sendSessionCancelNotification()
@@ -868,7 +921,25 @@ extension ACPAgentSessionController {
         }
     #endif
 
+    package func abandonSteeringReplacement(token: SteeringReplacementToken) {
+        guard let held = heldSteeringReplacement, held.token == token else { return }
+        heldSteeringReplacement = nil
+        if let terminal = held.heldTerminal {
+            emitTerminal(state: terminal.state, errorText: terminal.errorText)
+        }
+    }
+
     package func interruptActivePromptForSteering(timeoutSeconds: TimeInterval = 15) async throws {
+        _ = try await interruptActivePromptForSteering(
+            timeoutSeconds: timeoutSeconds,
+            replacementBatchID: nil
+        )
+    }
+
+    package func interruptActivePromptForSteering(
+        timeoutSeconds: TimeInterval = 15,
+        replacementBatchID: UUID?
+    ) async throws -> SteeringInterruptDisposition {
         guard sessionID != nil else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
@@ -892,27 +963,64 @@ extension ACPAgentSessionController {
             guard state == .promptRunning || state == .sessionOpen else {
                 throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
             }
-            if state == .promptRunning {
-                log("ACP steering interrupt sending session/cancel turn=\(promptTurnID)")
-                try sendSessionCancelNotification()
-            } else {
-                log("ACP steering interrupt waiting stale active turn=\(promptTurnID) state=\(state.rawValue)")
+            let token = replacementBatchID.map {
+                SteeringReplacementToken(predecessorPromptTurnID: promptTurnID, replacementBatchID: $0)
             }
-            cancelPendingPermissionRequestsLocally()
-            try await waitForPromptSettlement(turnID: promptTurnID, timeoutSeconds: timeoutSeconds)
+            if let token {
+                heldSteeringReplacement = HeldSteeringReplacement(token: token, heldTerminal: nil)
+            }
+            do {
+                if state == .promptRunning {
+                    log("ACP steering interrupt sending session/cancel turn=\(promptTurnID)")
+                    try sendSessionCancelNotification()
+                } else {
+                    log("ACP steering interrupt waiting stale active turn=\(promptTurnID) state=\(state.rawValue)")
+                }
+                cancelPendingPermissionRequestsLocally()
+                try await waitForPromptSettlement(turnID: promptTurnID, timeoutSeconds: timeoutSeconds)
+            } catch {
+                if let token {
+                    abandonSteeringReplacement(token: token)
+                }
+                throw error
+            }
             if activePromptTurnID == promptTurnID {
                 log("ACP steering interrupt clearing settled turn still marked active turn=\(promptTurnID) state=\(state.rawValue)")
                 settlePromptTurn(promptTurnID, result: .success(()))
             }
             log("ACP steering interrupt prompt settled turn=\(promptTurnID) state=\(state.rawValue) hasActiveTurn=\(activePromptTurnID != nil)")
-            guard state != .closing, state != .closed else {
+            guard state != .closing, state != .closed, state != .failed else {
+                if let token {
+                    abandonSteeringReplacement(token: token)
+                }
                 throw ControllerError.transportClosed
+            }
+            if let token {
+                if let held = heldSteeringReplacement, held.token == token {
+                    if held.heldTerminal?.state == .completed {
+                        abandonSteeringReplacement(token: token)
+                        if state == .promptRunning {
+                            state = .sessionOpen
+                        }
+                        return .predecessorCompleted
+                    }
+                    resetPerTurnStateForSteeringPrompt()
+                    if state == .promptRunning {
+                        state = .sessionOpen
+                    }
+                    return .interrupted(token)
+                }
+                // Token was cleared while awaiting settlement (e.g. Stop or process-wide failure).
+                if state == .promptRunning {
+                    state = .sessionOpen
+                }
+                return .predecessorCompleted
             }
             resetPerTurnStateForSteeringPrompt()
             if state == .promptRunning {
                 state = .sessionOpen
             }
-            return
+            return .predecessorCompleted
         }
 
         guard state == .sessionOpen || state == .promptRunning else {
@@ -924,7 +1032,15 @@ extension ACPAgentSessionController {
         } else {
             log("ACP steering interrupt skipped; controller already sessionOpen")
         }
-        resetPerTurnStateForSteeringPrompt()
+        if replacementBatchID == nil {
+            resetPerTurnStateForSteeringPrompt()
+            return .predecessorCompleted
+        }
+        if !didEmitTerminal {
+            resetPerTurnStateForSteeringPrompt()
+            return .readyWithoutPredecessor
+        }
+        return .predecessorCompleted
     }
 
     func sendSessionCancelNotification() throws {

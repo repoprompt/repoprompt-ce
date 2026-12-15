@@ -141,6 +141,14 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     private var turnWasInterrupted = false
     private var isolatedCompactInput: (id: UUID, conversation: String)?
 
+    private enum HookRejectionWitness: Equatable {
+        case started(UUID)
+        case completed(UUID)
+    }
+
+    private var hookRejectionWitness: HookRejectionWitness?
+    private var cooperativeInputIDs: Set<UUID> = []
+
     // MARK: - Authoritative lifecycle (session_state_changed)
 
     /// True once the provider has emitted at least one `session_state_changed` event in this
@@ -284,6 +292,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     package var hasTurnInFlight: Bool {
         turnInFlight
+    }
+
+    package var supportsCooperativeSteering: Bool {
+        hasActiveSession && isInitialized && !isShuttingDown && !correlationFailed && correlation.supportsCooperativeSteering
     }
 
     #if DEBUG
@@ -565,6 +577,14 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     }
 
     package func sendUserMessage(_ text: String, configuration: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
+        try await sendUserMessage(text, configuration: configuration, delivery: .standard)
+    }
+
+    package func sendUserMessage(
+        _ text: String,
+        configuration: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID {
         #if DEBUG
             await configurationTestBeforeProofSend?()
         #endif
@@ -575,8 +595,13 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
               configuration.intentGeneration == latestFlagSettingsIntentGeneration,
               configuration.requestGeneration == flagSettingsRequestGeneration
         else { throw ControllerError.configurationNotCurrent }
-        // No suspension between the receipt check and the physical stdin write.
-        return try writeUserMessage(text)
+        if delivery == .cooperativeNext {
+            guard !correlationFailed, correlation.supportsCooperativeSteering else {
+                throw ControllerError.cooperativeSteeringUnsupported
+            }
+        }
+        // No suspension between the receipt/capability check and the physical stdin write.
+        return try writeUserMessage(text, delivery: delivery)
     }
 
     @discardableResult
@@ -600,7 +625,11 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         return try writeUserMessage("/compact")
     }
 
-    private func writeUserMessage(_ text: String, isolatedCompactConversation: String? = nil) throws -> UUID {
+    private func writeUserMessage(
+        _ text: String,
+        delivery: NativeAgentRuntimeUserMessageDelivery = .standard,
+        isolatedCompactConversation: String? = nil
+    ) throws -> UUID {
         guard hasActiveSession else {
             throw ControllerError.processNotRunning
         }
@@ -609,12 +638,20 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             throw ControllerError.configurationNotCurrent
         }
         let id = UUID()
-        let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(text: text, sessionID: sessionID, uuid: id)
+        let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(
+            text: text,
+            sessionID: sessionID,
+            uuid: id,
+            delivery: delivery
+        )
         compactReceipt = nil
         let compactConversation = text == "/compact" && !correlation.hasOutstanding
             && correlation.providerTurnID == nil && deferredCompletions.isEmpty ? sessionID : nil
         try sendLine(payload)
         correlation.register(id)
+        if delivery == .cooperativeNext {
+            cooperativeInputIDs.insert(id)
+        }
         isolatedCompactInput = isolatedCompactConversation.map { (id, $0) }
         if let compactConversation {
             compactReceipt = .init(conversationID: compactConversation, turnID: id)
@@ -981,6 +1018,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         isolatedCompactInput = nil
         compactReceipt = nil
         correlationFailed = false
+        hookRejectionWitness = nil
+        cooperativeInputIDs.removeAll()
         // Reset runtime init aggregation state so stale metadata doesn't leak across runs.
         initializeResponseSnapshot = nil
         latestRuntimeInitTools = []
@@ -1356,27 +1395,38 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
     }
 
+    private enum StdoutChunkEvent {
+        case line(Data)
+        case diagnostic(LineFramer.Diagnostic)
+    }
+
     private func handleStdoutChunk(_ data: Data) async {
-        var lines: [Data] = []
-        stdoutFramer.feed(data, onDiagnostic: { [self] diagnostic in
-            switch diagnostic {
-            case let .overflow(droppedBytes, retainedBytes):
-                emitSemanticUncertainty("Provider stream overflow")
-                writeRawEventLogRecord(kind: "framer.overflow", payload: [
-                    "droppedBytes": droppedBytes,
-                    "retainedBytes": retainedBytes
-                ] as [String: Any])
-                if config.enableDebugLogging {
-                    print("[ClaudeNativeSession] LineFramer overflow: dropped \(droppedBytes) bytes, retained \(retainedBytes) bytes")
-                }
-            case .nonJSONCandidateQuoteStateReset:
-                writeRawEventLogRecord(kind: "framer.nonJSONCandidateReset")
-            }
+        var events: [StdoutChunkEvent] = []
+        stdoutFramer.feed(data, onDiagnostic: { diagnostic in
+            events.append(.diagnostic(diagnostic))
         }) { line in
-            lines.append(line)
+            events.append(.line(line))
         }
-        for line in lines {
-            await handleLine(line)
+        for event in events {
+            switch event {
+            case let .line(line):
+                await handleLine(line)
+            case let .diagnostic(diagnostic):
+                switch diagnostic {
+                case let .overflow(droppedBytes, retainedBytes):
+                    hookRejectionWitness = nil
+                    emitSemanticUncertainty("Provider stream overflow")
+                    writeRawEventLogRecord(kind: "framer.overflow", payload: [
+                        "droppedBytes": droppedBytes,
+                        "retainedBytes": retainedBytes
+                    ] as [String: Any])
+                    if config.enableDebugLogging {
+                        print("[ClaudeNativeSession] LineFramer overflow: dropped \(droppedBytes) bytes, retained \(retainedBytes) bytes")
+                    }
+                case .nonJSONCandidateQuoteStateReset:
+                    writeRawEventLogRecord(kind: "framer.nonJSONCandidateReset")
+                }
+            }
         }
     }
 
@@ -1386,6 +1436,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(lineData) else { return }
             routeInboundMessage(inbound)
         } catch let codecError as ClaudeSDKProtocolCodec.CodecError {
+            hookRejectionWitness = nil
             emitSemanticUncertainty("Provider stream recovery")
             if case .invalidJSON = codecError {
                 if recoverConcatenatedInboundMessagesIfNeeded(from: lineData)
@@ -1409,6 +1460,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             // doesn't kill an otherwise healthy Claude run.
             return
         } catch {
+            hookRejectionWitness = nil
             let preview = String(data: lineData.prefix(512), encoding: .utf8) ?? "<non-utf8>"
             writeRawEventLogRecord(kind: "protocol.decode.failed", payload: [
                 "preview": preview,
@@ -1425,8 +1477,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         switch inbound {
         case let .streamPayload(payload):
             writeRawEventLogRecord(kind: "protocol.inbound.streamPayload", payload: payload)
+            if handleOrderedIngressHookRejectionIfNeeded(payload) {
+                return
+            }
             handleStreamPayload(payload)
         case let .controlRequest(request):
+            hookRejectionWitness = nil
             writeRawEventLogRecord(kind: "protocol.inbound.controlRequest", payload: [
                 "requestID": request.requestID,
                 "subtype": request.subtype,
@@ -1434,6 +1490,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             ] as [String: Any])
             handleControlRequest(request)
         case let .controlResponse(response):
+            hookRejectionWitness = nil
             writeRawEventLogRecord(kind: "protocol.inbound.controlResponse", payload: [
                 "requestID": response.requestID,
                 "subtype": response.subtype,
@@ -1443,11 +1500,109 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             ] as [String: Any])
             handleControlResponse(response)
         case let .controlCancelRequest(requestID):
+            hookRejectionWitness = nil
             writeRawEventLogRecord(kind: "protocol.inbound.controlCancelRequest", payload: ["requestID": requestID])
             handleControlCancelRequest(requestID: requestID)
         case .keepAlive:
+            hookRejectionWitness = nil
             writeRawEventLogRecord(kind: "protocol.inbound.keepAlive")
         }
+    }
+
+    private func handleOrderedIngressHookRejectionIfNeeded(_ payload: [String: Any]) -> Bool {
+        guard !isShuttingDown else {
+            hookRejectionWitness = nil
+            return false
+        }
+        if let warning = Self.parseBlockedByHookInformational(from: payload) {
+            let witness = hookRejectionWitness
+            hookRejectionWitness = nil
+            guard !correlationFailed else { return true }
+            recordObservedSessionID(Self.firstSessionIdentifier(in: payload))
+            if case let .completed(rejectedID) = witness,
+               correlation.enabled,
+               cooperativeInputIDs.contains(rejectedID),
+               correlation.containsOutstanding(rejectedID)
+            {
+                do {
+                    try correlation.rejectOutstanding(rejectedID)
+                    cooperativeInputIDs.remove(rejectedID)
+                    writeRawEventLogRecord(kind: "cooperative.hookRejected", payload: [
+                        "commandUUID": rejectedID.uuidString,
+                        "warning": warning
+                    ] as [String: Any])
+                    emit(.stream(AIStreamResult(type: "system", text: warning)))
+                    emit(.turnsCompleted(turnIDs: [rejectedID], status: .failed))
+                    return true
+                } catch {
+                    correlationFailed = true
+                    failProtocolAndShutdownSoon(message: "Claude input correlation failed; the process must be restarted.")
+                    return true
+                }
+            }
+            if correlation.enabled,
+               cooperativeInputIDs.contains(where: { correlation.containsOutstanding($0) })
+            {
+                correlationFailed = true
+                failProtocolAndShutdownSoon(message: "Claude input correlation failed; the process must be restarted.")
+                return true
+            }
+            return false
+        }
+        if !Self.isSubagentActivity(payload),
+           payload["type"] as? String == "command_lifecycle"
+        {
+            let state = payload["state"] as? String
+            let commandID = (payload["command_uuid"] as? String).flatMap(UUID.init(uuidString:))
+            if state == "started", let commandID,
+               cooperativeInputIDs.contains(commandID),
+               correlation.containsOutstanding(commandID)
+            {
+                hookRejectionWitness = .started(commandID)
+            } else if state == "completed", let commandID,
+                      hookRejectionWitness == .started(commandID),
+                      cooperativeInputIDs.contains(commandID),
+                      correlation.containsOutstanding(commandID)
+            {
+                hookRejectionWitness = .completed(commandID)
+            } else {
+                hookRejectionWitness = nil
+            }
+            return false
+        }
+        hookRejectionWitness = nil
+        return false
+    }
+
+    private static func parseBlockedByHookInformational(from payload: [String: Any]) -> String? {
+        guard !isSubagentActivity(payload),
+              payload["type"] as? String == "system",
+              (payload["subtype"] as? String)?.lowercased() == "informational",
+              strictBool(payload["prevent_continuation"]) == true,
+              let outcome = payload["prompt_submit_outcome"] as? [String: Any],
+              outcome["kind"] as? String == "blocked_by_hook",
+              strictBool(outcome["prompt_kept"]) == false
+        else {
+            return nil
+        }
+        if let content = (payload["content"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !content.isEmpty
+        {
+            return content
+        }
+        if let reason = (outcome["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !reason.isEmpty
+        {
+            return reason
+        }
+        return "Prompt was blocked by a hook."
+    }
+
+    private static func strictBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.boolValue
     }
 
     /// Maximum line size (in bytes) for which we attempt concatenated-segment recovery.
@@ -1463,28 +1618,38 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             ])
             return false
         }
-        let segments = Self.splitConcatenatedJSONObjectPayloads(lineData)
-        guard segments.count > 1 else { return false }
+        let tokens = Self.splitConcatenatedJSONObjectPayloads(lineData)
+        let payloadCount = tokens.count {
+            if case .payload = $0 { return true }
+            return false
+        }
+        guard payloadCount > 1 else { return false }
 
         var recoveredCount = 0
-        for segment in segments {
-            do {
-                guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(segment) else { continue }
-                recoveredCount += 1
-                writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
-                routeInboundMessage(inbound)
-            } catch {
-                let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
-                writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
-                    "preview": preview,
-                    "error": error.localizedDescription
-                ])
+        for token in tokens {
+            switch token {
+            case .gap:
+                hookRejectionWitness = nil
+            case let .payload(segment):
+                do {
+                    guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(segment) else { continue }
+                    recoveredCount += 1
+                    writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
+                    routeInboundMessage(inbound)
+                } catch {
+                    hookRejectionWitness = nil
+                    let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
+                    writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
+                        "preview": preview,
+                        "error": error.localizedDescription
+                    ])
+                }
             }
         }
 
         if recoveredCount > 0 {
             writeRawEventLogRecord(kind: "protocol.decode.recovered", payload: [
-                "segments": segments.count,
+                "segments": payloadCount,
                 "recoveredSegments": recoveredCount
             ])
             return true
@@ -1655,23 +1820,35 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         return text
     }
 
-    private static func splitConcatenatedJSONObjectPayloads(_ data: Data) -> [Data] {
+    private enum ConcatenatedRecoveryToken {
+        case payload(Data)
+        case gap
+    }
+
+    private static func splitConcatenatedJSONObjectPayloads(_ data: Data) -> [ConcatenatedRecoveryToken] {
         guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return [] }
-        var results: [Data] = []
+        var results: [ConcatenatedRecoveryToken] = []
         var start: String.Index?
         var depth = 0
         var inString = false
         var escaping = false
+        var sawGap = false
 
         var index = text.startIndex
         while index < text.endIndex {
             let character = text[index]
             if start == nil {
                 if character == "{" {
+                    if sawGap {
+                        results.append(.gap)
+                        sawGap = false
+                    }
                     start = index
                     depth = 1
                     inString = false
                     escaping = false
+                } else if !character.isWhitespace {
+                    sawGap = true
                 }
                 index = text.index(after: index)
                 continue
@@ -1696,13 +1873,16 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                         let segmentEnd = text.index(after: index)
                         let segment = String(text[segmentStart ..< segmentEnd])
                         if let segmentData = segment.data(using: .utf8), !segmentData.isEmpty {
-                            results.append(segmentData)
+                            results.append(.payload(segmentData))
                         }
                         start = nil
                     }
                 }
             }
             index = text.index(after: index)
+        }
+        if start != nil || sawGap {
+            results.append(.gap)
         }
         return results
     }
@@ -1777,12 +1957,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                     } else {
                         frameOwnsOutput = try correlation.observeActivity(payload)
                     }
-                } else if payload["type"] as? String == "command_lifecycle",
+                } else if !Self.isSubagentActivity(payload),
+                          payload["type"] as? String == "command_lifecycle",
                           payload["state"] as? String == "started",
-                          let commandID = payload["command_uuid"] as? String,
-                          UUID(uuidString: commandID) != nil
+                          let commandID = (payload["command_uuid"] as? String).flatMap(UUID.init(uuidString:))
                 {
-                    frameOwnsOutput = try correlation.observeActivity(["user_message_uuid": commandID])
+                    frameOwnsOutput = correlation.observeCommandLifecycleStarted(commandID)
                 }
                 if let providerID = correlation.providerTurnID, providerID != previousProviderTurnID {
                     emit(.providerTurnStarted(turnID: providerID))
@@ -1803,6 +1983,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                         answeringPayload["user_message_uuid"] = compactAnswer.uuidString
                     }
                     let resolved = try correlation.resolve(answeringPayload)
+                    cooperativeInputIDs.subtract(resolved.inputIDs)
                     ownsOutput = !resolved.inputIDs.isEmpty || resolved.providerTurnID != nil
                     let stopReason = streamResults.last(where: { $0.type == "message_stop" })?.stopReason
                     let status: TurnStatus = resolved.interrupted ? .cancelled : determineTurnStatus(from: payload, stopReasonHint: stopReason)
@@ -2135,7 +2316,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             tools: latestRuntimeInitTools,
             mcpServerStatuses: latestRuntimeInitMcpServerStatuses,
             initializeResponse: initializeResponseSnapshot,
-            autoCompactWindowTokens: launchAutoCompactWindowTokens
+            autoCompactWindowTokens: launchAutoCompactWindowTokens,
+            supportsCooperativeSteering: correlation.supportsCooperativeSteering
         )
         guard status != lastEmittedRuntimeInitStatus else { return }
         lastEmittedRuntimeInitStatus = status
@@ -3123,7 +3305,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     /// Drain all remaining IDs and reset.
     private func drainAllTurnIDs() -> [UUID] {
-        correlation.drain()
+        hookRejectionWitness = nil
+        cooperativeInputIDs.removeAll()
+        return correlation.drain()
     }
 
     /// Reset the queue to empty.
@@ -3133,6 +3317,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         compactReceipt = nil
         correlationFailed = false
         turnWasInterrupted = false
+        hookRejectionWitness = nil
+        cooperativeInputIDs.removeAll()
     }
 
     private func emit(_ event: Event) {

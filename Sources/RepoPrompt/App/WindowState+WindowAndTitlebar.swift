@@ -56,6 +56,7 @@ extension WindowState {
     }
 
     func updateAttachedWindow(_ window: NSWindow?) {
+        defer { windowStatesManager?.scheduleMCPApprovalHostUpdate() }
         // Detach path (always do the cleanup even if both are nil)
         if window == nil {
             let oldWindow = nsWindow
@@ -67,7 +68,7 @@ extension WindowState {
             pendingWindowTitleUpdateTask = nil
             pendingFocusUpdateTask?.cancel()
             pendingFocusUpdateTask = nil
-            scheduleFocusUpdate(false)
+            scheduleFocusUpdate(from: nil)
             schedulePresentationVisibilityUpdate(from: nil)
             return
         }
@@ -133,17 +134,26 @@ extension WindowState {
         }
     }
 
-    var frameDescriptor: String? {
-        nsWindow.map { NSStringFromRect($0.frame) }
+    private var sessionWindow: NSWindow? {
+        nsWindow?.tabGroup?.selectedWindow ?? nsWindow
     }
 
-    var tabGroupPosition: (group: ObjectIdentifier, index: Int)? {
+    var frameDescriptor: String? {
+        if let frame = pendingRestorePlacement?.frame { return NSStringFromRect(frame) }
+        return sessionWindow.map { NSStringFromRect($0.frame) }
+    }
+
+    var sessionMiniaturized: Bool? {
+        pendingRestorePlacement?.isMiniaturized ?? sessionWindow?.isMiniaturized
+    }
+
+    var tabGroupPosition: (group: ObjectIdentifier, index: Int, selected: Bool)? {
         guard let window = nsWindow,
               let group = window.tabGroup,
               group.windows.count > 1,
               let index = group.windows.firstIndex(of: window)
         else { return nil }
-        return (ObjectIdentifier(group), index)
+        return (ObjectIdentifier(group), index, group.selectedWindow === window)
     }
 
     func applyRestorePlacement(_ placement: WindowRestorePlacementPlanner.Placement) {
@@ -161,52 +171,41 @@ extension WindowState {
                     // Host is registered but its NSWindow has not attached yet; wait for reconcile.
                     return
                 }
-                if hostWindow !== window, hostWindow.tabGroup?.windows.contains(window) != true {
-                    Self.attachRestoredTab(
-                        window,
-                        orderIndex: restoredTabOrderIndex,
-                        toHost: hostWindow,
-                        manager: manager
-                    )
+                if hostWindow !== window, let group = hostWindow.tabGroup {
+                    pendingRestorePlacement = nil
+                    guard !group.windows.contains(window) else { return }
+                    let selected = group.selectedWindow ?? hostWindow
+                    let index = group.windows.firstIndex { tab in
+                        guard let order = manager.allWindows.first(where: { $0.nsWindow === tab })?.restoredTabOrderIndex,
+                              let childOrder = restoredTabOrderIndex else { return false }
+                        return order > childOrder
+                    } ?? group.windows.count
+                    RestoredWorkspaceWindow.placeInBackground(window, asTab: true) {
+                        group.insertWindow(window, at: index)
+                        if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
+                            group.selectedWindow = selected
+                        }
+                    }
+                    return
                 }
-                pendingRestorePlacement = nil
-                return
             }
-            // Host already closed: fall back to the cascaded frame.
+            // A closed host leaves this window with its own saved placement.
         }
         if let frame = placement.frame {
-            window.setFrame(frame, display: true)
+            window.setFrame(frame, display: window.isVisible)
         }
         pendingRestorePlacement = nil
-    }
-
-    /// Inserts a restored tab into `hostWindow`'s tab group while preserving snapshot order even
-    /// when the preferred (last-active) tab restored first in the launch window.
-    private static func attachRestoredTab(
-        _ child: NSWindow,
-        orderIndex: Int?,
-        toHost hostWindow: NSWindow,
-        manager: WindowStatesManager
-    ) {
-        guard let orderIndex,
-              let groupWindows = hostWindow.tabGroup?.windows,
-              !groupWindows.isEmpty
-        else {
-            hostWindow.addTabbedWindow(child, ordered: .above)
-            return
-        }
-        let existingIndices: [(window: NSWindow, orderIndex: Int)] = groupWindows.compactMap { tabWindow in
-            guard let state = manager.allWindows.first(where: { $0.nsWindow === tabWindow }),
-                  let index = state.restoredTabOrderIndex
-            else { return nil }
-            return (tabWindow, index)
-        }
-        if let successor = existingIndices.first(where: { $0.orderIndex > orderIndex }) {
-            successor.window.addTabbedWindow(child, ordered: .below)
-        } else if let predecessor = existingIndices.last(where: { $0.orderIndex < orderIndex }) {
-            predecessor.window.addTabbedWindow(child, ordered: .above)
-        } else {
-            hostWindow.addTabbedWindow(child, ordered: .above)
+        let app = NSApplication.shared
+        let canPresent = app.isActive && app.keyWindow == nil && app.mainWindow == nil && manager.allWindows.count == 1
+        let presentation = placement.presentation(for: openIntent, canPresentInitialWindow: canPresent)
+        switch presentation {
+        case .unchanged: break
+        case .initial: window.makeKeyAndOrderFront(nil)
+        case .background, .miniaturized:
+            RestoredWorkspaceWindow.placeInBackground(window, asTab: false) {
+                if !window.isVisible { window.orderBack(nil) }
+                if presentation == .miniaturized { window.miniaturize(nil) }
+            }
         }
     }
 
@@ -230,38 +229,37 @@ extension WindowState {
 
         let nc = NotificationCenter.default
 
-        nc.publisher(for: NSWindow.didBecomeKeyNotification, object: window)
-            .receive(on: RunLoop.main)
+        let changes = [
+            NSWindow.didMoveNotification,
+            NSWindow.didResizeNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        Publishers.MergeMany(changes.map { nc.publisher(for: $0, object: window) })
+            .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self else { return }
-                let appIsActive = NSApplication.shared.isActive
-                scheduleFocusUpdate(appIsActive)
-                if appIsActive { workspaceManager.refreshWorkspaceOpeningAvailability() }
+                guard let self, !isClosing else { return }
+                windowStatesManager?.persistWindowSession(reason: "windowPlacement")
             }
             .store(in: &focusCancellables)
 
-        nc.publisher(for: NSWindow.didResignKeyNotification, object: window)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.scheduleFocusUpdate(false)
+        Publishers.MergeMany(
+            nc.publisher(for: NSWindow.didBecomeKeyNotification, object: window),
+            nc.publisher(for: NSWindow.didResignKeyNotification, object: window),
+            nc.publisher(for: NSApplication.didBecomeActiveNotification),
+            nc.publisher(for: NSApplication.didResignActiveNotification)
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self, weak window] notification in
+            guard let self, let window, nsWindow === window, !isClosing else { return }
+            scheduleFocusUpdate(from: window)
+            if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSApplication.didBecomeActiveNotification,
+               NSApplication.shared.isActive, window.isKeyWindow
+            {
+                workspaceManager.refreshWorkspaceOpeningAvailability()
             }
-            .store(in: &focusCancellables)
-
-        nc.publisher(for: NSApplication.didBecomeActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self, weak window] _ in
-                guard let self, let window else { return }
-                scheduleFocusUpdate(window.isKeyWindow)
-                if window.isKeyWindow { workspaceManager.refreshWorkspaceOpeningAvailability() }
-            }
-            .store(in: &focusCancellables)
-
-        nc.publisher(for: NSApplication.didResignActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.scheduleFocusUpdate(false)
-            }
-            .store(in: &focusCancellables)
+        }
+        .store(in: &focusCancellables)
     }
 
     func removeFocusObservers() {
@@ -334,19 +332,14 @@ extension WindowState {
         scheduleFocusSideEffects(focused)
     }
 
-    func scheduleFocusUpdate(from window: NSWindow) {
-        let focused = NSApplication.shared.isActive && window.isKeyWindow
-        scheduleFocusUpdate(focused)
-    }
-
-    func scheduleFocusUpdate(_ focused: Bool) {
+    func scheduleFocusUpdate(from window: NSWindow?) {
         guard !shouldSuppressObservationSideEffects else { return }
         pendingFocusUpdateTask?.cancel()
-        pendingFocusUpdateTask = Task { [weak self] in
-            guard let self else { return }
+        pendingFocusUpdateTask = Task { [weak self, weak window] in
             await Task.yield()
-            guard !shouldSuppressObservationSideEffects else { return }
-            applyFocus(focused)
+            guard !Task.isCancelled, let self, nsWindow === window, !shouldSuppressObservationSideEffects else { return }
+            // A transient key event during tab insertion must not become durable focus.
+            applyFocus(window?.isKeyWindow == true && NSApplication.shared.isActive)
         }
     }
 
@@ -356,8 +349,8 @@ extension WindowState {
         pendingFocusSideEffectsTask = Task { [weak self] in
             guard let self else { return }
             await Task.yield()
-            guard !shouldSuppressObservationSideEffects else { return }
-            guard isCurrentlyFocused == focused else { return }
+            guard !Task.isCancelled, !shouldSuppressObservationSideEffects, isCurrentlyFocused == focused else { return }
+            if focused, nsWindow?.isKeyWindow != true || !NSApplication.shared.isActive { return }
             onFocusChanged?(focused)
         }
     }
@@ -548,9 +541,12 @@ extension WindowState {
               let tabID = promptManager.activeComposeTabID,
               agentModeViewModel.currentTabID == tabID,
               let tab = workspace.composeTabs.first(where: { $0.id == tabID }),
-              let agentSessionID = agentModeViewModel.explicitActiveSessionID(for: tabID),
               titlePresentationAdmits(workspaceID: workspace.id, tabID: tabID)
         else {
+            return nil
+        }
+        let agentSessionID = agentModeViewModel.explicitActiveSessionID(for: tabID)
+        guard agentSessionID != nil || agentModeViewModel.isUnsentForegroundDraft(tabID: tabID) else {
             return nil
         }
         return AgentChatOptionsMenuTarget(
@@ -566,17 +562,19 @@ extension WindowState {
         guard target.windowID == windowID,
               let workspace = workspaceManager.activeWorkspace,
               workspace.id == target.workspaceID,
-              workspace.composeTabs.contains(where: { $0.id == target.tabID }),
-              titlePresentationAdmits(workspaceID: target.workspaceID, tabID: target.tabID)
-        else {
-            return false
-        }
-        guard let tab = workspace.composeTabs.first(where: { $0.id == target.tabID }),
+              let tab = workspace.composeTabs.first(where: { $0.id == target.tabID }),
+              titlePresentationAdmits(workspaceID: target.workspaceID, tabID: target.tabID),
               tab.name == target.tabName
         else {
             return false
         }
-        return agentModeViewModel.explicitActiveSessionID(for: target.tabID) == target.agentSessionID
+        guard agentModeViewModel.explicitActiveSessionID(for: target.tabID) == target.agentSessionID else {
+            return false
+        }
+        if target.agentSessionID == nil {
+            return agentModeViewModel.isUnsentForegroundDraft(tabID: target.tabID)
+        }
+        return true
     }
 
     func agentChatTitleClusterMenuSnapshot() -> AgentChatOptionsMenuSnapshot? {
@@ -587,14 +585,17 @@ extension WindowState {
             refreshAgentChatTitleCluster()
             return nil
         }
+        let copySessionIDTarget = target.agentSessionID.flatMap { sessionID in
+            agentModeViewModel.agentSessionCopyIDTarget(
+                tabID: target.tabID,
+                sessionID: sessionID,
+                tabName: tab.name
+            )
+        }
         return AgentChatOptionsMenuSnapshot(
             target: target,
             isPinned: tab.isPinned,
-            copySessionIDTarget: agentModeViewModel.agentSessionCopyIDTarget(
-                tabID: target.tabID,
-                sessionID: target.agentSessionID,
-                tabName: tab.name
-            )
+            copySessionIDTarget: copySessionIDTarget
         )
     }
 
@@ -734,7 +735,10 @@ extension WindowState {
         instructions: String,
         copyToClipboard: (String) -> Void
     ) -> AgentChatHandoffCopyOutcome {
-        guard !isClosing, agentChatTitleClusterMenuTargetIsValid(target) else {
+        guard !isClosing,
+              let agentSessionID = target.agentSessionID,
+              agentChatTitleClusterMenuTargetIsValid(target)
+        else {
             return .staleTarget
         }
         switch AgentSessionHandoffInstructionsPolicy.validation(of: instructions) {
@@ -746,6 +750,7 @@ extension WindowState {
 
         let prompt = AgentSessionHandoffPrompt.render(
             target: target,
+            agentSessionID: agentSessionID,
             cliCommandName: MCPFilesystemConstants.identity.pathCLICommandName,
             instructions: instructions
         )
@@ -764,7 +769,7 @@ extension WindowState {
     }
 
     func stashAgentChatFromTitlebar(target: AgentChatOptionsMenuTarget) {
-        guard agentChatTitleClusterMenuTargetIsValid(target) else { return }
+        guard target.agentSessionID != nil, agentChatTitleClusterMenuTargetIsValid(target) else { return }
         Task { @MainActor [weak self] in
             guard let self, agentChatTitleClusterMenuTargetIsValid(target) else { return }
             await promptManager.stashTab(

@@ -427,7 +427,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 fixture.placement.workspace.copyPresetId = BuiltInCopyPresets.codeReview.id
                 let workspace = fixture.placement.workspace
                 let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
-                let created = try await authority.create(workspace, fileURL: fixture.root.appendingPathComponent("saved.json"))
+                let created = try await authority.create(workspace, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace))
                 XCTAssertEqual(created.disposition, .applied)
                 try await fixture.save(
                     agentKind: "openCode", agentModel: "model-a", name: defaultHistoricalName ? "T1" : "Saved target"
@@ -1955,6 +1955,30 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 XCTAssertEqual(original.items.map(\.text), ["Saved request", "Saved response"])
             }
         }
+    }
+
+    func testColdTargetRestoresQueuedInputBeforeItAdmitsAWake() async throws {
+        let f = Fixture()
+        defer { f.cleanUp() }
+        let tag = AgentTaggedFileAttachment(relativePath: "Draft.swift", displayName: "Draft.swift")
+        let queue = [AgentQueuedDraft(text: "inspect this", tags: [tag], workflow: nil)]
+        var saved = AgentSession(
+            id: f.sessionID, workspaceID: f.placement.workspace.id,
+            composeTabID: f.tab.id, name: "Cold target", lastRunState: "completed"
+        )
+        saved.pendingComposerQueueRecovery = queue
+        _ = try await f.service.saveAgentSession(saved, for: f.placement.workspace)
+        let result = try await f.load().get()
+        let session = result.writer.session
+        XCTAssertTrue(session.permitsBoundOperationAndSave)
+        XCTAssertTrue(session.hasLinkedWakeDraft)
+        XCTAssertEqual(session.draftText, "inspect this")
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session), queue)
+        _ = try await f.load().get()
+        XCTAssertEqual(session.draftText, "inspect this")
+        XCTAssertEqual(f.payloadReads, 1)
     }
 
     func testSavedHistoricalPayloadLoadsIntoCanonicalWriterWithoutWindowComposition() async throws {

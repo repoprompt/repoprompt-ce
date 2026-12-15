@@ -3460,7 +3460,7 @@ import XCTest
         }
 
         private func checkDiscardedExplicitTabName(manualName: String?) async throws {
-            let fixture = try await makeFixture(leftName: "T7")
+            let fixture = try await makeFixture(leftName: "T7", leftIsDraft: true)
             fixture.manager.activeWorkspace = fixture.workspaceA
             fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
             let agent = makeAgentModeViewModel(for: fixture)
@@ -3489,6 +3489,8 @@ import XCTest
                     let tab = try XCTUnwrap(tabs.first { $0.id == tabID })
                     XCTAssertNil(tab.activeAgentSessionID)
                     XCTAssertEqual(tab.name, expected)
+                    XCTAssertTrue(tab.isForegroundAgentDraft)
+                    XCTAssertTrue(tab.isPinned)
                     XCTAssertEqual(tab.promptText, fixture.leftTab.promptText)
                 }
             } catch {
@@ -4495,11 +4497,11 @@ import XCTest
             let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
             _ = try await authority.create(
                 workspaceA,
-                fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+                fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
             )
             _ = try await authority.create(
                 workspaceB,
-                fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+                fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
             )
             _ = try await AgentSessionDataService.shared.saveAgentSession(
                 AgentSession(
@@ -4843,7 +4845,8 @@ import XCTest
 
         private func makeFixture(
             coordinator: WorkspaceAgentAdmissionCoordinator = .shared,
-            leftName: String = "Left"
+            leftName: String = "Left",
+            leftIsDraft: Bool = false
         ) async throws -> Fixture {
             let sessionID = UUID()
             let provisional = ComposeTabState(
@@ -4852,11 +4855,13 @@ import XCTest
                 activeAgentSessionID: sessionID,
                 promptText: "remove only me"
             )
-            let left = ComposeTabState(
+            var left = ComposeTabState(
                 name: leftName,
                 selection: StoredSelection(selectedPaths: ["/tmp/left"]),
                 promptText: "left prompt"
             )
+            left.isForegroundAgentDraft = leftIsDraft
+            left.isPinned = leftIsDraft
             let right = ComposeTabState(
                 name: "Right",
                 selection: StoredSelection(selectedPaths: ["/tmp/right"]),
@@ -4918,8 +4923,8 @@ import XCTest
                 client: client,
                 manager: manager,
                 prompt: prompt,
-                workspaceA: workspaceA,
-                workspaceB: workspaceB,
+                workspaceA: workspaceA.registered(at: workspaceAURL),
+                workspaceB: workspaceB.registered(at: workspaceBURL),
                 workspaceAURL: workspaceAURL,
                 workspaceBURL: workspaceBURL,
                 profileIdentifier: profileIdentifier,

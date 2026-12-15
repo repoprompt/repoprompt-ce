@@ -539,7 +539,11 @@ package final class AgentSessionPersistenceRuntime {
         // Build the persisted session only for the binding generation captured below.
         let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
         func displayName(in workspace: any AgentSessionWorkspaceTarget) -> String {
-            composition?.displayName(for: tabID, in: workspace) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+            if let pending = session.unpublishedCarrier, pending.ownerID == creationOwnerID {
+                return composition?.canonicalDisplayName?(workspace, tabID)
+                    ?? AgentSessionRestoreSupport.normalizedSessionTitle(pending.displayName)
+            }
+            return composition?.displayName(for: tabID, in: workspace) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
         }
         let sessionName = displayName(in: workspace)
         var lastValidatedWorkspace = workspace
@@ -836,8 +840,7 @@ package final class AgentSessionPersistenceRuntime {
               writer.identity.workspaceID == handle.workspaceID,
               permits(.exact(writer), tabID: session.tabID), composition?.creationIsCurrent(handle) == true
         else { return .deferred("The session creation owner changed.") }
-        let durableReadiness = AgentSessionRestorationReadiness.authoritative(handle.bindingToken, .freshBindingDurablyCreated)
-        if session.qualifiedRestorationReadiness == durableReadiness {
+        if session.hasConfiguredCreationReceipt(handle) {
             return .durablySaved(handle.bindingToken)
         }
         guard !Task.isCancelled, session.creationHandleIsCurrent(handle) else {
@@ -849,7 +852,7 @@ package final class AgentSessionPersistenceRuntime {
             guard !Task.isCancelled, permits(.exact(writer), tabID: session.tabID),
                   composition?.creationIsCurrent(handle) == true
             else { return .deferred("Initial session creation changed while an earlier save completed.") }
-            if session.qualifiedRestorationReadiness == durableReadiness {
+            if session.hasConfiguredCreationReceipt(handle) {
                 return .durablySaved(handle.bindingToken)
             }
             guard session.creationHandleIsCurrent(handle) else {
@@ -866,7 +869,7 @@ package final class AgentSessionPersistenceRuntime {
         }
         guard case let .durablySaved(token) = result else { return result }
         guard token == handle.bindingToken, permits(.exact(writer), tabID: session.tabID),
-              composition?.creationIsCurrent(handle) == true, session.qualifiedRestorationReadiness == durableReadiness
+              composition?.creationIsCurrent(handle) == true, session.hasConfiguredCreationReceipt(handle)
         else { return .deferred("The session creation owner changed after persistence.") }
         #if DEBUG
             await test_afterConfiguredCreationAcknowledgement?(handle)
@@ -874,7 +877,7 @@ package final class AgentSessionPersistenceRuntime {
         // Cancellation alone after acknowledgement does not erase the persistence fact. Loss of
         // the exact writer still refuses this operation, even if the same object reacquires it.
         guard permits(.exact(writer), tabID: session.tabID), composition?.creationIsCurrent(handle) == true,
-              session.qualifiedRestorationReadiness == durableReadiness
+              session.hasConfiguredCreationReceipt(handle)
         else { return .deferred("The saved session was replaced before completion.") }
         return .durablySaved(token)
     }

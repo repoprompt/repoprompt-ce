@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RepoPromptWorkspaceCore
 
@@ -15,6 +16,24 @@ package enum DomainExternalReloadActivity: Equatable {
     }
 #endif
 
+/// Protects one publication from canonical replacements that do not take the catalog gate.
+package final class DomainWorkspacePublicationFence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+
+    fileprivate func invalidate() {
+        lock.withLock { current = false }
+    }
+
+    package func publishIfCurrent(_ publish: () -> Bool) -> Bool {
+        lock.withLock { current && publish() }
+    }
+
+    #if DEBUG
+        @TaskLocal package static var isHeldForTesting = false
+    #endif
+}
+
 package struct DomainWorkspaceStore: Sendable {
     private let authority: DomainWorkspaceContextAuthority
 
@@ -22,8 +41,41 @@ package struct DomainWorkspaceStore: Sendable {
         self.authority = authority
     }
 
+    package func legacyWorkspaceCandidates(_ ids: Set<UUID>) async -> Set<UUID> {
+        await authority.legacyWorkspaceCandidates(ids)
+    }
+
     package func snapshot() async -> DomainWorkspaceCatalogSnapshot {
         await authority.readySnapshot()
+    }
+
+    /// A stale registration with neither a workspace document nor session storage cannot
+    /// contribute a carrier or a persisted child. Probe off the authority actor and only
+    /// for explicit retirement checks. Permission errors and ambiguous locations block.
+    package func unavailableSessionStorageIsAbsent(for ids: Set<UUID>) async -> Bool {
+        guard !ids.isEmpty else { return true }
+        let documents = await authority.unavailableDocumentURLs(for: ids)
+        guard documents.count == ids.count else { return false }
+        func isAbsent(_ url: URL) -> Bool {
+            // ENOENT can also mean an ancestor is a dangling symlink. Walk to an
+            // accessible directory and reconfirm the missing component under it.
+            var child = url
+            var info = stat()
+            while lstat(child.path, &info) != 0, errno == ENOENT {
+                let parent = child.deletingLastPathComponent()
+                guard parent.path != child.path else { return false }
+                if lstat(parent.path, &info) == 0 {
+                    guard access(parent.path, R_OK | X_OK) == 0 else { return false }
+                    return lstat(child.path, &info) != 0 && errno == ENOENT
+                }
+                guard errno == ENOENT else { return false }
+                child = parent
+            }
+            return false
+        }
+        return documents.allSatisfy { document in
+            isAbsent(document) && isAbsent(document.deletingLastPathComponent().appendingPathComponent("AgentSessions"))
+        }
     }
 
     /// Lightweight catalog read backed by `workspace-catalog-cache.json` + `stat()` validation.
@@ -59,6 +111,15 @@ package struct DomainWorkspaceStore: Sendable {
 
     package func execute(_ command: DomainWorkspaceCommandEnvelope) async -> DomainCommandOutcome {
         await authority.execute(command)
+    }
+
+    /// A folder selected by an overseer needs a live, one-use origin check
+    /// after waiting for the catalog writer. The proof never enters the journal.
+    package func createAgentWorkspace(
+        _ envelope: DomainWorkspaceCommandEnvelope, validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        guard case .createWorkspace = envelope.command else { preconditionFailure("Expected a workspace creation") }
+        return await authority.executeContextMutation(envelope, validatesOrigin: validatesOrigin)
     }
 
     // MARK: - Headless Atomic Metadata Mutations
@@ -212,6 +273,10 @@ package struct DomainWorkspaceStore: Sendable {
     }
 
     #if DEBUG
+        package func testSetCanonicalPublicationQueued(_ handler: (@Sendable () -> Void)?) async {
+            await authority.testSetCanonicalPublicationQueued(handler)
+        }
+
         package func testSetBeforeBootstrapPersistence(_ hook: (@Sendable () async -> Void)?) async {
             await authority.testSetBeforeBootstrapPersistence(hook)
         }
@@ -273,6 +338,15 @@ package struct DomainWorkspaceStore: Sendable {
     /// Read a bounded set of canonical membership carriers in one actor turn.
     package func canonicalWorkspaceSnapshots(_ workspaceIDs: Set<UUID>) async -> [UUID: DomainWorkspaceSnapshot] {
         await authority.canonicalWorkspaceSnapshots(workspaceIDs)
+    }
+
+    /// Orders a bounded root probe and synchronous publication against canonical mutations.
+    /// Do not call back into the workspace store while the gate is held.
+    package func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?, DomainWorkspacePublicationFence) async -> Result
+    ) async -> Result {
+        await authority.withCanonicalWorkspacePublication(workspaceID, publish)
     }
 
     package func agentAdmissionSnapshot(_ workspaceID: UUID) async -> DomainWorkspaceAdmissionSnapshot {
@@ -521,6 +595,17 @@ actor DomainWorkspaceContextAuthority {
         )
     }
 
+    /// Only pre-catalog folders may supply historical sidecars. A missing
+    /// canonical snapshot also describes deleted or temporarily unavailable records.
+    func legacyWorkspaceCandidates(_ ids: Set<UUID>) async -> Set<UUID> {
+        await bootstrap()
+        guard didBootstrap, health.acceptsMutations, !catalogMutationInProgress else { return [] }
+        return ids.filter {
+            records[$0] == nil && unavailableWorkspaces[$0] == nil && readRegistrations[$0] == nil
+                && !deletedWorkspaceIDs.contains($0) && !unreadableLocationIDs.contains($0)
+        }
+    }
+
     func snapshot() -> DomainWorkspaceCatalogSnapshot {
         DomainWorkspaceCatalogSnapshot(
             runtimeIdentity: identity,
@@ -604,6 +689,7 @@ actor DomainWorkspaceContextAuthority {
 
     @discardableResult
     private func removeCanonicalRecord(_ id: UUID) -> WorkspaceRecord? {
+        invalidateCanonicalPublication(for: id)
         guard let previous = records.removeValue(forKey: id) else { return nil }
         workspaceExecutionRevisionFloor[id] = max(
             workspaceExecutionRevisionFloor[id, default: 0],
@@ -683,6 +769,44 @@ actor DomainWorkspaceContextAuthority {
         records[workspaceID].map(makeSnapshot)
     }
 
+    private var canonicalPublication: (UUID, DomainWorkspacePublicationFence)?
+
+    private func invalidateCanonicalPublication(for workspaceID: UUID) {
+        if let (id, fence) = canonicalPublication, id == workspaceID { fence.invalidate() }
+    }
+
+    #if DEBUG
+        private var canonicalPublicationQueued: (@Sendable () -> Void)?
+
+        func testSetCanonicalPublicationQueued(_ handler: (@Sendable () -> Void)?) {
+            canonicalPublicationQueued = handler
+        }
+    #endif
+
+    func withCanonicalWorkspacePublication<Result: Sendable>(
+        _ workspaceID: UUID,
+        _ publish: @Sendable (DomainWorkspaceSnapshot?, DomainWorkspacePublicationFence) async -> Result
+    ) async -> Result {
+        #if DEBUG
+            await acquireCatalogMutation(onQueued: canonicalPublicationQueued)
+        #else
+            await acquireCatalogMutation()
+        #endif
+        let fence = DomainWorkspacePublicationFence()
+        canonicalPublication = (workspaceID, fence)
+        defer {
+            fence.invalidate()
+            canonicalPublication = nil
+            releaseCatalogMutation()
+        }
+        let snapshot = canonicalWorkspaceSnapshot(workspaceID)
+        #if DEBUG
+            return await DomainWorkspacePublicationFence.$isHeldForTesting.withValue(true) { await publish(snapshot, fence) }
+        #else
+            return await publish(snapshot, fence)
+        #endif
+    }
+
     /// Read and evidence are captured in one actor turn. Routing overlays never participate.
     func agentAdmissionSnapshot(_ workspaceID: UUID) -> DomainWorkspaceAdmissionSnapshot {
         let snapshot = canonicalWorkspaceSnapshot(workspaceID)
@@ -727,6 +851,7 @@ actor DomainWorkspaceContextAuthority {
             ? current?.diagnosticDirtyOrigin : nil
         replacement.diagnosticLastSave = current?.diagnosticLastSave
         updateWorkspaceLocationIndex(previous: current, next: replacement)
+        if current?.document != replacement.document { invalidateCanonicalPublication(for: workspaceID) }
         records[workspaceID] = replacement
     }
 
@@ -865,6 +990,15 @@ actor DomainWorkspaceContextAuthority {
         )
         readRegistrations[document.workspaceID] = registration
         return registration
+    }
+
+    func unavailableDocumentURLs(for ids: Set<UUID>) -> [URL] {
+        ids.compactMap { id in
+            guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
+                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL,
+                  entry.fileURL.lastPathComponent == "workspace.json" else { return nil }
+            return entry.fileURL
+        }
     }
 
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {
@@ -1077,7 +1211,7 @@ actor DomainWorkspaceContextAuthority {
 
         let outcome: DomainCommandOutcome = switch envelope.command {
         case let .createWorkspace(document):
-            await createWorkspace(document, envelope: envelope, fingerprint: fingerprint)
+            await createWorkspace(document, envelope: envelope, fingerprint: fingerprint, validatesOrigin: validatesOrigin)
         case let .resolveOrCreateWorkspaceForExactRoot(document, canonicalRootPath):
             await resolveOrCreateWorkspaceForExactRoot(
                 document,
@@ -2176,7 +2310,8 @@ actor DomainWorkspaceContextAuthority {
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String,
         acquireMutationGate: Bool = true,
-        exactRootResolution: DomainExactRootResolution? = nil
+        exactRootResolution: DomainExactRootResolution? = nil,
+        validatesOrigin: (@Sendable () async -> Bool)? = nil
     ) async -> DomainCommandOutcome {
         if acquireMutationGate {
             await acquireCatalogMutation()
@@ -2242,6 +2377,14 @@ actor DomainWorkspaceContextAuthority {
             outcome: provisional,
             resultingWorkspaceID: document.workspaceID
         )
+        if let validatesOrigin {
+            guard await validatesOrigin(), !Task.isCancelled else {
+                return recordTransientOutcome(
+                    envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                    errorCode: .stateConflict, diagnostic: "agent_workspace_creation_revoked"
+                )
+            }
+        }
         do {
             let persisted = try await persistence.persistCreated(
                 document: document,
@@ -2529,6 +2672,15 @@ actor DomainWorkspaceContextAuthority {
                 )
             }
 
+            if record.document.metadata.name != patchedDocument.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: patchedDocument.metadata.name, document: record.document.fileURL
+               )
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
+            }
             if patchedDocument.contentDigest == record.document.contentDigest,
                record.revisions.dirtyRevision == nil
             {
@@ -2762,6 +2914,15 @@ actor DomainWorkspaceContextAuthority {
                 {
                     return conflictOutcome(envelope, record: record, diagnostic: "context_revision_mismatch")
                 }
+            }
+            if record.document.metadata.name != document.metadata.name,
+               record.document.metadata.customStoragePath == nil,
+               !DomainWorkspaceStoragePath.permitsRename(
+                   id: record.document.workspaceID, name: record.document.metadata.name,
+                   to: document.metadata.name, document: record.document.fileURL
+               )
+            {
+                return conflictOutcome(envelope, record: record, diagnostic: "unresolved_session_history")
             }
             guard record.document.contentDigest != document.contentDigest else {
                 return await unchangedOutcome(envelope, fingerprint: fingerprint, record: record)
@@ -3366,13 +3527,14 @@ actor DomainWorkspaceContextAuthority {
         subscribers.removeValue(forKey: token)
     }
 
-    private func acquireCatalogMutation() async {
+    private func acquireCatalogMutation(onQueued: (@Sendable () -> Void)? = nil) async {
         guard catalogMutationInProgress else {
             catalogMutationInProgress = true
             return
         }
         await withCheckedContinuation { continuation in
             catalogMutationWaiters.append(continuation)
+            onQueued?()
         }
     }
 

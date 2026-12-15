@@ -839,7 +839,12 @@ struct AgentModeChatDetailView: View {
             controller: attachmentDropController,
             currentTabID: { tabID },
             prepareAttach: { tabID in
-                agentModeVM.prepareAttachmentIntake(tabID: tabID)
+                let attach = agentModeVM.prepareAttachmentIntake(tabID: tabID)
+                let hold = agentModeVM.sessions[tabID]?.beginDraftAttachmentIntake()
+                return { urls, failures in
+                    defer { hold?.cancel() }
+                    await attach(urls, failures)
+                }
             }
         )
     }

@@ -12,6 +12,8 @@ import RepoPromptDomainRuntime
 @MainActor
 package final class CodexTurnRuntimeState {
     package struct PendingAuthRetryTurn: Equatable {
+        /// Overlapping sends in one run can have identical text and share a controller.
+        package let submissionID = UUID()
         /// Undecorated provider text, exactly as every other Codex buffer stores it.
         package var text: String
         package var attachments: [AgentFileAttachment]

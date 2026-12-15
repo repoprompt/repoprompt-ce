@@ -512,7 +512,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
         guard let activation = source.host.workspaceActivation,
               let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspaceID),
               snapshot.health != .removed,
-              let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+              let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
               workspace.id == workspaceID, snapshot.document.workspaceID == workspaceID, !workspace.isEphemeral,
               source.host.workspaceActivation === activation,
               AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(source.writer, host: source.host),

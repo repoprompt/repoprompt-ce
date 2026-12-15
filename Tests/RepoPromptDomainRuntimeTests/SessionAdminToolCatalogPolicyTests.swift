@@ -67,6 +67,13 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         XCTAssertEqual(MCPDomainCanonicalToolDefinitions.definitions.map(\.name), names)
     }
 
+    func testSetStatusAdvertisesRenameThroughoutTheSession() {
+        XCTAssertEqual(
+            MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.setStatus)?.description,
+            "Rename the current agent session/tab at any time."
+        )
+    }
+
     func testSchemaAdvertisesOnlyImplementedCatalogOperations() throws {
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
         let schema = try XCTUnwrap(definition.inputSchema.objectValue)
@@ -116,11 +123,18 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         for required in ["request_scope", "scope_status", "release_scope", "confirmation_status", "human-only"] {
             XCTAssertTrue(definition.description.contains(required), required)
         }
+        XCTAssertTrue(definition.description.contains(#"`session_id` `"self"`/your UUID, no scope"#))
+        XCTAssertEqual(
+            properties["session_id"]?.objectValue?["description"],
+            .string(#"[target ops] One target session UUID; rename accepts "self"."#)
+        )
+        XCTAssertTrue(definition.description.contains("Scoped reversible calls return an `undo_token`"))
         XCTAssertTrue(MCPDomainSessionAdminToolDefinition.implementedOperations.isSubset(of: Set(MCPDomainSessionAdminToolDefinition.operations)))
         // Every catalog op that is an authority action has exactly one scope identity.
-        for op in MCPDomainSessionAdminToolDefinition.operations where !["confirmation_status", "undo"].contains(op) {
+        for op in MCPDomainSessionAdminToolDefinition.operations where !["confirmation_status", "undo", "open_workspace"].contains(op) {
             XCTAssertNotNil(DomainAgentSessionTargetOperation(rawValue: "session_admin.\(op)"), op)
         }
+        XCTAssertNil(DomainAgentSessionTargetOperation(rawValue: "session_admin.open_workspace"))
     }
 
     func testCleanupCapabilityAndInventoryGuidanceIsAdvertisedConcisely() throws {

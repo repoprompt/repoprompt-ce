@@ -179,13 +179,15 @@ protocol CodexSessionControlling: AnyObject {
     func setThreadName(_ name: String, threadID: String?) async throws
     /// Complete permission-store I/O before the caller proves and releases provider input.
     func prepareUserTurnPermissions() async
-    /// Submit already-released provider input without another permission-store suspension.
-    func startUserTurnWithPreparedPermissions(
+    /// The alternate-style write must requalify released input on the caller's actor. A nil
+    /// replacement keeps unprotected input unchanged; throwing cancels the second write.
+    @MainActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
-        serviceTier: String?
+        serviceTier: String?,
+        retryText: () throws -> String?
     ) async throws -> CodexTurnStartReceipt
     func startUserTurn(
         text: String,
@@ -241,12 +243,13 @@ enum CodexServerResponseDelivery: Equatable {
 extension CodexSessionControlling {
     func prepareUserTurnPermissions() async {}
 
-    func startUserTurnWithPreparedPermissions(
+    @MainActor func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
-        serviceTier: String?
+        serviceTier: String?,
+        retryText _: () throws -> String?
     ) async throws -> CodexTurnStartReceipt {
         try await startUserTurn(
             text: text, attachments: attachments, model: model,

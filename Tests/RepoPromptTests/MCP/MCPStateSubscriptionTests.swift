@@ -1104,6 +1104,37 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
+    func testGlobalRegistrationWaitsForCanonicalToolPreparation() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let globals = AppGlobalMCPServiceComposition.shared
+            let gate = RouteInvocationGate()
+            let registration = Task { @MainActor in
+                try await MCPCanonicalToolSchemaCache.$beforeFirstUseForTesting.withValue({
+                    await gate.enter()
+                }) {
+                    try await globals.ensureRegistered()
+                }
+            }
+            do {
+                try await AsyncTestWait.waitUntil("global registration reached catalog preparation") { await gate.didEnter() }
+            } catch {
+                await gate.release()
+                _ = await registration.result
+                throw error
+            }
+            let pending = globals.registrationScopeStateForTesting
+            XCTAssertEqual(pending.status, .registering)
+            XCTAssertTrue(pending.handles.isEmpty)
+            await gate.release()
+            try await registration.value
+            let ready = globals.registrationScopeStateForTesting
+            XCTAssertEqual(ready.status, .registered)
+            XCTAssertEqual(ready.handles.count, 2)
+        }
+    }
+
+    @MainActor
     func testIndependentRouteCatalogIsReadyWithoutPresentationUntilClosed() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
@@ -1653,6 +1684,65 @@ private final class ExecutionCounter: @unchecked Sendable {
             await controller.resolvePendingApproval(allow: false, generation: events.generations[1])
         }
 
+        func testStrictDenialSurvivesDefaultApprovalModeChangeUntilCooldownEnds() async throws {
+            let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let strict = AdmissionLiveness()
+            let clock = AdmissionClock()
+            let events = AdmissionEvents()
+            let controller = ServerController(
+                installNetworkCallbacks: false, approvalDefaults: defaults,
+                strictConnectionApprovalEnabled: { strict.isLive },
+                monotonicNow: { clock.now }, processIsCurrent: { _ in true }
+            )
+            await controller.setApprovalCallback { _, generation, _ in events.prompt(generation) }
+            func reconnect() async {
+                await controller.test_requestApproval(
+                    clientID: "antigravity-client", principal: principal(),
+                    approve: { events.decide("allowed") }, deny: { events.decide("denied") }
+                )
+            }
+            await reconnect()
+            let first = try XCTUnwrap(events.generations.first)
+            await reconnect()
+            strict.close()
+            await controller.resolvePendingApproval(allow: false, generation: first)
+            clock.advance(59)
+            await reconnect()
+            XCTAssertEqual(events.decisions, ["denied", "denied", "denied"])
+            clock.advance(2)
+            await reconnect()
+            XCTAssertEqual(events.decisions.last, "allowed")
+            XCTAssertEqual(events.generations, [first])
+        }
+
+        func testRemovedAntigravityDefaultStaysRemovedAcrossRestart() async throws {
+            let suite = "MCPConnectionAdmissionTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let client = "antigravity-client"
+            defaults.set([client, "my-client"], forKey: "mcp.alwaysAllowedClients")
+            let controller = ServerController(installNetworkCallbacks: false, approvalDefaults: defaults)
+            XCTAssertFalse(ServerController.isBuiltInAlwaysAllowedClient(client), "The dashboard needs to offer Remove")
+            await controller.setAlwaysAllowed(clientID: client, allowed: false)
+            let restarted = ServerController(
+                installNetworkCallbacks: false, approvalDefaults: defaults, strictConnectionApprovalEnabled: { false }
+            )
+            let names = await restarted.alwaysAllowedClientIDs()
+            XCTAssertFalse(names.contains(client))
+            XCTAssertTrue(names.contains("my-client"))
+            let events = AdmissionEvents()
+            await restarted.setApprovalCallback { _, generation, _ in events.prompt(generation) }
+            await restarted.test_requestApproval(clientID: client, approve: { events.decide("allowed") }, deny: {})
+            let generation = try XCTUnwrap(events.generations.first)
+            XCTAssertTrue(events.decisions.isEmpty)
+            await restarted.resolvePendingApproval(allow: true, generation: generation, alwaysAllow: true)
+            let restored = await restarted.alwaysAllowedClientIDs()
+            XCTAssertTrue(restored.contains(client))
+            XCTAssertEqual(events.decisions, ["allowed"])
+        }
+
         func testDenialCooldownDrainsQueuedRetriesAndDoesNotSlide() async {
             let clock = AdmissionClock()
             let controller = ServerController(
@@ -2003,6 +2093,69 @@ private final class ExecutionCounter: @unchecked Sendable {
             XCTAssertEqual(events.decisions, ["first-allowed", "second-allowed"])
         }
 
+        @MainActor
+        func testApprovalAttentionRetriesWhenAppResignsActive() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            var requests = 0
+
+            // No eligible host, but AppKit will ignore attention until the app resigns active.
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { requests += 1 }
+            XCTAssertEqual(requests, 0)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+
+            await service.setPendingApprovalForTesting("external-test-client", generation: 2)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 2)
+        }
+
+        @MainActor
+        func testApprovalAttentionDoesNotDependOnWindowRegistration() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            XCTAssertTrue(manager.allWindows.isEmpty)
+
+            var requests = 0
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { requests += 1 }
+            XCTAssertEqual(requests, 1)
+        }
+
+        @MainActor
+        func testDeferredApprovalAttentionDoesNotFireAfterApprovalClears() async {
+            let manager = makeApprovalAttentionManager()
+            let service = MCPService(controller: ServerController(installNetworkCallbacks: false))
+            await service.setPendingApprovalForTesting("external-test-client", generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: true) { XCTFail("App is active") }
+            await service.clearPendingApproval(generation: 1)
+            manager.updateMCPApprovalAttention(service: service, isAppActive: false) { XCTFail("Approval already cleared") }
+        }
+
+        @MainActor
+        private func makeApprovalAttentionManager() -> WindowStatesManager {
+            WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        }
+
+        @MainActor
+        func testApprovalPersistenceChoiceIsScopedToItsGeneration() {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+            manager.setMCPApprovalAlwaysAllow(false, generation: 1)
+            XCTAssertEqual(manager.mcpApprovalSessionOnlyGeneration, 1)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 2)
+            manager.setMCPApprovalAlwaysAllow(true, generation: 1)
+            manager.setMCPApprovalAlwaysAllow(false, generation: 1)
+            XCTAssertEqual(manager.mcpApprovalSessionOnlyGeneration, 2)
+            manager.setMCPApprovalAlwaysAllow(true, generation: 2)
+            XCTAssertNil(manager.mcpApprovalSessionOnlyGeneration)
+        }
+
         func testTwoWindowServiceResponsesCannotResolveSuccessorGeneration() async throws {
             let controller = ServerController(installNetworkCallbacks: false)
             let service = MCPService(
@@ -2028,6 +2181,19 @@ private final class ExecutionCounter: @unchecked Sendable {
             let nextFirstSnapshot = await iteratorA.next()
             let firstSnapshot = try XCTUnwrap(nextFirstSnapshot)
             let first = try XCTUnwrap(firstSnapshot.pendingApprovalGeneration)
+            let initialHost = await WindowStatesManager.selectMCPApprovalHost(
+                eligibleWindowIDs: [1, 2, 3], keyWindowID: 1, mainWindowID: 2
+            )
+            XCTAssertEqual([1, 2, 3].filter { $0 == initialHost }, [1])
+            let replacementHost = await WindowStatesManager.selectMCPApprovalHost(
+                eligibleWindowIDs: [2, 3], keyWindowID: 1, mainWindowID: nil
+            )
+            XCTAssertEqual([2, 3].filter { $0 == replacementHost }, [3])
+            let (replacement, replacementStream) = await service.subscribeToStateUpdates()
+            var replacementIterator = replacementStream.makeAsyncIterator()
+            let survivingSnapshot = await replacementIterator.next()
+            XCTAssertEqual(survivingSnapshot?.pendingApprovalGeneration, first)
+            await service.unsubscribeFromStateUpdates(id: replacement)
             await service.continuePendingApproval(allow: true, generation: first)
             _ = await iteratorA.next() // clear before successor
             let nextSecondSnapshot = await iteratorA.next()
@@ -2149,7 +2315,7 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
 
         func testBuiltInNamesAreAllowedByDefault() async throws {
-            try await exerciseReconnectAndRestart(strict: false, clientName: "cursor")
+            try await exerciseReconnectAndRestart(strict: false, clientName: "cursor", builtIn: true)
         }
 
         func testStrictModeIgnoresSavedNamesAndResetsOnRestart() async throws {
@@ -2164,14 +2330,23 @@ private final class ExecutionCounter: @unchecked Sendable {
             try await exerciseReconnectAndRestart(strict: true, clientName: "cursor")
         }
 
+        func testAntigravityIsAllowedByDefaultWithoutChangingSavedNames() async throws {
+            try await exerciseReconnectAndRestart(strict: false, clientName: "antigravity-client", builtIn: true)
+        }
+
+        func testAntigravityPromptsInStrictModeEvenWhenSaved() async throws {
+            try await exerciseReconnectAndRestart(strict: true, clientName: "antigravity-client", builtIn: true)
+        }
+
         private func exerciseReconnectAndRestart(
-            strict: Bool, clientName: String, autoApproveAll: Bool = false
+            strict: Bool, clientName: String, autoApproveAll: Bool = false, builtIn: Bool = false
         ) async throws {
             let suite = "MCPConnectionApprovalTransportTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             // Strict runs start with a saved name that default mode would honor.
-            if strict { defaults.set([clientName], forKey: "mcp.alwaysAllowedClients") }
+            let savedNames = strict ? [clientName, "saved-custom-client"] : ["saved-custom-client"]
+            defaults.set(savedNames, forKey: "mcp.alwaysAllowedClients")
             defaults.set(autoApproveAll, forKey: "mcpAutoApproveAllClients")
             let events = ApprovalEvents()
             // New owners model a RepoPrompt restart: only the same defaults survive.
@@ -2200,9 +2375,10 @@ private final class ExecutionCounter: @unchecked Sendable {
                 await controller.setApprovalCallback { _, _, _ in }
                 await network.stop()
             }
-            let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (clientName == "cursor" ? 0 : 1))
+            let expectedPrompts = autoApproveAll ? 0 : (strict ? 2 : (builtIn ? 0 : 1))
             XCTAssertEqual(events.generations.count, expectedPrompts)
-            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients") ?? [], clientName == "cursor" && !strict ? [] : [clientName])
+            let expectedSavedNames = !strict && !builtIn && !autoApproveAll ? savedNames + [clientName] : savedNames
+            XCTAssertEqual(defaults.stringArray(forKey: "mcp.alwaysAllowedClients")?.sorted(), expectedSavedNames.sorted())
         }
 
         func testAllowSurvivesSocketCloseBeforeClickAndAdmitsReconnectWithoutPrompt() async throws {
@@ -2217,23 +2393,29 @@ private final class ExecutionCounter: @unchecked Sendable {
             try await exerciseDecisionAfterSocketCloses(allow: true, strict: false, alwaysAllow: true)
         }
 
+        func testStrictDenialReleasesDefaultClientSlotAfterRelaxingApproval() async throws {
+            try await exerciseDecisionAfterSocketCloses(allow: false, relaxAfterDenial: true)
+        }
+
         private func exerciseDecisionAfterSocketCloses(
-            allow: Bool, strict: Bool = true, alwaysAllow: Bool = false
+            allow: Bool, strict: Bool = true, alwaysAllow: Bool = false, relaxAfterDenial: Bool = false
         ) async throws {
             let suite = "MCPConnectionApprovalTransportTests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let network = ServerNetworkManager()
+            let clientName = relaxAfterDenial ? "antigravity-client" : "external-test-client"
+            let strictMode = AdmissionLiveness()
             let controller = ServerController(
                 networkManager: network, installNetworkCallbacks: false,
-                approvalDefaults: defaults, strictConnectionApprovalEnabled: { strict }
+                approvalDefaults: defaults, strictConnectionApprovalEnabled: { strict && strictMode.isLive }
             )
             let autoApprove = await controller.getAutoApproveAllClients()
             XCTAssertFalse(autoApprove, "This regression must exercise manual approval, not the global bypass")
             let prompted = expectation(description: "External initialize requests manual approval")
             let events = ApprovalEvents()
             await controller.setApprovalCallback { [weak controller] name, generation, path in
-                XCTAssertEqual(name, "external-test-client")
+                XCTAssertEqual(name, clientName)
                 XCTAssertEqual(path, MCPApprovalProcessIdentity.read(pid: getpid())?.executablePath)
                 events.prompt(generation)
                 if events.generations.count == 1 {
@@ -2243,7 +2425,7 @@ private final class ExecutionCounter: @unchecked Sendable {
                     await controller?.resolvePendingApproval(allow: false, generation: generation)
                 }
             }
-            let first = try await makeConnection(network: network, controller: controller)
+            let first = try await makeConnection(network: network, controller: controller, clientName: clientName)
             let initialize = Task { try await first.client.connect(transport: first.transport) }
             await fulfillment(of: [prompted], timeout: 5)
             guard let generation = events.generations.first else {
@@ -2264,7 +2446,8 @@ private final class ExecutionCounter: @unchecked Sendable {
             let removed = await network.debugDirectAdmissionStateForTesting(connectionID: first.id)
             XCTAssertNil(removed.pendingClientID)
 
-            let second = try await makeConnection(network: network, controller: controller)
+            if relaxAfterDenial { strictMode.close() }
+            let second = try await makeConnection(network: network, controller: controller, clientName: clientName)
             do {
                 do {
                     _ = try await second.client.connect(transport: second.transport)
@@ -2274,9 +2457,15 @@ private final class ExecutionCounter: @unchecked Sendable {
                 }
                 XCTAssertEqual(events.generations.count, 1, "Replacement sockets from the same process must not prompt again")
                 if !allow {
+                    let rejectedID = second.id
+                    try await AsyncTestWait.waitUntil("denied socket released its lifecycle") {
+                        await network.debugDirectAdmissionStateForTesting(connectionID: rejectedID).connectionLifecycleGeneration == nil
+                    }
                     let deniedIsLive = await network.isConnectionLiveForApproval(second.id)
                     let denied = await network.debugDirectAdmissionStateForTesting(connectionID: second.id)
                     XCTAssertFalse(deniedIsLive)
+                    XCTAssertNil(denied.indexedClientID)
+                    XCTAssertTrue(denied.activeClientIDs.isEmpty)
                     XCTAssertNil(denied.pendingClientID, "Cooldown rejection must release the reserved admission slot")
                 }
             } catch {

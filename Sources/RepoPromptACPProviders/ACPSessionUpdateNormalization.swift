@@ -4,6 +4,23 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 package enum ACPRuntimeEventParsing {
+    /// Unlike text extraction, this proves that no sibling content was discarded.
+    package static func isCompleteTextContent(_ value: Any?) -> Bool {
+        if value is String {
+            return true
+        }
+        if let block = value as? [String: Any] {
+            return block.count == 2 && block["type"] as? String == "text" && block["text"] is String
+        }
+        if let blocks = value as? [Any], !blocks.isEmpty {
+            return blocks.allSatisfy { block in
+                guard let text = block as? [String: Any] else { return false }
+                return text.count == 2 && text["type"] as? String == "text" && text["text"] is String
+            }
+        }
+        return false
+    }
+
     package static func extractContentText(from value: Any?) -> String? {
         guard let value else { return nil }
         if let dict = value as? [String: Any] {
@@ -29,7 +46,22 @@ package enum ACPRuntimeEventParsing {
         return nil
     }
 
-    package static func normalizedToolName(from payload: [String: Any], toolNames: ACPToolNameResolution) -> String {
+    private static let antigravityPrefix = "mcp_\(RepoPromptMCPServerConfiguration.defaultServerName)_"
+
+    package static func normalizedToolName(
+        from payload: [String: Any], toolNames: ACPToolNameResolution, providerID: ACPProviderID? = nil
+    ) -> String {
+        func normalizeMachineName(_ rawName: String) -> String {
+            // Validate the entire suffix so a longer server name cannot claim a known tool.
+            if providerID == .antigravity, rawName.hasPrefix(antigravityPrefix) {
+                let qualifiedName = explicitRepoPromptToolName(String(rawName.dropFirst(antigravityPrefix.count)))
+                if let resolved = explicitRepoPromptToolName(from: qualifiedName, toolNames: toolNames) {
+                    return resolved
+                }
+            }
+            return explicitRepoPromptToolName(from: rawName, toolNames: toolNames) ?? rawName
+        }
+
         if let repoPromptToolName = repoPromptToolName(from: payload, toolNames: toolNames) {
             return repoPromptToolName
         }
@@ -37,13 +69,13 @@ package enum ACPRuntimeEventParsing {
             in: payload,
             keys: ["toolName", "name", "tool"]
         ) {
-            return explicitRepoPromptToolName(from: stableIdentifier, toolNames: toolNames) ?? stableIdentifier
+            return normalizeMachineName(stableIdentifier)
         }
         if let title = firstString(in: payload, keys: ["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
            !title.isEmpty,
            isMachineIdentifier(title)
         {
-            return explicitRepoPromptToolName(from: title, toolNames: toolNames) ?? title
+            return normalizeMachineName(title)
         }
         if let stableKind = firstMachineIdentifier(in: payload, keys: ["toolKind", "kind"]) {
             return explicitRepoPromptToolName(from: stableKind, toolNames: toolNames) ?? stableKind
@@ -190,10 +222,11 @@ package enum ACPDefaultSessionUpdateNormalizer {
         case "agent_thought_chunk":
             guard let text = ACPRuntimeEventParsing.extractContentText(from: payload["content"]), !text.isEmpty else { return [] }
             return [.stream(RepoPromptDomainRuntime.AIStreamResult(type: "reasoning", text: nil, reasoning: text))]
-        case "tool_call":
-            return normalizeToolCall(payload, toolNames: toolNames)
-        case "tool_call_update":
-            return normalizeToolCallUpdate(payload, toolNames: toolNames)
+        case "tool_call", "tool_call_update":
+            let toolName = ACPRuntimeEventParsing.normalizedToolName(from: payload, toolNames: toolNames, providerID: providerID)
+            return sessionUpdate == "tool_call"
+                ? normalizeToolCall(payload, toolName: toolName)
+                : normalizeToolCallUpdate(payload, toolName: toolName)
         case "usage_update":
             return normalizeUsageUpdate(payload)
         case "session_info_update":
@@ -215,9 +248,8 @@ package enum ACPDefaultSessionUpdateNormalizer {
         }
     }
 
-    private static func normalizeToolCall(_ payload: [String: Any], toolNames: ACPToolNameResolution) -> [NormalizedAgentRuntimeEvent] {
+    private static func normalizeToolCall(_ payload: [String: Any], toolName: String) -> [NormalizedAgentRuntimeEvent] {
         let toolCallID = ACPRuntimeEventParsing.firstString(in: payload, keys: ["toolCallId"]) ?? UUID().uuidString
-        let toolName = ACPRuntimeEventParsing.normalizedToolName(from: payload, toolNames: toolNames)
         let argsJSON = ACPRuntimeEventParsing.serializeJSON(payload["rawInput"])
         return [
             .stream(
@@ -233,9 +265,8 @@ package enum ACPDefaultSessionUpdateNormalizer {
         ]
     }
 
-    private static func normalizeToolCallUpdate(_ payload: [String: Any], toolNames: ACPToolNameResolution) -> [NormalizedAgentRuntimeEvent] {
+    private static func normalizeToolCallUpdate(_ payload: [String: Any], toolName: String) -> [NormalizedAgentRuntimeEvent] {
         let toolCallID = ACPRuntimeEventParsing.firstString(in: payload, keys: ["toolCallId"]) ?? UUID().uuidString
-        let toolName = ACPRuntimeEventParsing.normalizedToolName(from: payload, toolNames: toolNames)
         let invocationID = ACPRuntimeEventParsing.stableInvocationUUID(rawValue: toolCallID)
         let status = ACPRuntimeEventParsing.firstString(in: payload, keys: ["status"])?.lowercased()
         let argsJSON = ACPRuntimeEventParsing.serializeJSON(payload["rawInput"])
@@ -299,7 +330,7 @@ package enum ACPDefaultSessionUpdateNormalizer {
         return []
     }
 
-    private static func durableLifecycleStatus(from status: String?) -> String? {
+    static func durableLifecycleStatus(from status: String?) -> String? {
         guard let status = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !status.isEmpty else { return nil }
         switch status {

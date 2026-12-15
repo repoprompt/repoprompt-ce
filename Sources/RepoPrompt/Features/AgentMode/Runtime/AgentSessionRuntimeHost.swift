@@ -87,7 +87,7 @@ final class AgentSessionRuntimeHost {
         }
         let storage = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspaceID) { id in
             guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed,
-                  let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
                   workspace.id == id else { return nil }
             return workspace
         }
@@ -455,7 +455,8 @@ final class AgentSessionRuntimeHost {
         return .init { [startup = scope.startup, claudeCoordinator] session, instruction, outcome in
             _ = await startup.start(
                 session: session, initialMessage: instruction.providerText,
-                directStartOptions: .init(skipsSlashExpansion: instruction.skipsSlashExpansion, stopFence: instruction.stopFence),
+                attachments: instruction.followUpAttachments, taggedFileAttachments: instruction.followUpTags,
+                directStartOptions: instruction.followUpOptions,
                 startOutcome: outcome, claudeCoordinator: claudeCoordinator, links: links, environment: environment
             )
         }
@@ -568,6 +569,10 @@ final class AgentSessionRuntimeHost {
             dependencies: dependencies,
             hooks: hooks,
             toolTrackingHooks: toolTrackingHooks,
+            antigravityHostIsDrained: { [tools = route.toolExecutionRuntime, windowID = routeID] runID in
+                !tools.hasActiveToolExecutions(runID: runID)
+                    && !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID)
+            },
             perfRecorder: perfRecorder
         )
         installWorktreeEffects(

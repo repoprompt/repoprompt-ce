@@ -710,6 +710,14 @@ extension MCPServerViewModel {
                     metadata: metadata,
                     modelRouteToken: invocationContext.dispatchAuthorization?.windowIdentity?.modelRouteToken
                 )
+            },
+            captureMessageOrigin: { [self] in
+                guard let invocation = try? service.captureInvocationContext(
+                    toolName: MCPWindowToolName.agentSessionLink, expectedWindowID: windowID
+                ) else { return nil }
+                return routeResources.captureOverseerMessageOrigin(
+                    invocation, windowRuntime: try? requireTargetWindow().agentModeViewModel.linkExecutionRuntime
+                )
             }
         )
     }
@@ -1562,7 +1570,7 @@ extension MCPServerViewModel {
                 guard let self else { return nil }
                 return await resolveAgentSessionLinkObserverEndpoint(route: routeResources, metadata: metadata, targetWindow: targetWindow)
             },
-            runRouting: routeResources.identity.kind == .independent ? makeRunRouting(route: routeResources) : nil
+            runRouting: makeRunRouting(route: routeResources)
         )
     }
 
@@ -1611,7 +1619,7 @@ extension MCPServerViewModel {
             return .converged
         }
         guard let workspaceManager, let workspaceID = key.workspaceID else { return .invalidated }
-        return await workspaceManager.applyStoredSelectionMirrorForReadFileAutoSelection(
+        return await workspaceManager.applyStoredSelectionMirror(
             for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
         )
     }

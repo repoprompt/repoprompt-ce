@@ -44,6 +44,7 @@ enum AgentSavedSessionTargetLoader {
         /// is not a placement change, but a second carrier for the target is ambiguous.
         func carrier(in current: WorkspaceModel) -> ComposeTabState? {
             guard current.id == workspace.id, current.customStoragePath == workspace.customStoragePath,
+                  current.registeredDocumentURL == workspace.registeredDocumentURL,
                   entry.tabID == tab.id else { return nil }
             let composed = current.composeTabs.filter { $0.id == tab.id }
             let stashed = current.stashedTabs.filter { $0.tab.id == tab.id }
@@ -98,7 +99,7 @@ enum AgentSavedSessionTargetLoader {
             }
             guard let entry else { continue }
             guard entry.id == sessionID else { return .failure(.ambiguous) }
-            guard let current = currentWorkspace(workspace.id), current.id == workspace.id else { return .failure(.changed) }
+            guard let current = currentWorkspace(workspace.id), sameStorage(current, workspace) else { return .failure(.changed) }
             let tabs = current.composeTabs.filter { $0.id == entry.tabID }
             let stashes = current.stashedTabs.filter { $0.tab.id == entry.tabID }
             guard tabs.count + stashes.count == 1 else {

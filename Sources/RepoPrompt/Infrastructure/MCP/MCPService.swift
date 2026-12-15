@@ -9,6 +9,7 @@ import RepoPromptMCPServer
 
 import Foundation
 import Logging
+import os
 import RepoPromptShared
 import SwiftUI
 
@@ -37,11 +38,27 @@ actor MCPService: Sendable {
         var diagnostics: MCPDiagnostics
     }
 
-    private var state = Snapshot(
-        isRunning: false,
-        pendingClientID: nil,
-        diagnostics: MCPDiagnostics()
-    )
+    private struct PendingApproval {
+        let clientID: String?
+        let generation: UInt64?
+        let executablePath: String?
+    }
+
+    private var isRunning = false
+    private var diagnostics = MCPDiagnostics()
+    private let pendingApproval = OSAllocatedUnfairLock(initialState: PendingApproval?.none)
+    private let onPendingApproval: @Sendable () -> Void
+
+    private func snapshot() -> Snapshot {
+        let pending = pendingApproval.withLock { $0 }
+        return Snapshot(
+            isRunning: isRunning,
+            pendingClientID: pending?.clientID,
+            pendingApprovalGeneration: pending?.generation,
+            pendingApprovalExecutablePath: pending?.executablePath,
+            diagnostics: diagnostics
+        )
+    }
 
     /// Subscribers for state updates (one stream per subscriber).
     /// Each subscriber receives every snapshot; a single shared `AsyncStream`
@@ -60,7 +77,7 @@ actor MCPService: Sendable {
             continuation = cont
         }
         stateSubscribers[id] = continuation
-        continuation.yield(state)
+        continuation.yield(snapshot())
         return (id, stream)
     }
 
@@ -73,8 +90,9 @@ actor MCPService: Sendable {
 
     /// Broadcasts the current snapshot to every state subscriber.
     private func yieldState() {
+        let snapshot = snapshot()
         for (_, continuation) in stateSubscribers {
-            continuation.yield(state)
+            continuation.yield(snapshot)
         }
     }
 
@@ -138,6 +156,7 @@ actor MCPService: Sendable {
     /// ──────────────────────────────────────────────
     init(
         controller: ServerController = .shared,
+        onPendingApproval: @escaping @Sendable () -> Void = {},
         hostBootstrapOperation: @escaping @Sendable () async -> Void = {
             // One-time Codex migration: no-op when the RepoPrompt entry or config file is missing.
             _ = MCPIntegrationHelper.ensureCodexToolTimeout()
@@ -150,6 +169,7 @@ actor MCPService: Sendable {
         }
     ) {
         self.controller = controller
+        self.onPendingApproval = onPendingApproval
         self.hostBootstrapOperation = hostBootstrapOperation
         self.controllerStartOperation = controllerStartOperation
         self.controllerFullShutdownOperation = controllerFullShutdownOperation
@@ -191,7 +211,7 @@ actor MCPService: Sendable {
             // until that generation has settled and the live requester has been checked again.
             if activeTeardownAttempt == nil, generation == lifecycleGeneration { break }
         }
-        guard !state.isRunning else { return }
+        guard !isRunning else { return }
 
         let attempt: StartAttempt
         if let activeStartAttempt, activeStartAttempt.generation == lifecycleGeneration {
@@ -218,7 +238,7 @@ actor MCPService: Sendable {
                lifecycleGeneration == attempt.generation
             {
                 activeStartAttempt = nil
-                state.isRunning = false
+                isRunning = false
                 yieldState()
             }
             throw error
@@ -228,12 +248,12 @@ actor MCPService: Sendable {
               activeStartAttempt?.generation == attempt.generation,
               lifecycleGeneration == attempt.generation
         else {
-            if state.isRunning { return }
+            if isRunning { return }
             throw LifecycleError.startSuperseded
         }
 
         activeStartAttempt = nil
-        state.isRunning = true
+        isRunning = true
         yieldState()
     }
 
@@ -247,7 +267,7 @@ actor MCPService: Sendable {
         let supersededStartAttempt = activeStartAttempt
         activeStartAttempt = nil
         supersededStartAttempt?.task.cancel()
-        state.isRunning = false
+        isRunning = false
         yieldState()
 
         let predecessor = activeTeardownAttempt?.task
@@ -283,7 +303,7 @@ actor MCPService: Sendable {
     }
 
     func updateDiagnostics(_ diag: MCPDiagnostics) {
-        state.diagnostics = diag
+        diagnostics = diag
         yieldState()
     }
 
@@ -327,10 +347,7 @@ actor MCPService: Sendable {
         /// going through the controller callback, so tests can exercise the
         /// per-subscriber state fan-out directly.
         func setPendingApprovalForTesting(_ clientID: String?, generation: UInt64? = nil, executablePath: String? = nil) {
-            state.pendingClientID = clientID
-            state.pendingApprovalGeneration = generation
-            state.pendingApprovalExecutablePath = executablePath
-            yieldState()
+            publishPendingApproval(clientID, generation: generation, executablePath: executablePath)
         }
     #endif
 
@@ -368,27 +385,46 @@ actor MCPService: Sendable {
     /// Called by the MainActor after the alert sheet closes
     /// Runs on the actor executor – no extra Task hop required.
     func continuePendingApproval(allow: Bool, generation: UInt64, alwaysAllow: Bool = false) async {
-        guard state.pendingApprovalGeneration == generation else { return }
         // Clear before the controller activates the next queued request; clearing
         // afterward would erase that next prompt, including a same-name peer.
-        clearPendingApproval(generation: generation)
+        guard removePendingApproval(generation: generation) else { return }
         await controller.resolvePendingApproval(allow: allow, generation: generation, alwaysAllow: alwaysAllow)
     }
 
+    /// Serialize the synchronous Dock request with clearing the pending approval. A
+    /// generation read followed by a main-actor hop could alert after resolution.
+    nonisolated func withPendingApprovalForAttention(_ announce: (UInt64) -> Void) {
+        pendingApproval.withLock { pending in
+            guard let pending, pending.clientID != nil, let generation = pending.generation else { return }
+            announce(generation)
+        }
+    }
+
     func clearPendingApproval(generation: UInt64) {
-        guard state.pendingApprovalGeneration == generation else { return }
-        state.pendingClientID = nil
-        state.pendingApprovalGeneration = nil
-        state.pendingApprovalExecutablePath = nil
-        yieldState()
+        _ = removePendingApproval(generation: generation)
+    }
+
+    private func removePendingApproval(generation: UInt64) -> Bool {
+        let removed = pendingApproval.withLock { pending in
+            guard pending?.generation == generation else { return false }
+            pending = nil
+            return true
+        }
+        if removed { yieldState() }
+        return removed
     }
 
     /// Controller → Service callback - called when a new client requests approval
     private func setPendingApproval(_ clientID: String?, generation: UInt64, executablePath: String?) {
         mcpServiceLog("Setting pending approval for client: \(clientID ?? "nil")")
-        state.pendingClientID = clientID
-        state.pendingApprovalGeneration = generation
-        state.pendingApprovalExecutablePath = executablePath
+        publishPendingApproval(clientID, generation: generation, executablePath: executablePath)
+        if clientID != nil { onPendingApproval() }
+    }
+
+    private func publishPendingApproval(_ clientID: String?, generation: UInt64?, executablePath: String?) {
+        pendingApproval.withLock {
+            $0 = PendingApproval(clientID: clientID, generation: generation, executablePath: executablePath)
+        }
         yieldState()
     }
 
@@ -447,7 +483,7 @@ actor MCPService: Sendable {
 
     /// Returns a complete dashboard snapshot for the UI
     func dashboardSnapshot() async -> DashboardSnapshot {
-        let raw = await controller.dashboardSnapshot(currentDiagnostics: state.diagnostics)
+        let raw = await controller.dashboardSnapshot(currentDiagnostics: diagnostics)
 
         let connections = raw.connections.connections.map {
             DashboardConnection(
@@ -476,8 +512,8 @@ actor MCPService: Sendable {
         }
 
         return DashboardSnapshot(
-            isRunning: state.isRunning,
-            diagnostics: state.diagnostics,
+            isRunning: isRunning,
+            diagnostics: diagnostics,
             connections: connections,
             recentToolCalls: recentToolCalls,
             alwaysAllowedClients: raw.alwaysAllowedClients,

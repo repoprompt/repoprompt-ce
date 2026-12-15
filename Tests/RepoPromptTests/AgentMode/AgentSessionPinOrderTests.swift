@@ -943,7 +943,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         tab.promptText = "Initial prompt"
         let unrelated = ComposeTabState()
         workspace.composeTabs = [unrelated, tab]
-        let fileURL = directory.appendingPathComponent("workspace.json")
+        let fileURL = try CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
 
         var authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
         let created = try await authority.create(workspace, fileURL: fileURL)

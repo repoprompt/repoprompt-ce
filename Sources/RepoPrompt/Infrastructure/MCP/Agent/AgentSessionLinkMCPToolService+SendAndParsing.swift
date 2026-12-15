@@ -619,6 +619,7 @@ extension AgentSessionLinkMCPToolService {
     /// are mutually exclusive, which this schema shape cannot express and the service enforces.
     static let snoozeAutoWakeKeys: Set<String> = ["op", "session_id", "duration_seconds", "clear"]
     static let requestAttentionKeys: Set<String> = ["op", "observer_session_id"]
+    static let messageOverseerKeys: Set<String> = ["op", "message", "observer_session_id"]
     /// The same answer fields `agent_run respond` accepts, minus `amendment` and workflow selection:
     /// an observer may not amend exec policy or start a workflow on another session's behalf.
     static let respondKeys: Set<String> = [
@@ -665,6 +666,9 @@ extension AgentSessionLinkMCPToolService {
     /// observer that has another live incarnation.
     static let requestAttentionDeniedError = MCPError.invalidParams(
         "No active inbound session link authorizes request_attention for this exact session."
+    )
+    static let messageOverseerDeniedError = MCPError.invalidParams(
+        "No active inbound session link authorizes message_overseer for this exact session."
     )
 
     static func error(

@@ -1,7 +1,9 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -218,6 +220,316 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             }
         }
 
+        func testRunningSessionProjectionPreservesUnsavedForegroundDraftTabAndTypedMessage() async throws {
+            let runningSessionID = UUID()
+            let runningTab = ComposeTabState(
+                name: "t113",
+                activeAgentSessionID: runningSessionID
+            )
+            let workspace = WorkspaceModel(
+                name: "Active",
+                repoPaths: [],
+                composeTabs: [runningTab],
+                activeComposeTabID: runningTab.id
+            )
+            let manager = makeManager([workspace], windowID: -720)
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.attachWorkspaceManager(manager)
+            prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+
+            let agentVM = AgentModeViewModel(
+                testWindowID: -720,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Projection tests must not launch a Codex session")
+                },
+                testPromptManager: prompt,
+                testWorkspaceManager: manager
+            )
+            agentVM.setupObservers()
+            agentVM.setAgentModeActive(true)
+            let runningSession = agentVM.session(for: runningTab.id)
+            runningSession.testInstallPersistentSessionBinding(sessionID: runningSessionID)
+            runningSession.runState = .running
+
+            // User opens a new unsaved foreground draft session and starts typing a message.
+            let creationResult = await prompt.createBlankComposeTab(
+                schedulesWorkspaceSave: false,
+                onAgentDraftCreated: { tab in
+                    let draft = agentVM.makeSession(for: tab.id)
+                    draft.initializeUnboundConversation(isForegroundDraft: true)
+                    agentVM.installRuntimeSession(draft)
+                    return true
+                }
+            )
+            guard case let .created(draftTab) = creationResult else {
+                return XCTFail("Expected blank foreground draft tab creation to succeed")
+            }
+            XCTAssertEqual(prompt.activeComposeTabID, draftTab.id)
+            XCTAssertEqual(agentVM.currentTabID, draftTab.id)
+
+            let typedMessage = "Please fix the interference bug without losing this message"
+            agentVM.storeDraftText(for: draftTab.id, typedMessage)
+            XCTAssertEqual(agentVM.draftRuntime.text(for: draftTab.id), typedMessage)
+
+            // Meanwhile, the running session (t113) commits a canonical workspace update (e.g.
+            // MCP read_file auto-selection + spawned subagent tab) that does NOT include draftTab.
+            var canonicalAfterRunningMutation = workspace
+            let subagentTab = ComposeTabState(
+                name: "t113 explore",
+                activeAgentSessionID: UUID()
+            )
+            canonicalAfterRunningMutation.composeTabs = [runningTab, subagentTab]
+            canonicalAfterRunningMutation.activeComposeTabID = runningTab.id
+
+            var repairEvents = 0
+            AgentSessionLifecycleAuthority.setEventObserverForTesting { _ in repairEvents += 1 }
+            defer { AgentSessionLifecycleAuthority.setEventObserverForTesting(nil) }
+
+            project([canonicalAfterRunningMutation], to: manager, sequence: 1)
+
+            // The unsaved foreground draft tab and its active selection must survive projection.
+            let projectedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            XCTAssertTrue(projectedWorkspace.composeTabs.contains(where: { $0.id == draftTab.id }))
+            XCTAssertTrue(projectedWorkspace.composeTabs.contains(where: { $0.id == subagentTab.id }))
+            XCTAssertEqual(projectedWorkspace.activeComposeTabID, draftTab.id)
+            XCTAssertEqual(repairEvents, 0, "Preserving an unsaved local draft must not emit a stale-projection repair warning")
+
+            // Simulate periodic poll/save or background refresh syncing compose tabs into PromptViewModel.
+            prompt.refreshComposeTabsFromWorkspace(projectedWorkspace)
+            XCTAssertEqual(prompt.activeComposeTabID, draftTab.id, "Active tab must not be jerked back to the running session")
+            XCTAssertEqual(agentVM.currentTabID, draftTab.id)
+            XCTAssertEqual(agentVM.draftRuntime.text(for: draftTab.id), typedMessage)
+            XCTAssertNotNil(manager.composeTab(with: draftTab.id))
+
+            // Even after unpublished-tab tracking is cleared (e.g. post-save), the active
+            // foreground-draft predicate still protects the draft while the user is typing in it.
+            manager.localUnpublishedComposeTabIDs.removeAll()
+            project([canonicalAfterRunningMutation], to: manager, sequence: 2)
+            let predicateProtectedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            XCTAssertTrue(predicateProtectedWorkspace.composeTabs.contains(where: { $0.id == draftTab.id }))
+            XCTAssertEqual(predicateProtectedWorkspace.activeComposeTabID, draftTab.id)
+
+            // Once first send publishes draftTab with a bound Agent session ID into canonical storage,
+            // projection adopts canonical's bound carrier instead of overwriting it back to nil.
+            let boundSessionID = UUID()
+            var boundDraftTab = draftTab
+            boundDraftTab.activeAgentSessionID = boundSessionID
+            var canonicalAfterFirstSend = canonicalAfterRunningMutation
+            canonicalAfterFirstSend.composeTabs.append(boundDraftTab)
+            canonicalAfterFirstSend.activeComposeTabID = draftTab.id
+
+            project([canonicalAfterFirstSend], to: manager, sequence: 3)
+            let boundWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            XCTAssertEqual(
+                boundWorkspace.composeTabs.first(where: { $0.id == draftTab.id })?.activeAgentSessionID,
+                boundSessionID
+            )
+            XCTAssertEqual(boundWorkspace.activeComposeTabID, draftTab.id)
+            await agentVM.prepareForWindowClose()
+        }
+
+        func testExplicitlyClosedForegroundDraftTabIsNotResurrectedBySubsequentProjection() async throws {
+            let runningTab = ComposeTabState(
+                name: "t113",
+                activeAgentSessionID: UUID()
+            )
+            let workspace = WorkspaceModel(
+                name: "Active",
+                repoPaths: [],
+                composeTabs: [runningTab],
+                activeComposeTabID: runningTab.id
+            )
+            let manager = makeManager([workspace], windowID: -721)
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.attachWorkspaceManager(manager)
+            prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+
+            let agentVM = AgentModeViewModel(
+                testWindowID: -721,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Projection tests must not launch a Codex session")
+                },
+                testPromptManager: prompt,
+                testWorkspaceManager: manager
+            )
+            agentVM.setupObservers()
+            agentVM.setAgentModeActive(true)
+
+            let creationResult = await prompt.createBlankComposeTab(
+                schedulesWorkspaceSave: false,
+                onAgentDraftCreated: { tab in
+                    let draft = agentVM.makeSession(for: tab.id)
+                    draft.initializeUnboundConversation(isForegroundDraft: true)
+                    agentVM.installRuntimeSession(draft)
+                    return true
+                }
+            )
+            guard case let .created(draftTab) = creationResult else {
+                return XCTFail("Expected blank foreground draft tab creation to succeed")
+            }
+
+            _ = await prompt.closeComposeTab(draftTab.id)
+            XCTAssertEqual(prompt.activeComposeTabID, runningTab.id)
+            XCTAssertNil(agentVM.sessions[draftTab.id])
+
+            project([workspace], to: manager, sequence: 1)
+            let projectedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            XCTAssertFalse(projectedWorkspace.composeTabs.contains(where: { $0.id == draftTab.id }))
+            XCTAssertEqual(projectedWorkspace.activeComposeTabID, runningTab.id)
+            await agentVM.prepareForWindowClose()
+        }
+
+        func testPinnedUnsentForegroundDraftSurvivesRunningProjectionAndAcceptsFirstSendBinding() async throws {
+            let runningSessionID = UUID()
+            let runningTab = ComposeTabState(
+                name: "Running Session",
+                activeAgentSessionID: runningSessionID,
+                promptText: "Running prompt"
+            )
+            let workspace = WorkspaceModel(
+                name: "Shared Workspace",
+                repoPaths: [],
+                composeTabs: [runningTab],
+                activeComposeTabID: runningTab.id
+            )
+
+            let windowID = WindowState.reserveWindowIDForTesting()
+            let manager = makeManager([workspace], windowID: windowID)
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.attachWorkspaceManager(manager)
+            prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+
+            let agentVM = AgentModeViewModel(
+                testWindowID: windowID,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("Projection tests must not launch a Codex session")
+                },
+                testPromptManager: prompt,
+                testWorkspaceManager: manager
+            )
+            agentVM.setupObservers()
+            agentVM.setAgentModeActive(true)
+
+            let creationResult = await prompt.createBlankComposeTab(
+                schedulesWorkspaceSave: false,
+                onAgentDraftCreated: { tab in
+                    let draft = agentVM.makeSession(for: tab.id)
+                    draft.initializeUnboundConversation(isForegroundDraft: true)
+                    agentVM.installRuntimeSession(draft)
+                    return true
+                }
+            )
+            guard case let .created(draftTab) = creationResult else {
+                return XCTFail("Expected blank foreground draft tab creation to succeed")
+            }
+
+            // Pin the unsent draft before sending a message.
+            prompt.setComposeTabPinned(true, for: draftTab.id)
+            XCTAssertEqual(manager.composeTab(with: draftTab.id)?.isPinned, true)
+
+            // A canonical projection from another running session that lacks the draft preserves it + its pin.
+            var canonicalWithoutDraft = workspace
+            canonicalWithoutDraft.composeTabs[0].promptText = "Updated by running session"
+            project([canonicalWithoutDraft], to: manager, sequence: 1)
+
+            let preservedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            let preservedDraft = try XCTUnwrap(preservedWorkspace.composeTabs.first { $0.id == draftTab.id })
+            XCTAssertTrue(preservedDraft.isPinned)
+            XCTAssertNil(preservedDraft.activeAgentSessionID)
+            XCTAssertEqual(preservedWorkspace.activeComposeTabID, draftTab.id)
+
+            // A delayed full-document save must not let an older pin or name win.
+            // The running session still owns unrelated canonical content.
+            prompt.renameComposeTab(draftTab.id, to: "Pinned draft")
+            var oldTab = draftTab
+            oldTab.promptText = "canonical prompt"
+            var older = canonicalWithoutDraft
+            older.composeTabs.append(oldTab)
+            project([older], to: manager, sequence: 2)
+            let edited = try XCTUnwrap(manager.composeTab(with: draftTab.id))
+            XCTAssertTrue(edited.isPinned)
+            XCTAssertEqual(edited.name, "Pinned draft")
+            XCTAssertEqual(edited.promptText, "canonical prompt")
+
+            // The first-send carrier can still predate both presentation edits.
+            let firstSendSessionID = UUID()
+            var boundCanonicalTab = oldTab
+            boundCanonicalTab.activeAgentSessionID = firstSendSessionID
+            var canonicalWithBoundDraft = canonicalWithoutDraft
+            canonicalWithBoundDraft.composeTabs.append(boundCanonicalTab)
+            project([canonicalWithBoundDraft], to: manager, sequence: 3)
+
+            let boundWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            let boundTab = try XCTUnwrap(boundWorkspace.composeTabs.first { $0.id == draftTab.id })
+            XCTAssertTrue(boundTab.isPinned)
+            XCTAssertEqual(boundTab.activeAgentSessionID, firstSendSessionID)
+            XCTAssertEqual(boundTab.name, "Pinned draft")
+            XCTAssertFalse(boundTab.isForegroundAgentDraft)
+            XCTAssertEqual(boundTab.promptText, "canonical prompt")
+            await agentVM.prepareForWindowClose()
+        }
+
+        func testSavedForegroundDraftReopensAndCanUnpinWithoutExposingPlainComposeTabs() async throws {
+            var draft = ComposeTabState(name: "Draft", isPinned: true)
+            draft.isForegroundAgentDraft = true
+            let plain = ComposeTabState(name: "Plain")
+            let original = WorkspaceModel(name: "Reopen", repoPaths: [], composeTabs: [draft, plain], activeComposeTabID: plain.id)
+            let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: JSONEncoder().encode(original))
+            let windowID = WindowState.reserveWindowIDForTesting()
+            let manager = makeManager([workspace], windowID: windowID)
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.attachWorkspaceManager(manager)
+            prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+            let vm = AgentModeViewModel(
+                testWindowID: windowID,
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Unexpected provider launch") },
+                testPromptManager: prompt,
+                testWorkspaceManager: manager
+            )
+            vm.setupObservers()
+            vm.setAgentModeActive(true)
+            await vm.handleWorkspaceSwitch(workspace)
+            XCTAssertNil(vm.sessions[draft.id])
+            var missing = workspace
+            missing.composeTabs.removeAll { $0.id == draft.id }
+            project([missing], to: manager, sequence: 1)
+            XCTAssertEqual(manager.composeTab(with: draft.id)?.isPinned, true)
+            XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, plain.id)
+            XCTAssertNil(vm.sessions[draft.id])
+            XCTAssertTrue(vm.session(for: draft.id).isUnsentForegroundComposer)
+            XCTAssertFalse(vm.session(for: plain.id).isUnsentForegroundComposer)
+            XCTAssertEqual(vm.sidebarSessions(for: workspace.composeTabs).map(\.tabID), [draft.id])
+            prompt.setComposeTabPinned(false, for: draft.id)
+            XCTAssertEqual(manager.composeTab(with: draft.id)?.isPinned, false)
+            project([workspace], to: manager, sequence: 2)
+            XCTAssertEqual(manager.composeTab(with: draft.id)?.isPinned, false)
+            await vm.prepareForWindowClose()
+        }
+
+        func testBackgroundForkDoesNotInheritForegroundDraftProtectionDuringRollback() async throws {
+            var draft = ComposeTabState(name: "Source")
+            draft.isForegroundAgentDraft = true
+            let workspace = WorkspaceModel(name: "Fork", repoPaths: [], composeTabs: [draft], activeComposeTabID: draft.id)
+            let manager = makeManager([workspace], windowID: WindowState.reserveWindowIDForTesting())
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.attachWorkspaceManager(manager)
+            prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+            let fork = await prompt.createBackgroundForkComposeTab(sourceTabID: draft.id, schedulesWorkspaceSave: false)
+            let provisional = try XCTUnwrap(fork)
+            XCTAssertFalse(provisional.isForegroundAgentDraft)
+            XCTAssertFalse(manager.localUnpublishedComposeTabIDs[workspace.id]?.contains(provisional.id) == true)
+            project([workspace], to: manager, sequence: 1)
+            XCTAssertNil(manager.composeTab(with: provisional.id))
+            project([workspace], to: manager, sequence: 2)
+            XCTAssertNil(manager.composeTab(with: provisional.id))
+            XCTAssertTrue(manager.composeTab(with: draft.id)?.isForegroundAgentDraft == true)
+        }
+
         private func catalog(count: Int) -> [WorkspaceModel] {
             (0 ..< count).map { index in
                 var workspace = WorkspaceModel(name: "Workspace \(index)", repoPaths: [])
@@ -383,6 +695,171 @@ final class AgentProjectionTabIndexTests: XCTestCase {
             XCTAssertEqual(authority.test_projectionTabIndexVisits, 6000)
             XCTAssertEqual(authority.test_projectionCarrierVisits, 1500)
         #endif
+    }
+
+    func testHostContextCommitProjectsThroughOnlyWhenCanonicalShowsExactlyThatCommit() throws {
+        let session = UUID()
+        let local = ComposeTabState(name: "Manual title", activeAgentSessionID: session, promptText: "Window payload")
+        let current = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [local], activeComposeTabID: local.id)
+        var hostCommitted = local
+        hostCommitted.name = "Review PR"
+        hostCommitted.promptText = "Discovery prompt"
+        hostCommitted.selection = StoredSelection(selectedPaths: ["/repo/Discovered.swift"])
+        let commit = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: local, committedTab: hostCommitted)
+        var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(writes.begin(commit))
+        writes.finish(commit.id, succeeded: true)
+        var projected = current
+        projected.composeTabs = [hostCommitted]
+
+        var committedClaim = claim(local, in: current)
+        committedClaim.hostContextWrites = writes
+        let adopted = AgentSessionLifecycleAuthority().reconcileProjection(
+            projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [committedClaim]
+        )
+        XCTAssertEqual(try XCTUnwrap(adopted.workspaces.first).composeTabs, [hostCommitted])
+        XCTAssertEqual(adopted.adoptedHostContextCommitIDs, [commit.id])
+        XCTAssertEqual(adopted.protectedClaimCount, 0, "Adopting the host's own commit is not a repair")
+        XCTAssertTrue(adopted.newlyRequiredRepairWorkspaceIDs.isEmpty)
+
+        // Older or foreign canonical bytes remain damage to the live carrier.
+        var stale = hostCommitted
+        stale.promptText = "Older canonical prompt"
+        projected.composeTabs = [stale]
+        let repaired = AgentSessionLifecycleAuthority().reconcileProjection(
+            projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [committedClaim]
+        )
+        XCTAssertEqual(try XCTUnwrap(repaired.workspaces.first).composeTabs, [local])
+        XCTAssertTrue(repaired.adoptedHostContextCommitIDs.isEmpty)
+
+        // A commit made for another session binding never projects through.
+        var otherSession = hostCommitted
+        otherSession.activeAgentSessionID = UUID()
+        let foreign = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: otherSession, committedTab: otherSession)
+        var foreignWrites = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(foreignWrites.begin(foreign))
+        var foreignClaim = claim(local, in: current)
+        foreignClaim.hostContextWrites = foreignWrites
+        projected.composeTabs = [hostCommitted]
+        let rejected = AgentSessionLifecycleAuthority().reconcileProjection(
+            projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [foreignClaim]
+        )
+        XCTAssertEqual(try XCTUnwrap(rejected.workspaces.first).composeTabs, [local])
+        XCTAssertTrue(rejected.adoptedHostContextCommitIDs.isEmpty)
+    }
+
+    func testHostSelectionAndDefaultRenameCanBeProjectedTogetherInEitherOrder() throws {
+        let local = ComposeTabState(name: "T1", activeAgentSessionID: UUID())
+        let selection = StoredSelection(selectedPaths: ["/repo/Discovery.swift"])
+        for renamedFirst in [true, false] {
+            var before = local
+            if renamedFirst { before.name = "Review" }
+            var after = before
+            after.selection = selection
+            let commit = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: before, committedTab: after)
+            var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+            XCTAssertTrue(writes.begin(commit))
+            writes.finish(commit.id, succeeded: true)
+            var canonical = after
+            canonical.name = "Review"
+
+            for title in ["T1", "My manual title"] {
+                var window = local
+                window.name = title
+                let current = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [window], activeComposeTabID: window.id)
+                var projected = current
+                projected.composeTabs = [canonical]
+                var live = claim(window, in: current)
+                live.hostContextWrites = writes
+                let result = AgentSessionLifecycleAuthority().reconcileProjection(
+                    projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [live]
+                )
+                let tab = try XCTUnwrap(result.workspaces.first?.composeTabs.first)
+                XCTAssertEqual(tab.name, window.hasDefaultName ? canonical.name : title)
+                XCTAssertEqual(tab.selection, selection)
+                XCTAssertEqual(result.adoptedHostContextCommitIDs, [commit.id])
+            }
+            var unrelated = canonical
+            unrelated.promptText = "Unrelated payload"
+            XCTAssertNil(writes.matching(unrelated))
+        }
+    }
+
+    func testHostContextAdoptsOnlyFieldsTheWindowHasNotChanged() {
+        let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
+        var updated = original
+        updated.selection = StoredSelection(selectedPaths: ["/repo/Host.swift"])
+        updated.promptText = "Host"
+        updated.name = "Generated title"
+        var local = original
+        local.promptText = "Window edit"
+        local.name = "Manual title"
+        local.contextOverrides.overridePromptText = "Local override"
+        let commit = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: original, committedTab: updated)
+        let merged = commit.applying(to: local)
+        local.selection = updated.selection
+        XCTAssertEqual(merged, local)
+
+        local = original
+        local.selection = StoredSelection(selectedPaths: ["/repo/Window.swift"])
+        let promptOnly = commit.applying(to: local)
+        updated.selection = local.selection
+        XCTAssertEqual(promptOnly, updated)
+    }
+
+    func testRejectedOverlappingHostWriteCannotRetireASuccessfulCommit() {
+        let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
+        var saved = original
+        saved.promptText = "Saved"
+        var rejected = saved
+        rejected.promptText = "Rejected"
+        let first = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: original, committedTab: saved)
+        let second = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: saved, committedTab: rejected)
+        var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(writes.begin(first))
+        XCTAssertFalse(writes.begin(second))
+        writes.finish(second.id, succeeded: false)
+        XCTAssertEqual(writes.matching(saved)?.id, first.id)
+        writes.finish(first.id, succeeded: true)
+
+        // A second attempt can now run. Even while it is pending the prior
+        // publication remains recognizable, including after a failed compare-and-swap.
+        XCTAssertTrue(writes.begin(second))
+        XCTAssertEqual(writes.matching(saved)?.id, first.id)
+        writes.finish(second.id, succeeded: false)
+        XCTAssertNil(writes.matching(rejected))
+        XCTAssertEqual(writes.matching(saved)?.id, first.id)
+        writes.settle([first.id])
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testConsecutiveHostProjectionsCanArriveBeforeOrAfterCompletion() throws {
+        let original = ComposeTabState(activeAgentSessionID: UUID(), promptText: "Original")
+        var first = original
+        first.promptText = "First"
+        var second = first
+        second.selection = StoredSelection(selectedPaths: ["/repo/Second.swift"])
+        let a = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: original, committedTab: first)
+        let b = AgentSessionLifecycleAuthority.HostContextCommit(previousTab: first, committedTab: second)
+        var writes = AgentSessionLifecycleAuthority.HostContextWrites()
+        XCTAssertTrue(writes.begin(a))
+        writes.finish(a.id, succeeded: true)
+        XCTAssertTrue(writes.begin(b))
+
+        var separate = writes
+        separate.settle([a.id])
+        XCTAssertNil(separate.matching(first))
+        XCTAssertEqual(try XCTUnwrap(separate.matching(second)).applying(to: first), second)
+        separate.settle([b.id])
+        separate.finish(b.id, succeeded: true)
+        XCTAssertTrue(separate.isEmpty, "A late completion must not revive an adopted write")
+
+        XCTAssertEqual(try XCTUnwrap(writes.matching(second)).applying(to: original), second)
+        writes.finish(b.id, succeeded: true)
+        XCTAssertEqual(try XCTUnwrap(writes.matching(second)).applying(to: original), second)
+        XCTAssertNil(writes.matching(first))
+        writes.settle([b.id])
+        XCTAssertTrue(writes.isEmpty)
     }
 
     private func claim(_ tab: ComposeTabState, in workspace: WorkspaceModel) -> AgentSessionLifecycleAuthority.ProtectionClaim {

@@ -695,6 +695,7 @@ extension WorkspaceManagerViewModel {
             projectedDigestsByWorkspaceID: digestsByWorkspaceID
         )
         var reconciledWorkspaces = recoveryOverlay.workspaces
+        preserveLocalUnpublishedComposeTabs(in: &reconciledWorkspaces)
         applyVisibleComposeTabSelection(to: &reconciledWorkspaces)
         for projected in reconciledWorkspaces
             where decodedWorkspaceIDs.contains(projected.id) && !staleWorkspaceIDs.contains(projected.id)
@@ -752,9 +753,42 @@ extension WorkspaceManagerViewModel {
                 bumpStateVersion(for: workspaceID)
             }
         }
+        presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [:])
         // Projection-issue recovery is scoped by witness at `applyDomainWorkspaceCatalog`.
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
         return true
+    }
+
+    /// Host writes are not tab switches. Avoid replaying a stale editor, folder
+    /// expansion or subview when only the canonical file selection has changed.
+    func presentAdoptedHostContextCommits(
+        _ commits: [WorkspaceSelectionIdentity: AgentSessionLifecycleAuthority.HostContextCommit]
+    ) {
+        for (identity, commit) in commits {
+            guard let tab = composeTab(for: identity), tab.activeAgentSessionID == commit.after.sessionID else { continue }
+            let changedSelection = commit.before.selection != commit.after.selection && tab.selection == commit.after.selection
+            if changedSelection {
+                selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
+            }
+            guard !isSwitchingWorkspace, activeWorkspaceID == identity.workspaceID,
+                  promptViewModel.presentedComposeTabSelection?.workspaceID == identity.workspaceID,
+                  promptViewModel.activeComposeTabID == identity.tabID
+            else { continue }
+            if commit.before.promptText != commit.after.promptText, tab.promptText == commit.after.promptText,
+               promptViewModel.promptText == commit.before.promptText
+            {
+                promptViewModel.promptText = tab.promptText
+            }
+            guard changedSelection else { continue }
+            Task { @MainActor [weak self] in
+                guard let self, !isSwitchingWorkspace, activeWorkspaceID == identity.workspaceID,
+                      promptViewModel.activeComposeTabID == identity.tabID,
+                      let current = composeTab(for: identity), current.activeAgentSessionID == tab.activeAgentSessionID,
+                      current.selection == tab.selection
+                else { return }
+                _ = await applyStoredSelectionMirror(for: identity)
+            }
+        }
     }
 
     /// Apply the window's tab selection after document and carrier reconciliation. This is a
@@ -838,6 +872,22 @@ extension WorkspaceManagerViewModel {
         for (tabID, edit) in write.acknowledgedComposeTabEdits {
             let identity = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
             if unpublishedComposeTabEdits[identity] == edit { unpublishedComposeTabEdits.removeValue(forKey: identity) }
+        }
+        for (tabID, revision) in write.acknowledgedDraftPresentations {
+            let key = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
+            if pendingDraftPresentations[key]?.revision == revision {
+                pendingDraftPresentations.removeValue(forKey: key)
+            }
+        }
+        if !write.acknowledgedLocalUnpublishedComposeTabIDs.isEmpty,
+           var pendingTabIDs = localUnpublishedComposeTabIDs[write.workspaceID]
+        {
+            pendingTabIDs.subtract(write.acknowledgedLocalUnpublishedComposeTabIDs)
+            if pendingTabIDs.isEmpty {
+                localUnpublishedComposeTabIDs.removeValue(forKey: write.workspaceID)
+            } else {
+                localUnpublishedComposeTabIDs[write.workspaceID] = pendingTabIDs
+            }
         }
     }
 

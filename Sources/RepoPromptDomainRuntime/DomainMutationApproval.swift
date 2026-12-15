@@ -15,6 +15,7 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
     package let summary: String
     package let windowID: Int?
     package let deadline: Date
+    package let allowsStandingApproval: Bool
 
     package init(
         id: UUID = UUID(),
@@ -24,7 +25,8 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
         risk: DomainMutationApprovalRisk,
         summary: String,
         windowID: Int?,
-        deadline: Date
+        deadline: Date,
+        allowsStandingApproval: Bool = true
     ) {
         self.id = id
         self.principalSummary = principalSummary
@@ -34,6 +36,7 @@ package struct DomainMutationApprovalRequest: Hashable, Identifiable, Sendable {
         self.summary = summary
         self.windowID = windowID
         self.deadline = deadline
+        self.allowsStandingApproval = allowsStandingApproval
     }
 }
 
@@ -128,10 +131,15 @@ package actor DomainMutationApprovalBroker {
         approved: Bool,
         alwaysAllow: Bool = false
     ) async {
-        guard active?.request.id == requestID else { return }
+        guard let request = active?.request, request.id == requestID else { return }
+        if !request.allowsStandingApproval, Date() >= request.deadline {
+            await finish(id: requestID, result: .timeout)
+            return
+        }
+        let validDecision = approved && (!alwaysAllow || request.allowsStandingApproval)
         await finish(
             id: requestID,
-            result: approved ? .approved(alwaysAllow: alwaysAllow) : .denied
+            result: validDecision ? .approved(alwaysAllow: alwaysAllow) : .denied
         )
     }
 
@@ -177,6 +185,10 @@ package actor DomainMutationApprovalBroker {
         guard !isShuttingDown, active == nil, !queue.isEmpty else { return }
         let pending = queue.removeFirst()
         active = pending
+        if !pending.request.allowsStandingApproval, Date() >= pending.request.deadline {
+            await finish(id: pending.request.id, result: .timeout)
+            return
+        }
         guard let presenter else {
             await finish(id: pending.request.id, result: .presenterUnavailable)
             return

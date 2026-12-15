@@ -309,6 +309,16 @@ extension WorkspaceManagerViewModel {
         guard !finalName.isEmpty else { return }
 
         let previousName = workspaces[index].name
+        // Check before publishing an optimistic name that would bypass the sibling veto.
+        let current = workspaces[index]
+        if previousName != finalName, !current.isEphemeral, current.customStoragePath == nil,
+           !DomainWorkspaceStoragePath.permitsRename(
+               id: current.id, name: previousName, to: finalName,
+               document: current.registeredDocumentURL ?? workspaceFileURL(for: current)
+           )
+        {
+            return
+        }
         let intentDateModified = Date()
         workspaces[index].name = finalName
         workspaces[index].dateModified = intentDateModified

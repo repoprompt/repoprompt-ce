@@ -5,6 +5,13 @@ import RepoPromptInstrumentation
 
 @MainActor
 package extension AgentTabSession {
+    /// Claude can signal the next turn while the previous one is still publishing.
+    /// The barrier already marks the session busy. Writing true again would revoke its dequeue.
+    func markClaudeProviderTurnPending() {
+        guard runLifecycle.queuedFollowUpReservation == nil else { return }
+        mcpFollowUpRunPending = true
+    }
+
     func installRunAttemptTerminalResources(
         ownership: AgentRunOwnership,
         prepare: @escaping AgentRunAttemptTerminalResources.Prepare
@@ -35,6 +42,8 @@ package extension AgentTabSession {
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeAcceptedHostTurnIDs.removeAll()
+        claudeLegacyHostTurnIDs.removeAll()
+        clearClaudeCooperativeSettlementHolds()
         let baseline = currentQuietBaseline()
         // Host-specific responsibilities stay here: Codex routing resets and
         // exactly-once MCP prepared-epoch consumption. The neutral attempt
@@ -223,6 +232,10 @@ package extension AgentTabSession {
         if result.type == "content" || result.type == "final_content" {
             quietLedger.noteDeclarationAssistantText(owner: owner, text: result.text ?? "")
         }
+        if quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
+            quietLedger.noteAcceptedStream(result, owner: owner)
+            return
+        }
         if result.type == "tool_call" || result.type == "tool_result",
            selectedAgent == .claudeCode,
            RepoPromptToolNameResolver.canonicalRepoPromptToolName(result.toolName) == MCPWindowToolName.selfNoop,
@@ -272,14 +285,23 @@ package extension AgentTabSession {
             certified = stampQuietCheckInMembers(
                 members.map { (index: $0, id: rows[$0].id) }, wakeID: wakeID,
                 turnID: baseline.turnID, baseline: baseline.local, expectedSourceRevision: revision,
-                examinedRows: members.map { rows[$0] }
+                examinedRows: members.map { rows[$0] },
+                beforeSourceChange: {
+                    self.quietLedger.settle(
+                        owner: owner, terminalState: terminalState, classifiesQuietCheckIn: true,
+                        hasSuccessor: hasSuccessor, endKey: self.nextSequenceIndex - 1,
+                        rangeIsComplete: start != nil, rows: rows
+                    )?.isQuiet == true
+                }
             )
         }
-        quietLedger.settle(
-            owner: owner, terminalState: terminalState, classifiesQuietCheckIn: certified,
-            hasSuccessor: hasSuccessor, endKey: nextSequenceIndex - 1,
-            rangeIsComplete: start != nil, rows: rows
-        )
+        if !certified {
+            quietLedger.settle(
+                owner: owner, terminalState: terminalState, classifiesQuietCheckIn: false,
+                hasSuccessor: hasSuccessor, endKey: nextSequenceIndex - 1,
+                rangeIsComplete: start != nil, rows: rows
+            )
+        }
         quietDisplayMaskDidChange(since: maskRevision)
     }
 
@@ -303,8 +325,10 @@ package extension AgentTabSession {
         // Callback membership belongs to the already-quiet wake, not a later claim's qualification.
         // Attention or claim-cache loss may make this producer ordinary while it can still accept
         // the old wake's marker. Only creating a new cohort requires routine qualification.
-        if let lifetime = attempt.quietMarkerProducerLifetime { return lifetime }
-        guard claim.routineQuietCheckIn else { return nil }
+        if let lifetime = attempt.quietMarkerProducerLifetime {
+            return lifetime
+        }
+        guard claim.routineQuietMode != nil else { return nil }
         let lifetime = AgentQuietMarkerProducerLifetime(wakeID: wakeID, binding: binding, session: self)
         attempt.quietMarkerProducerLifetime = lifetime
         oversight.pendingAutoWake = attempt

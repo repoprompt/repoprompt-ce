@@ -263,7 +263,8 @@ extension AgentModeViewModel {
         return .init { session, instruction, outcome in
             _ = await startup.start(
                 session: session, initialMessage: instruction.providerText,
-                directStartOptions: .init(skipsSlashExpansion: instruction.skipsSlashExpansion, stopFence: instruction.stopFence),
+                attachments: instruction.followUpAttachments, taggedFileAttachments: instruction.followUpTags,
+                directStartOptions: instruction.followUpOptions,
                 startOutcome: outcome, claudeCoordinator: coordinator, links: links, environment: environment
             )
         }
@@ -620,19 +621,47 @@ extension AgentModeViewModel {
                     newlyRequiredRepairWorkspaceIDs: []
                 )
             }
-            return sessionLifecycleAuthority.reconcileProjection(
+            var hostCommitOwners: [AgentSessionHostWorkspaceActivation] = []
+            let outcome = sessionLifecycleAuthority.reconcileProjection(
                 projectedWorkspaces: projected,
                 currentWorkspaces: current,
-                claims: agentSessionLifecycleProtectionClaims(in: current),
+                claims: agentSessionLifecycleProtectionClaims(in: current, hostCommitOwners: &hostCommitOwners),
                 repairBaselines: repairBaselines
             )
+            for owner in hostCommitOwners {
+                owner.settleHostContextCommits(outcome.adoptedHostContextCommitIDs)
+            }
+            return outcome
+        }
+        workspaceManager?.setLocalForegroundDraftComposeTabPredicate { [weak self] workspaceID, tabID in
+            guard let self, !isAwaitingWorkspaceAdoption,
+                  let tab = workspaceManager?.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+                  tab.activeAgentSessionID == nil
+            else { return false }
+            guard let session = sessions[tabID] else {
+                // Reopening does not hydrate every tab. A stored pin still protects
+                // its own draft without creating a runtime writer for it.
+                return tab.isForegroundAgentDraft && tab.isPinned
+            }
+            guard session.isUnsentForegroundComposer else { return false }
+            return tabID == currentTabID
+                || tab.isPinned
+                || !draftRuntime.text(for: tabID).isEmpty
+                || !session.pendingFileAttachments.isEmpty
+                || !session.pendingTaggedFileAttachments.isEmpty
+                || session.isComposerSubmissionInFlight
+                || session.isComposerStartPending
+                || session.qualifiedRestorationReadiness.isCreating
         }
     }
 
     private func agentSessionLifecycleProtectionClaims(
-        in workspaces: [WorkspaceModel]
+        in workspaces: [WorkspaceModel],
+        hostCommitOwners: inout [AgentSessionHostWorkspaceActivation]
     ) -> [AgentSessionLifecycleAuthority.ProtectionClaim] {
         let ownedWorkspaceID = workspaceManager?.activeWorkspaceID
+        var owners: [AgentSessionHostWorkspaceActivation] = []
+        defer { hostCommitOwners = owners }
         return workspaces.flatMap { workspace in
             workspace.composeTabs.compactMap { tab in
                 let sessionID = tab.activeAgentSessionID
@@ -644,7 +673,19 @@ extension AgentModeViewModel {
                     // after the initiating admission rolls it back.
                     return nil
                 }
+                if sessionID == nil,
+                   workspace.id == ownedWorkspaceID,
+                   tab.isForegroundAgentDraft || sessions[tab.id]?.isUnsentForegroundComposer == true
+                {
+                    // Unsent foreground drafts (including pinned drafts and drafts entering
+                    // first-send `.creating`) are preserved by unpublished-tab reconciliation
+                    // when absent from canonical, without emitting a nil-sessionID claim that
+                    // could overwrite a newly bound canonical `activeAgentSessionID`.
+                    return nil
+                }
                 let liveSession: AgentTabSession?
+                var hostContextWrites: AgentSessionLifecycleAuthority.HostContextWrites?
+                var presentedHostPrompt: String?
                 if let sessionID, runtimeHost.workspaceActivation == nil, let local = sessions[tab.id],
                    local.activeAgentSessionID == sessionID, !local.qualifiedRestorationReadiness.isCreating
                 {
@@ -661,6 +702,18 @@ extension AgentModeViewModel {
                     // this window's selected workspace cannot override the actual presenter.
                     guard activation.lifecycleProjectionOwner === sessionIndexStore else { return nil }
                     liveSession = writer.session
+                    hostContextWrites = activation.hostContextWrites(for: tab.id)
+                    if hostContextWrites != nil {
+                        if !owners.contains(where: { $0 === activation }) { owners.append(activation) }
+                        if let workspaceManager, !workspaceManager.isSwitchingWorkspace,
+                           ownedWorkspaceID == workspace.id,
+                           let selected = workspaceManager.promptViewModel.presentedComposeTabSelection,
+                           selected.workspaceID == workspace.id, selected.tabID == tab.id,
+                           !workspaceManager.isSnapshotCommitSuspended(forTabID: tab.id)
+                        {
+                            presentedHostPrompt = workspaceManager.promptViewModel.promptText
+                        }
+                    }
                 } else {
                     liveSession = nil
                 }
@@ -681,7 +734,8 @@ extension AgentModeViewModel {
                     isLive: isLive,
                     isActive: workspace.activeComposeTabID == tab.id,
                     isPinned: tab.isPinned,
-                    hasActiveRun: liveSession?.runState.isActive == true
+                    hasActiveRun: liveSession?.runState.isActive == true,
+                    hostContextWrites: hostContextWrites, presentedHostPrompt: presentedHostPrompt
                 )
             }
         }
@@ -941,6 +995,9 @@ extension AgentModeViewModel {
 
     func isComposeTabProtectedFromSidebarArchiveSuggestion(_ tabID: UUID) -> Bool {
         guard let session = sessions[tabID] else { return true }
+        if session.localConversationOrigin == .foregroundDraft {
+            return true
+        }
         if session.runState.isActive {
             return true
         }

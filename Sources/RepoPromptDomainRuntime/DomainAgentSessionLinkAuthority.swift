@@ -589,12 +589,27 @@ package actor DomainAgentSessionLinkAuthority {
     package func activeGrant(
         for reference: DomainAgentSessionLinkReference
     ) -> DomainAgentSessionLinkGrant? {
+        activeRecord(for: reference)?.grant
+    }
+
+    private func activeRecord(for reference: DomainAgentSessionLinkReference) -> LinkRecord? {
         guard let record = links[reference.linkID],
               record.grant.generation == reference.generation, hasSourceConsent(record.grant)
-        else {
-            return nil
-        }
-        return record.grant
+        else { return nil }
+        return record
+    }
+
+    /// Pin the issuing record, not the observer's entire inventory. A relink has a new fence.
+    package func overseerMessageWithdrawal(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        reference: DomainAgentSessionLinkReference,
+        source: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainOverseerMessageWithdrawal? {
+        guard !isDraining, !isShutDown, let record = activeRecord(for: reference),
+              record.grant.observer == observer, record.grant.target == source else { return nil }
+        return DomainOverseerMessageWithdrawal(
+            grant: record.grant, fence: record.revocationFence, consent: scopeConsent, now: now
+        )
     }
 
     // MARK: - Inventory
@@ -838,7 +853,8 @@ package actor DomainAgentSessionLinkAuthority {
             displayName: outbound ? targets[record.grant.target.sessionID]?.snapshot.displayName : nil,
             capabilities: record.grant.capabilities,
             createdAt: record.grant.createdAt,
-            sourceScopeID: record.grant.sourceScopeID
+            sourceScopeID: record.grant.sourceScopeID,
+            targetWorkspaceID: record.grant.target.workspaceID
         )
     }
 
@@ -1293,6 +1309,7 @@ package actor DomainAgentSessionLinkAuthority {
             idleSince: idleSince,
             waitingOn: incoming.waitingOn,
             pendingInteractionKind: incoming.pendingInteractionKind,
+            pendingApprovalID: incoming.pendingApprovalID,
             latestVisibleAssistantPreview: incoming.latestVisibleAssistantPreview,
             visibleRowCount: incoming.visibleRowCount,
             lastActivityAt: incoming.lastActivityAt,
@@ -1369,7 +1386,8 @@ package actor DomainAgentSessionLinkAuthority {
             linkGeneration: record.grant.generation,
             snapshot: target.snapshot,
             changeSequence: target.changeSequence,
-            waitCursor: handle
+            waitCursor: handle,
+            targetWorkspaceID: record.grant.target.workspaceID
         )
     }
 
@@ -1424,6 +1442,7 @@ package actor DomainAgentSessionLinkAuthority {
         requests: [DomainAgentSessionLinkWaitRequest],
         until predicate: DomainAgentSessionLinkWaitPredicate = .change,
         timeoutSeconds: TimeInterval,
+        deadline: ContinuousClock.Instant? = nil,
         observerInput: DomainAgentSessionLinkWaitInput? = nil,
         onAdmission: (@Sendable () -> Void)? = nil
     ) async -> DomainAgentSessionLinkWaitResult {
@@ -1504,7 +1523,11 @@ package actor DomainAgentSessionLinkAuthority {
             onAdmission?()
             return waitResult(outcome: outcome, registrations: registrations)
         }
-        if timeoutSeconds <= 0 {
+        // Admission may have suspended in the app before the authority received this request.
+        let clock = ContinuousClock()
+        let relativeDeadline = clock.now.advanced(by: .nanoseconds(DomainAgentWaitTimeout.nanoseconds(timeoutSeconds)))
+        let waitDeadline = min(deadline ?? relativeDeadline, relativeDeadline)
+        if waitDeadline <= clock.now {
             onAdmission?()
             return waitResult(outcome: .timedOut, registrations: registrations)
         }
@@ -1561,7 +1584,7 @@ package actor DomainAgentSessionLinkAuthority {
 
                 let timeoutTask = Task { [weak self] in
                     do {
-                        try await Task.sleep(nanoseconds: Self.timeoutNanoseconds(timeoutSeconds))
+                        try await clock.sleep(until: waitDeadline, tolerance: .milliseconds(50))
                         await self?.timeoutWaiter(waiterID)
                     } catch {}
                 }
@@ -1582,25 +1605,6 @@ package actor DomainAgentSessionLinkAuthority {
         } onCancel: {
             Task { await self.cancelWaiter(waiterID) }
         }
-    }
-
-    /// Converts seconds to nanoseconds, saturating strictly below `UInt64.max`.
-    ///
-    /// `Double(UInt64.max)` rounds up to exactly 2^64, so clamping the *seconds* against it and then
-    /// multiplying produces a Double equal to 2^64, and converting that to `UInt64` traps. Clamping
-    /// after the multiplication, against a value that is strictly representable, avoids the trap for
-    /// any finite input including `.infinity` and absurdly large caller timeouts.
-    static func timeoutNanoseconds(_ timeoutSeconds: TimeInterval) -> UInt64 {
-        guard timeoutSeconds.isFinite, timeoutSeconds > 0 else { return 0 }
-        let nanoseconds = (timeoutSeconds * 1_000_000_000).rounded(.up)
-        // The multiplication itself can overflow to infinity for an absurdly large caller timeout.
-        // That means "longer than we can represent", so it must saturate rather than collapse to 0 —
-        // a 0 here would fire the timeout task immediately and silently convert a long wait into an
-        // instant timeout.
-        guard nanoseconds.isFinite else { return UInt64.max }
-        guard nanoseconds > 0 else { return 0 }
-        guard nanoseconds < Double(UInt64.max) else { return UInt64.max }
-        return UInt64(nanoseconds)
     }
 
     private func firstSatisfiedOutcome(

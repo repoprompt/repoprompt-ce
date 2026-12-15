@@ -130,11 +130,19 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         automaticWakePauseSubject.eraseToAnyPublisher()
     }
 
+    private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
+    package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
+
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
+            }
+            guard scalarPreferences.ui != oldValue.ui else { return }
+            let shown = shownOptionalToolbarButtons
+            if shown != Self.shownOptionalToolbarButtons(in: oldValue) {
+                optionalToolbarButtonsSubject.send(shown)
             }
         }
     }
@@ -696,6 +704,21 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         updateUIScalar(commit: commit) { settings in
             settings.showDatesInMessageTimestamps = enabled
         }
+    }
+
+    package var shownOptionalToolbarButtons: Set<OptionalToolbarButton> {
+        Self.shownOptionalToolbarButtons(in: scalarPreferences)
+    }
+
+    private static func shownOptionalToolbarButtons(in preferences: GlobalScalarPreferences) -> Set<OptionalToolbarButton> {
+        Set(OptionalToolbarButton.allCases.filter { button in
+            preferences.ui?[keyPath: button.preference] ?? true
+        })
+    }
+
+    package func setOptionalToolbarButton(_ button: OptionalToolbarButton, shown: Bool) {
+        guard shownOptionalToolbarButtons.contains(button) != shown else { return }
+        updateUIScalar(commit: true) { $0[keyPath: button.preference] = shown }
     }
 
     package func experimentalAttributedTextEditor() -> Bool {

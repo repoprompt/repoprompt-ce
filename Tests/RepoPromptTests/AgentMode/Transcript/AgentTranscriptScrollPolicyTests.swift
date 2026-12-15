@@ -298,6 +298,23 @@ final class AgentTranscriptScrollPolicyTests: XCTestCase {
 
     // MARK: - AgentTranscriptRehydrateRestoreLayoutPolicy
 
+    func testOnlyTheCurrentLiveBottomRestoreAnchorsSizeChanges() {
+        let tab = UUID()
+        let live = AgentTranscriptRehydrateRestorePhase.driving(tabID: tab, presentationRevision: 1, target: .liveBottom)
+        func holds(_ phase: AgentTranscriptRehydrateRestorePhase, token: UInt64? = 4, scrolling: Bool = false) -> Bool {
+            AgentTranscriptRehydrateRestoreLayoutPolicy.holdsBottomDuringResize(
+                phase: phase, requestToken: token, layoutPassToken: 4, isUserScrolling: scrolling
+            )
+        }
+        XCTAssertTrue(holds(live))
+        XCTAssertFalse(holds(live, token: nil))
+        XCTAssertFalse(holds(live, token: 3))
+        XCTAssertFalse(holds(live, scrolling: true))
+        XCTAssertFalse(holds(.driving(tabID: tab, presentationRevision: 1, target: .detached(nil))))
+        XCTAssertFalse(holds(.awaitingLayout(tabID: tab, presentationRevision: 1, target: .liveBottom)))
+        XCTAssertFalse(holds(.idle))
+    }
+
     func testLiveBottomRestoreCompletesOnlyForTheCurrentLayoutPassAtTheBottom() {
         let tabID = UUID()
         let sampleKey = AgentTranscriptRehydrateRetryKey(tabID: tabID, presentationRevision: 4, layoutPassToken: 9)
@@ -858,6 +875,19 @@ final class TranscriptScrollAnchorModelTests: XCTestCase {
     }
 #endif
 
+private extension View {
+    /// Match the modern transcript's size-change behavior while still
+    /// starting at the top so the test has to traverse the lazy history.
+    @ViewBuilder
+    func hostedRestoreAnchor(_ restoring: Bool) -> some View {
+        if #available(macOS 15.0, *) {
+            defaultScrollAnchor(restoring ? .bottom : nil, for: .sizeChanges)
+        } else {
+            self
+        }
+    }
+}
+
 @MainActor
 final class AgentTranscriptBottomRevealTests: XCTestCase {
     func testProgrammaticScrollDoesNotSettleUntilDeferredCompletion() async {
@@ -920,9 +950,33 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertTrue(TranscriptBottomRevealFrame(requestID: requestID, presentationRevision: 0, frame: CGRect(x: 0, y: 465, width: 90, height: 20)).isVisible(in: viewport))
     }
 
+    func testSettledRestoreRetryIsBoundedByLayoutPassAndStreamingBudget() {
+        let tabID = UUID()
+        func key(_ revision: Int, pass: UInt64 = 1) -> AgentTranscriptRehydrateRetryKey {
+            AgentTranscriptRehydrateRetryKey(tabID: tabID, presentationRevision: revision, layoutPassToken: pass)
+        }
+        var state = RehydrateRestoreState()
+        XCTAssertTrue(state.claimSettledBottomRetry(for: key(1), isStreaming: false))
+        XCTAssertFalse(state.claimSettledBottomRetry(for: key(1), isStreaming: false))
+        XCTAssertTrue(state.claimSettledBottomRetry(for: key(1, pass: 2), isStreaming: false))
+        XCTAssertTrue(state.claimSettledBottomRetry(for: key(2, pass: 2), isStreaming: false))
+        state.reset()
+        for revision in 1 ... 4 {
+            XCTAssertTrue(state.claimSettledBottomRetry(for: key(revision), isStreaming: true))
+        }
+        XCTAssertFalse(state.claimSettledBottomRetry(for: key(5), isStreaming: true))
+        XCTAssertFalse(state.claimSettledBottomRetry(for: key(4), isStreaming: false))
+        state.reset()
+        XCTAssertTrue(state.claimSettledBottomRetry(for: key(4), isStreaming: true))
+    }
+
     func testHostedBottomRevealAndDetachedUpdatesAtBothSizes() async throws {
-        for count in [1200, 3000] {
-            try await checkHostedReveal(initialCount: count)
+        do {
+            for count in [1200, 3000] {
+                try await checkHostedReveal(initialCount: count)
+            }
+        } catch let timeout as HostedLayoutTimeout {
+            XCTFail(timeout.description)
         }
     }
 
@@ -936,11 +990,14 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         feed.holdWitness = true
         let started = ContinuousClock.now
         feed.command = .bottom(UUID())
-        try await waitForLayout([pane]) { feed.heldWitness != nil }
-        XCTAssertTrue(feed.gate.isInFlight)
-        XCTAssertEqual(feed.completed, 0)
         try await waitForLayout([pane]) { feed.settled == 1 }
-        XCTAssertGreaterThanOrEqual(started.duration(to: .now), Reveal.deadline)
+        // A busy main actor can process the deadline before the next layout poll.
+        // Assert what was true at the first held frame and at the actual finish.
+        let held = try XCTUnwrap(feed.firstHeldState)
+        XCTAssertTrue(held.inFlight)
+        XCTAssertEqual(held.completed, 0)
+        let fallback = try XCTUnwrap(feed.deadlineFinish)
+        XCTAssertGreaterThanOrEqual(started.duration(to: fallback), Reveal.deadline)
         try XCTUnwrap(feed.heldWitness)()
         XCTAssertEqual(feed.completed, 1)
         XCTAssertFalse(feed.gate.isInFlight)
@@ -971,6 +1028,41 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertEqual(late.resolve(.finish, for: row, revision: 4), .finish)
     }
 
+    func testRestoreKeepsOnePlacementUntilDeadlineAndCorrectsOnlyMissingOrDisplacedBottom() {
+        let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
+        let id = request.witnessID
+        var layout = Reveal.RestoreLayout()
+        let deadline = Reveal.Event.deadline(request.id)
+        var neverMounted = layout
+        XCTAssertEqual(neverMounted.landing(for: deadline, witnessID: id, measuredAtBottom: true), .finish)
+        let frame = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: .zero)
+        XCTAssertEqual(layout.landing(for: .reveal(id), witnessID: id, measuredAtBottom: true), .place)
+        XCTAssertEqual(layout.landing(for: .tail(frame), witnessID: id, measuredAtBottom: false), .wait)
+        XCTAssertEqual(request.action(for: deadline, scope: 1, entryID: 10, revision: 4, canScroll: false), .cancel)
+        XCTAssertEqual(request.action(for: deadline, scope: 2, entryID: 10, revision: 4, canScroll: true), .cancel)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: true), .finishInPlace)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: id, measuredAtBottom: false), .finish)
+        XCTAssertEqual(layout.landing(for: deadline, witnessID: UUID(), measuredAtBottom: true), .finish)
+    }
+
+    func testUserScrollAfterFirstRestorePlacementCancelsDeadlineCorrection() {
+        let request = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
+        let id = request.witnessID
+        let tail = TranscriptBottomRevealFrame(requestID: id, presentationRevision: 4, frame: .zero)
+        var layout = Reveal.RestoreLayout()
+        func resolve(_ event: Reveal.Event, userScrolling: Bool) -> Reveal.Action {
+            let action = request.action(
+                for: event, scope: 1, entryID: 10, revision: 4, canScroll: !userScrolling
+            )
+            return layout.resolve(action, for: event, revision: 4)
+        }
+        XCTAssertEqual(resolve(.reveal(id), userScrolling: false), .reveal)
+        XCTAssertEqual(resolve(.tail(tail), userScrolling: false), .finish)
+        XCTAssertEqual(layout.landing(for: .tail(tail), witnessID: id, measuredAtBottom: false), .place)
+        // A fresh geometry change after this point belongs to the user.
+        XCTAssertEqual(resolve(.deadline(request.id), userScrolling: true), .cancel)
+    }
+
     func testRevealPolicyRejectsStaleScopeAndRetargetsWithoutRestartingDeadline() {
         var reveal = Reveal(scope: 1, entryID: 10, revisionFence: .init(revision: 4, allowsRevisionMismatch: true))
         let oldWitness = reveal.witnessID
@@ -993,19 +1085,59 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         try await checkInterruptedReveal(remount: true)
     }
 
-    private func checkInterruptedReveal(remount: Bool) async throws {
+    func testInterruptedRestoresIgnoreLateRowsAndDeadlines() async throws {
+        try await checkInterruptedReveal(remount: false, restore: true)
+        try await checkInterruptedReveal(remount: true, restore: true)
+    }
+
+    func testCancellingAfterPlacementPreventsRestoreSettlementAndCorrection() async throws {
         _ = NSApplication.shared
         let feed = Feed(restoredEntries: [])
         let pane = MountedPane(feed: feed)
+        feed.restoringPane = pane
+        defer { pane.close() }
+        feed.count = 1200
+        try await waitForLayout([pane]) { feed.visibleFrameCount > 0 }
+        feed.holdDeadline = true
+        feed.holdWitness = true
+        feed.command = .bottom(UUID())
+        try await waitForLayout([pane]) { feed.heldDeadline != nil }
+
+        // Deliver the deadline and interrupt on the same main-actor turn,
+        // after the placement but before its settlement callback can run.
+        let deliver = try XCTUnwrap(feed.heldDeadline)
+        feed.heldDeadline = nil
+        deliver()
+        XCTAssertEqual(feed.completed, 1)
+        XCTAssertTrue(feed.gate.isInFlight)
+        feed.cancelReveal()
+        XCTAssertFalse(feed.gate.isInFlight)
+        let drained = expectation(description: "Past the scheduled restore settlement")
+        let intent = AgentTranscriptScrollIntent.bottom(animated: false, reason: .sessionSwitchRestore)
+        DispatchQueue.main.asyncAfter(deadline: .now() + intent.settleDelay) { drained.fulfill() }
+        await fulfillment(of: [drained], timeout: 5)
+        XCTAssertEqual(feed.settled, 0)
+        XCTAssertTrue(feed.corrections.isEmpty)
+        XCTAssertNil(feed.requestID)
+    }
+
+    private func checkInterruptedReveal(remount: Bool, restore: Bool = false) async throws {
+        _ = NSApplication.shared
+        let feed = Feed(restoredEntries: [])
+        let pane = MountedPane(feed: feed)
+        if restore { feed.restoringPane = pane }
         defer { pane.close() }
         feed.count = 1200
         try await waitForLayout([pane]) { feed.visibleFrameCount > 0 }
         feed.holdWitness = true
+        feed.holdDeadline = true
         feed.command = .bottom(UUID())
-        try await waitForLayout([pane]) { feed.heldWitness != nil }
+        try await waitForLayout([pane]) { feed.heldWitness != nil && feed.heldDeadline != nil }
         XCTAssertTrue(feed.gate.isInFlight)
         let late = try XCTUnwrap(feed.heldWitness)
+        let deadline = try XCTUnwrap(feed.heldDeadline)
         feed.heldWitness = nil
+        feed.heldDeadline = nil
 
         let before = try XCTUnwrap(Self.scrollView(in: pane.host))
         if remount {
@@ -1037,6 +1169,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         // without assuming the estimated document's extent survives the native scroll.
         XCTAssertGreaterThan(document.frame.height - active.documentVisibleRect.maxY, 32)
         late()
+        deadline()
         for _ in 0 ..< 3 {
             pane.host.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(12))
@@ -1046,6 +1179,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         XCTAssertFalse(feed.gate.isInFlight)
         XCTAssertEqual(feed.completed, 0)
         XCTAssertEqual(feed.settled, 0)
+        XCTAssertTrue(feed.corrections.isEmpty)
     }
 
     func testRestoredCompactedTranscriptWithResidentChatContexts() async throws {
@@ -1125,6 +1259,9 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         _ = NSApplication.shared
         let feed = Feed(restoredEntries: restoredEntries)
         let pane = MountedPane(feed: feed)
+        // Exercise the same two-stage landing as a restored transcript. The
+        // preliminary move can expose the last row while hiding the footer.
+        feed.restoringPane = pane
         defer { pane.close() }
 
         let viewport = CGRect(origin: .zero, size: Self.viewport)
@@ -1141,10 +1278,37 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 \(initialCount) initial rows, \(phase). Count \(feed.count), revision \(feed.revision), \
                 admitted \(String(describing: feed.admittedBottomCommandID)), pending \(String(describing: feed.requestID)), \
                 completed \(feed.completed), settled \(feed.settled), in flight \(feed.gate.isInFlight), \
-                current visible frames \(feed.visibleFrameCount), top gap \(String(describing: position?.topGap)), \
+                placements \(feed.placements), \
+                visible rows \(feed.frames.filter { $0.value.intersects(viewport) }.keys.sorted()), \
+                top gap \(String(describing: position?.topGap)), \
                 bottom gap \(String(describing: position?.bottomGap)), visible rect \(String(describing: position?.visible)).
                 """
             }, until: ready)
+        }
+
+        func checkBottom(step: Int) async throws {
+            let commandID = UUID()
+            feed.command = .bottom(commandID)
+            var stablePasses = 0
+            try await waitForPhase("settle bottom reveal \(step), command \(commandID)") {
+                let gapMatches = pane.scrollPosition.map { abs($0.bottomGap - 16) <= 2 } ?? false
+                let landed = gapMatches && feed.admittedBottomCommandID == commandID
+                    && feed.settled >= step + 1 && !feed.gate.isInFlight && feed.visibleFrameCount > 0
+                stablePasses = landed ? stablePasses + 1 : 0
+                return stablePasses == 3
+            }
+            if feed.restoringPane != nil {
+                XCTAssertNotNil(feed.deadlineFinish, "A restore must keep the deadline through the initial placement")
+            }
+            XCTAssertEqual(feed.completed, step + 1, "Unexpected scroll count at \(initialCount) rows, step \(step)")
+            XCTAssertEqual(feed.settled, step + 1)
+            XCTAssertEqual(Set(feed.corrections).count, feed.corrections.count, "At most one correction per restore")
+            XCTAssertEqual(feed.correctionsCompleted, feed.corrections.count)
+            XCTAssertEqual(feed.correctionsSettled, feed.corrections.count)
+            if feed.restoringPane == nil {
+                XCTAssertFalse(feed.corrections.contains(commandID), "Ordinary jumps must land without a restore correction")
+            }
+            XCTAssertEqual(try XCTUnwrap(pane.scrollPosition).bottomGap, 16, accuracy: 2)
         }
 
         feed.count = initialCount
@@ -1157,49 +1321,47 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             feed.revision = step + 1
             // Wait for a visible row measured at the new count and revision before issuing the command.
             try await waitForPhase("mount current rows before reveal \(step)") { firstRowIsVisible() }
-            let commandID = UUID()
-            feed.command = .bottom(commandID)
-            var stablePasses = 0
-            try await waitForPhase("settle bottom reveal \(step), command \(commandID)") {
-                let gapMatches = pane.scrollPosition.map { abs($0.bottomGap - 16) <= 2 } ?? false
-                let landed = gapMatches && feed.admittedBottomCommandID == commandID
-                    && feed.settled >= step + 1 && !feed.gate.isInFlight && feed.visibleFrameCount > 0
-                stablePasses = landed ? stablePasses + 1 : 0
-                return stablePasses == 3
-            }
-            XCTAssertEqual(feed.completed, step + 1, "Unexpected scroll count at \(initialCount) rows, step \(step)")
-            XCTAssertEqual(feed.settled, step + 1)
-            XCTAssertEqual(try XCTUnwrap(pane.scrollPosition).bottomGap, 16, accuracy: 2)
+            try await checkBottom(step: step)
         }
 
         XCTAssertFalse(pane.window.isVisible)
         guard checkDetached else { return }
+        let correctionsAtBottom = feed.corrections
         let bottom = try XCTUnwrap(pane.scrollPosition)
+        let framesAtBottom = feed.frames
         let clip = bottom.scroll.contentView
         let direction: CGFloat = clip.isFlipped ? -1 : 1
         clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + 700 * direction))
         bottom.scroll.reflectScrolledClipView(clip)
-        var lastVisibleRect: CGRect?
+        // The native clip can move before SwiftUI publishes new row frames. The
+        // row count and revision alone do not distinguish the old viewport.
+        var lastAnchor: (key: Int, frame: CGRect, clipY: CGFloat)?
         var stablePasses = 0
         try await waitForPhase("settle a native scroll away from bottom") {
+            let frames = feed.frames
             guard let position = pane.scrollPosition, position.bottomGap > 32,
-                  abs(position.visible.minY - bottom.visible.minY) > 32, feed.visibleFrameCount > 0
+                  abs(position.visible.minY - bottom.visible.minY) > 32,
+                  let row = frames.filter({ $0.value.intersects(viewport) }).min(by: { $0.value.minY < $1.value.minY }),
+                  framesAtBottom[row.key] != row.value
             else {
-                lastVisibleRect = nil
+                lastAnchor = nil
                 stablePasses = 0
                 return false
             }
-            stablePasses = lastVisibleRect.map { abs($0.minY - position.visible.minY) < 1 } == true ? stablePasses + 1 : 0
-            lastVisibleRect = position.visible
+            let stable = lastAnchor.map {
+                $0.key == row.key && abs($0.frame.minY - row.value.minY) < 0.5 && abs($0.clipY - position.visible.minY) < 1
+            } ?? false
+            stablePasses = stable ? stablePasses + 1 : 0
+            lastAnchor = (row.key, row.value, position.visible.minY)
             return stablePasses == 3
         }
-        let anchor = try XCTUnwrap(feed.frames.filter { $0.value.intersects(viewport) }.min { $0.value.minY < $1.value.minY })
+        let anchor = try XCTUnwrap(lastAnchor)
         for i in 0 ..< 8 {
             feed.revision += 1
             if i.isMultiple(of: 2) { feed.count += 1 }
             var previousAnchor: (row: CGFloat, clip: CGFloat, bottomGap: CGFloat)?
             var stableAnchorPasses = 0
-            try await waitForPhase("settle detached anchor after update \(i)") {
+            try await waitForPhase("settle detached row \(anchor.key) after update \(i)") {
                 guard let frame = feed.frames[anchor.key], let position = pane.scrollPosition else {
                     previousAnchor = nil
                     stableAnchorPasses = 0
@@ -1215,11 +1377,16 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 return stableAnchorPasses == 3
             }
             let current = try XCTUnwrap(feed.frames[anchor.key])
-            XCTAssertEqual(current.minY, anchor.value.minY, accuracy: 1)
+            XCTAssertEqual(current.minY, anchor.frame.minY, accuracy: 1)
             XCTAssertGreaterThan(try XCTUnwrap(pane.scrollPosition).bottomGap, 32)
         }
         XCTAssertEqual(feed.completed, 3)
         XCTAssertEqual(feed.settled, 3)
+        XCTAssertEqual(feed.corrections, correctionsAtBottom)
+        // A reader can jump back to the end after the detached updates.
+        // This explicit command uses the ordinary path, without a restore token.
+        feed.restoringPane = nil
+        try await checkBottom(step: 3)
         XCTAssertFalse(pane.window.isVisible)
     }
 
@@ -1261,6 +1428,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         func close() {
             feed.cancelReveal()
             feed.heldWitness = nil
+            feed.heldDeadline = nil
             window.contentView = nil
             window.close()
         }
@@ -1328,8 +1496,46 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         var finish: (() -> Void)?
         var holdWitness = false
         var heldWitness: (() -> Void)?
+        var holdDeadline = false
+        var heldDeadline: (() -> Void)?
+        var firstHeldState: (inFlight: Bool, completed: Int)?
+        var deadlineFinish: ContinuousClock.Instant?
+        weak var restoringPane: MountedPane?
+        var restoreLayout = Reveal.RestoreLayout()
+        var placements: [String] = []
         var completed = 0
         var settled = 0
+        var corrections: [UUID] = []
+        var correctionsCompleted = 0
+        var correctionsSettled = 0
+        private let tabID = UUID()
+        private var restoreState = RehydrateRestoreState()
+
+        func scheduleReveal(commandID: UUID, corrective: Bool = false) {
+            let attemptID = corrective ? UUID() : commandID
+            let scope = mount
+            let key = AgentTranscriptRehydrateRetryKey(tabID: tabID, presentationRevision: revision, layoutPassToken: UInt64(scope))
+            let intent = AgentTranscriptScrollIntent.bottom(animated: false, reason: .sessionSwitchRestore)
+            restoreLayout = .init()
+            gate.schedule(after: 0, settleAfter: restoringPane == nil ? 0 : intent.settleDelay, onSettled: { [weak self] in
+                guard let self, command == .bottom(commandID), mount == scope, revision == key.presentationRevision else { return }
+                if corrective { correctionsSettled += 1 } else { settled += 1 }
+                // The app measures again after the gate settles. The final row can
+                // first become visible as the deadline move takes effect.
+                guard let gap = restoringPane?.scrollPosition?.bottomGap,
+                      gap > AgentModeChatDetailView.scrollButtonVisibilityThreshold,
+                      restoreState.claimSettledBottomRetry(for: key, isStreaming: false) else { return }
+                corrections.append(commandID)
+                scheduleReveal(commandID: commandID, corrective: true)
+            }, deferredAction: { [weak self] finish in
+                guard let self else { return }
+                self.finish = finish
+                pending = Reveal(
+                    id: attemptID, scope: scope, entryID: count - 1,
+                    revisionFence: .init(revision: key.presentationRevision, allowsRevisionMismatch: true)
+                )
+            })
+        }
 
         func cancelReveal() {
             gate.cancel()
@@ -1402,6 +1608,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                     .padding()
                     .frame(maxWidth: .infinity, minHeight: AgentTranscriptBottomRevealTests.viewport.height, alignment: .topLeading)
                 }
+                .hostedRestoreAnchor(feed.restoringPane != nil && feed.pending != nil)
                 .id(feed.mount)
                 .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
                 .onChange(of: feed.mount) { _, _ in feed.cancelReveal() }
@@ -1410,7 +1617,10 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                     guard let frame, frame.requestID == feed.requestID, frame.isVisible(in: AgentTranscriptBottomRevealTests.viewport) else { return }
                     let complete = { apply(.row(frame, viewport: AgentTranscriptBottomRevealTests.viewport), proxy: proxy) }
                     if feed.holdWitness {
-                        feed.heldWitness = feed.heldWitness ?? complete
+                        if feed.heldWitness == nil {
+                            feed.firstHeldState = (feed.gate.isInFlight, feed.completed)
+                            feed.heldWitness = complete
+                        }
                     } else {
                         complete()
                     }
@@ -1422,6 +1632,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 }
                 .task(id: feed.pending?.id) { [id = feed.pending?.id] in
                     guard let id else { return }
+                    // Only interruption tests control the order of callbacks.
+                    // The landing and deadline tests run the production timer.
+                    if feed.holdDeadline {
+                        feed.heldDeadline = { apply(.deadline(id), proxy: proxy) }
+                        return
+                    }
                     do { try await Task.sleep(for: Reveal.deadline) } catch { return }
                     apply(.deadline(id), proxy: proxy)
                 }
@@ -1437,13 +1653,9 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                         guard feed.admittedBottomCommandID != id else { return }
                         feed.admittedBottomCommandID = id
                         feed.cancelReveal()
-                        feed.gate.schedule(after: 0, settleAfter: 0, onSettled: { feed.settled += 1 }, deferredAction: { finish in
-                            feed.finish = finish
-                            feed.pending = Reveal(
-                                id: id, scope: feed.mount, entryID: feed.count - 1,
-                                revisionFence: .init(revision: feed.revision, allowsRevisionMismatch: true)
-                            )
-                        })
+                        feed.deadlineFinish = nil
+                        feed.placements.removeAll()
+                        feed.scheduleReveal(commandID: id)
                     }
                 }
             }
@@ -1453,16 +1665,45 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         private func apply(_ event: Reveal.Event, proxy: ScrollViewProxy) {
             guard let pending = feed.pending else { return }
             let driver = SwiftUITranscriptScrollDriver(proxy: proxy)
-            switch pending.action(for: event, scope: feed.mount, entryID: feed.count - 1, revision: feed.revision, canScroll: feed.gate.isInFlight) {
+            var action = pending.action(
+                for: event, scope: feed.mount, entryID: feed.count - 1,
+                revision: feed.revision, canScroll: feed.gate.isInFlight
+            )
+            if feed.restoringPane != nil {
+                action = feed.restoreLayout.resolve(action, for: event, revision: feed.revision)
+            }
+            switch action {
             case .ignore: break
             case .cancel: feed.cancelReveal()
             case .reveal: driver.revealBottomEntry(id: feed.mountedID(at: pending.entryID))
             case .finish:
                 guard let finish = feed.finish else { return }
+                let landing: Reveal.RestoreLayout.Landing
+                if let pane = feed.restoringPane {
+                    let atBottom = pane.scrollPosition.map { $0.bottomGap <= AgentModeChatDetailView.scrollButtonVisibilityThreshold } ?? false
+                    landing = feed.restoreLayout.landing(for: event, witnessID: pending.witnessID, measuredAtBottom: atBottom)
+                    if landing != .wait {
+                        feed.placements.append("\(landing) at \(String(describing: pane.scrollPosition?.bottomGap))")
+                    }
+                } else {
+                    landing = .finish
+                }
+                switch landing {
+                case .wait: return
+                case .place:
+                    driver.scrollToBottom(animated: false)
+                    return
+                case .finish, .finishInPlace: break
+                }
+                if case .deadline = event { feed.deadlineFinish = .now }
                 feed.finish = nil
                 feed.pending = nil
-                driver.scrollToBottom(animated: false)
-                feed.completed += 1
+                if landing == .finish { driver.scrollToBottom(animated: false) }
+                if pending.id == feed.admittedBottomCommandID {
+                    feed.completed += 1
+                } else {
+                    feed.correctionsCompleted += 1
+                }
                 finish()
             }
         }

@@ -156,6 +156,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard refusal == nil,
               let snapshot,
               snapshot.attentionRequests.isEmpty,
+              snapshot.overseerMessages.isEmpty || session.isExcludedFromOverseerMessages,
               let deadline = agentSessionLinkRoutineIntervalDeferral(
                   endpoint: endpoint,
                   session: session
@@ -482,6 +483,29 @@ extension AgentSessionLinkExecutionRuntime {
         return snapshot
     }
 
+    /// Prospective admission, not a delivery promise. The poll itself normally owns the active
+    /// turn. Reuse live policy once per batch, without requiring an already pending status edge.
+    func statusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        guard let session = agentSessionLinkAutoWakeSession(for: endpoint),
+              !session.hasLinkedWakeDraft, session.oversight.suppressedWakeFingerprint == nil,
+              !session.oversight.pendingAutoWakeOwnsTransportBoundary,
+              let context = agentSessionLinkPromptContext(for: session), context.epoch.allowsSupplement,
+              let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint), snapshot.isEnabled, snapshot.isDeliverable,
+              snapshot.queueEpoch == queueEpoch, snapshot.queueRevision == queueRevision,
+              context.inventory.linkSetRevision == snapshot.linkSetRevision else { return [:] }
+        if let refusal = agentSessionLinkAutoWakeRouteRefusal(session), refusal != .runStateIsActive { return [:] }
+        let lanes = agentSessionLinkAutoWakeAdmission(snapshot, session: session, endpoint: endpoint).routineAdmittingLanes
+        var result: [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] = [:]
+        for item in context.inventory.items {
+            guard let reference = item.reference, let lane = lanes[reference],
+                  lane.targetEndpoint.sessionID == item.targetSessionID else { continue }
+            result[reference] = lane.targetEndpoint
+        }
+        return result
+    }
+
     // MARK: Gates
 
     func agentSessionLinkAutoWakeSession(
@@ -606,7 +630,7 @@ extension AgentSessionLinkExecutionRuntime {
     /// write, so reading the setting directly is what linearizes them: routine status from a
     /// deselected lane cannot cross the transport boundary on the strength of a stale republication,
     /// and a freshly selected one is not left waiting for one.
-    private func agentSessionLinkLiveSelectedAutoWakeLanes(
+    func agentSessionLinkLiveSelectedAutoWakeLanes(
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         session: TabSession
     ) -> [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane] {
@@ -633,12 +657,12 @@ extension AgentSessionLinkExecutionRuntime {
     /// One predicate for both scheduling and the acceptance fence: an attempt that could be reserved
     /// under a rule the fence does not share would be scheduled and then silently refused, or worse,
     /// accepted on a broader rule than the one that admitted it.
-    private func agentSessionLinkOverflowAloneMayWake(
+    func agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         selectedLanes: [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane],
         snoozedReferences: Set<DomainAgentSessionLinkReference>
     ) -> Bool {
-        guard snapshot.unacknowledgedOverflowCount > 0, !snapshot.autoWakeLanes.isEmpty else {
+        guard !snapshot.autoWakeLanes.isEmpty else {
             return false
         }
         // An active snooze on *any* live lane blocks pure overflow for exactly the reason an
@@ -647,6 +671,21 @@ extension AgentSessionLinkExecutionRuntime {
         return snapshot.autoWakeLanes.allSatisfy {
             selectedLanes[$0.reference] != nil && !snoozedReferences.contains($0.reference)
         }
+    }
+
+    private func agentSessionLinkOverflowAloneMayWake(
+        _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
+        selectedLanes: [DomainAgentSessionLinkReference: AgentSessionLinkPassiveStatusNotices.AutoWakeLane],
+        snoozedReferences: Set<DomainAgentSessionLinkReference>
+    ) -> Bool {
+        guard snapshot.unacknowledgedOverflowCount > 0 else {
+            return false
+        }
+        return agentSessionLinkAllLiveLanesAdmitUnattributedOverflow(
+            snapshot,
+            selectedLanes: selectedLanes,
+            snoozedReferences: snoozedReferences
+        )
     }
 
     // MARK: Admission
@@ -672,6 +711,8 @@ extension AgentSessionLinkExecutionRuntime {
         /// generation-qualified; it does not broaden status or overflow admission for that lane.
         let admittingAttentionOccurrences:
             [AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity]
+        let admittingOverseerMessageOccurrences:
+            [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity]
         /// The strictly-future routine-interval deadline currently deferring routine admission, or
         /// `nil` when limiting is off, elapsed, stamped by another incarnation, or bypassed.
         let routineDeferredUntil: ContinuousClock.Instant?
@@ -701,6 +742,7 @@ extension AgentSessionLinkExecutionRuntime {
             hasConcreteAdmittingEntry
                 || overflowAloneMayWake
                 || !admittingAttentionOccurrences.isEmpty
+                || !admittingOverseerMessageOccurrences.isEmpty
         }
 
         /// Whether a status row from this lane counts as a routine basis rather than a hitchhiker.
@@ -760,6 +802,12 @@ extension AgentSessionLinkExecutionRuntime {
             // The user asked for this one explicitly, so it is neither a routine nor an attention
             // basis and must not be re-derived from queue state that deliberately did not admit it.
             if isManual { return .admit(.manual) }
+            if let occurrence = requiredOverseerMessageOccurrence(
+                fingerprint: fingerprint,
+                suppressed: suppressed
+            ) {
+                return .admit(.purposefulOverseerMessage(occurrence))
+            }
             if let occurrence = requiredAttentionOccurrence(
                 fingerprint: fingerprint,
                 suppressed: suppressed
@@ -793,6 +841,7 @@ extension AgentSessionLinkExecutionRuntime {
         ) -> Bool {
             addsRoutineContent(fingerprint, after: suppressed)
                 || !unsuppressedAdmittingAttentionOccurrences(suppressed: suppressed).isEmpty
+                || !admittingOverseerMessageOccurrences.isEmpty
         }
 
         func unsuppressedAdmittingAttentionOccurrences(
@@ -830,6 +879,17 @@ extension AgentSessionLinkExecutionRuntime {
             if isManual { return true }
             guard let suppressed else { return true }
             return addsAdmissionContent(fingerprint, after: suppressed)
+        }
+
+        func requiredOverseerMessageOccurrence(
+            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint,
+            suppressed: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+        ) -> AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
+            guard !hasOrdinaryAdmissionBasis || ordinaryAdmissionBasisIsSuppressed(
+                fingerprint: fingerprint,
+                suppressed: suppressed
+            ) else { return nil }
+            return admittingOverseerMessageOccurrences.first
         }
 
         /// Attention is required when no ordinary basis admits, or when attention is the only thing
@@ -874,14 +934,15 @@ extension AgentSessionLinkExecutionRuntime {
         _ snapshot: AgentSessionLinkPassiveStatusNotices.Snapshot,
         session: TabSession,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
-        basis: AgentSessionLinkWakeAdmissionDecision.Basis? = nil
+        basis: AgentSessionLinkWakeAdmissionDecision.Basis? = nil,
+        acquiredAttempt: AgentSessionLinkAutoWakeAttempt? = nil
     ) -> AgentSessionLinkAutoWakeAdmission {
         let isManual = basis == .manual
         if !isManual, GlobalSettingsStore.shared.automaticWakesPaused() {
             return AgentSessionLinkAutoWakeAdmission(
                 routineLanesBeforeInterval: [:], hasConcreteEntryBeforeInterval: false,
                 overflowAloneMayWakeBeforeInterval: false, admittingAttentionOccurrences: [],
-                routineDeferredUntil: nil, isManual: false
+                admittingOverseerMessageOccurrences: [], routineDeferredUntil: nil, isManual: false
             )
         }
         let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
@@ -892,6 +953,32 @@ extension AgentSessionLinkExecutionRuntime {
             ? []
             : session.oversight.activeSnoozedReferences(observerEndpoint: endpoint)
         let routineLanes = selectedLanes.filter { !snoozedReferences.contains($0.key) }
+        let now = session.oversight.snoozeClock.now()
+        let routineDeadline: ContinuousClock.Instant? = if let acquired = acquiredAttempt?.acquiredInterval, acquired.stamp.observerEndpoint == endpoint,
+                                                           acquired.stamp == session.oversight.lastOversightWakeDispatch
+        {
+            // An acquisition cannot block its own retry. A message admitted
+            // during an earlier deferral cannot lend that exemption to status.
+            session.oversight.routineWakeIntervalEnabled
+                ? acquired.priorDeadline.flatMap { $0 > now ? $0 : nil } : nil
+        } else {
+            session.oversight.routineWakeIntervalDeferral(observerEndpoint: endpoint, now: now)
+        }
+        let admittingOverseerMessages: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] =
+            session.isExcludedFromOverseerMessages
+                ? []
+                : snapshot.overseerMessages.compactMap { message in
+                    guard isManual || !session.oversight.suppressedOverseerMessageOccurrences.contains(message.occurrence),
+                          agentSessionLinkOverseerMessageMatchesExactCurrentLane(
+                              message,
+                              snapshot: snapshot,
+                              lanesByReference: lanesByReference
+                          )
+                    else {
+                        return nil
+                    }
+                    return message.occurrence
+                }
         return AgentSessionLinkAutoWakeAdmission(
             routineLanesBeforeInterval: routineLanes,
             hasConcreteEntryBeforeInterval: snapshot.entries.contains {
@@ -912,12 +999,8 @@ extension AgentSessionLinkExecutionRuntime {
                 }
                 return request.occurrence
             },
-            routineDeferredUntil: isManual
-                ? nil
-                : session.oversight.routineWakeIntervalDeferral(
-                    observerEndpoint: endpoint,
-                    now: session.oversight.snoozeClock.now()
-                ),
+            admittingOverseerMessageOccurrences: admittingOverseerMessages,
+            routineDeferredUntil: isManual ? nil : routineDeadline,
             isManual: isManual
         )
     }

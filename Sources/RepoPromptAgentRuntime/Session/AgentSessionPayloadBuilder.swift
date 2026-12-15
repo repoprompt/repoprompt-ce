@@ -18,6 +18,14 @@ package enum AgentSessionPayloadBuilder {
         }
     }
 
+    package static func queuedDrafts(_ session: AgentTabSession) -> [AgentQueuedDraft]? {
+        let entries = session.composerState.recoveredQueue + session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
+            guard let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity else { return nil }
+            return AgentQueuedDraft(instruction)
+        }
+        return entries.isEmpty ? nil : entries
+    }
+
     package static func makePayload(
         session: AgentTabSession, sessionID: UUID, workspaceID: UUID,
         name: String, snapshot: AgentPersistableTranscriptSnapshot
@@ -77,6 +85,7 @@ package enum AgentSessionPayloadBuilder {
             worktreeBindings: session.worktreeBindings,
             worktreeMergeOperations: session.worktreeMergeOperations
         )
+        agentSession.pendingComposerQueueRecovery = queuedDrafts(session)
         applyCodexPersistence(from: session, to: &agentSession)
         return agentSession
     }
@@ -136,6 +145,7 @@ package enum AgentSessionPayloadBuilder {
         payload.organizationalParentID = session.organizationalParentID
         payload.delegationScopeID = session.delegationScopeID
         payload.isMCPOriginated = session.isMCPOriginated
+        payload.pendingComposerQueueRecovery = queuedDrafts(session)
         payload.originWorkflowID = session.originWorkflowID
         payload.originWorkflowDisplayName = session.originWorkflowDisplayName
         payload.lastRunStartedAt = session.lastRunStartedAt

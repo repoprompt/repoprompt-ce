@@ -5,6 +5,7 @@ import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptMCPServer
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -242,6 +243,7 @@ enum MCPPhysicalContextBuilderToolService {
                             instructionsOverride: instructions.isEmpty ? nil : instructions,
                             workspaceContext: workspaceContext,
                             mcpControlToken: mcpControlToken,
+                            discoveryDeadline: invocationContext.budget?.discoveryDeadline,
                             progressReporter: progressReporter,
                             activityReporter: activityReporter
                         )
@@ -337,7 +339,7 @@ enum MCPPhysicalContextBuilderToolService {
                             ? overrides.overridePromptText
                             : resultTab.promptText
                         let status = switch snapshot.terminalDisposition {
-                        case .completed: "completed"
+                        case .completed: snapshot.discoveryBudgetReached ? "completed_partial_budget" : "completed"
                         case .cancelled: "cancelled"
                         case let .failed(message): "failed: \(message)"
                         }
@@ -392,7 +394,14 @@ enum MCPPhysicalContextBuilderToolService {
                 )
                 var resultPrompt = effectivePrompt
 
-                switch responseDisposition {
+                if snapshot.discoveryBudgetReached {
+                    followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                        modeLabel: responseType?.generationLabel,
+                        modeName: responseType?.headlessMode?.mcpModeName,
+                        discoveryBudgetReached: true
+                    )
+                }
+                switch snapshot.discoveryBudgetReached ? .contextOnly : responseDisposition {
                 case .contextOnly:
                     break
                 case let .failed(message):
@@ -498,50 +507,60 @@ enum MCPPhysicalContextBuilderToolService {
                     }
 
                     let modeLabel = responseType?.generationLabel ?? "question"
-                    await dependencies.execution.sendStageProgress(
-                        connectionID,
-                        MCPWindowToolName.contextBuilder,
-                        "generating",
-                        "Generating \(modeLabel)..."
-                    )
-
-                    let reply = try await withTimelinePhaseCompletion(progressTimeline) {
-                        try await withHeartbeat(
-                            invocationContext: invocationContext,
-                            execution: dependencies.execution,
-                            tool: MCPWindowToolName.contextBuilder,
-                            stage: "generating",
-                            message: "Still generating \(modeLabel)...",
-                            timeline: progressTimeline
-                        ) {
-                            try await dependencies.execution.runMCPPlanOrQuestion(
-                                contextBuilderVM,
-                                resolvedIdentity,
-                                tabResolution.agentModeSessionID,
-                                tabResolution.agentModeRunID,
-                                mode,
-                                execution,
-                                prompt,
-                                sel,
-                                lookupContext,
-                                tabResolution.reviewGitContext,
-                                finalReviewAuthorization,
-                                progressReporter,
-                                activityReporter
-                            )
-                        }
-                    }
-
-                    if mode == .review {
-                        reviewReply = reply
+                    if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(),
+                       remainingSafe < TimeInterval(MCPTimeoutPolicy.contextBuilderMinimumOracleGenerationBudgetSeconds)
+                    {
+                        followUpHint = ContextBuilderExecutionService.budgetHandoffFollowUpHint(
+                            modeLabel: modeLabel,
+                            modeName: mode.mcpModeName,
+                            discoveryBudgetReached: false
+                        )
                     } else {
-                        planReply = reply
+                        await dependencies.execution.sendStageProgress(
+                            connectionID,
+                            MCPWindowToolName.contextBuilder,
+                            "generating",
+                            "Generating \(modeLabel)..."
+                        )
+
+                        let reply = try await withTimelinePhaseCompletion(progressTimeline) {
+                            try await withHeartbeat(
+                                invocationContext: invocationContext,
+                                execution: dependencies.execution,
+                                tool: MCPWindowToolName.contextBuilder,
+                                stage: "generating",
+                                message: "Still generating \(modeLabel)...",
+                                timeline: progressTimeline
+                            ) {
+                                try await dependencies.execution.runMCPPlanOrQuestion(
+                                    contextBuilderVM,
+                                    resolvedIdentity,
+                                    tabResolution.agentModeSessionID,
+                                    tabResolution.agentModeRunID,
+                                    mode,
+                                    execution,
+                                    prompt,
+                                    sel,
+                                    lookupContext,
+                                    tabResolution.reviewGitContext,
+                                    finalReviewAuthorization,
+                                    progressReporter,
+                                    activityReporter
+                                )
+                            }
+                        }
+
+                        if mode == .review {
+                            reviewReply = reply
+                        } else {
+                            planReply = reply
+                        }
+                        followUpHint = ContextBuilderExecutionService.generatedResponseFollowUpHint(
+                            modeLabel: modeLabel,
+                            chatID: reply.shortId,
+                            oracleCount: reply.oracleGroup?.result.oracleCount
+                        )
                     }
-                    followUpHint = ContextBuilderExecutionService.generatedResponseFollowUpHint(
-                        modeLabel: modeLabel,
-                        chatID: reply.shortId,
-                        oracleCount: reply.oracleGroup?.result.oracleCount
-                    )
                 }
 
                 await dependencies.execution.sendStageProgress(
@@ -653,7 +672,10 @@ enum MCPPhysicalContextBuilderToolService {
             return try await operation()
         }
 
-        return try await MCPToolHeartbeat.run(interval: interval) {
+        return try await MCPToolHeartbeat.run(interval: interval, drainGrace: .seconds(2)) {
+            if let remainingSafe = invocationContext.budget?.remainingSafeSeconds(), remainingSafe <= 5 {
+                return
+            }
             let heartbeat: (stage: String, message: String) = if let timeline {
                 await timeline.heartbeat(
                     fallbackStage: stage,

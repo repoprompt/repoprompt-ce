@@ -107,6 +107,7 @@ extension AgentModeViewModel {
         guard !session.hasLoadedPersistedState else {
             workspaceSwitchInFlight = false
             activeSessionLoadInProgressTabID = nil
+            attachSelectedHostWriterIfNeeded(session)
             applySessionToBindings(session)
             return
         }
@@ -148,6 +149,7 @@ extension AgentModeViewModel {
                 publishRetainedLocalProjection(session)
                 return
             }
+            attachSelectedHostWriterIfNeeded(session)
             applySessionToBindings(session)
             activeSessionLoadInProgressTabID = nil
             if session.operationAdmissionFailureMessage == nil,
@@ -368,7 +370,12 @@ extension AgentModeViewModel {
             )
         }
         if newSession.activeAgentSessionID == nil {
-            newSession.initializeUnboundConversation()
+            let draft = workspaceManager.flatMap { manager in
+                manager.activeWorkspaceID.flatMap { workspaceID in
+                    manager.composeTab(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
+                }
+            }
+            newSession.initializeUnboundConversation(isForegroundDraft: draft?.isForegroundAgentDraft == true)
         }
         seedSortMetadataForUnhydratedSession(newSession, tabID: tabID)
         installRuntimeSession(newSession)
@@ -1036,7 +1043,8 @@ extension AgentModeViewModel {
         expectedTransition: PersistentBindingTransitionToken? = nil,
         requiresHydration: Bool = false,
         workspaceLink: Bool = false,
-        visitIntent: UUID? = nil
+        visitIntent: UUID? = nil,
+        bindingCommitIsCurrent: (@MainActor () -> Bool)? = nil
     ) async throws -> AgentPersistentSessionBindingIdentity {
         let owners = preparedSessionRuntimes
         let intent = visitIntent
@@ -1208,6 +1216,7 @@ extension AgentModeViewModel {
         }
         func validateRebindCommit() throws {
             guard !Task.isCancelled, !hasPreparedForWindowClose, preparationIsCurrent(),
+                  bindingCommitIsCurrent?() != false,
                   workspaceManager?.activeWorkspaceID == sourceWorkspaceID,
                   !workspaceLink || workspaceManager?.isSwitchingWorkspace == false,
                   persistentBindingTransitionIsCurrent(targetToken),

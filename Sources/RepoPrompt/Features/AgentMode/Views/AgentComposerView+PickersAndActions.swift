@@ -1034,7 +1034,7 @@ extension AgentComposerView {
     }
 
     func pickFiles() {
-        guard canAttachFiles, let tabID = currentTabID else { return }
+        guard canAttachFiles, let tabID = currentTabID, let attach = actions.prepareFileAttachment(tabID) else { return }
         Task { @MainActor in
             let targetWindow = !subject.isCurrent ? NSApp.keyWindow : WindowStatesManager.shared.allWindows.first { $0.windowID == windowID }?.nsWindow
             let urls = await OpenPanelService.shared.pickFiles(
@@ -1042,8 +1042,7 @@ extension AgentComposerView {
                 message: "Attach one or more files for the next turn.",
                 attachedTo: targetWindow
             )
-            guard canMutateAttachments(tabID: tabID) else { return }
-            await actions.attachFiles(tabID, urls)
+            await attach(urls)
         }
     }
 
@@ -1082,21 +1081,26 @@ extension AgentComposerView {
         guard attachmentIntake.shouldConsumePasteAsAttachment(from: pasteboard) else {
             return false
         }
+        guard let attach = actions.prepareFileAttachment(tabID) else { return false }
         let prepared = attachmentIntake.preparedAttachments(from: pasteboard)
         guard !prepared.isEmpty else {
             return false
         }
-        attachPreparedAttachments(prepared, tabID: tabID)
+        attachPreparedAttachments(prepared, tabID: tabID, attach: attach)
         return true
     }
 
-    func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID) {
+    func attachPreparedAttachments(_ prepared: [AgentAttachmentIntake.Prepared], tabID: UUID, attach: @escaping ([URL]) async -> Void) {
         let urls = prepared.map(\.url)
         let intake = attachmentIntake
+        let hold = actions.beginAttachmentPaste(tabID)
         Task { @MainActor in
-            defer { intake.cleanupTemporaryFiles(prepared) }
+            defer {
+                intake.cleanupTemporaryFiles(prepared)
+                hold?.cancel()
+            }
             guard canMutateAttachments(tabID: tabID) else { return }
-            await actions.attachFiles(tabID, urls)
+            await attach(urls)
         }
     }
 

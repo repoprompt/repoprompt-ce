@@ -498,6 +498,27 @@ final class OracleGroupPersistenceTests: XCTestCase {
         }
     }
 
+    func testGroupDeletionRevalidatesBeforeCommittingRemoval() async throws {
+        let fixture = makeStore(profile: "guarded-deletion")
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let owner = try OracleConversationOwner(kind: "app-tab", identifier: "workspace:fixture:tab:open")
+        let group = try makeGroup(count: 2, seed: "guarded", owner: owner)
+        try await fixture.store.create(group)
+        let refuse: @Sendable (OracleGroupDocument) throws -> Void = { _ in throw OracleGroupClaimError.conflict }
+        for bulk in [false, true] {
+            do {
+                if bulk {
+                    try await fixture.store.deleteAllGroups(ownerKind: owner.kind, identifierPrefix: "workspace:fixture:", validateDeletion: refuse)
+                } else {
+                    try await fixture.store.delete(groupID: group.group.id, owner: owner, expectedRevision: group.revision, validateDeletion: refuse)
+                }
+                XCTFail("Refusal did not protect the group")
+            } catch OracleGroupClaimError.conflict {}
+            let retained = try await fixture.store.load(groupID: group.group.id, owner: owner)
+            XCTAssertEqual(retained?.revision, group.revision)
+        }
+    }
+
     func testDeleteAllGroupsRemovesOnlyTheRequestedOwnersGroups() async throws {
         let fixture = makeStore(profile: "delete-all")
         defer { try? FileManager.default.removeItem(at: fixture.root) }

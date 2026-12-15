@@ -6,6 +6,13 @@ import RepoPromptSettingsCore
 import RepoPromptShared
 
 package extension AgentSessionDataService {
+    private struct DeletionIdentity: Decodable {
+        let id: UUID
+        let workspaceID: UUID?
+        let composeTabID: UUID?
+        let ownedSubagentOf: UUID?
+    }
+
     func deleteAgentSessionFile(_ fileURL: URL) async throws {
         let fileURL = fileURL.standardizedFileURL
         let folder = fileURL.deletingLastPathComponent()
@@ -13,7 +20,8 @@ package extension AgentSessionDataService {
         guard let parsedID = agentSessionID(fromFilename: filename) else {
             throw AgentSessionDataError.invalidFilename(filename)
         }
-        try await deleteSessionFileDurably(sessionID: parsedID, fileURL: fileURL)
+        try await deleteSessionFileDurably(sessionID: parsedID, fileURL: fileURL, location: nil)
+        guard mayCleanDeletedSession(parsedID, fileURL: fileURL, location: nil) else { return }
         await removeMetadataRecords(
             matching: { record in
                 record.filename == filename || record.id == parsedID
@@ -26,11 +34,14 @@ package extension AgentSessionDataService {
     func deleteAgentSession(id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws {
         // An absent file still needs the durable deletion fence against a concurrent first save.
         // Resolve its identity without creating a folder merely to admit that tombstone.
-        let agentSessionsFolder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
+        let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        try location.validateAgent(id)
+        let agentSessionsFolder = location.directory.appendingPathComponent("AgentSessions")
         let filename = agentSessionFilename(for: id)
         let fileURL = agentSessionsFolder.appendingPathComponent(filename).standardizedFileURL
 
-        try await deleteSessionFileDurably(sessionID: id, fileURL: fileURL)
+        try await deleteSessionFileDurably(sessionID: id, fileURL: fileURL, location: location)
+        guard mayCleanDeletedSession(id, fileURL: fileURL, location: location) else { return }
         await removeMetadataRecords(matching: { $0.id == id || $0.filename == filename }, folder: agentSessionsFolder)
     }
 
@@ -46,6 +57,7 @@ package extension AgentSessionDataService {
         for workspace: some AgentSessionWorkspaceTarget
     ) async -> [UUID: Error] {
         guard !tabIDs.isEmpty else { return [:] }
+        let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
         let agentSessionsFolder: URL
         do {
             guard let existingFolder = try existingAgentSessionsFolder(for: workspace) else { return [:] }
@@ -96,7 +108,13 @@ package extension AgentSessionDataService {
                 let tabID = stub.composeTabID,
                 tabIDs.contains(tabID)
             else { continue }
-            note(sessionID: stub.id, fileURL: canonicalFile.fileURL, tabID: tabID)
+            do {
+                try location.validateAgent(stub.id)
+                guard stub.workspaceID == nil || stub.workspaceID == workspace.id else {
+                    throw AgentSessionDestructiveCommitRefused()
+                }
+                note(sessionID: stub.id, fileURL: canonicalFile.fileURL, tabID: tabID)
+            } catch { validationFailures[tabID] = error }
         }
 
         var failures = validationFailures
@@ -108,19 +126,23 @@ package extension AgentSessionDataService {
                 try await deleteSessionFileDurably(
                     sessionID: candidate.sessionID,
                     fileURL: candidate.fileURL,
-                    origin: .current
+                    location: location, expectedTabID: candidate.tabID
                 )
             } catch {
                 failures[candidate.tabID] = error
             }
         }
         let successfulTabIDs = tabIDs.subtracting(failures.keys)
-        await removeMetadataRecords(
-            matching: { record in
-                record.composeTabID.map { successfulTabIDs.contains($0) } == true
-            },
-            folder: agentSessionsFolder
-        )
+        if (try? location.validate(folder: "AgentSessions")) != nil {
+            await removeMetadataRecords(
+                matching: { record in
+                    guard record.composeTabID.map({ successfulTabIDs.contains($0) }) == true else { return false }
+                    let url = agentSessionsFolder.appendingPathComponent(agentSessionFilename(for: record.id))
+                    return mayCleanDeletedSession(record.id, fileURL: url, location: location)
+                },
+                folder: agentSessionsFolder
+            )
+        }
         return failures
     }
 
@@ -169,6 +191,7 @@ package extension AgentSessionDataService {
             result.failedSessionID = first
             return result
         }
+        let location = WorkspaceSessionLocation(workspace, root: workspaceRootURL())
         for id in sessionIDs {
             guard !Task.isCancelled, clock.now < deadline else {
                 result.stoppedEarly = true
@@ -178,7 +201,7 @@ package extension AgentSessionDataService {
                 guard let header = try await ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace),
                       let fileURL = header.fileURL
                 else { throw AgentSessionDestructiveCommitRefused() }
-                try await deleteSessionFileDurably(sessionID: id, fileURL: fileURL, origin: .agentCleanup(ownerID), exactOwner: (ownerID, workspace.id), deadline: deadline, commitIsCurrent: { try commitIsCurrent(id) }, idleOnly: {
+                try await deleteSessionFileDurably(sessionID: id, fileURL: fileURL, location: location, origin: .agentCleanup(ownerID), exactOwner: ownerID, deadline: deadline, commitIsCurrent: { try commitIsCurrent(id) }, idleOnly: {
                     guard try await canUnlink(id) else { return false }
                     return clock.now < deadline
                 })
@@ -203,6 +226,9 @@ package extension AgentSessionDataService {
                 }
             }
             do {
+                guard ids.allSatisfy({ id in
+                    mayCleanDeletedSession(id, fileURL: folder.appendingPathComponent(agentSessionFilename(for: id)), location: location)
+                }) else { throw AgentSessionDestructiveCommitRefused() }
                 try await pruneMetadataRecords(matching: { ids.contains($0.id) || filenames.contains($0.filename) }, folder: folder)
             } catch {
                 result.indexWriteFailed = true
@@ -215,8 +241,8 @@ package extension AgentSessionDataService {
     /// attempt; successful removal or an already-absent file commits the permanent fence before
     /// metadata cleanup or view-model teardown (see AgentSessionDeletionRegistry).
     private func deleteSessionFileDurably(
-        sessionID: UUID, fileURL: URL, origin: AgentSessionDeletionOrigin = .current,
-        exactOwner: (sessionID: UUID, workspaceID: UUID)? = nil,
+        sessionID: UUID, fileURL: URL, location: WorkspaceSessionLocation?, origin: AgentSessionDeletionOrigin = .current,
+        expectedTabID: UUID? = nil, exactOwner: UUID? = nil,
         deadline: ContinuousClock.Instant? = nil,
         commitIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil,
         idleOnly: (@Sendable () async throws -> Bool)? = nil
@@ -268,26 +294,44 @@ package extension AgentSessionDataService {
             }
             if let exactOwner, let idleOnly {
                 guard try await idleOnly(),
-                      canonicalAgentSessionFile(fileURL, in: fileURL.deletingLastPathComponent())?.sessionID == sessionID
+                      canonicalAgentSessionFile(fileURL, in: fileURL.deletingLastPathComponent())?.sessionID == sessionID,
+                      let location, let deadline, let commitIsCurrent,
+                      let stamp = try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false)
                 else { throw AgentSessionDestructiveCommitRefused() }
-                let header = try decoder.decode(AgentSessionHeader.self, from: validatedSessionData(from: fileURL))
-                guard header.id == sessionID, header.workspaceID == exactOwner.workspaceID,
-                      header.ownedSubagentOf == exactOwner.sessionID,
-                      let deadline, let commitIsCurrent
-                else { throw AgentSessionDestructiveCommitRefused() }
+                let header = try decoder.decode(DeletionIdentity.self, from: validatedSessionData(from: fileURL))
+                guard header.id == sessionID, header.workspaceID == location.workspaceID,
+                      header.ownedSubagentOf == exactOwner else { throw AgentSessionDestructiveCommitRefused() }
                 try await MainActor.run {
                     try Task.checkCancellation()
                     guard try commitIsCurrent(), ContinuousClock().now < deadline else {
                         throw AgentSessionDestructiveCommitRefused()
                     }
                     try AppProfileLocations.current.validateMetadataFile(fileURL)
+                    try location.validateAgent(sessionID)
+                    guard try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) == stamp else {
+                        throw AgentSessionDestructiveCommitRefused()
+                    }
                     try FileManager.default.removeItem(at: fileURL)
                 }
                 fileRemoved = true
-            } else if FileManager.default.fileExists(atPath: fileURL.path) {
+            } else {
+                // Recheck after draining, including before an absent-file tombstone becomes permanent.
                 try AppProfileLocations.current.validateMetadataFile(fileURL)
-                try FileManager.default.removeItem(at: fileURL)
-                fileRemoved = true
+                try location?.validateAgent(sessionID)
+                if let stamp = try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) {
+                    let header = try decoder.decode(DeletionIdentity.self, from: validatedSessionData(from: fileURL))
+                    guard header.id == sessionID,
+                          location == nil || header.workspaceID == nil || header.workspaceID == location?.workspaceID,
+                          expectedTabID == nil || expectedTabID == header.composeTabID,
+                          try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) == stamp
+                    else { throw AgentSessionDestructiveCommitRefused() }
+                    try location?.validateAgent(sessionID)
+                    try FileManager.default.removeItem(at: fileURL)
+                    fileRemoved = true
+                } else if expectedTabID != nil {
+                    // Only explicit ID deletion admits an absent file. A tab scan proved a file existed.
+                    throw AgentSessionDestructiveCommitRefused()
+                }
             }
         } catch {
             finishDeletionAttempt(for: fileURL, committed: false)
@@ -298,6 +342,10 @@ package extension AgentSessionDataService {
         // withdrawn even while committed cleanup is suspended. A refused attempt never sets this.
         committedSessionDeletionFileURLs.insert(fileURL)
         if exactOwner != nil { pendingOwnedSubagentIndexPrunes.insert(fileURL) }
+        // The reporter callbacks can suspend while this path is registered to a different workspace.
+        if mayCleanDeletedSession(sessionID, fileURL: fileURL, location: location) {
+            AgentSessionAttachmentStore.removeSessionFolder(sessionID: sessionID, agentSessionsFolder: fileURL.deletingLastPathComponent())
+        }
         await hooks.didCommitDurableDeletion(attempt, fileRemoved)
         let idleOnlyDeletion = exactOwner != nil
         await MainActor.run {
@@ -307,20 +355,43 @@ package extension AgentSessionDataService {
                 hooks.removeSettledOracleSession(sessionID)
             }
         }
-        // Retained images belong to the committed session; a refused attempt never reaches here.
-        AgentSessionAttachmentStore.removeSessionFolder(sessionID: sessionID, agentSessionsFolder: fileURL.deletingLastPathComponent())
         finishDeletionAttempt(for: fileURL, committed: true)
+    }
+
+    private func mayCleanDeletedSession(_ id: UUID, fileURL: URL, location: WorkspaceSessionLocation?) -> Bool {
+        do {
+            try AppProfileLocations.current.validateMetadataFile(fileURL)
+            try location?.validateAgent(id)
+            return try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) == nil
+        } catch {
+            return false
+        }
     }
 
     func discardSaveIfSessionWasDeleted(
         _ sessionID: UUID,
         fileURL: URL,
-        folder: URL
+        folder: URL,
+        location: WorkspaceSessionLocation?,
+        receipt: AgentSessionDiskWriter.Receipt? = nil
     ) async throws {
         guard committedSessionDeletionFileURLs.contains(fileURL) else { return }
-        try AppProfileLocations.current.validateMetadataFile(fileURL)
-        try? FileManager.default.removeItem(at: fileURL)
-        if !pendingOwnedSubagentIndexPrunes.contains(fileURL) {
+        // Only a physical writer may withdraw its own file. Neither a coalesced save nor
+        // a metadata-only load has authority over a replacement at this URL.
+        if let stamp = receipt?.fileStamp {
+            do {
+                try AppProfileLocations.current.validateMetadataFile(fileURL)
+                try location?.validateAgent(sessionID)
+                if try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) == stamp {
+                    try FileManager.default.removeItem(at: fileURL)
+                }
+            } catch {
+                // The tombstone still stands if ownership can no longer be confirmed.
+            }
+        }
+        if !pendingOwnedSubagentIndexPrunes.contains(fileURL),
+           mayCleanDeletedSession(sessionID, fileURL: fileURL, location: location)
+        {
             await removeMetadataRecords(
                 matching: { $0.id == sessionID || $0.filename == fileURL.lastPathComponent },
                 folder: folder

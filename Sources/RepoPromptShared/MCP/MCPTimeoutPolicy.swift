@@ -142,6 +142,28 @@ public enum MCPTimeoutPolicy {
     /// watchdog's 300 s recovery threshold.
     public static let antigravityToolCallAbortSeconds = 180
 
+    /// Maximum time a non-exclusive tool call (`.control` or read lanes) may wait in a
+    /// connection/resource admission queue before failing with a retryable admission timeout.
+    public static let nonExclusiveAdmissionWaitBudgetSeconds = boundedToolExecutionDeadlineSeconds
+    public static let nonExclusiveAdmissionWaitBudget: Duration = .seconds(nonExclusiveAdmissionWaitBudgetSeconds)
+
+    /// Minimum remaining client-safe budget required to start synchronous Oracle generation
+    /// after Context Builder discovery commits its selection. Below this threshold, Context
+    /// Builder returns the committed selection with an explicit `ask_oracle` handoff instead
+    /// of risking a hard client abort.
+    public static let contextBuilderMinimumOracleGenerationBudgetSeconds = 30
+
+    /// Returns the known hard client-side abort ceiling in seconds for a canonical client family,
+    /// or `nil` when the client has no tighter hard abort than the CLI/server defaults.
+    public static func clientHardAbortSeconds(forCanonicalClientFamily family: String?) -> TimeInterval? {
+        switch family {
+        case "antigravity-client":
+            TimeInterval(antigravityToolCallAbortSeconds)
+        default:
+            nil
+        }
+    }
+
     /// Longest a window-exclusive mutation may wait before it starts writing: queued behind
     /// another call in its window, or blocked on the workspace's Git-sync check before reading
     /// the original file. It is the shortest client allowance less the response-delivery
@@ -229,4 +251,87 @@ public enum MCPTimeoutPolicy {
     public static let nextUserInstructionDefaultWaitSeconds: TimeInterval = 600
     public static let applyEditsApprovalTimeoutSeconds: TimeInterval = 300
     public static let worktreeMergeApprovalTimeoutSeconds: TimeInterval = 600
+}
+
+/// End-to-end tool-call budget captured at `tools/call` ingress.
+///
+/// Anchors long-running waits and multi-phase tools (`agent_run`, `agent_session_link`,
+/// `context_builder`) to the true call arrival instant and enforces known client-side hard
+/// abort ceilings (such as Antigravity's 180s abort) with response-delivery margin.
+public struct MCPToolCallBudget: Equatable, Sendable {
+    public let ingressInstant: ContinuousClock.Instant
+    public let clientHardAbortSeconds: TimeInterval?
+    public let responseDeliveryMarginSeconds: TimeInterval
+
+    public init(
+        ingressInstant: ContinuousClock.Instant = ContinuousClock().now,
+        clientHardAbortSeconds: TimeInterval?,
+        responseDeliveryMarginSeconds: TimeInterval = TimeInterval(MCPTimeoutPolicy.responseSendDeadlineSeconds)
+    ) {
+        self.ingressInstant = ingressInstant
+        self.clientHardAbortSeconds = clientHardAbortSeconds
+        self.responseDeliveryMarginSeconds = max(0, responseDeliveryMarginSeconds)
+    }
+
+    /// Maximum safe work deadline before the client hard-aborts, or `nil` when the client
+    /// has no known hard abort ceiling.
+    public var safeCompletionDeadline: ContinuousClock.Instant? {
+        guard let clientHardAbortSeconds else { return nil }
+        let safeSeconds = clientHardAbortSeconds - responseDeliveryMarginSeconds
+        return ingressInstant.advanced(by: Self.boundedDuration(safeSeconds))
+    }
+
+    /// Leave the existing cleanup allowance for joining discovery and committing the
+    /// selection before the response-delivery margin starts.
+    public var discoveryDeadline: ContinuousClock.Instant? {
+        guard let safeCompletionDeadline else { return nil }
+        return max(ingressInstant, safeCompletionDeadline - MCPTimeoutPolicy.boundedToolCancellationCleanupGrace)
+    }
+
+    private static func boundedDuration(_ seconds: TimeInterval) -> Duration {
+        guard seconds.isFinite, seconds > 0 else { return .zero }
+        // Keep even extreme finite inputs representable by the runtime wait timers.
+        return .seconds(min(seconds, Double(UInt64.max) / 1_000_000_000))
+    }
+
+    /// Remaining seconds until `safeCompletionDeadline`, clamped to `>= 0`.
+    public func remainingSafeSeconds(at now: ContinuousClock.Instant = ContinuousClock().now) -> TimeInterval? {
+        guard let safeCompletionDeadline else { return nil }
+        let remaining = now.duration(to: safeCompletionDeadline)
+        let components = remaining.components
+        let seconds = Double(components.seconds) + Double(components.attoseconds) / 1e18
+        return max(0, seconds)
+    }
+
+    /// Computes an effective wait deadline:
+    /// - When `anchorToIngress` is `true`, `requestedWaitSeconds` is measured from `ingressInstant`
+    ///   so pre-wait admission and `@MainActor` setup cannot push the call past the requested wait.
+    /// - When `clientHardAbortSeconds` is known, the returned deadline never exceeds
+    ///   `safeCompletionDeadline`, and `cappedByClientBudget` reports whether the ceiling engaged.
+    public func effectiveWaitDeadline(
+        requestedWaitSeconds: TimeInterval,
+        anchorToIngress: Bool,
+        now: ContinuousClock.Instant = ContinuousClock().now
+    ) -> (deadline: ContinuousClock.Instant, cappedByClientBudget: Bool) {
+        guard requestedWaitSeconds > 0 else {
+            return (now, false)
+        }
+        let duration = Self.boundedDuration(requestedWaitSeconds)
+        let baseDeadline = (anchorToIngress ? ingressInstant : now).advanced(by: duration)
+        if let safeCompletionDeadline, safeCompletionDeadline < baseDeadline {
+            return (safeCompletionDeadline, true)
+        }
+        return (baseDeadline, false)
+    }
+
+    /// Bounds non-exclusive lane admission waits to `defaultBudget`, clamped to any tighter
+    /// client-safe completion deadline.
+    public func remainingAdmissionDuration(
+        defaultBudget: Duration = MCPTimeoutPolicy.nonExclusiveAdmissionWaitBudget,
+        now: ContinuousClock.Instant = ContinuousClock().now
+    ) -> Duration {
+        guard let safeCompletionDeadline else { return defaultBudget }
+        let remaining = max(.zero, now.duration(to: safeCompletionDeadline))
+        return min(defaultBudget, remaining)
+    }
 }

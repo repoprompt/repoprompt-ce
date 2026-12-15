@@ -36,7 +36,6 @@
         "RepoPromptACPProviders",
         "RepoPromptCodexProvider",
         "RepoPromptAIContracts",
-        "CCodexZstdDecoder",
         "CSwiftPCRE2",
         "Cuchardet",
         "UniversalCharsetDetection",
@@ -126,7 +125,7 @@
     },
     "RepoPromptCodexProvider": {
       "source_root": "Sources/RepoPromptCodexProvider",
-      "allowed_dependencies": ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
+      "allowed_dependencies": ["CCodexZstdDecoder", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptMCPCore", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptShared", "RepoPromptAgentProviderContracts", "RepoPromptFoundation"],
       "test_target": "RepoPromptCodexProviderTests",
       "app_free_tests": true
     },
@@ -277,6 +276,7 @@
         "RepoPromptDomainRuntime",
         "RepoPromptMCPCore",
         "RepoPromptShared",
+        "RepoPromptTestSandboxPreflight",
         "RepoPromptTestSupport",
         "RepoPromptVCS"
       ]
@@ -395,6 +395,10 @@
       "source_root": "Sources/RepoPromptShared",
       "allowed_dependencies": []
     },
+    "RepoPromptTestSandboxPreflight": {
+      "source_root": "Tests/RepoPromptTestSandboxPreflight",
+      "allowed_dependencies": []
+    },
     "RepoPromptTestSupport": {
       "source_root": "Tests/RepoPromptTestSupport",
       "allowed_dependencies": []
@@ -429,6 +433,7 @@
         "RepoPromptSettingsCore",
         "RepoPromptProviderQuota",
         "RepoPromptShared",
+        "RepoPromptTestSandboxPreflight",
         "RepoPromptTestSupport",
         "RepoPromptWorkspaceCore",
         "RepoPromptWorkspaceContext",

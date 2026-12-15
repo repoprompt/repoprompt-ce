@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package enum WorkspaceFileWrite {
     /// Publishes a complete new file without replacing a destination that appeared concurrently.
@@ -58,17 +59,44 @@ package struct WorkspaceSessionSidecarPreparedBatch {
     package let destinationFolder: URL
     package let filenamePrefix: String
     package let copies: [WorkspaceSessionSidecarPreparedCopy]
+    private let sourceLocation: WorkspaceSessionLocation?
+    private let destinationLocation: WorkspaceSessionLocation?
+    /// The other sidecar family can reject after this batch commits. All value copies of
+    /// the prepared batch must then see the identities of the files we actually wrote.
+    fileprivate let publications = OSAllocatedUnfairLock(initialState: [URL: AgentSessionDiskWriter.FileStamp]())
 
     package init(
         sourceFolder: URL,
         destinationFolder: URL,
         filenamePrefix: String,
-        copies: [WorkspaceSessionSidecarPreparedCopy]
-    ) {
+        copies: [WorkspaceSessionSidecarPreparedCopy],
+        sourceLocation: WorkspaceSessionLocation? = nil,
+        destinationLocation: WorkspaceSessionLocation? = nil
+    ) throws {
         self.sourceFolder = sourceFolder
         self.destinationFolder = destinationFolder
         self.filenamePrefix = filenamePrefix
         self.copies = copies
+        self.sourceLocation = sourceLocation
+        self.destinationLocation = destinationLocation
+        try validateLocations()
+    }
+
+    /// A rename or a second history folder may appear while a prepared copy waits for its writer.
+    func validateLocations() throws {
+        for copy in copies {
+            try validateLocations(for: copy)
+        }
+    }
+
+    func validateLocations(for copy: WorkspaceSessionSidecarPreparedCopy) throws {
+        try sourceLocation?.validate(folder: sourceFolder.lastPathComponent, filename: copy.sourceURL.lastPathComponent)
+        try validateDestination(for: copy)
+    }
+
+    /// A changed source can force a rollback. Only the destination authorizes withdrawal.
+    func validateDestination(for copy: WorkspaceSessionSidecarPreparedCopy) throws {
+        try destinationLocation?.validate(folder: destinationFolder.lastPathComponent, filename: copy.destinationURL.lastPathComponent)
     }
 }
 
@@ -82,6 +110,7 @@ package enum WorkspaceSessionSidecarMigrationError: LocalizedError {
     case destinationChanged(URL)
     case sourceWriteInProgress(URL)
     case destinationWriteInProgress(URL)
+    case rollbackIncomplete([URL])
 
     package var errorDescription: String? {
         switch self {
@@ -104,6 +133,8 @@ package enum WorkspaceSessionSidecarMigrationError: LocalizedError {
             "The source session has a pending write: \(url.lastPathComponent)"
         case let .destinationWriteInProgress(url):
             "The destination session has a pending write: \(url.lastPathComponent)"
+        case let .rollbackIncomplete(urls):
+            "Failed to withdraw migrated session files: \(urls.map(\.lastPathComponent).joined(separator: ", "))"
         }
     }
 }
@@ -115,6 +146,9 @@ package enum WorkspaceSessionSidecarMigration {
     ) -> URL {
         if workspace.isEphemeral {
             return WorkspaceEphemeralStorage.directory(for: workspace.id)
+        }
+        if let document = workspace.registeredDocumentURL {
+            return document.standardizedFileURL.deletingLastPathComponent()
         }
         if let customStoragePath = workspace.customStoragePath {
             return customStoragePath.standardizedFileURL
@@ -280,6 +314,7 @@ package enum WorkspaceSessionSidecarMigration {
             source: batch.sourceFolder,
             destination: batch.destinationFolder
         )
+        try batch.validateLocations()
         try validatePreparedSources(batch)
         try validatePreparedCopies(batch.copies)
         guard batch.copies.contains(where: \.destinationState.requiresWrite) else {
@@ -290,24 +325,41 @@ package enum WorkspaceSessionSidecarMigration {
             at: batch.destinationFolder,
             withIntermediateDirectories: true
         )
-        for copy in batch.copies {
-            switch copy.destinationState {
-            case .absent:
-                try WorkspaceFileWrite.atomicallyWithoutOverwriting(
-                    copy.data,
-                    to: copy.destinationURL
-                )
-            case .replace:
-                try copy.data.write(to: copy.destinationURL, options: .atomic)
-            case .verifyOnly:
-                continue
+        var published: [WorkspaceSessionSidecarPreparedCopy] = []
+        do {
+            for copy in batch.copies {
+                try batch.validateLocations(for: copy)
+                switch copy.destinationState {
+                case .absent:
+                    try WorkspaceFileWrite.atomicallyWithoutOverwriting(copy.data, to: copy.destinationURL)
+                case .replace:
+                    try copy.data.write(to: copy.destinationURL, options: .atomic)
+                case .verifyOnly:
+                    continue
+                }
+                // Include the write even if preserving its timestamp fails. Never withdraw
+                // a racing destination that defeated our exclusive move.
+                published.append(copy)
+                guard let stamp = try AgentSessionDiskWriter.FileStamp.read(copy.destinationURL, allowDirectory: false) else {
+                    throw WorkspaceSessionSidecarMigrationError.destinationChanged(copy.destinationURL)
+                }
+                let url = copy.destinationURL
+                batch.publications.withLock { $0[url] = stamp }
+                if let modificationDate = copy.modificationDate {
+                    try FileManager.default.setAttributes(
+                        [.modificationDate: modificationDate],
+                        ofItemAtPath: url.path
+                    )
+                    guard let dated = try AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false),
+                          dated.inode == stamp.inode, dated.device == stamp.device
+                    else { throw WorkspaceSessionSidecarMigrationError.destinationChanged(url) }
+                    batch.publications.withLock { $0[url] = dated }
+                }
             }
-            if let modificationDate = copy.modificationDate {
-                try FileManager.default.setAttributes(
-                    [.modificationDate: modificationDate],
-                    ofItemAtPath: copy.destinationURL.path
-                )
-            }
+        } catch {
+            let unresolved = rollbackPreparedCopies(published, in: batch)
+            guard unresolved.isEmpty else { throw WorkspaceSessionSidecarMigrationError.rollbackIncomplete(unresolved) }
+            throw error
         }
     }
 
@@ -324,29 +376,36 @@ package enum WorkspaceSessionSidecarMigration {
     package static func rollbackPreparedBatch(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) -> [URL] {
+        rollbackPreparedCopies(batch.copies, in: batch)
+    }
+
+    private static func rollbackPreparedCopies(
+        _ copies: [WorkspaceSessionSidecarPreparedCopy], in batch: WorkspaceSessionSidecarPreparedBatch
+    ) -> [URL] {
         var unresolved: [URL] = []
-        for copy in batch.copies {
-            let currentData = try? Data(contentsOf: copy.destinationURL, options: .mappedIfSafe)
-            switch copy.destinationState {
-            case .verifyOnly:
-                continue
-            case .absent:
-                guard let currentData else { continue }
-                guard currentData == copy.data else {
+        for copy in copies.reversed() where copy.destinationState.requiresWrite {
+            do {
+                try batch.validateDestination(for: copy)
+                guard let stamp = try AgentSessionDiskWriter.FileStamp.read(copy.destinationURL, allowDirectory: false) else {
+                    if case .replace = copy.destinationState { unresolved.append(copy.destinationURL) }
+                    continue
+                }
+                let url = copy.destinationURL
+                let receipt = batch.publications.withLock { $0[url] }
+                guard receipt == stamp,
+                      try Data(contentsOf: url, options: .mappedIfSafe) == copy.data,
+                      try AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false) == stamp
+                else {
                     unresolved.append(copy.destinationURL)
                     continue
                 }
-                do {
+                try batch.validateDestination(for: copy)
+                switch copy.destinationState {
+                case .verifyOnly:
+                    continue
+                case .absent:
                     try FileManager.default.removeItem(at: copy.destinationURL)
-                } catch {
-                    unresolved.append(copy.destinationURL)
-                }
-            case let .replace(expectedData):
-                guard currentData == copy.data else {
-                    unresolved.append(copy.destinationURL)
-                    continue
-                }
-                do {
+                case let .replace(expectedData):
                     try expectedData.write(to: copy.destinationURL, options: .atomic)
                     if let modificationDate = copy.modificationDate {
                         try FileManager.default.setAttributes(
@@ -354,9 +413,9 @@ package enum WorkspaceSessionSidecarMigration {
                             ofItemAtPath: copy.destinationURL.path
                         )
                     }
-                } catch {
-                    unresolved.append(copy.destinationURL)
                 }
+            } catch {
+                unresolved.append(copy.destinationURL)
             }
         }
         return unresolved

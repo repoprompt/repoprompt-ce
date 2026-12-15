@@ -1,66 +1,66 @@
 import Foundation
-import RepoPromptCodexProvider
 import RepoPromptProcess
 
 /// Singleton actor that manages the cache of broken Codex MCP servers.
 /// Shared across all Codex provider instances (CLI and Exec Agent).
 /// Broken servers are those that have malformed configurations (e.g., missing command field)
 /// and cause "invalid transport" errors when we try to disable them.
-actor CodexBrokenServersCache {
-    static let shared = CodexBrokenServersCache()
+package actor CodexBrokenServersCache {
+    package static let shared = CodexBrokenServersCache()
 
     private var brokenServers: Set<String> = []
 
     private init() {}
 
-    func add(_ serverName: String) {
+    package func add(_ serverName: String) {
         brokenServers.insert(serverName)
     }
 
-    func getAll() -> Set<String> {
+    package func getAll() -> Set<String> {
         brokenServers
     }
 }
 
 /// Helper utilities for Codex providers
-enum CodexProviderHelpers {
-    /// Returns a fresh app-server client for non-agent Codex flows.
-    /// These flows should not share transport/process state across chat, health checks,
-    /// and model polling because failures become sticky across otherwise unrelated work.
-    static func makeOwnedNonAgentAppServerClient(
-        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil,
-        optOutNotificationMethods: [String] = []
-    ) -> CodexAppServerClient {
-        CodexAppServerClient(
-            launchSnapshot: launchSnapshot ?? CodexRuntimeAuthority.currentLaunchSnapshot(),
-            optOutNotificationMethods: optOutNotificationMethods
-        )
+package enum CodexProviderHelpers {
+    package typealias CodexExecutableResolution = CodexProviderExecutableResolution
+
+    package struct CodexRuntimeSettingsPreflight: Equatable {
+        package let bundledResolution: CodexExecutableResolution
+        package let activeResolution: CodexExecutableResolution
+        package let pendingResolution: CodexExecutableResolution
+        package let ignoredLegacyEnvironmentOverride: Bool
+
+        package init(
+            bundledResolution: CodexExecutableResolution,
+            activeResolution: CodexExecutableResolution,
+            pendingResolution: CodexExecutableResolution,
+            ignoredLegacyEnvironmentOverride: Bool
+        ) {
+            self.bundledResolution = bundledResolution
+            self.activeResolution = activeResolution
+            self.pendingResolution = pendingResolution
+            self.ignoredLegacyEnvironmentOverride = ignoredLegacyEnvironmentOverride
+        }
     }
 
-    typealias CodexExecutableResolution = CodexProviderExecutableResolution
-
-    struct CodexRuntimeSettingsPreflight: Equatable {
-        let bundledResolution: CodexExecutableResolution
-        let activeResolution: CodexExecutableResolution
-        let pendingResolution: CodexExecutableResolution
-        let ignoredLegacyEnvironmentOverride: Bool
-    }
-
-    static func resolveCodexExecutable(
+    package static func resolveCodexExecutable(
         commandName: String = CLILaunchProfiles.codex.commandName,
         environment: [String: String],
         additionalPathHints: [String] = CLILaunchProfiles.codex.supplementalSearchPaths,
-        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil,
+        resourcesURL: URL?,
         logger: ((String) -> Void)? = nil,
-        selection: CodexRuntimePreferences.Selection? = nil
+        selection: @autoclosure () -> CodexRuntimePreferences.Selection,
+        versionReader: CodexRuntimeAuthority.VersionReader
     ) -> CodexExecutableResolution {
         _ = additionalPathHints // Kept for source compatibility; PATH fallback is intentionally disabled.
         let injectedOverride = commandName == CLILaunchProfiles.codex.commandName ? nil : commandName
         switch CodexRuntimeAuthority.resolveConfigured(
             environment: environment,
+            resourcesURL: resourcesURL,
             explicitExecutableOverride: injectedOverride,
-            launchSnapshot: launchSnapshot,
-            selection: selection
+            selection: selection(),
+            versionReader: versionReader
         ) {
         case let .success(runtime):
             let debugMessage = runtime.redactedDiagnosticSummary
@@ -101,19 +101,23 @@ enum CodexProviderHelpers {
         }
     }
 
-    static func preflightCodexExecutable(
+    package static func preflightCodexExecutable(
         commandName: String = CLILaunchProfiles.codex.commandName,
         additionalPathHints: [String] = CLILaunchProfiles.codex.supplementalSearchPaths,
         enableDebugLogging: Bool = false,
         logCollector: CLIProcessLogCollector? = nil,
         inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider? = nil,
-        launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot? = nil
+        resourcesURL: URL?,
+        environmentFilter: @escaping @Sendable ([String: String]) async -> [String: String] = { $0 },
+        selection readSelection: @escaping @Sendable () -> CodexRuntimePreferences.Selection,
+        versionReader: @escaping @Sendable (URL, [String: String]) -> CodexRuntimeAuthority.Version?
     ) async -> CodexExecutableResolution {
         let environment = await codexPreflightEnvironment(
             enableDebugLogging: enableDebugLogging,
             inheritedEnvironment: inheritedEnvironment,
-            shellEnvironmentProvider: shellEnvironmentProvider
+            shellEnvironmentProvider: shellEnvironmentProvider,
+            environmentFilter: environmentFilter
         )
         // Detached work does not inherit task locals. Carry only this explicit fixture permit.
         let allowsFixtureProcess = ProviderProcessLaunchPolicy.allowsLaunchForTesting
@@ -123,7 +127,9 @@ enum CodexProviderHelpers {
                     commandName: commandName,
                     environment: environment,
                     additionalPathHints: additionalPathHints,
-                    launchSnapshot: launchSnapshot
+                    resourcesURL: resourcesURL,
+                    selection: readSelection(),
+                    versionReader: versionReader
                 )
             }
         }.value
@@ -135,28 +141,46 @@ enum CodexProviderHelpers {
         return resolution
     }
 
-    static func preflightCodexRuntimeSettings(
+    package static func preflightCodexRuntimeSettings(
         enableDebugLogging: Bool = false,
         logCollector: CLIProcessLogCollector? = nil,
         inheritedEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider? = nil,
-        activeSelection injectedActiveSelection: CodexRuntimePreferences.Selection? = nil,
-        pendingSelection injectedPendingSelection: CodexRuntimePreferences.Selection? = nil
+        resourcesURL: URL?,
+        environmentFilter: @escaping @Sendable ([String: String]) async -> [String: String] = { $0 },
+        activeSelection: CodexRuntimePreferences.Selection,
+        pendingSelection readPendingSelection: @Sendable () -> CodexRuntimePreferences.Selection,
+        versionReader: @escaping @Sendable (URL, [String: String]) -> CodexRuntimeAuthority.Version?
     ) async -> CodexRuntimeSettingsPreflight {
         let environment = await codexPreflightEnvironment(
             enableDebugLogging: enableDebugLogging,
             inheritedEnvironment: inheritedEnvironment,
-            shellEnvironmentProvider: shellEnvironmentProvider
+            shellEnvironmentProvider: shellEnvironmentProvider,
+            environmentFilter: environmentFilter
         )
-        let activeSelection = injectedActiveSelection ?? CodexRuntimePreferences.activeSelection
-        let pendingSelection = injectedPendingSelection ?? CodexRuntimePreferences.selection()
+        let pendingSelection = readPendingSelection()
         let allowsFixtureProcess = ProviderProcessLaunchPolicy.allowsLaunchForTesting
         let preflight = await Task.detached(priority: .utility) {
             ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(allowsFixtureProcess) {
                 CodexRuntimeSettingsPreflight(
-                    bundledResolution: resolveCodexExecutable(environment: environment, selection: .bundled),
-                    activeResolution: resolveCodexExecutable(environment: environment, selection: activeSelection),
-                    pendingResolution: resolveCodexExecutable(environment: environment, selection: pendingSelection),
+                    bundledResolution: resolveCodexExecutable(
+                        environment: environment,
+                        resourcesURL: resourcesURL,
+                        selection: .bundled,
+                        versionReader: versionReader
+                    ),
+                    activeResolution: resolveCodexExecutable(
+                        environment: environment,
+                        resourcesURL: resourcesURL,
+                        selection: activeSelection,
+                        versionReader: versionReader
+                    ),
+                    pendingResolution: resolveCodexExecutable(
+                        environment: environment,
+                        resourcesURL: resourcesURL,
+                        selection: pendingSelection,
+                        versionReader: versionReader
+                    ),
                     ignoredLegacyEnvironmentOverride: CodexRuntimeAuthority.ignoredLegacyEnvironmentOverride(
                         environment: environment,
                         selection: activeSelection
@@ -175,7 +199,8 @@ enum CodexProviderHelpers {
     private static func codexPreflightEnvironment(
         enableDebugLogging: Bool,
         inheritedEnvironment: [String: String],
-        shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider?
+        shellEnvironmentProvider: ProcessEnvironmentBuilder.ShellEnvironmentProvider?,
+        environmentFilter: @escaping @Sendable ([String: String]) async -> [String: String]
     ) async -> [String: String] {
         let request = ProcessEnvironmentRequest(
             purpose: .codexPreflight,
@@ -190,7 +215,7 @@ enum CodexProviderHelpers {
         } else {
             await ProcessEnvironmentBuilder.build(request)
         }
-        return await ProviderEnvironmentFiltering.filter(environmentResult.environment, for: .codexExec)
+        return await environmentFilter(environmentResult.environment)
     }
 
     private static func logPreflightResolution(
@@ -204,9 +229,8 @@ enum CodexProviderHelpers {
         }
     }
 
-    static func isCodexExecutableUnavailableMessage(_ message: String) -> Bool {
-        message.trimmingCharacters(in: .whitespacesAndNewlines)
-            .hasPrefix("RepoPrompt could not start Codex:")
+    package static func isCodexExecutableUnavailableMessage(_ message: String) -> Bool {
+        CodexProviderRuntime.isCodexExecutableUnavailableMessage(message)
     }
 
     /// Extracts the name of a broken MCP server from Codex CLI stderr output.
@@ -216,7 +240,7 @@ enum CodexProviderHelpers {
     ///
     /// - Parameter stderr: The stderr string from Codex CLI
     /// - Returns: The server name (e.g., "datadog") if found, nil otherwise
-    static func extractBrokenServerName(from stderr: String) -> String? {
+    package static func extractBrokenServerName(from stderr: String) -> String? {
         let nsString = stderr as NSString
         let range = NSRange(location: 0, length: nsString.length)
 
@@ -256,7 +280,7 @@ enum CodexProviderHelpers {
 
     /// Returns a fallback model when Codex reports that a GPT-5.3 Codex model is unavailable.
     /// Maps reasoning tiers from gpt-5.3-codex-* to gpt-5.2-codex-* for a single retry.
-    static func codexFallbackModelIfNeeded(attemptedModel: String?, errorDetail: String) -> String? {
+    package static func codexFallbackModelIfNeeded(attemptedModel: String?, errorDetail: String) -> String? {
         guard let attemptedModel, attemptedModel != "default" else { return nil }
         guard attemptedModel.hasPrefix("gpt-5.3-codex") else { return nil }
 
@@ -304,7 +328,7 @@ enum CodexProviderHelpers {
         }
     }
 
-    static func normalizedAssistantDeltaForAppend(existingText: String, delta: String) -> String {
+    package static func normalizedAssistantDeltaForAppend(existingText: String, delta: String) -> String {
         guard shouldInsertAssistantSentenceBreak(existingText: existingText, delta: delta) else {
             return delta
         }

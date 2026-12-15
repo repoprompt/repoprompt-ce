@@ -327,10 +327,6 @@ package extension AgentSessionDataService {
         )
     }
 
-    private func writeDataAtomically(_ data: Data, to fileURL: URL) async throws -> AgentSessionDiskWriter.Receipt? {
-        try await diskWriter.enqueueAndWait(data: data, url: fileURL.standardizedFileURL, protectsSubscriptionBinding: true)
-    }
-
     func finishMetadataPublication(for fileURL: URL) {
         guard var publication = metadataPublicationsByURL[fileURL] else { return }
         publication.activeCount -= 1
@@ -390,6 +386,8 @@ package extension AgentSessionDataService {
         fileURL: URL,
         folder: URL,
         isLoadRepair: Bool,
+        location: WorkspaceSessionLocation? = nil,
+        repairSource: Data? = nil,
         durability: SaveDurability = .allowCoalescing
     ) async throws {
         let fileURL = fileURL.standardizedFileURL
@@ -402,13 +400,21 @@ package extension AgentSessionDataService {
             }
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
-        let receipt = try await writeDataAtomically(encodedData, to: fileURL)
+        let sessionID = session.id
+        let receipt = try await diskWriter.enqueueAndWait(data: encodedData, url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair) {
+            try location?.validateAgent(sessionID)
+            if let repairSource, try Data(contentsOf: fileURL, options: .mappedIfSafe) != repairSource {
+                throw WorkspaceSessionLocation.Failure.unavailable
+            }
+        }
         #if DEBUG
             if let testAfterSessionWriteHook {
                 await testAfterSessionWriteHook(fileURL)
             }
         #endif
-        try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
+        try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder, location: location, receipt: receipt)
+        try location?.validateAgent(sessionID)
+        if let location { bindMetadataLocation(location, folder: folder) }
         if durability == .requireOwnCommit, receipt == nil { throw StrictSaveError.superseded }
         if let receipt {
             let record = AgentSessionMetadataRecord.record(
@@ -418,13 +424,14 @@ package extension AgentSessionDataService {
             )
             await upsertMetadataRecord(record, folder: folder, fileURL: fileURL, receipt: receipt)
         }
-        try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
+        try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder, location: location, receipt: receipt)
     }
 
     func persistLoadedMetadataIfIndexPresent(
         _ session: AgentSession,
         fileURL: URL,
-        observedData: Data
+        observedData: Data,
+        location: WorkspaceSessionLocation?
     ) async throws {
         let fileURL = fileURL.standardizedFileURL
         let folder = fileURL.deletingLastPathComponent()
@@ -438,8 +445,10 @@ package extension AgentSessionDataService {
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
         if let receipt = await diskWriter.metadataReceiptIfUnchanged(data: observedData, url: fileURL) {
+            try location?.validateAgent(session.id)
+            if let location { bindMetadataLocation(location, folder: folder) }
             await upsertMetadataRecordIfIndexPresent(session, fileURL: fileURL, receipt: receipt)
         }
-        try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder)
+        try await discardSaveIfSessionWasDeleted(session.id, fileURL: fileURL, folder: folder, location: location)
     }
 }

@@ -24,6 +24,19 @@ final class ClaudeAgentModeCoordinator {
     typealias MCPActiveToolQuery = (_ runID: UUID) -> Bool
     typealias ActiveAgentRunWaitQuery = (_ runID: UUID) -> Bool
 
+    struct CooperativeSteeringContext: Equatable {
+        let expectedControllerID: ObjectIdentifier
+        let holdID: UUID
+        let attemptID: UUID
+
+        init?(_ instruction: AgentTabSession.ClaudeSteeringInstruction, attemptID: UUID) {
+            guard case let .cooperativeNext(controllerID) = instruction.deliveryMode else { return nil }
+            expectedControllerID = controllerID
+            holdID = instruction.id
+            self.attemptID = attemptID
+        }
+    }
+
     struct HostCapabilities {
         let isSessionCurrent: @MainActor (_ session: AgentTabSession) -> Bool
         let requestUIRefresh: @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
@@ -407,7 +420,7 @@ final class ClaudeAgentModeCoordinator {
         listener.onBusyChanged = { [weak self, weak session, weak listener] in
             guard let self, let session, let listener else { return }
             if listener.isBusy, session.activeRunOwnership == nil {
-                session.mcpFollowUpRunPending = true
+                session.markClaudeProviderTurnPending()
             }
             hostCapabilities.requestUIRefresh(session, false)
         }
@@ -415,7 +428,7 @@ final class ClaudeAgentModeCoordinator {
             guard let self, let session, let listener else { return }
             let fence = AgentRunStartStopFence(session: session)
             if session.activeRunOwnership == nil {
-                session.mcpFollowUpRunPending = true
+                session.markClaudeProviderTurnPending()
                 hostCapabilities.requestUIRefresh(session, false)
             }
             let installation = listener.installationWitness
@@ -493,7 +506,11 @@ final class ClaudeAgentModeCoordinator {
     func reconcileEventListener(for session: AgentTabSession, controller: any NativeAgentRuntimeControlling) async {
         await controller.ensureEventsStreamReady()
         let handle = await controller.eventStreamHandle
+        let supportsCooperative = await controller.supportsCooperativeSteering
         guard hostCapabilities.isSessionCurrent(session), sessionOwnsClaudeController(controller, for: session) else { return }
+        if supportsCooperative {
+            session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
+        }
         eventListener(for: session).install(controller: controller, handle: handle)
     }
 
@@ -505,6 +522,11 @@ final class ClaudeAgentModeCoordinator {
     func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) -> Bool {
         if let id = status.sessionID, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateProviderSessionIDIfNeeded(id, for: session)
+        }
+        if let controller = session.claudeController, status.supportsCooperativeSteering {
+            session.claudeCooperativeSteeringControllerID = ObjectIdentifier(controller as AnyObject)
+        } else {
+            session.claudeCooperativeSteeringControllerID = nil
         }
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
@@ -594,14 +616,21 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
-    func bindingQuietDeclarationObservations(
+    func bindingTerminalObservations(
         _ binding: AgentRunTerminalSessionBinding, session: AgentTabSession,
         owner: AgentRunOwnership, runID: UUID
     ) -> AgentRunTerminalSessionBinding {
+        var binding = binding
+        if let listener = controllerListeners[session.tabID] {
+            let installation = listener.installationWitness
+            binding.hooks.deferQueuedFollowUp = { [weak listener, weak session] revision in
+                guard let listener, let session, listener.hasInstallation(installation), revision.ownership == owner else { return false }
+                return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
+            }
+        }
         #if DEBUG
             if session.test_flushQuietToolObservations != nil { return binding }
         #endif
-        var binding = binding
         binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
             guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
                   session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,
@@ -701,16 +730,22 @@ final class ClaudeAgentModeCoordinator {
             lifecycleState.controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
             lifecycleState.controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
 
+            let approvalReceipts = session.pendingApprovals.compactMap { approval -> String? in
+                guard case let .claudeControl(receipt) = approval.requestID else { return nil }
+                return receipt
+            }
             guard allowPrivilegeIncrease, ClaudeAgentToolPreferences.PermissionLevel.from(permissionMode: mode) == .fullAccess,
-                  let approval = session.pendingApproval, case let .claudeControl(receipt) = approval.requestID,
+                  !approvalReceipts.isEmpty,
                   let runID = session.runID, let owner = session.activeRunOwnership
             else { return }
-            _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
-                guard self.sessionOwnsClaudeController(controller, for: session),
-                      session.pendingApproval?.requestID == .claudeControl(receipt),
-                      session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
-                else { return .stale }
-                return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+            for receipt in approvalReceipts {
+                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
+                    guard self.sessionOwnsClaudeController(controller, for: session),
+                          session.pendingApproval(matching: .claudeControl(receipt)) != nil,
+                          session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                    else { return .stale }
+                    return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                }
             }
         }
         permissionUpdatesByTabID[tabID] = (updateID, task)

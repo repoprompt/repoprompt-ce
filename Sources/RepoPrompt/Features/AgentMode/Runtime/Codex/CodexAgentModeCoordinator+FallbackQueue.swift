@@ -153,6 +153,7 @@ extension CodexAgentModeCoordinator {
             let observedHookGateGeneration = session.codexHookGateGeneration
             do {
                 let snapshot = try await controller.readThreadSnapshot(includeTurns: true, timeout: 2)
+                guard !Task.isCancelled else { return }
                 // Reading the snapshot suspends, so the answer only describes a queue that is
                 // still exactly as it was when the read was issued. A blocker installed or
                 // rebound in that window refers to a turn the read never saw, and an owner
@@ -202,11 +203,15 @@ extension CodexAgentModeCoordinator {
     ) -> Bool {
         guard !entry.attachments.isEmpty else { return true }
         guard let reservationID = entry.attachmentReservationID else { return false }
-        guard case .idle = session.attachmentTurnState else { return false }
-        session.attachmentTurnState = .reserved(
-            reservationID: reservationID,
-            attachments: entry.attachments
-        )
+        // The idle pump can prove the old turn ended before its terminal event arrives.
+        // Finish only consumed files. A live, unwritten reservation still blocks activation.
+        if case let .consumed(previousID, _) = session.attachmentTurnState,
+           case .noActiveTurn = entry.fallbackReason, session.codexAuthoritativeActiveTurn == nil
+        {
+            attachmentRuntime?.finalizeAttachmentsForTurn(for: session, reservationID: previousID, disposition: .deleteFiles)
+        }
+        guard case .idle = session.attachmentTurnState, let attachmentRuntime else { return false }
+        attachmentRuntime.reserveAttachmentsForTurn(entry.attachments, session: session, reservationID: reservationID)
         return true
     }
 
@@ -588,6 +593,7 @@ extension CodexAgentModeCoordinator {
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let ordinaryText = released?.text(head.providerText) ?? monitoring?.text ?? head.providerText
+            var carryingClaim = released == nil ? monitoring?.claim : released?.claim
             try await startCodexHookGateOwnerTurn(ownerToken: reconnectHookGateToken, controller: controller, session: session) {
                 try await controller.startUserTurnWithPreparedPermissions(
                     text: oracle?.decorating(ordinaryText) ?? ordinaryText,
@@ -595,7 +601,19 @@ extension CodexAgentModeCoordinator {
                     model: head.model,
                     reasoningEffort: head.reasoningEffort,
                     serviceTier: head.serviceTier
-                )
+                ) {
+                    guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
+                    guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,
+                          head.stopFence?.permitsStart(of: session) ?? true, reconnectLaunchInput?.isCurrent(for: session) != false,
+                          session.codexControllerFeatureState?.computerUseEnabled != true, let linkExecutionRuntime,
+                          linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification)
+                    else { throw CancellationError() }
+                    carryingClaim = try linkExecutionRuntime.agentSessionLinkRetryPendingBaseline(
+                        for: session, dispatchID: promptDispatchID, claim: claim, proof: inputProof
+                    )
+                    let retry = AgentSessionLinkPromptComposer.decorated(head.providerText, with: carryingClaim)
+                    return oracle?.decorating(retry) ?? retry
+                }
             }
             reconnectDispatchAccepted = true
             session.oracleBackgroundAwareness.accept(oracle)
@@ -610,7 +628,7 @@ extension CodexAgentModeCoordinator {
                 }
                 persistenceRuntime?.scheduleSave(for: session)
             }
-            linkExecutionRuntime?.acceptAgentSessionLinkDispatch(session: session, context: monitoring?.dispatchContext, claim: released == nil ? monitoring?.claim : released?.claim)
+            linkExecutionRuntime?.acceptAgentSessionLinkDispatch(session: session, context: monitoring?.dispatchContext, claim: carryingClaim)
             guard var inFlight = session.codexFallbackDispatchInFlight,
                   inFlight.id == head.id,
                   session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
@@ -688,18 +706,16 @@ extension CodexAgentModeCoordinator {
         }
         session.mcpFollowUpRunPending = false
         session.codexPendingTurnKind = nil
-        attachmentRuntime?.finalizeAttachmentsForTurn(
-            for: session,
-            reservationID: entry.attachmentReservationID,
-            disposition: .restoreToPending
-        )
-        // After a transport error, Codex may already have received the turn.
+        // A transport error can arrive after the provider read this exact upload.
+        if let reservationID = entry.attachmentReservationID {
+            attachmentRuntime?.finalizeAttachmentsForTurn(
+                for: session,
+                reservationID: reservationID,
+                disposition: restoreUnsentInput ? .restoreToPending : .keepFiles
+            )
+        }
         if restoreUnsentInput {
-            if let optimisticUserItemID = entry.optimisticUserItemID,
-               let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
-            {
-                _ = session.removeItem(at: index)
-            }
+            withdrawQueuedInput(entry, from: session, failedBeforeWrite: true)
             let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
             session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
                 !pendingTaggedIDs.contains($0.id)
@@ -748,6 +764,50 @@ extension CodexAgentModeCoordinator {
         case discardInput
     }
 
+    private func withdrawQueuedInput(
+        _ entry: AgentTabSession.CodexFallbackQueueEntry,
+        from session: AgentTabSession,
+        failedBeforeWrite: Bool = false
+    ) {
+        guard let id = entry.optimisticUserItemID,
+              let index = session.items.firstIndex(where: { $0.id == id }) else { return }
+        // Handoff context can augment the queued payload after the optimistic row was published.
+        let item = session.items[index]
+        guard item.kind == .user, item.userInputOrigin == nil,
+              !session.items.dropFirst(index + 1).contains(where: { $0.id == id }),
+              item.crossSessionAttribution == nil || item.externalInputMetadata == nil,
+              !session.automationTurnAudit.contains(where: {
+                  // Route validation can still reject the turn after recording fallbackStart.
+                  $0.turnID == id && ($0.providerTurnAccepted || (!failedBeforeWrite && $0.codexDelivery == .fallbackStart))
+              })
+        else { return }
+
+        // Retire the exact request before removal can trigger a refresh. Otherwise the
+        // positional merge can fill its slot with the next request and retain that request twice.
+        let turns = session.transcript.turns
+        if let slot = turns.firstIndex(where: { $0.request?.id == id }) {
+            guard turns[slot].retentionTier == .full, turns[slot].request == AgentTranscriptRequestAnchor(from: item),
+                  !turns.dropFirst(slot + 1).contains(where: { $0.request?.id == id }) else { return }
+            if slot == turns.firstIndex(where: { $0.retentionTier == .full }),
+               let reply = leadingResponse(in: session, excluding: id)
+            {
+                // Exposing a reply creates a requestless turn before the next request.
+                session.transcript.turns[slot] = .init(id: reply.id, startedAt: reply.timestamp)
+            } else {
+                session.transcript.turns.remove(at: slot)
+            }
+        }
+        _ = session.removeItem(at: index)
+    }
+
+    private func leadingResponse(in session: AgentTabSession, excluding id: UUID) -> AgentChatItem? {
+        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: session.hasPendingQuestionUI)
+        let first = session.items.lazy.filter {
+            $0.id != id && AgentTranscriptIO.shouldIncludeLegacyItem($0, policy: policy)
+        }.min { ($0.sequenceIndex, $0.timestamp) < ($1.sequenceIndex, $1.timestamp) }
+        return first?.kind == .user ? nil : first
+    }
+
     func abandonCodexFallbackQueue(
         session: AgentTabSession,
         reason: String,
@@ -774,11 +834,7 @@ extension CodexAgentModeCoordinator {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
             }
-            if let optimisticUserItemID = entry.optimisticUserItemID,
-               let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
-            {
-                _ = session.removeItem(at: index)
-            }
+            withdrawQueuedInput(entry, from: session)
             if mode == .restoreInput {
                 let pendingAttachmentIDs = Set(session.pendingFileAttachments.map(\.id))
                 session.pendingFileAttachments.append(contentsOf: entry.attachments.filter {
@@ -1088,10 +1144,27 @@ extension CodexAgentModeCoordinator {
         )
     }
 
+    /// A completed turn can be waiting for its own start receipt. Only that event may
+    /// settle the run if the receipt is lost. Other hook waiters still fail closed.
+    @MainActor
+    final class EarlyCompletion {
+        let owner: UUID
+        let turn: AgentTabSession.CodexAuthoritativeTurnIdentity
+        let head: AgentTabSession.CodexFallbackQueueEntry
+        var sender: CheckedContinuation<Void, Never>?
+
+        init(owner: UUID, turn: AgentTabSession.CodexAuthoritativeTurnIdentity, head: AgentTabSession.CodexFallbackQueueEntry) {
+            self.owner = owner
+            self.turn = turn
+            self.head = head
+        }
+    }
+
     func codexFallbackSuccessorForCompletion(
         turnID: String?,
         status: CodexNativeSessionController.TurnStatus,
         completedIdentity: AgentTabSession.CodexAuthoritativeTurnIdentity?,
+        earlyCompletion: inout EarlyCompletion?,
         session: AgentTabSession
     ) async -> AgentRunTerminalCommitBarrier.ProviderSuccessor? {
         guard status == .completed,
@@ -1103,12 +1176,34 @@ extension CodexAgentModeCoordinator {
         let blocker = codexFallbackBlockingTurn(for: completedIdentity)
         guard let queuedHead = firstUsableCodexFallback(session: session, blockedBy: blocker),
               ObjectIdentifier(controller) == queuedHead.originControllerInstanceID else { return nil }
+        let origin = session.codexHookGateOrigin
+        let generation = session.codexHookGateGeneration
+        let binding = session.codexHookGateActiveBinding
+        if let owner = session.codexHookGateDispatchOwnerToken, earlyCompletionsByDispatchOwner[owner] == nil,
+           completedIdentity.turnKind == .user, queuedHead.origin.isMCP,
+           let binding, session.codexHookGateBindingMemo == binding
+        {
+            // The exact lifecycle event owns this blocker even if an older idle read returns first.
+            session.codexFallbackPumpTask?.cancel()
+            earlyCompletion = EarlyCompletion(owner: owner, turn: completedIdentity, head: queuedHead)
+            earlyCompletionsByDispatchOwner[owner] = earlyCompletion
+        }
         let hookGateDispatchOwnerToken: UUID?
         do {
             hookGateDispatchOwnerToken = try await gateFirstTurnForProjectHooks(
                 session: session,
                 controller: controller
             )
+        } catch is CancellationError {
+            guard earlyCompletion?.sender != nil, !Task.isCancelled, !session.hasActiveCodexHookGateOperation,
+                  session.codexHookGateGeneration == generation, session.codexHookGateBindingMemo == binding,
+                  session.codexAuthoritativeActiveTurn == nil, session.codexAnonymousActiveTurn == nil,
+                  let origin, let command = try? interactions?.codexHookCommand(for: session), command.identity == origin.writer,
+                  authoritativeCodexTurnIsCurrent(completedIdentity, session: session),
+                  session.codexFallbackQueue.first == queuedHead,
+                  queuedHead.stopFence?.permitsStart(of: session) != false
+            else { return nil }
+            hookGateDispatchOwnerToken = nil
         } catch {
             return nil
         }

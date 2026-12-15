@@ -687,6 +687,14 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
     }
 
+    func agentSessionLinkStatusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        agentSessionLinkCommandRuntime(for: endpoint)?.statusWakeLanes(
+            for: endpoint, queueEpoch: queueEpoch, queueRevision: queueRevision
+        ) ?? [:]
+    }
+
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Bool {
@@ -1204,6 +1212,25 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
     }
 
+    func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isTerminating else { return true }
+        if let runtime = independentLinkRuntime(for: endpoint),
+           runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+           let session = runtime.sessions[endpoint.tabID]
+        {
+            return session.isExcludedFromOverseerMessages
+        }
+        #if DEBUG
+            if let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing,
+               window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+               let session = window.agentModeViewModel.sessions[endpoint.tabID]
+            {
+                return session.isExcludedFromOverseerMessages
+            }
+        #endif
+        return true
+    }
+
     func agentSessionLinkModelCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkEndpointCandidate? {
@@ -1412,15 +1439,24 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return descriptors
     }
 
-    /// Current discovery level of every registered, non-closing window.
+    /// Current discovery levels for windows that can contribute bindings.
     ///
     /// An empty result is meaningful: it means no window has described its bindings yet, and the
     /// coordinator must wait rather than conclude a saved session is absent.
     func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
         guard !isTerminating else { return [] }
-        return allWindows
-            .filter { !$0.isClosing }
-            .map(\.agentModeViewModel.agentSessionLinkDiscoveryState)
+        return allWindows.compactMap { window in
+            guard !window.isClosing else { return nil }
+            let state = window.agentModeViewModel.agentSessionLinkDiscoveryState
+            // A failed assignment can leave a window without an activation to finish discovery.
+            // Keep pending restores and every started epoch in the barrier.
+            if state.epoch.generation == 0, window.workspaceManager.activeWorkspaceID == nil,
+               !window.hasUnfinishedRestoreExecution
+            {
+                return nil
+            }
+            return state
+        }
     }
 
     func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {

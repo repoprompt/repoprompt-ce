@@ -165,9 +165,10 @@ extension AgentModeViewModel {
                 guard self.captureUnavailableTabRemoval(for: session) == target,
                       let workspace = self.workspaceManager?.activeWorkspace
                 else { return false }
+                let location = WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
                 return ChatDataService.confirmsNoSavedChat(proof, for: target.carrier, workspace: workspace)
                     && AgentSessionDataService.shared.confirmsMissingSavedConversation(
-                        id: target.origin.writer.sessionID, directory: target.origin.directory
+                        id: target.origin.writer.sessionID, location: location
                     )
             },
             detach: {

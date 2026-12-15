@@ -467,7 +467,7 @@ extension PromptViewModel {
             guard manager.workspaces[index].activeComposeTabID == sourceTabID else { return false }
             flushAndSnapshotActiveTab(in: manager, workspaceIndex: index)
             return true
-        case .blank, .preset:
+        case .blank, .foregroundAgentDraft, .preset:
             return false
         }
     }
@@ -502,6 +502,9 @@ extension PromptViewModel {
 
         guard onCreated?(newTab) ?? true else { return .failed }
         manager.workspaces[index].composeTabs.append(newTab)
+        if newTab.activeAgentSessionID == nil {
+            manager.recordLocalUnpublishedComposeTab(newTab.id, workspaceID: workspace.id)
+        }
         await withComposeTabActivationSnapshotSuspended(targetTabID: newTab.id, manager: manager) {
             manager.workspaces[index].activeComposeTabID = newTab.id
             setActiveComposeTabID(newTab.id)
@@ -532,7 +535,7 @@ extension PromptViewModel {
     func createBlankComposeTab(
         createAgentSession: Bool = false,
         schedulesWorkspaceSave: Bool = true,
-        onBlankTabCreated: (@MainActor (ComposeTabState) -> Bool)? = nil,
+        onAgentDraftCreated: (@MainActor (ComposeTabState) -> Bool)? = nil,
         onAgentSessionCreated: (@MainActor (ComposeTabState, AgentSessionCreationClaim) -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         let creation: AgentSessionCreationClaim?
@@ -543,29 +546,28 @@ extension PromptViewModel {
             creation = nil
         }
         return await createComposeTab(
-            strategy: .blank, freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave
+            strategy: creation == nil && onAgentDraftCreated != nil ? .foregroundAgentDraft : .blank,
+            freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave
         ) { tab in
             if let creation { return onAgentSessionCreated?(tab, creation) ?? false }
-            return onBlankTabCreated?(tab) ?? true
+            return onAgentDraftCreated?(tab) ?? true
         }
     }
 
     /// Create a fork-duplicate tab in the background (without switching to it).
     /// Copies all compose tab state (selection, prompt, expansions, overrides, etc.)
     /// but replaces agent and chat bindings so the forked tab gets fresh sessions.
-    /// A creation owner may provide its allocated Agent identity before the tab is published.
+    /// The fork stays unbound until its transcript writer acknowledges the first save.
     /// - Parameter sourceTabID: The specific tab to duplicate. Avoids racing with active-tab changes.
     @MainActor
     func createBackgroundForkComposeTab(
         sourceTabID: UUID, named name: String? = nil,
-        freshAgentSessionID: UUID? = nil,
         schedulesWorkspaceSave: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ComposeTabState? {
         await createBackgroundComposeTab(
             strategy: .forkDuplicate(sourceTabID: sourceTabID), name: name,
-            freshAgentSessionID: freshAgentSessionID,
             schedulesWorkspaceSave: schedulesWorkspaceSave,
             isMutationContextCurrent: isMutationContextCurrent,
             onCreated: onCreated
@@ -638,6 +640,8 @@ extension PromptViewModel {
         // Append but do NOT change activeComposeTabID
         guard onCreated?(newTab) ?? true else { return nil }
         manager.workspaces[index].composeTabs.append(newTab)
+        // Background creation has its own publication and rollback owner. Only
+        // foreground additions participate in the unsaved-draft overlay.
         // Keep existing active tab; just sync lists
         refreshComposeTabsFromWorkspace(manager.workspaces[index])
 

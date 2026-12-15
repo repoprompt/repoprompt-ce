@@ -268,12 +268,15 @@ package final class CodexExecAgentProvider: HeadlessAgentProvider {
                                         print("[DEBUG] CodexExec: Starting stream with timeout 6000s")
                                     }
 
-                                    let pidCallbacks = try await self.host.pidCallbacks(runID: context.runID, replacingProcess: attemptNumber > 1)
+                                    let attemptBinding = try await self.host.attemptLaunchBinding(runID: context.runID, replacingProcess: attemptNumber > 1)
+                                    let pidCallbacks = attemptBinding.pidCallbacks
+                                    let launchArgs = args + attemptBinding.additionalArguments
                                     let stream = try await runner.runStreaming(
-                                        args: args,
+                                        args: launchArgs,
                                         stdin: combinedPrompt,
                                         outputMode: .none,
                                         timeout: 6000,
+                                        additionalEnvironment: attemptBinding.additionalEnvironment,
                                         onProcessStarted: pidCallbacks.started,
                                         onProcessTerminated: pidCallbacks.terminated
                                     )

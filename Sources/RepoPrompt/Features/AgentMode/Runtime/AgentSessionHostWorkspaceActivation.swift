@@ -47,6 +47,7 @@ final class AgentSessionHostWorkspaceActivation {
     private var savedPrompt: (text: String, clearsOverride: Bool)?
     private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
+    private var hostContextWritesByTabID: [UUID: AgentSessionLifecycleAuthority.HostContextWrites] = [:]
     private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
 
@@ -179,7 +180,7 @@ final class AgentSessionHostWorkspaceActivation {
         if let savedTarget {
             guard savedTarget.entry.id == sessionID, savedTarget.tab.id == tabID,
                   !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
-                  let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                  let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
                   var tab = savedTarget.carrier(in: workspace) else { return nil }
             // A different session may be displayed on this carrier. Its title cannot
             // grant or veto automatic naming for the historical session.
@@ -309,7 +310,7 @@ final class AgentSessionHostWorkspaceActivation {
 
     private func admitsWorkspace(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
         guard let savedTarget else { return true }
-        guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes) else { return false }
+        guard let workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document) else { return false }
         return savedTarget.carrier(in: workspace) != nil
     }
 
@@ -370,10 +371,11 @@ final class AgentSessionHostWorkspaceActivation {
         }
         let tabID = command.writer.session.tabID
         guard let context = snapshot.contexts.first(where: { $0.metadata.identity.contextID == tabID }),
-              var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+              var workspace = try? WorkspaceModel.sessionWorkspace(from: snapshot.document),
               !workspace.composeTabsDecodeWasLossy,
               let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+        let previousTab = workspace.composeTabs[index]
         if let title { workspace.composeTabs[index].name = title }
         workspace.composeTabs[index].selection = selection
         if let prompt {
@@ -384,14 +386,39 @@ final class AgentSessionHostWorkspaceActivation {
             }
         }
         let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: snapshot.document.fileURL)
+        // Register before the write: the window can observe the publication before this resumes.
+        let commit = AgentSessionLifecycleAuthority.HostContextCommit(
+            previousTab: previousTab, committedTab: workspace.composeTabs[index]
+        )
+        guard hostContextWritesByTabID[tabID, default: .init()].begin(commit) else {
+            throw AgentHostWorkspaceResources.Failure.contextChanged
+        }
         let outcome = await authority.store.replaceWorkingContext(
             document: document, workspaceRevision: snapshot.revisions.workingRevision, contextRevision: context.revisions.workingRevision,
             connectionID: connectionID, validatesOrigin: validatesOrigin
         )
         // Report the actual commit receipt. A rebind after durable IO cannot roll it back.
         guard outcome.errorCode == nil, let after = outcome.workspace,
-              after.document.contentDigest == document.contentDigest else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+              after.document.contentDigest == document.contentDigest
+        else {
+            hostContextWritesByTabID[tabID]?.finish(commit.id, succeeded: false)
+            if hostContextWritesByTabID[tabID]?.isEmpty == true { hostContextWritesByTabID[tabID] = nil }
+            throw AgentHostWorkspaceResources.Failure.contextChanged
+        }
+        hostContextWritesByTabID[tabID]?.finish(commit.id, succeeded: true)
         return after
+    }
+
+    func hostContextWrites(for tabID: UUID) -> AgentSessionLifecycleAuthority.HostContextWrites? {
+        hostContextWritesByTabID[tabID]
+    }
+
+    func settleHostContextCommits(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for tabID in hostContextWritesByTabID.keys {
+            hostContextWritesByTabID[tabID]?.settle(ids)
+            if hostContextWritesByTabID[tabID]?.isEmpty == true { hostContextWritesByTabID[tabID] = nil }
+        }
     }
 
     enum HostTabNameCommitResult: Equatable {

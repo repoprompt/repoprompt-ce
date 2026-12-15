@@ -143,6 +143,8 @@ package struct AgentDirectRunStartOptions: Equatable {
     package var initialUserItemID: UUID?
     /// Original composer snapshot, separate from provider text containing prepared file bytes.
     package var restorationDraftText: String?
+    /// Captured tags in a queued user turn have not passed the manual send check.
+    package var requiresCompleteTaggedFiles: Bool
 
     package init(
         skipsSlashExpansion: Bool = false,
@@ -156,7 +158,8 @@ package struct AgentDirectRunStartOptions: Equatable {
         localComposerCandidate: UUID? = nil,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         initialUserItemID: UUID? = nil,
-        restorationDraftText: String? = nil
+        restorationDraftText: String? = nil,
+        requiresCompleteTaggedFiles: Bool = false
     ) {
         self.skipsSlashExpansion = skipsSlashExpansion
         self.ignoresPendingHandoff = ignoresPendingHandoff
@@ -170,6 +173,7 @@ package struct AgentDirectRunStartOptions: Equatable {
         self.autoEffortSelection = autoEffortSelection
         self.initialUserItemID = initialUserItemID
         self.restorationDraftText = restorationDraftText
+        self.requiresCompleteTaggedFiles = requiresCompleteTaggedFiles
     }
 
     package var skipsUserAugmentation: Bool {
@@ -307,6 +311,8 @@ package final class AgentRunStartOutcomeRecorder {
     package var claudeWakeCompactionTask: Task<Void, Never>?
     package var claudeWakeCompactionVerified = false
 
+    package var acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]?
+    package var acpInitialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?
     package var dispatchObservation: AgentRunDispatchObservation?
 
     package private(set) var hasRecordedOutcome = false
@@ -315,6 +321,7 @@ package final class AgentRunStartOutcomeRecorder {
     }
 
     package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+    package var recoverRejectedCodexStart: (@MainActor (AgentRunOwnership, String) async -> Void)?
 
     package let allowsStartup: () -> Bool
     private let attemptStarted: ((AgentRunOwnership) -> Void)?

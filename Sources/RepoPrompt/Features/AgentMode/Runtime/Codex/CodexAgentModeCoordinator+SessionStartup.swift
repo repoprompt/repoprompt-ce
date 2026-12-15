@@ -80,7 +80,7 @@ extension CodexAgentModeCoordinator {
         }
         // A companion approval must not survive into an ordinary replacement controller.
         if session.codexControllerFeatureState?.computerUseEnabled == true {
-            session.pendingApproval = nil
+            session.clearPendingApprovals()
             session.pendingPermissionsRequest = nil
             session.pendingMCPElicitationRequest = nil
             session.queuedMCPElicitationRequests.removeAll()
@@ -594,7 +594,8 @@ extension CodexAgentModeCoordinator {
         semanticRunState: AgentSessionRunState? = nil,
         startupClaimToken: UUID? = nil,
         providerLaunchInput: AgentProviderLaunchInput? = nil,
-        startupRouting: StartupRouting? = nil
+        startupRouting: StartupRouting? = nil,
+        handoverStartup: HandoverStartup? = nil
     ) async {
         guard session.operationAdmissionFailureMessage == nil else { return }
         let managedSessionFence = CodexManagedSessionFence.shared
@@ -675,7 +676,8 @@ extension CodexAgentModeCoordinator {
                     semanticRunState: semanticRunState,
                     startupClaimToken: claimToken,
                     providerLaunchInput: providerLaunchInput,
-                    startupRouting: startupRouting
+                    startupRouting: startupRouting,
+                    handoverStartup: handoverStartup
                 )
                 return
             }
@@ -1110,7 +1112,8 @@ extension CodexAgentModeCoordinator {
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken,
                 providerLaunchInput: providerLaunchInput,
-                startupRouting: startupRouting
+                startupRouting: startupRouting,
+                handoverStartup: handoverStartup
             )
             return
         }
@@ -1198,7 +1201,8 @@ extension CodexAgentModeCoordinator {
             await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
             let routingReadinessResumeCandidate = Self.codexResumeCandidate(
                 for: session,
-                skipResumeWhenNoPriorCodexHistory: maySkipResume
+                skipResumeWhenNoPriorCodexHistory: maySkipResume,
+                isLocalHandover: handoverStartup != nil
             )
             let routingReadinessAttemptedResume = Self.isCodexResumeAttempt(routingReadinessResumeCandidate)
             if forIdleNativeCompact {
@@ -1223,7 +1227,8 @@ extension CodexAgentModeCoordinator {
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken,
                 providerLaunchInput: providerLaunchInput,
-                startupRouting: originatingReceipts == nil ? nil : StartupRouting(lease: lease, stopFence: bootstrapStopFenceAtEntry)
+                startupRouting: originatingReceipts == nil ? nil : StartupRouting(lease: lease, stopFence: bootstrapStopFenceAtEntry),
+                handoverStartup: handoverStartup
             )
 
             let pendingStart = pendingCodexStartsByTabID[session.tabID]
@@ -1441,7 +1446,8 @@ extension CodexAgentModeCoordinator {
         let developerInstructions = Self.codexDeveloperInstructionPlan(for: session)
         let resumeCandidate = Self.codexResumeCandidate(
             for: session,
-            skipResumeWhenNoPriorCodexHistory: maySkipResume
+            skipResumeWhenNoPriorCodexHistory: maySkipResume,
+            isLocalHandover: handoverStartup != nil
         )
         let existingRef = resumeCandidate
         guard let startController = session.codexController else { return }
@@ -1504,6 +1510,22 @@ extension CodexAgentModeCoordinator {
                       session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(startController) else { return }
             }
             var effectiveError: Error = error
+            // Keep the last startup RPC separate from any guidance shown in place of its error.
+            var startupError = error
+            var failedGeneration = controllerGenerationAtStart
+            func ownsFailedStart() -> Bool {
+                !Task.isCancelled && bootstrapStopFenceAtEntry.permitsStart(of: session)
+                    && session.runID == runID && session.activeRunAttemptID == runAttemptIDAtEntry
+                    && session.codexControllerGeneration == failedGeneration
+            }
+            func mayRecoverHandover() -> Bool {
+                guard let handoverStartup else { return true }
+                return ownsFailedStart() && handoverStartup.isCurrent()
+            }
+            guard mayRecoverHandover() else {
+                handoverStartup?.failed = true
+                return
+            }
             if session.runState.isActive,
                let runID = session.runID,
                CodexManagedAuthRecoveryClassifier.isRecoverable(message: error.localizedDescription),
@@ -1511,7 +1533,13 @@ extension CodexAgentModeCoordinator {
             {
                 setRunningStatus("Refreshing Codex authentication…", source: .reconnect, session: session, urgent: true)
                 presentationRuntime.requestUIRefresh(for: session, urgent: true)
-                switch await authRecovery.refreshManagedAccount() {
+                let recovery = await authRecovery.refreshManagedAccount()
+                // Refresh can outlive the writer or controller that requested it.
+                guard mayRecoverHandover() else {
+                    handoverStartup?.failed = true
+                    return
+                }
+                switch recovery {
                 case let .requiresUserLogin(guidance):
                     _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required-during-start")
                     effectiveError = AIProviderError.invalidConfiguration(detail: guidance)
@@ -1525,11 +1553,13 @@ extension CodexAgentModeCoordinator {
                         source: "managed-auth-recovery-during-start",
                         preserveRunID: true
                     )
-                    guard let recoveredController = await prepareCodexController() else {
+                    guard let recoveredController = await prepareCodexController(), handoverStartup?.isCurrent() != false else {
+                        handoverStartup?.failed = true
                         // Controller preparation can now abandon after its retirement await when
                         // the run or attempt moved on. That is stale recovery, not an auth failure.
                         return
                     }
+                    failedGeneration = session.codexControllerGeneration
                     do {
                         let recoveredStartResult = try await startCodexNativeSession(
                             controller: recoveredController,
@@ -1576,9 +1606,12 @@ extension CodexAgentModeCoordinator {
                         return
                     } catch {
                         effectiveError = error
+                        startupError = error
                     }
                 }
             }
+            handoverStartup?.failed = true
+            guard mayRecoverHandover() else { return }
             let freshStartFallbackFailure = effectiveError as? CodexFreshStartFallbackFailure
             if let freshStartFallbackFailure {
                 effectiveError = freshStartFallbackFailure.underlyingError
@@ -1628,6 +1661,16 @@ extension CodexAgentModeCoordinator {
                     failureMessage = "Codex native start failed: \(String(detail.prefix(120))). The fresh-thread start outcome is unconfirmed; a new thread may have been created. The original conversation was retained and no user turn was sent."
                 } else {
                     failureMessage = "\(Self.codexNativeSessionFailurePrefix(attemptedResume: attemptedResume)) \(effectiveError.localizedDescription)"
+                }
+                // Only turn/start carries the handover. A definite fresh thread/start refusal
+                // can return it to the composer before the error row changes the source revision.
+                if let handoverStartup, existingRef == nil,
+                   case let CodexAppServerClient.ClientError.requestFailed(failure) = startupError,
+                   failure.method == "thread/start", failure.code != nil, !CodexAppServerClient.isTimeoutError(startupError)
+                {
+                    guard mayRecoverHandover() else { return }
+                    await handoverStartup.reject(failureMessage)
+                    guard ownsFailedStart(), providerLaunchInput?.isCurrent(for: session) != false else { return }
                 }
                 var errorItem = AgentChatItem.error(failureMessage, sequenceIndex: session.nextSequenceIndex)
                 if attemptedResume, isControlPlaneTimeout {

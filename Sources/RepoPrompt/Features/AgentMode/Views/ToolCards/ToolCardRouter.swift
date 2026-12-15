@@ -235,8 +235,19 @@ enum ToolCardRouter {
         case "app_settings":
             return AnyView(AppSettingsResultCard(item: item))
         default:
-            if NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) != nil {
-                return AnyView(NativeToolResultCard(item: item, normalizedToolName: key))
+            if let presentation = NativeToolCardPresentationBuilder.build(item: item, normalizedToolName: key) {
+                let header = ToolCardSingleLineHeader(
+                    iconName: toolIcon(for: key ?? item.toolName),
+                    iconColor: ToolCardAccentResolver.color(for: key ?? item.toolName),
+                    title: presentation.summary.title,
+                    subtitle: nonEmptyToolCardSummary(presentation.summary.inlineSummaryText, fallbackStatusFor: item),
+                    status: ToolCardStatus.fromRenderStatus(presentation.summary.status),
+                    timestamp: item.timestamp
+                )
+                if !presentation.isExpandable, header.status != .running {
+                    return AnyView(ToolCardSummaryRow(header: header).equatable())
+                }
+                return AnyView(NativeToolResultCard(item: item, header: header, isExpandable: presentation.isExpandable))
             }
             return AnyView(UnknownToolResultCard(item: item, title: toolDisplayName(for: normalized ?? item.toolName)))
         }
@@ -786,7 +797,7 @@ struct ToolCallCard: View {
     let oracleOpenContext: AgentOracleOpenContext?
     let showRunScopedToolCancel: Bool
     let cancelActiveToolsAction: (() -> Void)?
-    let sessionLinkTarget: UUID?
+    let subtitleAccessory: AnyView?
 
     init(
         item: AgentChatItem,
@@ -795,7 +806,7 @@ struct ToolCallCard: View {
         oracleOpenContext: AgentOracleOpenContext?,
         showRunScopedToolCancel: Bool = false,
         cancelActiveToolsAction: (() -> Void)? = nil,
-        sessionLinkTarget: UUID? = nil
+        subtitleAccessory: AnyView? = nil
     ) {
         self.item = item
         self.title = title
@@ -803,7 +814,7 @@ struct ToolCallCard: View {
         self.oracleOpenContext = oracleOpenContext
         self.showRunScopedToolCancel = showRunScopedToolCancel
         self.cancelActiveToolsAction = cancelActiveToolsAction
-        self.sessionLinkTarget = sessionLinkTarget
+        self.subtitleAccessory = subtitleAccessory
     }
 
     private var status: ToolCardStatus {
@@ -820,19 +831,15 @@ struct ToolCallCard: View {
     }
 
     private var headerTrailingView: AnyView? {
-        if let sessionLinkTarget {
-            return AnyView(HStack(spacing: 6) {
-                AgentSessionLinkJumpButton(sessionID: sessionLinkTarget)
-                if showsCancelButton, let cancelActiveToolsAction {
-                    ToolCardCancelButton(action: cancelActiveToolsAction)
-                } else {
-                    MessageTimestampText(date: item.timestamp)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.7))
-                }
-            })
-        }
-        return showsCancelButton ? AnyView(ToolCardCancelButton(action: cancelActiveToolsAction!)) : nil
+        guard showsCancelButton, let cancelActiveToolsAction else { return nil }
+        return AnyView(ToolCardCancelButton(action: cancelActiveToolsAction))
+    }
+
+    private var headerInteraction: StaticToolCardContainer<EmptyView>.HeaderInteraction {
+        if let subtitleAccessory { return .subtitleAccessory(subtitleAccessory) }
+        let userInfo = oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext)
+        if let action = agentOraclePopoverAction(userInfo: userInfo) { return .tap(action) }
+        return .none
     }
 
     var body: some View {
@@ -843,9 +850,9 @@ struct ToolCallCard: View {
             subtitle: subtitle,
             status: status,
             timestamp: item.timestamp,
-            showsTimestamp: !showsCancelButton && sessionLinkTarget == nil,
+            showsTimestamp: !showsCancelButton,
             headerTrailingView: headerTrailingView,
-            onTap: agentOraclePopoverAction(userInfo: oracleToolCallPopoverUserInfo(item: item, openContext: oracleOpenContext))
+            headerInteraction: headerInteraction
         ) {
             // Tool calls in progress don't show args by default
             EmptyView()

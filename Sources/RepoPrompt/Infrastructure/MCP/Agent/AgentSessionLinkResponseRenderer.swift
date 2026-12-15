@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // MARK: - Response rendering
@@ -205,6 +206,21 @@ enum AgentSessionLinkResponseRenderer {
         ])
     }
 
+    static func inventoryItemValue(_ item: DomainAgentSessionLinkInventoryItem, createdByYou: Bool) -> Value {
+        var fields: [String: Value] = [
+            "link_id": .string(item.linkID.uuidString),
+            "session_id": .string(item.targetSessionID.uuidString),
+            "name": AgentMCPToolHelpers.stringOrNull(item.displayName),
+            "capabilities": .array(item.capabilityNames.map { .string($0) }),
+            "managed": .bool(item.capabilities.contains(.manage)),
+            "created_by_you": .bool(createdByYou)
+        ]
+        if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: item.targetWorkspaceID, sessionID: item.targetSessionID) {
+            fields["deep_link"] = .string(url.absoluteString)
+        }
+        return .object(fields)
+    }
+
     static func targetEntryValue(
         _ state: DomainAgentSessionLinkTargetState,
         pendingSend projection: AgentSessionLinkPendingSendProjection = .empty
@@ -214,6 +230,9 @@ enum AgentSessionLinkResponseRenderer {
             "snapshot": snapshotValue(state),
             "wait_cursor": .string(state.waitCursor)
         ]
+        if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+            payload["deep_link"] = .string(url.absoluteString)
+        }
         payload.merge(
             pendingSendFields(projection, targetSessionID: state.sessionID)
         ) { _, new in new }
@@ -239,6 +258,23 @@ enum AgentSessionLinkResponseRenderer {
         ]
     }
 
+    static func pollValue(
+        _ states: [DomainAgentSessionLinkTargetState], isSingle: Bool,
+        pendingSends: [UUID: AgentSessionLinkPendingSendProjection], snoozes: [UUID: AgentSessionLinkAutoWakeSnoozeProjection],
+        inspections: [UUID: AgentSessionLinkPendingInteractionInspection], statusWake: Set<DomainAgentSessionLinkReference>
+    ) -> Value {
+        let rows = states.map { state in
+            pollTargetEntryValue(
+                state, pendingSend: pendingSends[state.sessionID] ?? .empty,
+                autoWakeSnooze: snoozes[state.sessionID], managed: inspections[state.sessionID] != nil,
+                statusWake: statusWake.contains(.init(linkID: state.linkID, generation: state.linkGeneration))
+            )
+        }
+        var payload: [String: Value] = isSingle ? rows.first?.objectValue ?? [:] : ["targets": .array(rows)]
+        payload["notice"] = .string(AgentSessionLinkMCPToolService.untrustedContentNotice)
+        return addPendingInteractions(to: .object(payload), inspections: inspections, isSingle: isSingle)
+    }
+
     /// One poll row: the shared target entry plus this observer's own lane policy.
     ///
     /// Kept separate from `targetEntryValue` because `wait` shares that entry and does **not** report
@@ -248,12 +284,16 @@ enum AgentSessionLinkResponseRenderer {
         _ state: DomainAgentSessionLinkTargetState,
         pendingSend projection: AgentSessionLinkPendingSendProjection = .empty,
         autoWakeSnooze: AgentSessionLinkAutoWakeSnoozeProjection?,
-        managed: Bool = false
+        managed: Bool = false,
+        statusWake: Bool = false
     ) -> Value {
         guard case var .object(payload) = targetEntryValue(state, pendingSend: projection) else {
             return targetEntryValue(state, pendingSend: projection)
         }
         payload["auto_wake_snooze"] = autoWakeSnoozeValue(autoWakeSnooze)
+        if statusWake, autoWakeSnooze == nil, state.snapshot.status == .running {
+            payload["status_wake"] = .bool(true)
+        }
         // Observer-local like the snooze: whether *this* observer may act for the user here.
         payload["managed"] = .bool(managed)
         return .object(payload)
@@ -640,6 +680,9 @@ enum AgentSessionLinkResponseRenderer {
             if let state = result.targets.first {
                 payload["snapshot"] = snapshotValue(state)
                 payload["wait_cursor"] = .string(state.waitCursor)
+                if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
+                    payload["deep_link"] = .string(url.absoluteString)
+                }
                 if let managedTargets {
                     payload["managed"] = .bool(managedTargets.contains(state.sessionID))
                 }

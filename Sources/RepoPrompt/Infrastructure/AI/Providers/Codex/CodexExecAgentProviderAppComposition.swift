@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptMCPServer
 import RepoPromptProcess
 
 extension CodexExecAgentConfig {
@@ -142,6 +143,32 @@ private final class CodexExecAppHost: CodexExecAgentHost {
     func pidCallbacks(runID: UUID, replacingProcess: Bool) async throws -> CodexExecPIDCallbacks {
         let callbacks = try await replacingProcess ? retryPID?() ?? expectedPID : expectedPID
         return (started: { await callbacks.register($0, AgentProviderKind.codexMCPClientID, runID) }, terminated: { await callbacks.clear($0, AgentProviderKind.codexMCPClientID, runID) })
+    }
+
+    func attemptLaunchBinding(runID: UUID, replacingProcess: Bool) async throws -> CodexExecAttemptLaunchBinding {
+        let callbacks = try await replacingProcess ? retryPID?() ?? expectedPID : expectedPID
+        let pidCallbacks: CodexExecPIDCallbacks = (
+            started: { await callbacks.register($0, AgentProviderKind.codexMCPClientID, runID) },
+            terminated: { await callbacks.clear($0, AgentProviderKind.codexMCPClientID, runID) }
+        )
+        return .discovery(pidCallbacks: pidCallbacks, runBindingTicket: callbacks.runBindingTicket)
+    }
+}
+
+extension CodexExecAttemptLaunchBinding {
+    static func discovery(pidCallbacks: CodexExecPIDCallbacks, runBindingTicket: String?) -> Self {
+        guard let runBindingTicket else { return .init(pidCallbacks: pidCallbacks) }
+        // Only the variable name belongs in argv. The attempt owns its value, so a retry
+        // cannot inherit an earlier process's ticket from a shared runner configuration.
+        let key = MCPBootstrapProtocol.runBindingTicketEnvironmentKey
+        let server = MCPIntegrationHelper.codexCLIPathComponent(
+            forNormalizedServerName: MCPIntegrationHelper.repoPromptMCPServerName
+        )
+        return .init(
+            pidCallbacks: pidCallbacks,
+            additionalArguments: ["-c", "mcp_servers.\(server).env_vars=[\"\(key)\"]"],
+            additionalEnvironment: [key: runBindingTicket]
+        )
     }
 }
 

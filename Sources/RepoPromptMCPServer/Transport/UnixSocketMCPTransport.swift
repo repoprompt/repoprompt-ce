@@ -15,7 +15,7 @@ import RepoPromptDomainRuntime
 import RepoPromptShared
 
 #if DEBUG
-    private var unixSocketMCPTransportDebugLoggingEnabled = ProcessInfo.processInfo.environment["REPOPROMPT_MCP_DEBUG"] == "1"
+    private let unixSocketMCPTransportDebugLoggingEnabled = ProcessInfo.processInfo.environment["REPOPROMPT_MCP_DEBUG"] == "1"
     private func unixSocketMCPTransportDebugLog(_ message: @autoclosure () -> String) {
         guard unixSocketMCPTransportDebugLoggingEnabled else { return }
         print("[UnixSocketMCPTransport] \(message())")

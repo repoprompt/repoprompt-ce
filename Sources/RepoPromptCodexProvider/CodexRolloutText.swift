@@ -3,8 +3,8 @@ import Foundation
 
 /// Read-only access for RepoPrompt's local command-status reconciliation. Codex owns
 /// every rollout write, including compression and materialization before append.
-enum CodexRolloutText {
-    static func read(atPath path: String) -> String? {
+package enum CodexRolloutText {
+    package static func read(atPath path: String) -> String? {
         let requested = URL(fileURLWithPath: path)
         let plain = path.hasSuffix(".jsonl.zst") ? requested.deletingPathExtension() : requested
         // Codex prefers the plain file if both exist during publication or after resume.

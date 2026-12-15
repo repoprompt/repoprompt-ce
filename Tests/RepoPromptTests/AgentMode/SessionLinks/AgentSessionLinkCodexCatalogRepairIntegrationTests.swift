@@ -715,7 +715,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
         }
 
+        func testKeepAliveOnlyInvitesQuietCloseWithCurrentToolProofAndNoOrdinaryWork() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await self.exerciseLiveDiscovery(w0fProvider: .claudeCode, w2Probe: .periodicQuiet)
+            }
+        }
+
         private enum W2Probe {
+            case periodicQuiet
             case coldCatalogOverlap
             case repeatDisplay(tools: Int)
             case lateMarker
@@ -1391,7 +1398,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 try DiscoveryArtifactCapture.write(beforeDefinitions, name: inbound ? "inbound-before" : (activate ? "activation-before" : "grant-before"))
                 if inbound {
                     let reduced = try XCTUnwrap(beforeDefinitions.first { $0["name"] as? String == MCPWindowToolName.agentSessionLink })
-                    XCTAssertEqual(DiscoveryArtifactCapture.operations(reduced), ["set_waiting_on", "request_attention", "create_lane"])
+                    XCTAssertEqual(DiscoveryArtifactCapture.operations(reduced), ["set_waiting_on", "request_attention", "message_overseer", "create_lane"])
                 }
                 let policy = await manager.debugConnectionPolicyState(for: connection.connectionID)
                 XCTAssertEqual(policy.purpose, .agentModeRun)
@@ -1694,6 +1701,12 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         try await w2CatalogProof(window: window, session: observer, provider: provider, endpoint: endpoint, route: route, runID: runID, withdraw: withdraw, replaced: replaced, ordinaryCandidate: ordinaryCandidate)
                     case .lateAttention:
                         try await w2LateAttention(window: window, session: observer, target: target, endpoint: endpoint)
+                    case .periodicQuiet:
+                        XCTAssertTrue(observer.endRunAttempt(ifCurrent: catalogAttempt, source: "periodic quiet catalog setup settled"))
+                        try await exercisePeriodicQuietHandoff(
+                            window: window, session: observer, endpoint: endpoint, provider: provider, connection: connection,
+                            runID: runID, admittedPolicy: XCTUnwrap(heldPolicy)
+                        )
                     }
                     await cleanup()
                     return
@@ -1706,7 +1719,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 let afterDefinitions = try await provider.definitions(wireCaptureName: inbound ? "inbound-after" : (activate ? "activation-after" : "grant-after"))
                 try DiscoveryArtifactCapture.write(afterDefinitions, name: inbound ? "inbound-after" : (activate ? "activation-after" : "grant-after"))
                 let full = try XCTUnwrap(afterDefinitions.first { $0["name"] as? String == MCPWindowToolName.agentSessionLink })
-                XCTAssertGreaterThan(DiscoveryArtifactCapture.operations(full).count, 3)
+                XCTAssertGreaterThan(DiscoveryArtifactCapture.operations(full).count, 4)
                 if activate {
                     let noLinks = await authority.links(forObserver: observerID)
                     XCTAssertTrue(noLinks.items.isEmpty)
@@ -3195,6 +3208,79 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             } catch {
                 await cleanup()
                 throw error
+            }
+        }
+
+        private func exercisePeriodicQuietHandoff(
+            window: WindowState, session: AgentTabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+            provider: HeldDiscoveryProvider, connection: PersistentMCPTestEndpoint, runID: UUID,
+            admittedPolicy: MCPRunRoutingCleanupReceipt
+        ) async throws {
+            let vm = window.agentModeViewModel
+            let runtime = vm.linkExecutionRuntime
+            let manager = ServerNetworkManager.shared
+            var originalProjection = try XCTUnwrap(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint])
+            let originalLiveness = vm.agentSessionLinkPeriodicObserverIsLive
+            let originalEnabled = session.oversight.periodicIdleWakeEnabled
+            vm.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
+            session.oversight.periodicIdleWakeEnabled = true
+            defer {
+                session.oversight.pendingAutoWake = nil
+                session.oversight.periodicIdleWakeEnabled = originalEnabled
+                vm.agentSessionLinkPeriodicObserverIsLive = originalLiveness
+                vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = originalProjection
+            }
+            session.appendItem(.user("Earlier request", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.assistant("Earlier answer", sequenceIndex: session.nextSequenceIndex))
+            session.runState = .completed
+            vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
+            for (hasCatalog, hasWork) in [(false, false), (true, true), (true, false)] {
+                let owner = session.beginRunAttempt(source: "periodic-quiet-fixture")
+                try renewFixtureAttempt(owner, session: session, host: vm.runtimeHost, connectionID: connection.connectionID, policy: admittedPolicy)
+                if !hasCatalog {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape(copies: 0))
+                    _ = try await provider.listTools()
+                    vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = originalProjection
+                } else {
+                    await manager.debugSetReturnedCatalogToolsForTesting(Self.w0fReturnedShape())
+                    _ = try await provider.listTools()
+                    try await w3RequireCurrentCatalog(vm: vm, session: session, label: "periodic-quiet-before-input")
+                    originalProjection = try XCTUnwrap(vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint])
+                }
+                let wakeID = UUID()
+                let dispatch = AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID())
+                session.oversight.pendingAutoWake = .init(
+                    wakeID: wakeID, observerEndpoint: endpoint, queueEpoch: nil, queueRevision: 0,
+                    wakeFingerprint: nil, admissionBasis: .periodic, attemptedFingerprint: nil,
+                    physicalOutcome: .notAttempted, phase: .preparingDispatch, task: nil
+                )
+                let context = AgentSessionLinkDispatchContext(session: session, dispatchID: dispatch)
+                XCTAssertTrue(context.isPeriodic)
+                let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: nil)
+                XCTAssertTrue(runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: session, dispatchID: dispatch))
+                if hasWork {
+                    session.noteAcceptedTaskInput()
+                }
+                let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatch, claim: nil, proof: proof)
+                let expectedQuiet = hasCatalog && !hasWork
+                XCTAssertFalse(released.mustAbortDispatch)
+                XCTAssertNil(released.claim)
+                XCTAssertEqual(
+                    released.message(AgentMessage(systemPrompt: "fixture", userMessage: AgentSessionLinkExecutionRuntime.periodicWakeMessage)).userMessage.contains("Nothing needed? Call self_noop, then reply briefly."),
+                    expectedQuiet
+                )
+                XCTAssertEqual(session.quietLedger.routineWakeID(owner: owner), expectedQuiet ? wakeID : nil)
+                runtime.acceptAgentSessionLinkDispatch(session: session, context: context, claim: nil)
+                XCTAssertNil(session.oversight.pendingAutoWake)
+                if expectedQuiet {
+                    try await w2RegisteredTerminal(
+                        window: window, session: session, connection: connection, runID: runID,
+                        delayed: false, nativeResult: true, closing: false, leading: false,
+                        cancel: false, w3Owner: owner
+                    )
+                } else {
+                    XCTAssertTrue(session.endRunAttempt(ifCurrent: owner, source: "periodic-quiet-fixture"))
+                }
             }
         }
 

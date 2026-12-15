@@ -202,6 +202,7 @@ package struct AgentRunInteractionHooks {
     package let cancelPendingApproval: (AgentTabSession) -> Void
     package let cancelPendingApplyEditsReview: (AgentTabSession, String) -> Void
     package let cancelPendingWorktreeMergeReview: (AgentTabSession, String) -> Void
+    package let publishPendingApprovalChange: (AgentTabSession) -> Void
     package var drainPendingEffects: (AgentTabSession) async -> Void
 
     package init(
@@ -209,12 +210,14 @@ package struct AgentRunInteractionHooks {
         cancelPendingApproval: @escaping (AgentTabSession) -> Void,
         cancelPendingApplyEditsReview: @escaping (AgentTabSession, String) -> Void,
         cancelPendingWorktreeMergeReview: @escaping (AgentTabSession, String) -> Void,
+        publishPendingApprovalChange: @escaping (AgentTabSession) -> Void = { _ in },
         drainPendingEffects: @escaping (AgentTabSession) async -> Void = { _ in }
     ) {
         self.cancelPendingQuestion = cancelPendingQuestion
         self.cancelPendingApproval = cancelPendingApproval
         self.cancelPendingApplyEditsReview = cancelPendingApplyEditsReview
         self.cancelPendingWorktreeMergeReview = cancelPendingWorktreeMergeReview
+        self.publishPendingApprovalChange = publishPendingApprovalChange
         self.drainPendingEffects = drainPendingEffects
     }
 }
@@ -484,7 +487,10 @@ package struct AgentRunCoreHooks {
                 session.items.last(where: { $0.kind == .user })?.id
             },
             queuedFollowUp: {
-                session.pendingInstructions.first?.providerText
+                guard let first = session.pendingInstructions.first else { return nil }
+                // The native fallback queue owns ordinary retries for this provider.
+                guard session.selectedAgent != .codexExec || first.queuedTurn != nil else { return nil }
+                return first
             },
             setFollowUpPending: { pending in
                 session.mcpFollowUpRunPending = pending
@@ -493,6 +499,7 @@ package struct AgentRunCoreHooks {
                 guard !session.pendingInstructions.isEmpty else { return nil }
                 return session.pendingInstructions.removeFirst()
             },
+            preservesStaleQueuedInput: { session.pendingInstructions.first?.canDeliverThroughInstructionWait == false },
             appendError: { errorText in
                 session.appendItem(
                     AgentChatItem.error(

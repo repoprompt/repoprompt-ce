@@ -4,10 +4,40 @@ import Foundation
 import XCTest
 
 final class ProcessLauncherSignalDispositionTests: XCTestCase {
+    func testWorkingDirectoryErrorsExplainThePathAndPreservePOSIXFailure() throws {
+        let path = "/projects/My Project"
+        for code in [ENOENT, ENOTDIR] {
+            let error = ProcessLauncherError.changeDirectoryFailed(path: path, errno: code)
+            let description = try XCTUnwrap(error.errorDescription)
+            XCTAssertEqual((error as Error).localizedDescription, description)
+            XCTAssertTrue(description.contains(path))
+            XCTAssertTrue(description.contains("moved or deleted"))
+            XCTAssertTrue(description.contains(code == ENOENT ? "find" : "no longer a folder"))
+            XCTAssertEqual(error.processLaunchFailure.domain, NSPOSIXErrorDomain)
+            XCTAssertEqual(error.processLaunchFailure.code, Int(code))
+        }
+    }
+
+    func testSpawnDistinguishesMissingWorkingDirectoryFromMissingCommand() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        XCTAssertThrowsError(try ProcessLauncher.spawn(command: "/usr/bin/true", arguments: [], environment: [:], workingDirectory: missing, allowsProviderProcessLaunchForTesting: true)) { error in
+            guard case ProcessLauncherError.changeDirectoryFailed(let path, ENOENT) = error else { return XCTFail("Unexpected error: \(error)") }
+            XCTAssertEqual(path, missing)
+        }
+        XCTAssertThrowsError(try ProcessLauncher.spawn(command: missing, arguments: [], environment: [:], workingDirectory: "/", allowsProviderProcessLaunchForTesting: true)) { error in
+            guard case ProcessLauncherError.spawnFailed(ENOENT) = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
     func testPTYKeepsLaunchPolicyAndTerminalDescriptorsAndBoundedCleanup() async throws {
         XCTAssertThrowsError(try ProcessLauncher.spawnPTY(command: "/bin/true", arguments: [], environment: [:], workingDirectory: "/tmp"))
-        let child = try ProcessLauncher.spawnPTY(command: "/bin/sh", arguments: ["-c", "test -t 0 && test -t 1 && test -t 2 && printf RPCE_PTY_OK; sleep 10"],
-            environment: ["PATH": "/usr/bin:/bin"], workingDirectory: "/tmp", allowsProviderProcessLaunchForTesting: true)
+        let child = try ProcessLauncher.spawnPTY(
+            command: "/bin/sh",
+            arguments: ["-c", "test -t 0 && test -t 1 && test -t 2 && printf RPCE_PTY_OK; sleep 10"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            workingDirectory: "/tmp",
+            allowsProviderProcessLaunchForTesting: true
+        )
         XCTAssertEqual(child.processGroupID, child.pid)
         var bytes = Data()
         var buffer = [UInt8](repeating: 0, count: 1024)

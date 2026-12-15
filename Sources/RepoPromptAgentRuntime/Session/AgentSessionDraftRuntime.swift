@@ -13,6 +13,18 @@ package final class AgentSessionDraftRuntime {
         self.scope = scope
     }
 
+    /// A dequeued turn can be refused after the scope has fenced new starts. Put it
+    /// ahead of its still-queued siblings and leave the retiring editor untouched.
+    @discardableResult
+    package func recoverRetiringTurn(_ instruction: AgentRunPendingInstruction, for session: AgentTabSession) -> Bool {
+        guard let scope, scope.isRetiring, scope.membership(of: session)?.isCurrent == true,
+              let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity,
+              let draft = AgentQueuedDraft(instruction) else { return false }
+        session.composerState.recoveredQueue.insert(draft, at: 0)
+        session.isDirty = true
+        return true
+    }
+
     package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
         .init(
             restoreDraftText: { [self] session, text, message, strategy in
@@ -33,6 +45,55 @@ package final class AgentSessionDraftRuntime {
         )
     }
 
+    /// Keep the user's own files and workflow associated with the undelivered
+    /// instruction. A reused tab cannot inherit another binding's draft.
+    package static func restoreLocalFollowUpInputs(_ session: AgentTabSession) -> [String] {
+        let pending = session.pendingInstructions.filter {
+            $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
+        }
+        let turns = pending.compactMap(\.queuedTurn)
+        let segments = pending.flatMap(\.localACPSegments)
+        let tagged = pending.flatMap { instruction in
+            instruction.queuedTurn?.tags ?? instruction.localACPSegments.flatMap(\.taggedFileAttachments)
+        }
+        if restoreAttachments(
+            session: session, attachments: segments.flatMap(\.attachments), taggedFiles: tagged
+        ) || !turns.isEmpty {
+            session.isDirty = true
+        }
+        let local = pending.filter { $0.restorableDraftText != nil }
+        if local.count == 1, let turn = turns.first,
+           session.selectedWorkflow == nil, session.userWorkflowSelectionMutationGeneration == turn.workflowGeneration
+        {
+            session.selectedWorkflow = turn.workflow
+            return local.compactMap(\.restorableDraftText)
+        }
+        return local.compactMap { instruction in
+            AgentQueuedDraft(instruction)?.reviewText(selecting: nil) ?? instruction.restorableDraftText
+        }
+    }
+
+    /// Prepend undelivered files in submission order without replacing newer chips.
+    package static func restoreAttachments(
+        session: AgentTabSession, attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment]
+    ) -> Bool {
+        guard !attachments.isEmpty || !taggedFiles.isEmpty else { return false }
+        var changed = false
+        var existingImages = Set(session.pendingFileAttachments.map(\.id))
+        let restoredImages = attachments.filter { existingImages.insert($0.id).inserted }
+        if !restoredImages.isEmpty {
+            session.pendingFileAttachments = restoredImages + session.pendingFileAttachments
+            changed = true
+        }
+        var existingPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
+        let restoredFiles = taggedFiles.filter { existingPaths.insert($0.relativePath).inserted }
+        if !restoredFiles.isEmpty {
+            session.pendingTaggedFileAttachments = restoredFiles + session.pendingTaggedFileAttachments
+            changed = true
+        }
+        return changed
+    }
+
     /// Recovery belongs to the original runtime, even with no attached composer. A recycled tab
     /// object must never receive the rejected input's draft, attachments, or workflow.
     @discardableResult
@@ -43,19 +104,7 @@ package final class AgentSessionDraftRuntime {
     ) -> Bool {
         guard let scope, let membership = scope.membership(of: session) else { return false }
         let originalWorkflowGeneration = session.userWorkflowSelectionMutationGeneration
-        var changed = false
-        let existingImages = Set(session.pendingFileAttachments.map(\.id))
-        let restoredImages = attachments.filter { !existingImages.contains($0.id) }
-        if !restoredImages.isEmpty {
-            session.pendingFileAttachments = restoredImages + session.pendingFileAttachments
-            changed = true
-        }
-        let existingPaths = Set(session.pendingTaggedFileAttachments.map(\.relativePath))
-        let restoredFiles = taggedFiles.filter { !existingPaths.contains($0.relativePath) }
-        if !restoredFiles.isEmpty {
-            session.pendingTaggedFileAttachments = restoredFiles + session.pendingTaggedFileAttachments
-            changed = true
-        }
+        var changed = Self.restoreAttachments(session: session, attachments: attachments, taggedFiles: taggedFiles)
         if let workflow, let workflowMutationGeneration,
            session.userWorkflowSelectionMutationGeneration == workflowMutationGeneration,
            session.selectedWorkflow == nil
@@ -96,7 +145,14 @@ package final class AgentSessionDraftRuntime {
     package func write(tabID: UUID, text: String) {
         if let scope, let session = scope.sessions[tabID] {
             let previous = session.draftText
-            if previous != text { session.draftText = text }
+            if previous != text {
+                let editingRecovery = !session.composerState.recoveredQueue.isEmpty
+                session.draftText = text
+                if editingRecovery {
+                    session.isDirty = true
+                    scope.persistence.scheduleSave(for: session)
+                }
+            }
             scope.presentation.draftChanged(session, previousText: previous)
         } else if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             pendingTabDrafts.removeValue(forKey: tabID)

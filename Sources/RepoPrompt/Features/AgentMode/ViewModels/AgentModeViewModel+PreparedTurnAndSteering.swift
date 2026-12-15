@@ -283,6 +283,7 @@ extension AgentModeViewModel {
         providerSwitchPreparation: AgentProviderSwitchSendPreparation? = nil,
         providerSwitchClaim: AgentComposerSubmitClaim? = nil,
         preparedTaggedInput: String? = nil,
+        consumesComposerState: Bool = true,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
         if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
@@ -501,7 +502,7 @@ extension AgentModeViewModel {
                         managedTurn: managedTurn, stopFence: capturedStop, isLocalComposerInput: isLocalComposerInput,
                         remoteInterviewFirst: remoteInterviewFirst,
                         providerSwitchPreparation: preparation, providerSwitchClaim: claim,
-                        preparedTaggedInput: preparedInput
+                        preparedTaggedInput: preparedInput, consumesComposerState: consumesComposerState
                     )
                     if result == .submitted, ownsClaim, isLocalComposerInput { clearComposerDraftIfUnchanged(for: claim) }
                     return result
@@ -509,6 +510,9 @@ extension AgentModeViewModel {
             }
             scheduledProviderSwitchSubmission?(task)
             return .submitted // Existing sync ingress means scheduled; claimed/MCP callers await it.
+        }
+        if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: canonicalHost?.scope.linkExecution ?? linkExecutionRuntime) {
+            return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         }
         // Original attachments remain on the row and in every recovery snapshot. Only the
         // provider-facing list is consumed: prepared bytes must not be read a second time.
@@ -520,7 +524,7 @@ extension AgentModeViewModel {
                 return .blocked(message: AgentSessionLinkSendFailure.providerHandoverNeedsReview.message)
             }
         }
-        if !canonicalLocalDispatch, providerSwitchPreparation != nil || preparedTaggedInput != nil {
+        if consumesComposerState, !canonicalLocalDispatch, providerSwitchPreparation != nil || preparedTaggedInput != nil {
             if isLocalComposerInput {
                 if session.userWorkflowSelectionMutationGeneration == restorationSelectedWorkflowMutationGeneration {
                     session.selectedWorkflow = nil
@@ -585,7 +589,7 @@ extension AgentModeViewModel {
                     autoEffortSelection: autoEffortSelection, routerAudit: routerAudit, autoEffortAudit: autoEffortAudit,
                     repromptAudit: repromptAudit, steeringMessage: steeringMessage, skipsSlashExpansion: providerSkipsSlashExpansion,
                     registersLocalComposerOrigin: registersLocalComposerOrigin,
-                    consumesPreparedAttachments: true,
+                    consumesPreparedAttachments: consumesComposerState,
                     stopFence: stopFence, providerSwitchPreparation: providerSwitchPreparation
                 ),
                 claim: claim, host: originalHost,
@@ -679,7 +683,7 @@ extension AgentModeViewModel {
         persistenceRuntime.scheduleSave(for: session)
 
         @MainActor func recoverRejectedPreparedTurn(draftText: String, message: String) {
-            guard preparedTurnIsCurrent(),
+            guard preparedTurnIsCurrent(), session.composerStartCancellation?.isWithdrawn != true,
                   restoreRejectedManualSubmissionComposerState(
                       repromptedText: repromptedText, tabID: tabID, session: session,
                       draftText: draftText, attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
@@ -1029,7 +1033,7 @@ extension AgentModeViewModel {
                     recoverRejectedPreparedTurn(draftText: draftText, message: Self.staleComposerSubmitTargetMessage)
                     return
                 }
-                await startAgentRun(
+                let outcome = await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,
                     attachments: attachmentsToSend,
@@ -1039,6 +1043,9 @@ extension AgentModeViewModel {
                     directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
+                if case let .preDispatchRejected(message)? = outcome, isLocalComposerInput, !attachmentsToSend.isEmpty, composerStart?.isWithdrawn != true {
+                    recoverRejectedPreparedTurn(draftText: composerStart?.didRestoreDraft == true ? "" : restorationDraftText, message: message)
+                }
             }
         } else if case let .steer(steering) = route {
             #if DEBUG

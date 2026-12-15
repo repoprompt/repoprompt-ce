@@ -1517,7 +1517,7 @@ extension ServerNetworkManager {
             return cachedRunID
         }
 
-        let resolved = await { @MainActor () -> (runID: UUID, identity: MCPHostRouteIdentity)? in
+        let resolved = await { @MainActor () -> (runID: UUID, identity: MCPHostRouteIdentity, ownership: MCPRunRoutingCleanupReceipt.MappingOwnership?)? in
             for owner in await Self.liveRouteOwners() {
                 guard let candidateRunID = owner.runRouteBindings.connectionIDToRunID[connectionID],
                       let runID = Self.validatedLiveRunID(
@@ -1526,21 +1526,22 @@ extension ServerNetworkManager {
                           connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID,
                           connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID
                       ),
-                      owner.identity.kind != .independent
-                      || owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
+                      owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
                 else {
                     continue
                 }
-                return (runID, owner.identity)
+                return (runID, owner.identity, owner.runRouteBindings.cleanupOwnership(for: connectionID))
             }
             return nil
         }()
-        guard let resolved else {
+        guard let resolved, resolved.ownership?.isConsumed != true else {
             connectionLog("runIDForConnection: no run mapping found for connection \(connectionID)")
             return nil
         }
 
-        if resolved.identity.kind != .independent {
+        // Only the policy owner can publish or clear its actor-side cache. A
+        // fallback lookup suspended across teardown must not recreate that cache.
+        if resolved.identity.kind != .independent, resolved.ownership == nil {
             setConnectionRunID(resolved.runID, for: connectionID)
             presentationWindowByRun[resolved.runID] = resolved.identity.routeID
         }
@@ -1637,6 +1638,14 @@ extension ServerNetworkManager {
             else { return nil }
             return .init(connectionID: connectionID, endpoint: endpoint)
         }
+    }
+
+    func overseerWorkspaceOpenRouteToken(
+        runID: UUID, windowID: Int, tabID: UUID
+    ) async -> AgentSessionLinkRunCatalogRouteToken? {
+        guard let token = await authoritativeRunCatalogRouteToken(runID: runID, windowID: windowID, tabID: tabID),
+              let state = runPolicyStateByRunID[runID], state.taskLabelKind != .explore else { return nil }
+        return token
     }
 
     /// Returns exact actor-owned route/policy/connection proof, independently of catalog discovery.

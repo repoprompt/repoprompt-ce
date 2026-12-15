@@ -13,6 +13,13 @@ extension ACPIntegratedAgentModeRunner {
     @MainActor
     final class ToolTrackingState {
         fileprivate var controllerByTabID: [UUID: AgentToolTrackingController] = [:]
+        fileprivate var ownerByTabID: [UUID: AgentRunOwnership] = [:]
+
+        func tracker(for tabID: UUID, ownership: AgentRunOwnership, runID: UUID) -> AgentToolTrackingController? {
+            guard ownerByTabID[tabID] == ownership, runIDByTabID[tabID] == runID else { return nil }
+            return controllerByTabID[tabID]
+        }
+
         fileprivate var runIDByTabID: [UUID: UUID] = [:]
         fileprivate let correlation = ACPToolCorrelationState()
     }
@@ -82,38 +89,66 @@ extension ACPIntegratedAgentModeRunner {
         runID: UUID,
         clientNameHint: String
     ) async {
-        guard session.runID == runID, session.runState.isActive else { return }
+        guard let owner = session.activeRunOwnership,
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+              session.runState.isActive
+        else { return }
         #if DEBUG
             print("[ACPAgentRunToolTracking] ACP startToolTracking session=\(session.activeAgentSessionID?.uuidString ?? "nil") tab=\(session.tabID.uuidString) agent=\(session.selectedAgent.rawValue) runID=\(runID.uuidString) clientHint=\(clientNameHint)")
         #endif
+        let previousController = toolTrackingState.controllerByTabID[session.tabID]
         resetACPToolCorrelation(for: session.tabID)
         toolTrackingState.runIDByTabID[session.tabID] = runID
-        let controller = toolTrackingState.controllerByTabID[session.tabID] ?? {
-            let c = AgentToolTrackingController()
-            toolTrackingState.controllerByTabID[session.tabID] = c
-            return c
-        }()
+        toolTrackingState.ownerByTabID[session.tabID] = owner
+        let controller = AgentToolTrackingController()
+        toolTrackingState.controllerByTabID[session.tabID] = controller
+        let isTrackerCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak session, weak controller] in
+            guard let self, let session, let controller else { return false }
+            return session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                && toolTrackingState.controllerByTabID[session.tabID] === controller
+                && toolTrackingState.ownerByTabID[session.tabID] == owner
+        }
+        if let previousController {
+            await previousController.stopTracking()
+            guard isTrackerCurrent() else { return }
+        }
+        let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
+            { [weak session] in
+                guard let session, isTrackerCurrent() else { return }
+                session.quietLedger.noteOccurrence(owner: owner)
+            }
+        } else {
+            nil
+        }
         await controller.startTracking(
             runID: runID,
+            attemptID: owner.attemptID,
             clientNameHint: clientNameHint,
             onCalled: { [weak self, weak session] invocationID, toolName, args in
-                guard let self, let session else { return }
+                guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolCall(invocationID: invocationID, toolName: toolName, args: args, session: session)
             },
             onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
-                guard let self, let session else { return }
+                guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
-            }
+            },
+            onOrdinaryActivity: ordinaryActivity
         )
+        if !isTrackerCurrent() {
+            await controller.stopTracking()
+        }
     }
 
     func prepareToolTrackingTeardown(
         for session: AgentTabSession,
+        matchingOwnership: AgentRunOwnership? = nil,
         matchingRunID: UUID? = nil
     ) -> AgentRunAttemptTerminalResources.Teardown? {
         if let matchingRunID, toolTrackingState.runIDByTabID[session.tabID] != matchingRunID {
             return nil
         }
+        if let matchingOwnership, toolTrackingState.ownerByTabID[session.tabID] != matchingOwnership { return nil }
+        toolTrackingState.ownerByTabID.removeValue(forKey: session.tabID)
         toolTrackingState.runIDByTabID.removeValue(forKey: session.tabID)
         guard let controller = toolTrackingState.controllerByTabID.removeValue(forKey: session.tabID) else { return nil }
         resetACPToolCorrelation(for: session.tabID)
@@ -160,12 +195,20 @@ extension ACPIntegratedAgentModeRunner {
         return (argsJSON, storedToolName, resolvedInvocationID)
     }
 
+    private func noteAntigravityHostTool(_ session: AgentTabSession) {
+        guard let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
+              let runID = toolTrackingState.runIDByTabID[session.tabID],
+              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
+        session.quietLedger.noteOccurrence(owner: owner)
+    }
+
     private func handleTrackerToolCall(
         invocationID: UUID,
         toolName: String,
         args: [String: Value]?,
         session: AgentTabSession
     ) {
+        noteAntigravityHostTool(session)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         #if DEBUG
@@ -228,6 +271,7 @@ extension ACPIntegratedAgentModeRunner {
         isError: Bool,
         session: AgentTabSession
     ) {
+        noteAntigravityHostTool(session)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         #if DEBUG
@@ -570,6 +614,20 @@ extension ACPIntegratedAgentModeRunner {
                 continuation.finish()
             }
             _ = await consumeEvents(stream, session: session, runID: runID, runAttemptID: owner.attemptID)
+        }
+
+        func testSettleQuietReplay(
+            session: AgentTabSession, runID: UUID, owner: AgentRunOwnership, controller: ACPAgentSessionController,
+            replay: () async -> Void
+        ) async {
+            await startToolTracking(for: session, runID: runID, clientNameHint: "antigravity")
+            await replay()
+            await finalize(
+                session: session, runID: runID, runAttemptID: owner.attemptID, controller: controller,
+                attachmentReservationID: nil, terminalState: .completed, errorText: nil,
+                notifyTurnComplete: true, shouldShutdownController: false
+            )
+            await prepareToolTrackingTeardown(for: session, matchingRunID: runID)?()
         }
 
         func testRetireToolCorrelation(tabID: UUID) {

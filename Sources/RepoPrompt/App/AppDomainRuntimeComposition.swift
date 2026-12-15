@@ -338,7 +338,9 @@ final class AppGlobalMCPServiceComposition {
     }
 
     /// Single process listener shared by explicit app startup and independent provider hosts.
-    static let transport = MCPService()
+    static let transport = MCPService(onPendingApproval: {
+        Task { @MainActor in WindowStatesManager.shared.scheduleMCPApprovalHostUpdate() }
+    })
 
     static let shared = AppGlobalMCPServiceComposition(
         runtime: AppDomainRuntimeComposition.shared.runtime,
@@ -361,7 +363,7 @@ final class AppGlobalMCPServiceComposition {
 
     private let networkManager: ServerNetworkManager
     private let appSettingsService: AppSettingsMCPService
-    private let windowRoutingService: WindowRoutingService
+    let windowRoutingService: WindowRoutingService
     private var registrationHandles: RegistrationHandles?
     private let registrationAttempt = SharedRegistrationAttempt<RegistrationHandles>()
     private var status: RegistrationStatus = .idle
@@ -460,7 +462,9 @@ final class AppGlobalMCPServiceComposition {
         status = .registering
         let attempt = registrationAttempt.start {
             @MainActor [runtime, networkManager, appSettingsService, windowRoutingService] in
+            MCPCanonicalToolSchemaCache.startPreparing()
             try await runtime.start()
+            await MCPCanonicalToolSchemaCache.prepareForUse()
             await windowRoutingService.prepareDomainTools()
             let appSettingsTools = await appSettingsService.tools
             let windowRoutingTools = await windowRoutingService.tools

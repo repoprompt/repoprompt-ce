@@ -3301,7 +3301,7 @@ private actor WorktreeTeardownNativeController: NativeAgentRuntimeControlling {
                 let workspaceID = driver.fixture.workspace.id
                 let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
                 let snapshot = try XCTUnwrap(canonical)
-                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                var workspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
                 let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
                 let sessionID = UUID()
                 workspace.composeTabs[index].activeAgentSessionID = sessionID
@@ -3431,7 +3431,7 @@ private actor WorktreeTeardownNativeController: NativeAgentRuntimeControlling {
                 let workspaceID = driver.fixture.workspace.id
                 let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
                 let snapshot = try XCTUnwrap(canonical)
-                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                var workspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
                 let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
                 let sessionID = UUID()
                 workspace.composeTabs[index].activeAgentSessionID = sessionID

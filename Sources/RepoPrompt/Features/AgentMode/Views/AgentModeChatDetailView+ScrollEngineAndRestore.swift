@@ -334,13 +334,12 @@ extension AgentModeChatDetailView {
                 return
             }
             let driver = SwiftUITranscriptScrollDriver(proxy: proxy)
-            let complete = {
+            let place = {
                 _ = markPendingBottomScrollOutcomeExecutedIfNeeded(for: intent.reason)
                 #if DEBUG
                     recordStressSnapBackIfNeeded(intent)
                 #endif
                 perform(intent, with: driver)
-                finish()
             }
             // Keep mounted pinned maintenance off the reveal path. A streaming restore still
             // needs a tail layout witness: the lazy stack can revise its initial bottom offset
@@ -362,7 +361,7 @@ extension AgentModeChatDetailView {
                         revisionFence: .init(revision: capturedPresentationRevision, allowsRevisionMismatch: intent.allowsRevisionMismatch)
                     ),
                     restoreToken: restoreToken,
-                    move: { driver.revealBottomEntry(id: $0, animated: intent.isAnimated) }, complete: complete
+                    move: { driver.revealBottomEntry(id: $0, animated: intent.isAnimated) }, place: place, finish: finish
                 )
             } else {
                 if isActiveStreamingSessionSwitchRestore,
@@ -371,7 +370,8 @@ extension AgentModeChatDetailView {
                 {
                     driver.revealBottomEntry(id: bottomRevealScrollID(for: entry), animated: intent.isAnimated)
                 }
-                complete()
+                place()
+                finish()
             }
         })
     }
@@ -563,6 +563,13 @@ extension AgentModeChatDetailView {
 
     func recordRehydrateLayoutSampleAfterProgrammaticSettle() {
         guard isRehydrateRestoreActive else { return }
+        // Legacy scroll views have no geometry callback. Modern views can
+        // already be at the bottom and emit no change after the final move,
+        // but a timer alone must not certify the default zero-sized viewport.
+        if #available(macOS 15.0, *), !AgentTranscriptRehydrateRestoreLayoutPolicy.hasValidLayoutSample(scrollMetrics) {
+            cancelRehydrateRestore()
+            return
+        }
         recordCurrentRehydrateLayoutSample()
     }
 
@@ -1473,22 +1480,13 @@ extension AgentModeChatDetailView {
             presentationRevision: currentRevision,
             layoutPassToken: rehydrateLayoutPassToken
         )
-        if runInteractionSnapshot.runState.isActive {
-            // While actively streaming after a tab switch, lazy chunks expanding to their
-            // measured heights can require multiple fast hops to converge to live bottom
-            // even within a single presentation revision.
-            guard scrollEngine.rehydrate.settledLiveBottomRetryCount < 4 else {
-                debugLog("continueRehydrateRestoreIfNeeded reached active streaming retry cap", details: "presentationRevision=\(currentRevision)")
-                return false
-            }
-            scrollEngine.rehydrate.settledLiveBottomRetryCount += 1
-        } else {
-            guard lastSettledRehydrateRetryKey != retryKey else {
-                debugLog("continueRehydrateRestoreIfNeeded skipped duplicate settled retry", details: "presentationRevision=\(currentRevision)")
-                return false
-            }
+        guard scrollEngine.rehydrate.claimSettledBottomRetry(
+            for: retryKey, isStreaming: runInteractionSnapshot.runState.isActive
+        ) else {
+            debugLog("continueRehydrateRestoreIfNeeded reached retry limit", details: "presentationRevision=\(currentRevision)")
+            cancelRehydrateRestore()
+            return false
         }
-        lastSettledRehydrateRetryKey = retryKey
         debugLog("continueRehydrateRestoreIfNeeded reassert bottom after settle", details: "presentationRevision=\(currentRevision)")
         rehydrateRestorePhase = .driving(tabID: tabID, presentationRevision: currentRevision, target: .liveBottom)
         markColdRestoreBottomRequest(corrective: true)

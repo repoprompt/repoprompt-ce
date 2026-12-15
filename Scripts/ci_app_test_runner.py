@@ -71,13 +71,19 @@ def list_suite_methods(
     *,
     skip_build: bool = False,
 ) -> dict[str, tuple[str, ...]]:
-    result = subprocess.run(
-        [swift_binary, "test", "list", *(["--skip-build"] if skip_build else [])],
-        check=True,
-        capture_output=True,
-        cwd=cwd,
-        text=True,
-    )
+    if not skip_build:
+        subprocess.run([swift_binary, "build", "--build-tests"], check=True, cwd=cwd)
+    # Listing can initialize the test bundle just like running it. Only compilation
+    # may use the developer environment; do not retry discovery outside this home.
+    with tempfile.TemporaryDirectory(prefix="rpce-discovery-") as directory:
+        result = subprocess.run(
+            [swift_binary, "test", "list", "--skip-build"],
+            check=True,
+            capture_output=True,
+            cwd=cwd,
+            text=True,
+            env=isolated_suite_environment(Path(directory), "discovery"),
+        )
     return parse_suite_methods(result.stdout)
 
 
@@ -329,6 +335,8 @@ _USERDEFAULTS_SANDBOX_SHIM_SOURCE = r"""
 #import <objc/runtime.h>
 #import <stdlib.h>
 #import <string.h>
+#import <sysexits.h>
+#import <unistd.h>
 
 static NSUserDefaults *gIsolatedDefaults = nil;
 static NSString *gIsolatedSuiteName = nil;
@@ -376,25 +384,43 @@ __attribute__((constructor))
 static void rpce_install_isolated_user_defaults(void) {
     @autoreleasepool {
         const char *suite = getenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        NSString *suiteName = suite && *suite ? [NSString stringWithUTF8String:suite] : nil;
         const char *self_path = getenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
         rpce_strip_self_from_dyld_insert(self_path);
         unsetenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
         unsetenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
-        if (!suite || !*suite) {
-            return;
+        if (!suiteName.length) {
+            _exit(EX_CONFIG);
         }
-        NSString *suiteName = [NSString stringWithUTF8String:suite];
-        NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
-        if (!isolated) {
-            return;
+        Class host = [NSUserDefaults class];
+        // The app and MCP test bundles can load into this same process. Publish
+        // only a verified destination so their constructors reuse this object.
+        const void *key = (const void *)sel_registerName("rp_test_isolated_standard_defaults");
+        @synchronized (host) {
+            NSUserDefaults *installed = objc_getAssociatedObject(host, key);
+            if (installed) {
+                if (installed != [NSUserDefaults standardUserDefaults]) {
+                    _exit(EX_CONFIG);
+                }
+                return;
+            }
+            NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+            Method original = class_getClassMethod(host, @selector(standardUserDefaults));
+            if (!isolated || !original) {
+                _exit(EX_CONFIG);
+            }
+            gIsolatedSuiteName = suiteName;
+            gIsolatedDefaults = isolated;
+            method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
+            NSString *probe = NSUUID.UUID.UUIDString;
+            [isolated setObject:probe forKey:probe];
+            BOOL verified = [[[isolated persistentDomainForName:suiteName] objectForKey:probe] isEqual:probe];
+            [isolated removeObjectForKey:probe];
+            if (!verified || [NSUserDefaults standardUserDefaults] != isolated) {
+                _exit(EX_CONFIG);
+            }
+            objc_setAssociatedObject(host, key, isolated, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        Method original = class_getClassMethod([NSUserDefaults class], @selector(standardUserDefaults));
-        if (!original) {
-            return;
-        }
-        gIsolatedSuiteName = suiteName;
-        gIsolatedDefaults = isolated;
-        method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
     }
 }
 """.lstrip()
@@ -676,6 +702,14 @@ def flatten_listed_tests(document: Mapping[str, object]) -> list[str]:
     return sorted(set(specifiers))
 
 
+# The bundle constructor refuses unsafe launches with EX_CONFIG. Never retry that refusal.
+PREFLIGHT_REFUSED = 78
+
+
+class PreflightRefused(Exception):
+    pass
+
+
 def helper_bundle_lister(helper: Path) -> BundleTestLister:
     def list_tests(bundle: Path, environment: Mapping[str, str]) -> Optional[list[str]]:
         with tempfile.TemporaryDirectory(prefix="rpce-test-list-") as directory:
@@ -691,6 +725,8 @@ def helper_bundle_lister(helper: Path) -> BundleTestLister:
                 return flatten_listed_tests(json.loads(output.read_text(encoding="utf-8")))
             except subprocess.CalledProcessError as error:
                 details = ((error.stderr or "") + "\n" + (error.stdout or "")).strip()
+                if error.returncode == PREFLIGHT_REFUSED:
+                    raise PreflightRefused(details) from error
                 if details:
                     print(f"swiftpm-xctest-helper failed for {bundle} (exit {error.returncode}):\n{details}",
                           file=sys.stderr, flush=True)
@@ -895,10 +931,14 @@ def run_local_tests(
         environment = isolated_suite_environment(Path(directory), "local", environment)
         command: tuple[str, ...] | None = None
         if test_product is None:
-            command = direct_command(
-                swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
-                scratch_path=scratch_path,
-            )
+            try:
+                command = direct_command(
+                    swift_binary=swift_binary, cwd=cwd, test_filter=test_filter, environment=environment,
+                    scratch_path=scratch_path,
+                )
+            except PreflightRefused as error:
+                print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+                return PREFLIGHT_REFUSED
         if command == ():
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' and executor is execute_command else 0
@@ -1017,7 +1057,11 @@ def run_module_tests(
                 print("::error::swiftpm-xctest-helper is unavailable; cannot list module tests")
                 return 2
             lister = helper_bundle_lister(helper)
-        specifiers = lister(bundle, environment)
+        try:
+            specifiers = lister(bundle, environment)
+        except PreflightRefused as error:
+            print(f'::error::Test discovery refused: {error}', file=sys.stderr)
+            return PREFLIGHT_REFUSED
         if specifiers is None:
             print(f"::error::could not list tests in {bundle}")
             return 2
@@ -1046,7 +1090,7 @@ def run_module_tests(
         elif testing_helper_binary is None:
             print("No matching test cases were run")
             return 1 if os.environ.get('CI') == 'true' else 0
-        if testing_helper_binary is None:
+        if xctest_status == PREFLIGHT_REFUSED or testing_helper_binary is None:
             return xctest_status
         testing_env = (testing_environment or developer_library_environment)(environment)
         if testing_env is None:
@@ -1125,11 +1169,23 @@ def execute_logged(
         timed_out = False
         session_stopped = False
 
+        def cancellation_guard():
+            return (process_session.defer_cancellation_during_cleanup()
+                    if install_sigterm else contextlib.nullcontext())
+
+        def leader_running():
+            # After pipe EOF a live child still needs polling. A signal exception
+            # inside Popen.poll() can strand the waitpid lock needed by cleanup.
+            with cancellation_guard():
+                return process.poll() is None
+
         def stop_session():
             nonlocal session_stopped
             if not session_stopped:
-                process_session.terminate_session(process, escalation=((signal.SIGKILL, 1),))
-                session_stopped = True
+                with cancellation_guard():
+                    process_session.terminate_session(process, escalation=((signal.SIGKILL, 1),))
+                    process.wait(timeout=5)
+                    session_stopped = True
 
         decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
 
@@ -1144,7 +1200,7 @@ def execute_logged(
             with process.stdout, selectors.DefaultSelector() as selector:
                 os.set_blocking(process.stdout.fileno(), False)
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while selector.get_map() or process.poll() is None:
+                while selector.get_map() or leader_running():
                     if cancel_event is not None and cancel_event.is_set():
                         stop_session()
                         break
@@ -1182,14 +1238,7 @@ def execute_logged(
             return (124 if timed_out else status), ''.join(chunks)
         finally:
             try:
-                cleanup_guard = (
-                    process_session.defer_cancellation_during_cleanup()
-                    if install_sigterm
-                    else contextlib.nullcontext()
-                )
-                with cleanup_guard:
-                    stop_session()
-                    process.wait(timeout=5)
+                stop_session()
             finally:
                 if active_processes is not None and active_lock is not None:
                     with active_lock:
@@ -1311,13 +1360,18 @@ def run_selected_suites(
         in_main_thread = threading.current_thread() is threading.main_thread()
         previous_sigterm = signal.getsignal(signal.SIGTERM) if in_main_thread else None
 
-        def handle_sigterm(signum, _frame):
+        def stop_active_suites():
             cancel_event.set()
             with active_lock:
                 procs = list(active_processes)
             for proc in procs:
                 process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
-            raise SystemExit(128 + signum)
+
+        def handle_sigterm(signum, _frame):
+            # Keep repeated signals out of both the active set and child wait locks.
+            with process_session.defer_cancellation_during_cleanup():
+                stop_active_suites()
+                raise SystemExit(128 + signum)
 
         def run_one(suite: str) -> tuple[str, str, int, str | None, Path | None]:
             command = command_for_suite(
@@ -1371,14 +1425,14 @@ def run_selected_suites(
                             out_log.write(per_suite_log.read_text(encoding='utf-8', errors='replace'))
                     record_suite_result(suite, sandbox_dir, return_code, transcript)
         finally:
-            cancel_event.set()
-            with active_lock:
-                procs = list(active_processes)
-            for proc in procs:
-                with process_session.defer_cancellation_during_cleanup():
-                    process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
-            if in_main_thread and previous_sigterm is not None:
-                signal.signal(signal.SIGTERM, previous_sigterm)
+            try:
+                guard = (process_session.defer_cancellation_during_cleanup()
+                         if in_main_thread else contextlib.nullcontext())
+                with guard:
+                    stop_active_suites()
+            finally:
+                if in_main_thread and previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
     if failures:
         print(f'::error::Shard {shard_index}/{shard_count}: {len(failures)} of {len(suites)} suites failed; '
               'all assigned suites were attempted once, no success receipt was published',

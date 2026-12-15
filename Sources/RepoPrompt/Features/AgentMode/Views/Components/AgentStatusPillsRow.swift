@@ -7,6 +7,7 @@ import SwiftUI
 
 struct AgentStatusPillsRow: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
+    @State private var shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons
     let agentModeVM: AgentModeViewModel?
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
     let computerUse: AgentComputerUseComposerProps
@@ -22,6 +23,10 @@ struct AgentStatusPillsRow: View {
     var projectChip: AnyView?
     var setAutoEdit: ((Bool) -> Void)?
     var selectWorkflow: ((AgentWorkflowDefinition?) -> Void)?
+
+    static func showsRepromptButton(_ props: AgentRepromptPillProps, in shownButtons: Set<OptionalToolbarButton>) -> Bool {
+        OptionalToolbarButton.reprompt.isVisible(in: shownButtons, activeOrBusy: props.enabledIntent || props.isPreparing)
+    }
 
     private var snapshot: AgentStatusPillsSnapshot {
         statusPillsUI.snapshot
@@ -75,6 +80,8 @@ struct AgentStatusPillsRow: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: snapshot.selectedWorkflow?.id)
+        .onAppear { shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons }
+        .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges) { shownButtons = $0 }
     }
 
     private var leadingPills: some View {
@@ -110,44 +117,76 @@ struct AgentStatusPillsRow: View {
                 AgentKeepAlivePill(props: snapshot.keepAlive)
             }
 
-            AgentInterviewPill(
-                isOn: snapshot.interviewFirst,
-                onToggle: { if subject.isCurrent { agentModeVM?.toggleInterviewFirst() } else { openContextDrawerFiles() } }
-            )
-
-            if let agentModeVM, !subject.isDraft {
-                AgentRepromptPill(
-                    props: snapshot.reprompt,
-                    viewModel: agentModeVM,
-                    canRepromptDraft: subject.isCurrent,
-                    setEnabled: { enabled in
-                        if subject.isCurrent { agentModeVM.setRepromptEnabled(enabled) }
-                        else { openContextDrawerFiles() }
-                    },
-                    openSettings: {
-                        NotificationCenter.default.post(name: .showAgentModelsSettingsTab, object: nil, userInfo: ["windowID": windowID])
+            if OptionalToolbarButton.interview.isVisible(in: shownButtons, activeOrBusy: snapshot.interviewFirst) {
+                AgentInterviewPill(
+                    isOn: snapshot.interviewFirst,
+                    onToggle: {
+                        if subject.isCurrent {
+                            agentModeVM?.toggleInterviewFirst()
+                        } else {
+                            openContextDrawerFiles()
+                        }
                     }
                 )
+            }
 
+            if let agentModeVM, !subject.isDraft {
+                if Self.showsRepromptButton(snapshot.reprompt, in: shownButtons) {
+                    AgentRepromptPill(
+                        props: snapshot.reprompt,
+                        viewModel: agentModeVM,
+                        canRepromptDraft: subject.isCurrent,
+                        setEnabled: { enabled in
+                            if subject.isCurrent {
+                                agentModeVM.setRepromptEnabled(enabled)
+                            } else {
+                                openContextDrawerFiles()
+                            }
+                        },
+                        openSettings: {
+                            NotificationCenter.default.post(name: .showAgentModelsSettingsTab, object: nil, userInfo: ["windowID": windowID])
+                        }
+                    )
+                }
             } else {
                 AgentIconTogglePill(systemImage: "wand.and.stars", isOn: snapshot.autoEditEnabled, isBusy: false, onToggle: { setAutoEdit?(!snapshot.autoEditEnabled) })
                     .hoverTooltip("Auto Edit for this draft", .top)
             }
 
-            AgentModelRouterPill(
-                props: snapshot.modelRouter,
-                onToggle: { if let agentModeVM { agentModeVM.toggleGlobalModelRouter() } else { openAgentDecisionsSettings(section: .modelRouter) } },
-                onOpenSettings: { openAgentDecisionsSettings(section: .modelRouter) }
-            )
+            if OptionalToolbarButton.modelRouter.isVisible(
+                in: shownButtons, activeOrBusy: snapshot.modelRouter.isOn || snapshot.modelRouter.isRouting || snapshot.modelRouter.usageBalancing
+            ) {
+                AgentModelRouterPill(
+                    props: snapshot.modelRouter,
+                    onToggle: {
+                        if let agentModeVM {
+                            agentModeVM.toggleGlobalModelRouter()
+                        } else {
+                            openAgentDecisionsSettings(section: .modelRouter)
+                        }
+                    },
+                    onOpenSettings: { openAgentDecisionsSettings(section: .modelRouter) }
+                )
+            }
 
-            AgentAutoEffortPill(
-                props: snapshot.autoEffort,
-                onToggle: { if let agentModeVM { agentModeVM.toggleAutoEffort() } else { openAgentDecisionsSettings(section: .autoEffort) } },
-                onOpenSettings: { openAgentDecisionsSettings(section: .autoEffort) }
-            )
+            if OptionalToolbarButton.autoEffort.isVisible(in: shownButtons, activeOrBusy: snapshot.autoEffort.isOn || snapshot.autoEffort.isJudging) {
+                AgentAutoEffortPill(
+                    props: snapshot.autoEffort,
+                    onToggle: {
+                        if let agentModeVM {
+                            agentModeVM.toggleAutoEffort()
+                        } else {
+                            openAgentDecisionsSettings(section: .autoEffort)
+                        }
+                    },
+                    onOpenSettings: { openAgentDecisionsSettings(section: .autoEffort) }
+                )
+            }
 
-            if computerUse.isVisible, let target = computerUseTarget,
-               target.route == .existingAgentSession
+            if let target = computerUseTarget, target.route == .existingAgentSession,
+               OptionalToolbarButton.computerUse.isVisible(
+                   in: shownButtons, eligible: computerUse.isVisible, activeOrBusy: computerUse.isOn || computerUse.isBusy
+               )
             {
                 AgentIconTogglePill(
                     systemImage: "desktopcomputer",

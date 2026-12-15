@@ -237,6 +237,33 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         runtime.freezeForTermination()
     }
 
+    func testOverseeConfirmationWaitsForFinalCallerCheckAndSurvivesSameTurnCancellation() async throws {
+        for scenario in ["cancel", "replaced", "delivered"] {
+            let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
+            defer { runtime.freezeForTermination() }
+            let id = UUID()
+            let committed: Value = .object(["code": .string("task_delivered")])
+            var notices = 0
+            let waiter = Task { @MainActor in
+                _ = await runtime.waitForOverseeInitialOutcome(requestID: id, originalCaller: true)
+                return runtime.settleOverseeInitialResponse(requestID: id, callerIsCurrent: scenario != "replaced")
+            }
+            try await AsyncTestWait.waitUntil("original observer waiting") { runtime.test_hasOriginalOverseeWaiter(id) }
+            if scenario == "cancel" { waiter.cancel() }
+            // Do not yield between cancellation and completion. The cancellation
+            // handler has not removed the original continuation yet.
+            runtime.completeOverseeInitialOutcome(requestID: id, value: committed) { notices += 1 }
+            XCTAssertEqual(notices, 0)
+            let received = await waiter.value
+            XCTAssertEqual(received, scenario == "delivered")
+            XCTAssertEqual(notices, received ? 0 : 1)
+            let retry = await runtime.waitForOverseeInitialOutcome(requestID: id)
+            XCTAssertEqual(retry, committed)
+            runtime.settleOverseeInitialResponse(requestID: id, callerIsCurrent: false)
+            XCTAssertEqual(notices, received ? 0 : 1)
+        }
+    }
+
     func testCancellingInitialOutcomeWaitDoesNotReplaceTheTaskReceipt() async throws {
         let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
         let request = try runtime.requestScope(
@@ -249,14 +276,16 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             idempotencyKey: "wait"
         ).get()
         runtime.beginOverseeInitialOutcome(requestID: request.id)
-        let waiter = Task { @MainActor in await runtime.waitForOverseeInitialOutcome(requestID: request.id) }
+        let waiter = Task { @MainActor in await runtime.waitForOverseeInitialOutcome(requestID: request.id, originalCaller: true) }
         await Task.yield()
         waiter.cancel()
         let interrupted = await waiter.value
         XCTAssertEqual(interrupted.objectValue?["code"], .string("continuation_pending"))
         XCTAssertNil(runtime.overseeInitialOutcome(requestID: request.id))
         let committed: Value = .object(["result": .string("applied"), "code": .string("task_delivered")])
-        runtime.completeOverseeInitialOutcome(requestID: request.id, value: committed)
+        var notices = 0
+        runtime.completeOverseeInitialOutcome(requestID: request.id, value: committed) { notices += 1 }
+        XCTAssertEqual(notices, 1, "A cancelled caller still needs asynchronous delivery")
         let outcome = await runtime.waitForOverseeInitialOutcome(requestID: request.id)
         XCTAssertEqual(outcome, committed)
         runtime.freezeForTermination()
@@ -2037,6 +2066,89 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
                 XCTAssertTrue(String(describing: error).contains("names no target"), "\(error)")
             }
         }
+    }
+
+    func testOpenWorkspaceApprovalsAreOneTimeAndIdentifyTheFolder() {
+        let folder = WorkspaceApprovalRequest(clientID: "test", operation: .openWorkspace, folderPath: "/Users/test/project")
+        let saved = WorkspaceApprovalRequest(clientID: "test", operation: .openWorkspace, workspaceID: UUID())
+        XCTAssertFalse(folder.operation.allowsStandingApproval)
+        XCTAssertFalse(saved.operation.allowsStandingApproval)
+        XCTAssertTrue(folder.summary.contains("/Users/test/project"))
+        XCTAssertTrue(folder.detailedDescription.hasPrefix("Create a new saved workspace"))
+    }
+
+    func testOneTimeWorkspaceApprovalRejectsInjectedStandingDecision() async {
+        for allowsStanding in [false, true] {
+            let broker = DomainMutationApprovalBroker()
+            await broker.registerPresenter(DomainMutationApprovalPresenter(
+                present: { request in
+                    await broker.resolve(requestID: request.id, approved: true, alwaysAllow: true)
+                    return true
+                },
+                dismiss: { _ in }
+            ))
+            let result = await broker.request(DomainMutationApprovalRequest(
+                principalSummary: "test", toolName: "session_admin", action: "open_workspace", risk: .low,
+                summary: "test", windowID: 1, deadline: Date().addingTimeInterval(30),
+                allowsStandingApproval: allowsStanding
+            ))
+            XCTAssertEqual(result, allowsStanding ? .approved(alwaysAllow: true) : .denied)
+            await broker.shutdown()
+        }
+    }
+
+    func testIndependentScopeStatusDoesNotOfferAWindowOperation() async throws {
+        let fixture = Fixture()
+        let endpoint = fixture.makeEndpoint(session: UUID())
+        var service = fixture.service
+        service.resolveCanonicalObserverEndpoint = { _ in endpoint }
+        let value = try await service.execute(args: ["op": .string("scope_status")])
+        let operations = try XCTUnwrap(value.objectValue?["operation_catalog"]?.arrayValue)
+            .compactMap { $0.objectValue?["op"]?.stringValue }
+        XCTAssertTrue(operations.contains("link"))
+        XCTAssertFalse(operations.contains("open_workspace"))
+    }
+
+    func testOpenWorkspaceRequiresExactlyOneSelectorAndRejectsSiblingOperationArguments() async throws {
+        let fixture = Fixture()
+        let endpoint = fixture.makeEndpoint(session: UUID())
+        fixture.endpoint = endpoint
+        var service = fixture.service
+        let workspace = UUID()
+        var opened: [SessionAdminMCPToolService.WorkspaceSelector] = []
+        service.openWorkspace = { id, caller, window, _ in
+            XCTAssertEqual(caller, endpoint)
+            XCTAssertTrue(window === fixture.window)
+            opened.append(id)
+            return .object(["status": .string("opened")])
+        }
+        for args: [String: Value] in [
+            ["op": .string("open_workspace")],
+            ["op": .string("open_workspace"), "workspace_id": .string(workspace.uuidString), "folder_path": .string("/Users")],
+            ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString), "workspace_id": .string(workspace.uuidString)],
+            ["op": .string("open_workspace"), "workspace_id": .string("invalid")],
+            ["op": .string("open_workspace"), "folder_path": .string("relative")],
+            ["op": .string("open_workspace"), "folder_path": .string("")],
+            ["op": .string("open_workspace"), "workspace": .string("/tmp/some-folder")],
+            ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString), "scope_id": .string(UUID().uuidString)]
+        ] {
+            do {
+                _ = try await service.execute(args: args)
+                XCTFail("Expected exact argument refusal")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("folder_path"), "\(error)")
+            }
+        }
+        XCTAssertTrue(opened.isEmpty)
+        _ = try await service.execute(args: ["op": .string("open_workspace"), "workspace": .string(workspace.uuidString.lowercased())])
+        _ = try await service.execute(args: ["op": .string("open_workspace"), "workspace_id": .string(workspace.uuidString)])
+        _ = try await service.execute(args: ["op": .string("open_workspace"), "folder_path": .string("~/Projects")])
+        XCTAssertEqual(opened, [.id(workspace), .id(workspace), .folder("~/Projects")])
+        let statusValue = try await service.execute(args: ["op": .string("scope_status")])
+        let status = try XCTUnwrap(statusValue.objectValue)
+        let row = status["operation_catalog"]?.arrayValue?.compactMap(\.objectValue).first { $0["op"] == .string("open_workspace") }
+        XCTAssertEqual(row?["authority"], .string("full_access_or_one_time_workspace_approval"))
+        XCTAssertNil(row?["scope_capabilities"])
     }
 
     // MARK: - App adapter schema
@@ -5142,6 +5254,9 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         var archiveAuthorizationChecks = 0
         /// Fail archive after the normal commit-time authority check, without changing stored state.
         var rejectedArchiveSessionIDs: Set<UUID> = []
+        /// Models the production carrier rejecting a write while its mutation context is closed.
+        var rejectedRenameSessionIDs: Set<UUID> = []
+        var carrierTabs: [UUID: UUID] = [:]
         /// Run state of the same session in another window (production aggregates every window).
         var otherWindowRunStates: [UUID: DomainDelegationScopeTargetState] = [:]
         /// Runs inside each per-session stash, at its suspension point before the commit-time check.
@@ -5153,7 +5268,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             group: String? = nil, archived: Bool = false, run: DomainDelegationScopeTargetState = .idle
         ) {
             states[id] = AgentSessionOrganizeState(
-                sessionID: id, workspaceID: workspace, tabID: UUID(), name: name, isArchived: archived,
+                sessionID: id, workspaceID: workspace, tabID: carrierTabs[id] ?? UUID(), name: name, isArchived: archived,
                 isPinned: pinned, pinnedOrder: pinnedOrder, sidebarGroup: group, sidebarGroupOrder: group == nil ? nil : 0,
                 runState: run
             )
@@ -5182,6 +5297,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         }
 
         func rename(_ sessionID: UUID, to name: String) -> Bool {
+            guard !rejectedRenameSessionIDs.contains(sessionID) else { return false }
             states[sessionID]?.name = name
             return true
         }
@@ -5410,6 +5526,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             tabBindings.sessions[tab] = overseer
             frontDoor.registerOrganizingHandlers(backend: organizer, links: links)
             provenance.add(overseer, parent: nil, workspace: workspace)
+            organizer.carrierTabs[overseer] = tab
             organizer.add(overseer, workspace: workspace, name: "Overseer")
         }
 
@@ -5521,6 +5638,215 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         XCTAssertEqual(denied["code"], .string("scope_capability_missing"))
         XCTAssertEqual(denied["capability"], .string("organize"))
         XCTAssertEqual(observeOnly.organizer.states[b]?.name, "B")
+    }
+
+    // MARK: - Inherent self-rename
+
+    func testUnscopedSelfRenameUsesExactCallerAcrossAuthorityStates() async throws {
+        for mode in ["none", "observe", "organize", "full"] {
+            let fixture = Fixture()
+            switch mode {
+            case "observe": _ = try fixture.grant([.observe])
+            case "organize": _ = try fixture.grant([.observe, .organize])
+            case "full":
+                fixture.runtime.isGlobalAutoApproveEnabled = { true }
+                _ = fixture.runtime.ensureGlobalAutoApproveScope(for: fixture.overseer)
+            default: break
+            }
+            let name = "Self \(mode)"
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string(name)
+            ])
+            XCTAssertEqual(reply["result"], .string("applied"), mode)
+            XCTAssertEqual(reply["changed_count"], .int(1), mode)
+            XCTAssertEqual(items(reply)[fixture.overseer.uuidString], "changed", mode)
+            XCTAssertNil(reply["undo_token"], "inherent rename is not scope-generation-bound: \(mode)")
+            XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, name, mode)
+        }
+    }
+
+    func testUnscopedSelfRenameAcceptsOwnUUIDCaseInsensitively() async throws {
+        let fixture = Fixture()
+        let reply = try await fixture.call([
+            "op": .string("rename"),
+            "session_id": .string(fixture.overseer.uuidString.lowercased()),
+            "name": .string("Lowercase identity")
+        ])
+        XCTAssertEqual(reply["result"], .string("applied"))
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Lowercase identity")
+    }
+
+    func testUnscopedSelfRenamePreviewAndValidationHaveNoSideEffects() async throws {
+        let fixture = Fixture()
+        let preview = try await fixture.call([
+            "op": .string("rename"), "session_id": .string("self"), "name": .string("Previewed"),
+            "preview": .bool(true)
+        ])
+        XCTAssertEqual(preview["result"], .string("preview"))
+        XCTAssertEqual(preview["item_count"], .int(1))
+        XCTAssertEqual(preview["requires_confirmation"], .bool(false))
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Overseer")
+
+        for name in [nil, "", "   \n\t  "] {
+            var args: [String: Value] = ["op": .string("rename"), "session_id": .string("self")]
+            if let name { args["name"] = .string(name) }
+            do {
+                _ = try await fixture.call(args)
+                XCTFail("missing/empty rename name must fail")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("rename requires a non-empty name"), "\(error)")
+            }
+        }
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Overseer")
+    }
+
+    func testSelfRenamePreviewReportsUnchangedAndSkippedItems() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        for reason in [nil, "archived", "workspace_not_loaded"] {
+            if reason == "archived" {
+                fixture.organizer.add(caller, workspace: fixture.workspace, name: "Archived", archived: true)
+            } else if reason == "workspace_not_loaded" {
+                fixture.organizer.states.removeValue(forKey: caller)
+            }
+            let before = fixture.organizer.states[caller]?.name
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string("Overseer"), "preview": .bool(true)
+            ])
+            XCTAssertEqual(reply["result"], .string("preview"))
+            let item = try XCTUnwrap(reply["items"]?.arrayValue?.single?.objectValue)
+            XCTAssertEqual(item["status"], .string(reason == nil ? "unchanged" : "skipped"))
+            XCTAssertEqual(item["reason"], reason.map(Value.string))
+            XCTAssertEqual(fixture.organizer.states[caller]?.name, before)
+        }
+    }
+
+    func testUnscopedSelfRenameFailsClosedForWorkspaceAndMutationState() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        let args: [String: Value] = ["op": .string("rename"), "session_id": .string("self"), "name": .string("Renamed")]
+
+        fixture.organizer.states.removeValue(forKey: caller)
+        let unloaded = try await fixture.call(args)
+        let unloadedItem = try XCTUnwrap(unloaded["items"]?.arrayValue?.single?.objectValue)
+        XCTAssertEqual(unloadedItem["status"], .string("skipped"))
+        XCTAssertEqual(unloadedItem["reason"], .string("workspace_not_loaded"))
+
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Original", archived: true)
+        let archived = try await fixture.call(args)
+        let archivedItem = try XCTUnwrap(archived["items"]?.arrayValue?.single?.objectValue)
+        XCTAssertEqual(archivedItem["status"], .string("skipped"))
+        XCTAssertEqual(archivedItem["reason"], .string("archived"))
+
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Original")
+        fixture.organizer.rejectedRenameSessionIDs = [caller]
+        let rejected = try await fixture.call(args)
+        let rejectedItem = try XCTUnwrap(rejected["items"]?.arrayValue?.single?.objectValue)
+        XCTAssertEqual(rejectedItem["status"], .string("failed"))
+        XCTAssertEqual(rejectedItem["reason"], .string("mutation_rejected"))
+        XCTAssertEqual(fixture.organizer.states[caller]?.name, "Original")
+    }
+
+    func testUnscopedSelfRenameRejectsAStaleCallerTab() async throws {
+        let fixture = Fixture()
+        let caller = fixture.overseer
+        fixture.organizer.carrierTabs[caller] = UUID()
+        fixture.organizer.add(caller, workspace: fixture.workspace, name: "Moved")
+        for preview in [true, false] {
+            let reply = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "name": .string("New"),
+                "preview": .bool(preview)
+            ])
+            let row = try XCTUnwrap(reply["items"]?.arrayValue?.single?.objectValue)
+            XCTAssertEqual(row["reason"], .string("session_moved"))
+            if preview { XCTAssertEqual(row["title"], .string(caller.uuidString)) }
+            XCTAssertEqual(fixture.organizer.states[caller]?.name, "Moved")
+        }
+    }
+
+    func testUnscopedSelfRenameIdempotencyReplaysAndConflicts() async throws {
+        let fixture = Fixture()
+        let args: [String: Value] = [
+            "op": .string("rename"), "session_id": .string("self"), "name": .string("Once"),
+            "idempotency_key": .string("self-rename-1")
+        ]
+        let first = try await fixture.call(args)
+        XCTAssertEqual(first["result"], .string("applied"))
+        fixture.organizer.states[fixture.overseer]?.name = "User edit"
+        let replay = try await fixture.call(args)
+        XCTAssertEqual(replay["idempotent_replay"], .bool(true))
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "User edit")
+        var conflict = args
+        conflict["name"] = .string("Different")
+        let conflictReply = try await fixture.call(conflict)
+        XCTAssertEqual(conflictReply["result"], .string("idempotency_conflict"))
+    }
+
+    func testSelfRenameSelectorsStayExplicitAndNeverBypassScopeValidation() async throws {
+        let fixture = Fixture()
+        let original = fixture.organizer.states[fixture.overseer]?.name
+
+        do {
+            _ = try await fixture.call(["op": .string("rename"), "name": .string("Implicit")])
+            XCTFail("rename without a target must fail fast")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("session_id"), "\(error)")
+            XCTAssertTrue(String(describing: error).contains("set_status"), "\(error)")
+        }
+        for op in ["get", "archive"] {
+            do {
+                _ = try await fixture.call(["op": .string(op), "session_id": .string("self")])
+                XCTFail("self is rename-only")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("session_id"), "\(error)")
+            }
+        }
+        do {
+            _ = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "filter": .object([:]), "name": .string("X")
+            ])
+            XCTFail("session_id and filter remain exclusive")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("not both"), "\(error)")
+        }
+
+        let targetArray = try await fixture.call([
+            "op": .string("rename"), "targets": ids([fixture.overseer]), "name": .string("Array")
+        ])
+        XCTAssertEqual(targetArray["result"], .string("denied"), "targets never activates the inherent self path")
+        let other = try await fixture.call([
+            "op": .string("rename"), "session_id": .string(fixture.member("Other").uuidString), "name": .string("Other")
+        ])
+        XCTAssertEqual(other["result"], .string("denied"), "another session never activates the inherent self path")
+        let unknownScope = try await fixture.call([
+            "op": .string("rename"), "session_id": .string("self"), "scope_id": .string(UUID().uuidString),
+            "name": .string("Scoped")
+        ])
+        XCTAssertEqual(unknownScope["result"], .string("denied"), "explicit scope identity is still validated normally")
+        do {
+            _ = try await fixture.call([
+                "op": .string("rename"), "session_id": .string("self"), "scope_id": .string("not-a-uuid"),
+                "name": .string("Scoped")
+            ])
+            XCTFail("malformed explicit scope identity must fail closed")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("scope_id"), "\(error)")
+        }
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, original)
+    }
+
+    func testInherentSelfRenameNeverAdmitsAnAdministrativePrincipal() async throws {
+        let fixture = Fixture()
+        let outcome = try await fixture.frontDoor.perform(.init(
+            operation: .adminRename,
+            caller: .administrativePrincipal,
+            targetSessionIDs: [fixture.overseer],
+            arguments: ["name": .string("Forbidden")]
+        ))
+        guard case .denied(.callerNotAgentSession, _) = outcome else {
+            return XCTFail("administrative caller must stay on the core denial path: \(outcome)")
+        }
+        XCTAssertEqual(fixture.organizer.states[fixture.overseer]?.name, "Overseer")
     }
 
     // MARK: - Idempotency
@@ -9021,7 +9347,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     duplicate.composeTabs = [tab]
                     duplicate.activeComposeTabID = tab.id
                     let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: 101)
-                    let created = try await authority.create(duplicate, fileURL: fixture.directory.appendingPathComponent("conflicting.json"))
+                    let created = try await authority.create(duplicate, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: duplicate))
                     XCTAssertEqual(created.disposition, .applied)
                     var conflicting = AgentSession(id: id, workspaceID: duplicate.id, composeTabID: tab.id, name: "Conflicting")
                     conflicting.parentSessionID = UUID()
@@ -10101,7 +10427,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             }
             let targetTab = try XCTUnwrap(targetFixture.carriers?.composeTabs.first)
             let workspaceIndex = try XCTUnwrap(targetFixture.window.workspaceManager.workspaces.firstIndex { $0.id == targetFixture.carriers?.id })
-            targetFixture.window.workspaceManager.workspaces[workspaceIndex].customStoragePath = targetFixture.directory.appendingPathComponent("sessions")
             let workspace = targetFixture.window.workspaceManager.workspaces[workspaceIndex]
             // Unlike the read-only inventory fixtures, this test dispatches a real write. Publish
             // both carriers through the workspace owner so a save cannot reload their older disk tabs.
@@ -10187,17 +10512,16 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             )
             bridge.installIntentStore(intentStore)
             defer { bridge.installIntentStore(previousIntentStore) }
-            let previousWatchClock = bridge.overseeWatchNow
-            var watchClockReads = 0
+            let previousTimeout = bridge.test_overseeWatchTimeout
+            var completedTimeouts = 0
             if longWatch {
-                let start = Date()
-                bridge.overseeWatchNow = {
-                    defer { watchClockReads += 1 }
-                    // Advance past the first full 60-second deadline with the provider held.
-                    return start.addingTimeInterval(watchClockReads == 0 ? 0 : 61)
+                bridge.test_overseeWatchTimeout = { count in
+                    completedTimeouts = count
+                    // Exercise the authority's immediate timeout twice, then park on a real wait.
+                    return count < 2 ? 0 : 60
                 }
             }
-            addTeardownBlock { @MainActor in bridge.overseeWatchNow = previousWatchClock }
+            defer { bridge.test_overseeWatchTimeout = previousTimeout }
             var decisions: [String] = []
             bridge.delegationScopes.test_scopeDecision = { _, text in decisions.append(text) }
             let wasSuppressed = bridge.delegationScopes.test_suppressDecisionDelivery
@@ -10405,11 +10729,26 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertTrue(targetSession.permitsBoundOperationAndSave)
             XCTAssertFalse(decisions.contains { $0.contains("target_idle_with_new_activity") }, "Dispatch alone is not a reply")
             if longWatch {
-                try await AsyncTestWait.waitUntil("the first 60-second watch expires while the task stays running") {
-                    decisions.contains { $0.contains("task_still_pending") }
-                }
+                try await AsyncTestWait.waitUntil("watch rearms after two quiet timeouts") { completedTimeouts >= 2 }
                 XCTAssertTrue(targetSession.runState.isActive)
-                XCTAssertGreaterThan(watchClockReads, 1)
+                XCTAssertEqual(bridge.test_activeOverseeWatches, 1)
+                let notices = decisions.filter { $0.contains("oversee target=\(targetID.uuidString)") }
+                XCTAssertEqual(notices.count, 1, "Only the asynchronous delivery receipt should resume the requester")
+                XCTAssertTrue(notices.first?.contains("task_delivered") == true)
+                if duringRun == nil, terminalStatus == .completed {
+                    let approval = AgentApprovalRequest(
+                        requestID: .codex(.fixture(.int(7))), method: "item/commandExecution/requestApproval",
+                        kind: .commandExecution, threadID: "thread", turnID: "turn", itemID: "pending"
+                    )
+                    targetSession.enqueuePendingApproval(approval)
+                    bridge.publishTargetSnapshot(forTargetSession: targetID)
+                    try await AsyncTestWait.waitUntil("approval resumes the requester after quiet timeouts") {
+                        decisions.contains { $0.contains("target_waiting_for_approval") }
+                    }
+                    let removed = targetSession.removePendingApproval(id: approval.id)
+                    XCTAssertEqual(removed?.id, approval.id)
+                    bridge.publishTargetSnapshot(forTargetSession: targetID)
+                }
             }
             if let duringRun, duringRun.hasSuffix("-active") {
                 XCTAssertEqual(bridge.test_activeOverseeWatches, 1)
@@ -10533,6 +10872,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let stops = await controller.shutdownCount
                 XCTAssertGreaterThan(stops, 0)
                 XCTAssertFalse(decisions.contains { $0.contains("target_idle_with_new_activity") })
+                if duringRun == "revoke-active" {
+                    XCTAssertEqual(decisions.count { $0.contains("watch_ended") }, 1)
+                }
                 return
             }
             if let duringRun {
@@ -10646,6 +10988,20 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let resumed = await observerController.sentMessages
             XCTAssertEqual(resumed.count(where: { $0.contains(terminalNotice) }), 1, "One final result across all watch re-arms")
             XCTAssertTrue(resumed.contains { $0.contains("RepoPrompt delegation decision") })
+            if longWatch, terminalStatus == .completed {
+                let followUp = try await executeOversee(["session_id": .string(targetID.uuidString), "message": .string("say hi again"), "idempotency_key": .string("T30-follow-up")])
+                XCTAssertEqual(followUp.objectValue?["code"], .string("task_delivered"))
+                XCTAssertEqual(decisions.count { $0.contains("task_delivered") }, 1, "Existing consent returns delivery directly without a second wake")
+                try await AsyncTestWait.waitUntil("follow-up reaches provider") { await controller.sentCount == 2 }
+                await controller.completeLastTurn(text: "Hi again!")
+                try await AsyncTestWait.waitUntil("direct delivery still watches for completion", timeout: 30) {
+                    await observerController.completeLastTurn()
+                    return await observerController.sentMessages.count(where: { $0.contains(terminalNotice) }) == 2
+                }
+                let replies = await observerController.sentMessages
+                XCTAssertEqual(replies.count(where: { $0.contains("task_delivered") }), 1)
+                XCTAssertEqual(decisions.count { $0.contains(terminalNotice) }, 2)
+            }
             if checksConnectionChanges {
                 let disconnected = AgentRunStartOutcomeRecorder()
                 targetSettings.isClaudeCodeConnected = false
@@ -11543,10 +11899,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
             let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
             _ = try await authority.create(
-                workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+                workspaceA, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceA)
             )
             _ = try await authority.create(
-                workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+                workspaceB, fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspaceB)
             )
             try await AsyncTestWait.waitUntil("project workspaces A and B") {
                 window.workspaceManager.workspace(withID: workspaceA.id) != nil
@@ -12295,6 +12651,7 @@ final class OverseerAuthorizationEngineTests: XCTestCase {
             // The engine holds its runtime weakly; keep the runtime alive for the assertions.
             let scopes = runtime(fullAccess: fullAccess)
             let engine = scopes.authorization
+            XCTAssertEqual(engine.mayOpenWorkspaceWithoutApproval, fullAccess)
             for gate in OverseerAuthorizationGate.allCases {
                 XCTAssertEqual(
                     engine.waives(gate), fullAccess && gate.classification == .permission,

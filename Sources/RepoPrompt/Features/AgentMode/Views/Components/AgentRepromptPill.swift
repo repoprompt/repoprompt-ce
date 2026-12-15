@@ -1,4 +1,3 @@
-import Combine
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
@@ -14,24 +13,6 @@ struct AgentRepromptPill: View {
 
     private var rewriteKey: String {
         shortcutDisplay.localLabel(for: .repromptDraft)
-    }
-
-    /// Model availability loads asynchronously after the pill snapshot is first built.
-    /// Rebuild the snapshot when it changes so first use does not stay on "Choose a model".
-    private var availableModelChanges: AnyPublisher<Void, Never> {
-        guard let promptManager = viewModel.promptManager else { return Empty().eraseToAnyPublisher() }
-        let models = promptManager.$availableModels.dropFirst().map { _ in () }.eraseToAnyPublisher()
-        guard let api = promptManager.apiSettingsViewModel else { return models }
-        // Key validation can fail without publishing a new model list.
-        let readiness = Publishers.MergeMany([
-            api.$isAnthropicKeyValid, api.$isOpenAIKeyValid, api.$isGeminiKeyValid,
-            api.$isAzureKeyValid, api.$isOpenRouterKeyValid, api.$isOllamaURLValid,
-            api.$isOllamaModelValid, api.$isDeepSeekKeyValid, api.$isFireworksKeyValid,
-            api.$isCustomProviderValid, api.$isGrokKeyValid, api.$isGroqKeyValid,
-            api.$isZaiKeyValid, api.$isAntigravityCLIInstalled
-        ].map { $0.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher() })
-        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }, readiness)
-            .eraseToAnyPublisher()
     }
 
     var body: some View {
@@ -70,14 +51,6 @@ struct AgentRepromptPill: View {
             }
             Toggle("Include recent chat context", isOn: Binding(get: { viewModel.repromptIncludesRecentChat }, set: { viewModel.setRepromptIncludesRecentChat($0) }))
             Button("Agent Models Settings", action: openSettings)
-        }
-        .onAppear { viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot()) }
-        .onReceive(availableModelChanges) { _ in
-            // @Published emits in willSet. Resolve after the new state is stored.
-            Task { @MainActor in
-                await Task.yield()
-                viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
-            }
         }
     }
 

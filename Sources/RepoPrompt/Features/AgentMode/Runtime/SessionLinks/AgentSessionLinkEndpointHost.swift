@@ -32,6 +32,10 @@ extension AgentSessionLinkEndpointHost {
         nil
     }
 
+    func agentSessionLinkIsExcludedFromOverseerMessages(for _: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        true
+    }
+
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
         nil
     }
@@ -239,6 +243,9 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
 
+    /// Fail closed when the exact observer's Computer Use eligibility cannot be established.
+    func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+
     /// Fresh MainActor reads, without hydration, focus changes, or full candidate discovery.
     func agentSessionLinkCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
@@ -302,6 +309,10 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     func agentSessionLinkStatusProjection(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection?
+
+    func agentSessionLinkStatusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity]
 
     /// The exact observer session's persisted **Auto-wake on updates** setting.
     ///
@@ -754,6 +765,12 @@ extension AgentSessionLinkEndpointHost {
     ) {}
 
     func agentSessionLinkRequestRestorationHydration(sessionIDs _: Set<UUID>) {}
+
+    func agentSessionLinkStatusWakeLanes(
+        for _: DomainAgentSessionLinkEndpointIdentity, queueEpoch _: UUID, queueRevision _: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity] {
+        [:]
+    }
 
     /// Fail-closed defaults for the auto-wake setting.
     ///

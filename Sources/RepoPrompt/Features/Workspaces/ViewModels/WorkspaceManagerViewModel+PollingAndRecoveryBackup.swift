@@ -370,12 +370,20 @@ extension WorkspaceManagerViewModel {
                 }
             }
         }
+        var acknowledgedLocalUnpublishedComposeTabIDs: Set<UUID> = []
+        if let unpublishedTabIDs = localUnpublishedComposeTabIDs[workspace.id], !unpublishedTabIDs.isEmpty {
+            for tab in workspace.composeTabs where unpublishedTabIDs.contains(tab.id) {
+                acknowledgedLocalUnpublishedComposeTabIDs.insert(tab.id)
+            }
+        }
         let pending = PendingFullDocumentWrite(
             workspaceID: workspace.id, baseline: baseline,
             resultingRevision: baseline.workingRevision &+ (digest == baseline.contentDigest ? 0 : 1),
             contentDigest: digest,
             requiredLocalProposal: permitsLocalDescendants ? nil : workspace,
-            acknowledgedComposeTabEdits: acknowledgedComposeTabEdits
+            acknowledgedComposeTabEdits: acknowledgedComposeTabEdits,
+            acknowledgedLocalUnpublishedComposeTabIDs: acknowledgedLocalUnpublishedComposeTabIDs,
+            acknowledgedDraftPresentations: draftPresentationsIncluded(in: workspace)
         )
         for operationID in operationIDs {
             pendingFullDocumentWrites[operationID] = pending
@@ -1097,6 +1105,16 @@ extension WorkspaceManagerViewModel {
         } catch {
             return .unreadable
         }
+    }
+
+    /// Check the persisted marker without changing the presenting window's restore classification.
+    static func savedWorkspaceIsUnmarked(id: UUID, fileURL: URL) async -> Bool {
+        let candidate = AuthorityIncompleteRestoreCandidate(workspaceID: id, savedFileURL: fileURL)
+        let isUnmarked: Bool? = await DomainWorkspaceAuthorityClient.folderProbe.read {
+            if case .unmarked = Self.savedConsolidationMarkerStatus(for: candidate) { return true }
+            return false
+        }
+        return isUnmarked == true
     }
 
     private nonisolated static func authorityIncompleteRestoreIDs(

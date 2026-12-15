@@ -913,8 +913,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet { runtimeSessionStore.attachments.limits = sessionAttachmentLimits }
     }
 
-    /// Latest blocked-attach notice surfaced in the composer instead of a mid-run transcript row.
-    var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
     /// Attachment roots already swept this process (`AgentModeViewModel+DraftsAttachments`).
     static var sweptSessionAttachmentRoots: Set<String> = []
     /// Delay before the startup sweep runs, so it never competes with workspace restore.
@@ -1281,6 +1279,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             set { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement = newValue }
         }
 
+        var test_persistHandoffCarrier: (@MainActor (AgentSessionCreationHandle) async -> Bool)?
         var test_afterHandoffDestinationCreation: (@MainActor (TabSession) async -> Void)?
         var test_afterHandoffChatClone: (@MainActor (TabSession) async -> Void)?
         var test_updateBindingsCallCount: Int = 0
@@ -1429,6 +1428,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        observeRepromptModelCatalog()
         modelRouterRuntime?.objectWillChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.handleModelRouterRuntimeChanged() }
@@ -1624,6 +1624,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
+            observeRepromptModelCatalog()
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)
             installLegacyLinkExecution()

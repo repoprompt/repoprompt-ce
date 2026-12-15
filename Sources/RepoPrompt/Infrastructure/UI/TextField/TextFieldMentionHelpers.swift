@@ -14,6 +14,10 @@ final class FileTagMentionHelper {
     private var suggestions: [MentionSuggestion] = []
     private var highlightedIndex = 0
     private var triggerRange: NSRange?
+    var hasActiveOverlay: Bool {
+        triggerRange != nil
+    }
+
     private var service: AgentFileTagSuggestionService?
     private weak var fileTagStore: WorkspaceFileContextStore?
     private var fileTagSearchService: WorkspaceSearchService?
@@ -429,6 +433,10 @@ final class SlashSkillMentionHelper {
     private var suggestions: [MentionSuggestion] = []
     private var highlightedIndex = 0
     private var triggerRange: NSRange?
+    var hasActiveOverlay: Bool {
+        triggerRange != nil
+    }
+
     private var suggestionsProvider: ((String) async -> [MentionSuggestion])?
     private var refreshTask: Task<Void, Never>?
     private var suggestionTask: Task<Void, Never>?

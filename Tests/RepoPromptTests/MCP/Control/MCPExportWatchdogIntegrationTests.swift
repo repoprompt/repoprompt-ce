@@ -1614,6 +1614,10 @@ import XCTest
             try await checkWarmLink(.verified)
         }
 
+        func testAntigravityWarmLinkDoesNotReuseCompletedTurnTicket() async throws {
+            try await checkWarmLink(.verified, ticketOnOriginalSocket: true)
+        }
+
         func testAntigravityWarmLinkRejectsUnverifiedHelper() async throws {
             try await checkWarmLink(.unverified)
         }
@@ -1704,7 +1708,7 @@ import XCTest
             }
         }
 
-        private func checkWarmLink(_ scenario: WarmLinkCase) async throws {
+        private func checkWarmLink(_ scenario: WarmLinkCase, ticketOnOriginalSocket: Bool = false) async throws {
             try await withReadyRunCatalogAgent(antigravityVerification: scenario != .unverified) { manager, agent, receipt, first in
                 let socket = agent.endpoint
                 let owner = agent.host.route
@@ -1717,6 +1721,10 @@ import XCTest
                 for _ in 0 ..< 2 {
                     let result = try await callLink()
                     XCTAssertTrue(result.contains(denial), result)
+                }
+                if ticketOnOriginalSocket {
+                    let ticket = try XCTUnwrap(receipt.runBindingTicket)
+                    await manager.debugSetBootstrapRunBindingTicketForTesting(ticket, connectionID: socket.connectionID)
                 }
                 let session = try XCTUnwrap(agent.host.scope.sessions[agent.context.tabID])
                 session.runState = scenario == .failedTurn ? .failed : .completed
@@ -1768,6 +1776,14 @@ import XCTest
                         XCTAssertTrue(armed)
                         XCTAssertTrue(try XCTUnwrap(current).hasSameClientIncarnation(as: first))
                         XCTAssertGreaterThan(next.routingAuthorityGeneration, first.routingAuthorityGeneration)
+                        if ticketOnOriginalSocket {
+                            let previous = try XCTUnwrap(receipt.runBindingTicket)
+                            XCTAssertNotEqual(try XCTUnwrap(next.runBindingTicket), previous)
+                            let acceptsOldTicket = await manager.ticketReconnectPolicy(
+                                for: socket.clientName, connectionID: socket.connectionID, ticket: previous
+                            ) != nil
+                            XCTAssertFalse(acceptsOldTicket)
+                        }
                     } else {
                         XCTAssertNil(current)
                         XCTAssertNil(owner.runRouteBindings.connectionID(forRunID: run))
@@ -1782,7 +1798,7 @@ import XCTest
 
         private func withReadyRunCatalogAgent(
             antigravityVerification: Bool? = nil,
-            prepareInitialList: (@MainActor @Sendable (ServerNetworkManager, UUID) async throws -> Void)? = nil,
+            prepareInitialList: (@MainActor @Sendable (ServerNetworkManager, UUID, PersistentMCPTestSocketClient) async throws -> Void)? = nil,
             _ body: (ServerNetworkManager, QueuedSessionAdminAgent, MCPRunRoutingCleanupReceipt, AgentSessionLinkRunCatalogRouteToken) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -1831,10 +1847,10 @@ import XCTest
                     if antigravityVerification != nil {
                         await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: receipt)
                     }
-                    let beforeInitialToolList: (@Sendable () async throws -> Void)?
+                    let beforeInitialToolList: (@Sendable (PersistentMCPTestSocketClient) async throws -> Void)?
                     var requiredToolNames: Set<String> = [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
                     if let prepareInitialList {
-                        beforeInitialToolList = { try await prepareInitialList(manager, runID) }
+                        beforeInitialToolList = { try await prepareInitialList(manager, runID, $0) }
                         requiredToolNames.insert(MCPWindowToolName.agentSessionLink)
                     } else {
                         beforeInitialToolList = nil
@@ -1988,6 +2004,22 @@ import XCTest
             }
         }
 
+        func testRefusedRequestVetoesQuietOnlyForTheCurrentObserverOnAWarmConnection() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                let counts = OSAllocatedUnfairLock(initialState: [0, 0])
+                for turn in 0 ... 1 {
+                    let token = await manager.registerToolEventObserver(for: agent.runID, observer: .init(
+                        onCalled: { _, _, _ in },
+                        onCompleted: nil,
+                        onOrdinaryActivity: { counts.withLock { $0[turn] += 1 } }
+                    ))
+                    _ = try await agent.endpoint.callTool(name: "unknown_quiet_probe", arguments: [:])
+                    await manager.unregisterToolEventObserver(for: agent.runID, token: token)
+                    XCTAssertEqual(counts.withLock { $0 }, [1, turn])
+                }
+            }
+        }
+
         func testFencedNoncompactListRequiresRetryUntilCatalogCommit() async throws {
             try await withReadyRunCatalogAgent { manager, agent, _, _ in
                 await manager.setEnabled(false)
@@ -2023,9 +2055,113 @@ import XCTest
             }
         }
 
+        func testSlowFirstCatalogListResamplesInvalidatedResponse() async throws {
+            try await checkFirstCatalogList(.fresh)
+        }
+
+        func testSlowFirstCatalogListRejectsTwoInvalidatedResponses() async throws {
+            try await checkFirstCatalogList(.invalidatedAgain)
+        }
+
+        func testSlowFirstCatalogListRejectsExpiredResampleBeforeCommit() async throws {
+            try await checkFirstCatalogList(.expired)
+        }
+
+        func testSlowFirstCatalogListDoesNotResampleAcrossAdmissionReplacement() async throws {
+            try await checkFirstCatalogList(.replacedAdmission)
+        }
+
+        func testSlowFirstCatalogListRejectsAdmissionReplacementDuringResample() async throws {
+            try await checkFirstCatalogList(.replacedDuringResample)
+        }
+
+        func testImmediateFirstCatalogListRetryRejectsExpiredResponseBeforeCommit() async throws {
+            try await checkFirstCatalogList(.expired, firstDelay: .zero)
+        }
+
+        func testImmediateFirstCatalogListRetryRejectsReplacementDuringResample() async throws {
+            try await checkFirstCatalogList(.replacedDuringResample, firstDelay: .zero)
+        }
+
+        private enum FirstListScenario {
+            case fresh, invalidatedAgain, expired, replacedAdmission, replacedDuringResample
+        }
+
+        private func checkFirstCatalogList(_ scenario: FirstListScenario, firstDelay: Duration = .milliseconds(450)) async throws {
+            let stagedSamples = OSAllocatedUnfairLock(initialState: 0)
+            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID, client in
+                let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                let route = try XCTUnwrap(liveRoute)
+                await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                    anyActive: [route.observerEndpoint], outbound: [route.observerEndpoint]
+                )
+                await manager.notifyToolListChangedForAgentSession(route.observerEndpoint.sessionID, forceRelist: true)
+                let before = await manager.debugRunCatalogProjection(for: runID)
+                await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                    stagedSamples.withLock { $0 += 1 }
+                    // Only slow samples cross the settling window here. Two seconds
+                    // from this fence always exceeds the original readiness deadline.
+                    let clock = ContinuousClock()
+                    let start = clock.now
+                    if firstDelay > .zero {
+                        try? await clock.sleep(until: start.advanced(by: firstDelay))
+                    }
+                    @Sendable func replaceAdmission() async {
+                        // Restore identical policy on the same socket with a new admission revision.
+                        guard let original = await manager.runPolicyStateByRunID[runID] else { return XCTFail("Missing run policy") }
+                        await manager.debugSeedRunPolicyState(
+                            runID: runID, windowID: original.windowID, workspaceID: original.workspaceID,
+                            tabID: original.tabID, restrictedTools: original.restrictedTools, additionalTools: original.additionalTools,
+                            purpose: original.purpose, allowsAgentExternalControlTools: !original.allowsAgentExternalControlTools,
+                            updatedAt: original.updatedAt.addingTimeInterval(1)
+                        )
+                        await manager.setRunPolicyState(original, for: runID)
+                        let restored = await manager.runPolicyStateByRunID[runID]
+                        XCTAssertNotEqual(restored?.admissionRevision, original.admissionRevision)
+                    }
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                        stagedSamples.withLock { $0 += 1 }
+                        switch scenario {
+                        case .invalidatedAgain:
+                            await manager.advanceRunCatalogCausalWatermark(for: runID)
+                        case .expired:
+                            try? await clock.sleep(until: start.advanced(by: .seconds(2)))
+                        case .replacedDuringResample:
+                            await replaceAdmission()
+                        case .fresh, .replacedAdmission:
+                            break
+                        }
+                    }
+                    if scenario == .replacedAdmission {
+                        await replaceAdmission()
+                    } else {
+                        await manager.advanceRunCatalogCausalWatermark(for: runID)
+                    }
+                }
+                if scenario != .fresh {
+                    let response = try await client.request(method: "tools/list", params: [:])
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any])
+                    XCTAssertTrue((error["message"] as? String)?.contains("Tool catalog not ready. Please retry.") == true)
+                    await manager.debugSetBeforeCatalogResponseCommitForTesting(nil)
+                    XCTAssertEqual(stagedSamples.withLock { $0 }, scenario == .replacedAdmission ? 1 : 2)
+                    let rejected = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(rejected, before)
+                    // The fixture's normal list now verifies recovery on a separate request.
+                }
+            }) { manager, agent, _, route in
+                XCTAssertEqual(stagedSamples.withLock { $0 }, scenario == .replacedAdmission ? 1 : 2)
+                let latest = await manager.debugRunCatalogProjection(for: agent.runID)
+                XCTAssertEqual(latest?.routeToken, route)
+                XCTAssertEqual(latest?.returnedCatalog?[MCPWindowToolName.agentSessionLink]?.count, 1)
+            }
+        }
+
         func testFirstCatalogListResamplesAfterPreexistingInvalidation() async throws {
             let invalidatedInitialSamples = OSAllocatedUnfairLock(initialState: 0)
-            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID in
+            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID, _ in
                 let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
                 let route = try XCTUnwrap(liveRoute)
                 await manager.debugSetSessionLinkCatalogEndpointsForTesting(
@@ -6826,7 +6962,7 @@ import XCTest
                 "bind_context"
             ],
             retryCatalogDiscoveryForRunID: UUID? = nil,
-            beforeInitialToolList: (@Sendable () async throws -> Void)? = nil
+            beforeInitialToolList: (@Sendable (PersistentMCPTestSocketClient) async throws -> Void)? = nil
         ) async throws -> PersistentMCPTestEndpoint {
             let connectionID = UUID()
             let sessionToken = overrideSessionToken ?? "persistent-mcp-distinct-\(label)-\(UUID().uuidString)"
@@ -6925,7 +7061,7 @@ import XCTest
                 _ = try MCPExportWatchdogIntegrationTests.responseObject(from: initialize)
                 try await startTask.value
                 try client.sendNotification(method: "notifications/initialized", params: [:])
-                try await beforeInitialToolList?()
+                try await beforeInitialToolList?(client)
                 let initialNames = try await endpoint.requestToolNames(
                     ordinal: 1, trigger: .initial, retryRunID: retryCatalogDiscoveryForRunID, networkManager: networkManager
                 )

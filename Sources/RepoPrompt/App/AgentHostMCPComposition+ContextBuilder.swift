@@ -27,7 +27,7 @@ extension AgentSessionRuntimeHost {
         guard let activation = workspaceActivation, let settings = activation.providerSettings, let runID = parent.runID else {
             throw MCPFileToolAuthorityFailure.unavailable
         }
-        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
+        let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
         let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: origin.tab.id)
         let initial = MCPTabContextSnapshot(
             tabID: origin.tab.id,
@@ -113,7 +113,11 @@ extension AgentSessionRuntimeHost {
             message: "Context Builder is running...",
             invocation: invocation
         ) {
-            try await run.perform(request, destination: destination, contextSource: run.providerContextSource(), makeProvider: run.makeProvider, commitCarrier: run.commitCarrier, validateCommit: run.validateCommit) { execution, mode, prompt in
+            try await run.perform(
+                request, destination: destination, contextSource: run.providerContextSource(),
+                callBudget: invocation.budget, makeProvider: run.makeProvider, commitCarrier: run.commitCarrier,
+                validateCommit: { exact in try await run.validateCommit(exact: exact) }
+            ) { execution, mode, prompt in
                 try await run.generate(execution: execution, mode: mode, prompt: prompt, workspace: workspace, resolver: resolver, settings: settings, invocation: invocation)
             }
         }

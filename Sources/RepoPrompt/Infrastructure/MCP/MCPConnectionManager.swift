@@ -11,6 +11,7 @@ import Foundation
 import Logging
 import MCP
 import Ontology
+import os
 import OSLog
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -787,6 +788,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     var bootstrapClaimedPIDByConnectionID: [UUID: Int] = [:]
     var bootstrapObservedPeerPIDByConnectionID: [UUID: Int] = [:]
+    var bootstrapRunBindingTicketByConnectionID: [UUID: String] = [:]
     var agentsMapApprovedPeers: [UUID: DirectClientPeer] = [:]
     var agentsMapDirectSendService: AgentsMapDirectSendService?
 
@@ -798,6 +800,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct AutomaticAgentAdmission {
         enum Source {
             case pendingPolicy(key: String, id: UUID)
+            case pendingTicket(key: String, id: UUID, ticket: String)
             case liveToken(String)
         }
 
@@ -907,6 +910,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     struct ToolEventObserver: @unchecked Sendable {
         let onCalled: @Sendable (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?) async -> Void
         let onCompleted: (@Sendable (_ invocationID: UUID, _ toolName: String, _ args: [String: Value]?, _ resultJSON: String, _ isError: Bool) async -> Void)?
+        var onOrdinaryActivity: (@Sendable () -> Void)?
         let deliveryBarrier = ToolEventObserverDeliveryBarrier()
     }
 
@@ -980,6 +984,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         /// One-shot policies stay queued but unavailable while route installation awaits.
         var reservationConnectionID: UUID?
         var deferredTransport: DeferredTransport?
+        /// Optional one-time run-binding ticket for deterministic app-managed child binding (v3).
+        var runBindingTicket: String?
         var cleanupReceipt: MCPRunRoutingCleanupReceipt?
     }
 
@@ -1019,6 +1025,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// matching run policy remains live, that token is pinned to the run and may only reconnect
     /// to the same run. A different run must use a fresh helper/token.
     struct LiveRunAffinity {
+        struct TicketOwner {
+            let policyID: UUID
+            let helperPID: Int
+        }
+
+        var ticketOwner: TicketOwner?
         let windowID: Int
         let runID: UUID
         let purpose: MCPRunPurpose
@@ -1095,8 +1107,25 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { pendingPolicyApplicationIDByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
-    var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] = [:] {
-        willSet { revokeBecomeOverseerActivationProofs { runRoutingAuthorityGenerationByRunID[$0.runID] != newValue[$0.runID] } }
+    private let runRoutingAuthorityGenerations = OSAllocatedUnfairLock(initialState: [UUID: UInt64]())
+    var runRoutingAuthorityGenerationByRunID: [UUID: UInt64] {
+        get { runRoutingAuthorityGenerations.withLock { $0 } }
+        set {
+            let oldValue = runRoutingAuthorityGenerationByRunID
+            revokeBecomeOverseerActivationProofs { oldValue[$0.runID] != newValue[$0.runID] }
+            runRoutingAuthorityGenerations.withLock { $0 = newValue }
+        }
+    }
+
+    /// Share the actor's generation owner, not a cached projection. The callback may only claim
+    /// dispatch; do not run SwiftUI or other application code under this lock.
+    nonisolated func claimWorkspaceOpenDispatch(
+        token: AgentSessionLinkRunCatalogRouteToken,
+        claim: @Sendable () -> Bool
+    ) -> Bool {
+        runRoutingAuthorityGenerations.withLock { generations in
+            generations[token.runID] == token.routingAuthorityGeneration && claim()
+        }
     }
 
     var revocationFenceGenerationByRunID: [UUID: UInt64] = [:] {

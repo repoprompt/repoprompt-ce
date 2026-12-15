@@ -494,7 +494,10 @@ package struct AgentSessionAttachmentLocation: Equatable {
     package let workspaceDirectory: URL
     package let retainedRoot: URL?
 
-    package init(workspaceDirectory: URL, retainedRoot: URL?) {
+    package let sessionLocation: WorkspaceSessionLocation?
+
+    package init(workspaceDirectory: URL, retainedRoot: URL?, sessionLocation: WorkspaceSessionLocation? = nil) {
+        self.sessionLocation = sessionLocation
         // URL's inferred directory flag can change when the first retention creates a folder.
         // These are directory capabilities even before they exist; freeze that representation
         // rather than treating creation of the same path as a storage-location change.

@@ -284,6 +284,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let external = ExternalClientSend.clientName
         for channel in [map, external] {
             XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: channel, initialized: channel))
+            XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(
+                bootstrap: channel, initialized: channel, hasRunBindingTicket: true
+            ))
             XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: nil, initialized: channel))
             XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: "codex", initialized: channel))
             XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: channel, initialized: "codex"))
@@ -293,6 +296,9 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: map, initialized: external))
         XCTAssertFalse(ServerNetworkManager.directSendIdentityMatches(bootstrap: external, initialized: map))
         XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(bootstrap: "helper", initialized: "codex"))
+        XCTAssertTrue(ServerNetworkManager.directSendIdentityMatches(
+            bootstrap: "codex", initialized: "codex", hasRunBindingTicket: true
+        ))
     }
 
     func testDirectSendRejectsProviderFromAnIndependentRoute() async throws {
@@ -453,7 +459,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
         let createResult = try await authority.create(
             workspace,
-            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            fileURL: CanonicalSavedWorkspaceFixture.documentURL(for: workspace)
         )
         XCTAssertEqual(createResult.disposition, .applied)
 
@@ -635,6 +641,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             return XCTFail("Expected a resident target before handoff")
         }
         XCTAssertEqual(oldTarget.windowID, window.windowID)
+        let priorIDs = session.items.map(\.id)
         await window.tearDown()
         WindowStatesManager.shared.unregisterWindowState(window)
         let successor = try await presentWorkspace()
@@ -644,13 +651,15 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         }
         XCTAssertNotEqual(successor.windowID, oldTarget.windowID)
 
-        let priorIDs = session.items.map(\.id)
+        XCTAssertEqual(session.items.map(\.id), priorIDs)
         let staleID = UUID()
         let stale = await service.handle(.submit(id: staleID, target: oldTarget, text: "from closed window"))
-        guard case let .receipt(rejectedID, .closedOrMissing, false, false, false, nil, nil, _) = stale else {
+        guard case let .receipt(rejectedID, .closedOrMissing, false, false, false, nil, nil, reason) = stale else {
             return XCTFail("Expected refusal of the former window's target, got \(stale)")
         }
         XCTAssertEqual(rejectedID, staleID)
+        XCTAssertEqual(reason?.code, .targetUnavailable)
+        XCTAssertEqual(reason?.acceptanceUnknown, false)
         XCTAssertEqual(session.items.map(\.id), priorIDs)
         XCTAssertEqual(session.instructionWaitID, waitID)
         XCTAssertNotNil(session.instructionContinuation)
@@ -660,6 +669,10 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             return XCTFail("Expected the same writer in the new window")
         }
         XCTAssertEqual(current.windowID, successor.windowID)
+        XCTAssertEqual(current.appEpoch, oldTarget.appEpoch)
+        XCTAssertEqual(current.workspaceID, oldTarget.workspaceID)
+        XCTAssertEqual(current.tabID, oldTarget.tabID)
+        XCTAssertEqual(current.sessionID, oldTarget.sessionID)
         XCTAssertEqual(current.persistentBindingGeneration, oldTarget.persistentBindingGeneration)
         let requestID = UUID()
         let reply = await service.handle(.submit(id: requestID, target: current, text: "after handoff"))
@@ -671,6 +684,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         try await AsyncTestWait.waitUntil("new owner consumed the instruction") { session.instructionContinuation == nil }
         let instruction = try await handoffResumed.value
         XCTAssertTrue(instruction.text?.contains("after handoff") == true)
+        XCTAssertFalse(instruction.text?.contains("from closed window") == true)
         let row = try XCTUnwrap(session.items.last { $0.kind == .user })
         XCTAssertEqual(session.items.map(\.id), priorIDs + [row.id])
         XCTAssertEqual(rowID, row.id.uuidString)

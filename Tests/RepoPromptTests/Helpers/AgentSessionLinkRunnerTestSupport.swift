@@ -5,9 +5,22 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
+
+/// Fixed-identity transport fixtures only. Authority and withdrawal tests use the issuing actor.
+extension AgentSessionLinkOutboundPromptClaim.OverseerMessageComponent {
+    var fixtureWithdrawal: DomainOverseerMessageWithdrawal {
+        .init(
+            grant: .init(
+                id: reference.linkID, generation: reference.generation, observer: observerEndpoint,
+                target: sourceEndpoint, createdAt: .distantPast, capabilities: []
+            ),
+            fence: .init(), consent: nil, now: { .distantPast }
+        )
+    }
+}
 
 /// Context fixtures must use the real admitted claim, including pending-restoration claims;
 /// a fabricated identity would hide precisely the routing failures these tests exercise.
@@ -196,7 +209,11 @@ final class AgentSessionLinkRunnerHarness {
     var forcedAutoWakeID: UUID?
     /// Fake exact-returned support at reservation and final provider handoff.
     var routineQuietCheckIn = false
+    /// Explicit opt-in for harness-backed overseer message proof and release (fail-closed by default).
+    var allowsOverseerMessages = false
+    private(set) var restoredDraftTexts: [String] = []
     private(set) var physicalNotAttemptedCount = 0
+    private(set) var recoverUnwrittenProviderSwitchCount = 0
     var beforeProviderInputProof: (() async -> Void)?
     var providerInputReleaseOverride: (() -> AgentSessionLinkProviderInputRelease.ReleasedDispatchContext)?
     var pendingHandoffSendOutcome: ((AgentTabSession, Bool) -> Void)?
@@ -215,7 +232,8 @@ final class AgentSessionLinkRunnerHarness {
         testWindowID: Int = 1,
         testMCPServer: MCPServerViewModel? = nil,
         initialWorkspaceTabID: UUID? = nil,
-        attachmentHooks: AgentModeRunService.AttachmentLifecycleHooks? = nil
+        attachmentHooks: AgentModeRunService.AttachmentLifecycleHooks? = nil,
+        antigravityHostIsDrained: @escaping (UUID) -> Bool = { _ in false }
     ) {
         self.stubSystemPrompt = stubSystemPrompt
         workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePath)
@@ -309,19 +327,31 @@ final class AgentSessionLinkRunnerHarness {
                 providerResolvedDefaultModel: { _, _, _, _ in }
             ),
             queuedWorkRecovery: .init(
-                restoreDraftText: { _, _, _, _ in }
+                restoreDraftText: { _, text, _, _ in
+                    MainActor.assumeIsolated { harnessBox?.restoredDraftTexts.append(text) }
+                }
             ),
             persistence: .init(
                 scheduleSave: { _ in }
             ),
             transcript: .init(
                 handleHeadlessStreamResult: { result, session, runID, attemptID in
-                    if replayTranscript { await harnessBox?.host.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID) }
+                    if replayTranscript {
+                        await (sessionLinkHost ?? harnessBox?.host)?.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attemptID)
+                    }
                 },
-                finalizeStreamingItems: { session in if replayTranscript { harnessBox?.host.streamRuntime.finalizeStreamingItems(in: session) } },
+                finalizeStreamingItems: {
+                    session in if replayTranscript {
+                        (sessionLinkHost ?? harnessBox?.host)?.streamRuntime.finalizeStreamingItems(in: session)
+                    }
+                },
                 finalizePendingToolCalls: { _, _ in },
                 finalizePendingToolCallsWithUpperBound: { _, _, _ in },
-                flushPendingAssistantDelta: { session in if replayTranscript { harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session) } },
+                flushPendingAssistantDelta: {
+                    session in if replayTranscript {
+                        (sessionLinkHost ?? harnessBox?.host)?.streamRuntime.flushPendingAssistantDelta(session)
+                    }
+                },
                 beginClaudeProviderOutputSegment: { session in
                     if replayTranscript {
                         harnessBox?.host.streamRuntime.flushPendingAssistantDelta(session)
@@ -366,7 +396,7 @@ final class AgentSessionLinkRunnerHarness {
                             epoch: harnessBox.promptEpoch,
                             inventory: harnessBox.inventory,
                             passiveNotices: harnessBox.passiveNotices,
-                            routineQuietCheckIn: harnessBox.routineQuietCheckIn
+                            routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
                         ) { request in
                             AgentSessionLinkPrompts.rendered(request)
                         }
@@ -391,27 +421,38 @@ final class AgentSessionLinkRunnerHarness {
                         harnessBox?.acceptedClaims.append(claim)
                     }
                 },
+                recoverUnwrittenProviderSwitch: { _, _ in
+                    harnessBox?.recoverUnwrittenProviderSwitchCount += 1
+                },
                 proveAgentSessionLinkProviderInput: { session, claim in
                     await harnessBox?.beforeProviderInputProof?()
                     if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
                         return await host.linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: claim)
                     }
-                    return await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false }
+                    let allowMessages = await MainActor.run { harnessBox?.allowsOverseerMessages ?? false }
+                    return await AgentSessionLinkProviderInputRelease.prove(
+                        claim,
+                        overseerMessageProof: { allowMessages ? $0.fixtureWithdrawal : nil }
+                    ) { _ in false }
                 },
                 handoffAgentSessionLinkProviderInput: { session, dispatchID, claim, proof in
                     if let release = harnessBox?.providerInputReleaseOverride { return release() }
                     if let host = harnessBox?.localInputFixture?.viewModel ?? sessionLinkHost {
                         return host.linkExecutionRuntime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: dispatchID, claim: claim, proof: proof)
                     }
+                    let allowMessages = MainActor.assumeIsolated { harnessBox?.allowsOverseerMessages ?? false }
                     return AgentSessionLinkProviderInputRelease.handoff(
                         original: claim,
                         proof: proof,
+                        allowsOverseerMessages: allowMessages,
+                        isOverseerMessageStillAuthorized: { _ in allowMessages },
+                        wakeClaimSupportsAdmission: { $0.passive != nil || $0.overseerMessage != nil || $0.routineQuietMode != nil },
                         current: {
                             guard let harnessBox else { return .nothingOwed }
                             let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
                             return harnessBox.claimStore.claimOutcome(
                                 dispatchID: effectiveID, epoch: harnessBox.promptEpoch, inventory: harnessBox.inventory,
-                                passiveNotices: harnessBox.passiveNotices, routineQuietCheckIn: harnessBox.routineQuietCheckIn,
+                                passiveNotices: harnessBox.passiveNotices, routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil,
                                 render: AgentSessionLinkPrompts.rendered
                             )
                         },
@@ -441,7 +482,8 @@ final class AgentSessionLinkRunnerHarness {
         service = AgentModeRunService(
             dependencies: dependencies,
             hooks: hooks,
-            toolTrackingHooks: .noOp
+            toolTrackingHooks: .noOp,
+            antigravityHostIsDrained: antigravityHostIsDrained
         )
         harnessBox = self
     }
@@ -481,6 +523,11 @@ final class AgentSessionLinkRunnerHarness {
             expectedPIDPolicyArmer: { _ in true },
             policyClearer: { _ in }
         )
+    }
+
+    /// Publishes an explicit observer membership inventory, like the runtime bridge does.
+    func publishInventory(_ newInventory: AgentSessionLinkPromptInventory) {
+        inventory = newInventory
     }
 
     /// Publishes a new observer membership revision, like the runtime bridge does.
@@ -727,6 +774,91 @@ final class AgentSessionLinkACPResponseGate {
     }
 }
 
+/// Deterministic nonblocking controller for `ACP_DEFER_PROMPTS=1` scripted ACP sessions.
+/// Each received `session/prompt` writes a JSON marker file (`<fifo>.prompt-<n>`) and stays
+/// outstanding until the test sends `complete`, `error`, or `session/cancel`.
+final class AgentSessionLinkACPPromptScheduler {
+    struct RecordedPrompt {
+        let ordinal: Int
+        let requestID: Int
+        let sessionID: String
+        let text: String
+    }
+
+    let fifoPath: String
+    private let handle: FileHandle
+
+    init(directory: URL, name: String = "acp-control-fifo") throws {
+        fifoPath = directory.appendingPathComponent(name).path
+        guard mkfifo(fifoPath, 0o600) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        handle = try FileHandle(forUpdating: URL(fileURLWithPath: fifoPath))
+    }
+
+    func waitForPrompt(_ ordinal: Int) async throws -> RecordedPrompt {
+        let marker = "\(fifoPath).prompt-\(ordinal)"
+        try await AsyncTestWait.waitUntil("scripted ACP prompt \(ordinal) to arrive") {
+            FileManager.default.fileExists(atPath: marker)
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: marker))
+        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        let requestID = object["requestId"] as? Int ?? 0
+        let sessionID = object["sessionId"] as? String ?? ""
+        let blocks = object["prompt"] as? [[String: Any]] ?? []
+        let text = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        return RecordedPrompt(ordinal: ordinal, requestID: requestID, sessionID: sessionID, text: text)
+    }
+
+    func hasPrompt(_ ordinal: Int) -> Bool {
+        FileManager.default.fileExists(atPath: "\(fifoPath).prompt-\(ordinal)")
+    }
+
+    func waitForCancel(_ ordinal: Int = 1) async throws {
+        let marker = "\(fifoPath).cancel-\(ordinal)"
+        try await AsyncTestWait.waitUntil("scripted ACP session/cancel \(ordinal) to arrive") {
+            FileManager.default.fileExists(atPath: marker)
+        }
+    }
+
+    func waitForPermissionResponse(_ requestID: Int) async throws {
+        let marker = "\(fifoPath).permission-response-\(requestID)"
+        try await AsyncTestWait.waitUntil("scripted ACP permission response \(requestID)") {
+            FileManager.default.fileExists(atPath: marker)
+        }
+    }
+
+    func send(_ command: String) {
+        if let data = (command + "\n").data(using: .utf8) {
+            try? handle.write(contentsOf: data)
+        }
+    }
+
+    func complete(_ ordinal: Int, stopReason: String = "end_turn") {
+        send("complete \(ordinal) \(stopReason)")
+    }
+
+    func fail(_ ordinal: Int, message: String = "prompt failed") {
+        send("error \(ordinal) \(message)")
+    }
+
+    func emitChunk(_ ordinal: Int, text: String) {
+        send("chunk \(ordinal) \(text)")
+    }
+
+    func requestPermission(_ ordinal: Int, requestID: Int = 9001, title: String = "Approve tool") {
+        send("permission \(ordinal) \(requestID) \(title)")
+    }
+
+    func exitNow() {
+        send("exit_now")
+    }
+
+    deinit {
+        try? handle.close()
+    }
+}
+
 enum AgentSessionLinkACPServerScript {
     /// Minimal ACP server. `ACP_FAIL_PROMPTS_CONTAINING` makes `session/prompt` return an error when
     /// the prompt text contains that marker, which is how a test forces a failed steer.
@@ -740,6 +872,7 @@ enum AgentSessionLinkACPServerScript {
     /// - `ACP_CLOSE_STDIN_ON_NEW` (`1`): close the pipe before replying to `session/new`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
+    /// - `ACP_REPLY_TO_QUIET_TOKEN` (`1`): reply with the token only when the prompt invites it.
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
     /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
     /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
@@ -763,11 +896,14 @@ enum AgentSessionLinkACPServerScript {
         #!/usr/bin/env python3
         import json
         import os
+        import select
         import sys
 
         fail_marker = os.environ.get("ACP_FAIL_PROMPTS_CONTAINING")
         prompt_log = os.environ.get("ACP_PROMPT_LOG")
         devin_fixture = os.environ.get("ACP_DEVIN_FIXTURE") == "1"
+        defer_prompts = os.environ.get("ACP_DEFER_PROMPTS") == "1"
+        control_fifo = os.environ.get("ACP_CONTROL_FIFO")
         current_model = "swe-2-high" if devin_fixture else "model-a"
         current_thinking = "high"
         default_mode = os.environ.get("ACP_ADVERTISE_DEFAULT_MODE") == "1"
@@ -775,6 +911,9 @@ enum AgentSessionLinkACPServerScript {
         prompt_count = 0
         overlap_first = os.environ.get("ACP_OVERLAP_FIRST_PROMPT")
         first_prompt_id = None
+        prompt_ordinal = 0
+        cancel_ordinal = 0
+        pending_prompts = {}
 
         def trace(direction, payload):
             path = os.environ.get("ACP_RPC_LOG")
@@ -848,12 +987,78 @@ enum AgentSessionLinkACPServerScript {
                 "error": {"code": -32000, "message": message}
             }), flush=True)
 
-        for line in sys.stdin:
+        def write_marker(path, payload):
+            tmp = path + ".tmp"
+            with open(tmp, "w") as handle:
+                handle.write(json.dumps(payload))
+            os.replace(tmp, path)
+
+        def handle_control_line(raw_line):
+            parts = raw_line.strip().split(" ", 2)
+            if not parts or not parts[0]:
+                return
+            cmd = parts[0]
+            if cmd == "exit_now":
+                os._exit(0)
+            if len(parts) < 2:
+                return
+            ordinal = int(parts[1])
+            entry = pending_prompts.get(ordinal)
+            if not entry:
+                return
+            req_id, sess_id, _params = entry
+            if cmd == "complete":
+                stop_reason = parts[2] if len(parts) > 2 else "end_turn"
+                pending_prompts.pop(ordinal, None)
+                respond(req_id, {
+                    "stopReason": stop_reason,
+                    "usage": {"inputTokens": 1, "outputTokens": 1}
+                })
+            elif cmd == "error":
+                msg = parts[2] if len(parts) > 2 else "prompt failed"
+                pending_prompts.pop(ordinal, None)
+                respond_error(req_id, msg)
+            elif cmd == "chunk":
+                text = parts[2] if len(parts) > 2 else ""
+                notify_update(sess_id, {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text}
+                })
+            elif cmd == "permission":
+                rest = parts[2] if len(parts) > 2 else "9001 Approve tool"
+                perm_parts = rest.split(" ", 1)
+                perm_id = int(perm_parts[0])
+                title = perm_parts[1] if len(perm_parts) > 1 else "Approve tool"
+                print(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": perm_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": sess_id,
+                        "toolCall": {
+                            "toolCallId": f"perm-{perm_id}",
+                            "title": title,
+                            "kind": "execute",
+                            "rawInput": {"command": "echo ok"}
+                        },
+                        "options": [
+                            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                        ]
+                    }
+                }), flush=True)
+
+        def handle_rpc_line(line):
+            global current_model, current_thinking, current_mode, prompt_ordinal, cancel_ordinal, prompt_count, first_prompt_id
             try:
                 request = json.loads(line)
             except Exception:
-                continue
+                return
             trace("request", request)
+            if "method" not in request and "id" in request:
+                if control_fifo:
+                    write_marker(f"{control_fifo}.permission-response-{request.get('id')}", request)
+                return
             method = request.get("method")
             params = request.get("params") or {}
             if method == os.environ.get("ACP_HOLD_METHOD"):
@@ -870,7 +1075,7 @@ enum AgentSessionLinkACPServerScript {
                         gate.read(1)
             if method == os.environ.get("ACP_FAIL_METHOD"):
                 respond_error(request.get("id"), "injected startup failure")
-                continue
+                return
             if method == "initialize":
                 capabilities = {"loadSession": True}
                 if os.environ.get("ACP_TEST_IMAGE_INPUT") == "1":
@@ -899,8 +1104,17 @@ enum AgentSessionLinkACPServerScript {
                     threading.Event().wait()
                 if not advertises_before and os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
                     advertise("monitor-acp-session", os.environ["ACP_ADVERTISE_COMMANDS"])
-            elif method == "session/cancel" and os.environ.get("ACP_ADVERTISE_ON_CANCEL") is not None:
-                advertise(params.get("sessionId"), os.environ["ACP_ADVERTISE_ON_CANCEL"])
+            elif method == "session/cancel":
+                if os.environ.get("ACP_ADVERTISE_ON_CANCEL") is not None:
+                    advertise(params.get("sessionId"), os.environ["ACP_ADVERTISE_ON_CANCEL"])
+                if defer_prompts:
+                    cancel_ordinal += 1
+                    if control_fifo:
+                        write_marker(f"{control_fifo}.cancel-{cancel_ordinal}", {"ordinal": cancel_ordinal, "params": params})
+                    if os.environ.get("ACP_HOLD_CANCEL_RESPONSE") != "1" and pending_prompts:
+                        oldest = min(pending_prompts.keys())
+                        req_id, _sess_id, _p = pending_prompts.pop(oldest)
+                        respond(req_id, {"stopReason": "cancelled"})
             elif method == "session/set_config_option":
                 if params.get("configId") == "model":
                     current_model = params.get("value")
@@ -916,7 +1130,7 @@ enum AgentSessionLinkACPServerScript {
                 prompt_count += 1
                 if overlap_first and prompt_count == 1:
                     first_prompt_id = request.get("id")
-                    continue
+                    return
                 if overlap_first == "reject" and prompt_count == 2:
                     respond_error(first_prompt_id, "original prompt rejected")
                 error_sent = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompt-error-sent")
@@ -928,7 +1142,7 @@ enum AgentSessionLinkACPServerScript {
                         "id": request.get("id"),
                         "error": json.loads(os.environ["ACP_PROMPT_ERROR"])
                     }), flush=True)
-                    continue
+                    return
                 if os.environ.get("ACP_UNMATCHED_RESPONSE_ON_PROMPT"):
                     respond(987654, {})
                 if os.environ.get("ACP_ADVERTISE_AFTER_PROMPT") is not None:
@@ -943,6 +1157,20 @@ enum AgentSessionLinkACPServerScript {
                         "size": int(size)
                     })
                 text = json.dumps(params)
+                if os.environ.get("ACP_REPLY_TO_QUIET_TOKEN") == "1":
+                    reply = "[rp:noop]" if "reply with exactly [rp:noop]" in text else "Ordinary check-in"
+                    notify_update(params.get("sessionId"), {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+                if defer_prompts:
+                    prompt_ordinal += 1
+                    pending_prompts[prompt_ordinal] = (request.get("id"), params.get("sessionId"), params)
+                    if control_fifo:
+                        write_marker(f"{control_fifo}.prompt-{prompt_ordinal}", {
+                            "ordinal": prompt_ordinal,
+                            "requestId": request.get("id"),
+                            "sessionId": params.get("sessionId"),
+                            "prompt": params.get("prompt")
+                        })
+                    return
                 if fail_marker and fail_marker in text:
                     respond_error(request.get("id"), "prompt rejected")
                 else:
@@ -957,6 +1185,39 @@ enum AgentSessionLinkACPServerScript {
                     })
             else:
                 respond(request.get("id"), {})
+
+        if defer_prompts and control_fifo:
+            stdin_fd = sys.stdin.fileno()
+            control_fd = os.open(control_fifo, os.O_RDWR | os.O_NONBLOCK)
+            os.set_blocking(stdin_fd, False)
+            stdin_buf = b""
+            control_buf = b""
+            while True:
+                readable, _, _ = select.select([stdin_fd, control_fd], [], [])
+                if stdin_fd in readable:
+                    try:
+                        chunk = os.read(stdin_fd, 65536)
+                    except BlockingIOError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    stdin_buf += chunk
+                    while b"\n" in stdin_buf:
+                        raw, stdin_buf = stdin_buf.split(b"\n", 1)
+                        handle_rpc_line(raw.decode("utf-8", errors="replace"))
+                if control_fd in readable:
+                    try:
+                        chunk = os.read(control_fd, 65536)
+                    except BlockingIOError:
+                        chunk = b""
+                    if chunk:
+                        control_buf += chunk
+                        while b"\n" in control_buf:
+                            raw, control_buf = control_buf.split(b"\n", 1)
+                            handle_control_line(raw.decode("utf-8", errors="replace"))
+        else:
+            for line in sys.stdin:
+                handle_rpc_line(line)
         """#
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(

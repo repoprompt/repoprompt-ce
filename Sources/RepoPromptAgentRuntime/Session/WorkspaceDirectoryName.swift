@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 /// On-disk workspace directory naming convention: `Workspace-{name}-{uuid}`.
 ///
@@ -11,7 +12,7 @@ package enum WorkspaceDirectoryName {
 
     /// Build a directory name from a workspace name and UUID.
     package static func directoryName(name: String, id: UUID) -> String {
-        "\(prefix)\(name)-\(id.uuidString)"
+        DomainWorkspaceStoragePath.rawDirectoryName(name: name, id: id)
     }
 
     /// Parse `Workspace-{name}-{uuid}` into `(name, id)`. Workspace names may contain

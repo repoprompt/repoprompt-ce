@@ -83,7 +83,7 @@ enum AgentComposerProjection {
         let acp = agent == .openCode && !allowsWorkspaceScopedDiscovery ? [] : (vm?.acpModelParameterControls(session: session, agent: agent, model: model, parameterSelections: draft?.parameters) ?? [])
         return AgentComposerProps(
             computerUse: session.flatMap { vm?.computerUseComposerProps(session: $0) } ?? .hidden,
-            imageAttachmentNotice: vm?.imageAttachmentNotice.flatMap { notice in current || notice.tabID == tabID ? notice : nil },
+            imageAttachmentNotice: session?.imageAttachmentNotice,
             submitDisabledReason: subject.isDraft ? nil : vm?.composerSubmitDisabledReason(tabID: tabID, session: session),
             currentTabID: tabID,
             submitTarget: current ? vm?.makeComposerSubmitTarget(tabID: tabID, session: session) : session.flatMap { vm?.makeComposerSubmitTarget(tabID: tabID, session: $0) },
@@ -130,7 +130,15 @@ enum AgentComposerProjection {
             fileTagLookupContextIdentity: vm?.agentWorkspaceLookupContextIdentity(tabID: tabID, session: session) ?? AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
             // Exact-session editors also observe canonical text. A single window-wide
             // restoration event can be overwritten by another tab before CC's throttled refresh.
-            draftText: draft?.text ?? (current ? nil : session?.draftText)
+            draftText: draft?.text ?? (current ? nil : session?.draftText),
+            draftReplacementSequence: session.flatMap { vm?.draftRuntime.ledger.tabs[$0.tabID]?.replacementSequence } ?? 0,
+            canQueueWhileRunning: session.map { vm?.canQueueComposerMessage(for: $0) == true } ?? false,
+            hasSelectedWorkflow: (current ? vm?.selectedWorkflow : session?.selectedWorkflow) != nil,
+            queuedMessages: session.map {
+                $0.userQueuedComposerMessages(
+                    canPromoteUnreserved: vm?.canPromoteQueuedComposerMessage(for: $0) == true
+                )
+            } ?? []
         )
     }
 }

@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
@@ -472,7 +473,11 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         return url
     }
 
-    private func makeFixture(failPromptsContaining: String? = nil) throws -> Fixture {
+    private func makeFixture(
+        agentKind: AgentProviderKind = .openCode,
+        providerID: ACPProviderID = .openCode,
+        failPromptsContaining: String? = nil
+    ) throws -> Fixture {
         let workspace = try makeTemporaryDirectory()
         let scriptURL = try AgentSessionLinkACPServerScript.write(to: workspace)
         var environment: [String: String] = [:]
@@ -480,7 +485,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             environment["ACP_FAIL_PROMPTS_CONTAINING"] = failPromptsContaining
         }
         let provider = AgentSessionLinkCapturingACPProvider(
-            providerID: .openCode,
+            providerID: providerID,
             commandPath: scriptURL.path,
             environment: environment
         )
@@ -490,9 +495,9 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             workspacePath: workspace.path
         )
         harnesses.append(harness)
-        let session = try harness.makeBoundSession(agent: .openCode)
+        let session = try harness.makeBoundSession(agent: agentKind)
         let request = ACPRunRequest(
-            agentKind: .openCode,
+            agentKind: agentKind,
             modelString: nil,
             workspacePath: workspace.path,
             resumeSessionID: nil,
@@ -506,6 +511,190 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             request: request,
             workspacePath: workspace.path
         )
+    }
+
+    private func enqueueOverseerMessage(in fixture: Fixture) {
+        let observerEndpoint = fixture.harness.promptEpoch.endpoint
+        let targetEndpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        fixture.harness.publishInventory(AgentSessionLinkPromptInventory(
+            observerSessionID: observerEndpoint.sessionID,
+            linkSetRevision: 1,
+            items: [.init(
+                targetSessionID: targetEndpoint.sessionID,
+                displayName: "Worker",
+                capabilityNames: ["poll", "read", "send_when_idle", "wait"],
+                reference: ref
+            )]
+        ))
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observerEndpoint)
+        reducer.enable(
+            samples: [.init(reference: ref, targetEndpoint: targetEndpoint, targetSessionID: targetEndpoint.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+            linkSetRevision: 1
+        )
+        XCTAssertEqual(
+            reducer.enqueueOverseerMessage(
+                reference: ref, sourceEndpoint: targetEndpoint, linkSetRevision: 1,
+                body: String(repeating: "m", count: 16000)
+            ),
+            .accepted
+        )
+        fixture.harness.passiveNotices = reducer.snapshot
+        fixture.harness.allowsOverseerMessages = true
+    }
+
+    func testLocalWriterRevokedDuringProofReleasesInterruptedPredecessor() async throws {
+        let fixture = try makeFixture()
+        let scheduler = try AgentSessionLinkACPPromptScheduler(directory: URL(fileURLWithPath: fixture.workspacePath))
+        fixture.provider.environment = ["ACP_DEFER_PROMPTS": "1", "ACP_CONTROL_FIFO": scheduler.fifoPath]
+        let session = fixture.session
+        let origin = try fixture.harness.startCommand(for: session)
+        await fixture.harness.composition.startRun(
+            tabID: session.tabID, session: session, origin: origin,
+            initialUserMessage: "original", initialMessageForRun: "original", attachments: []
+        )
+        let controller = try XCTUnwrap(session.acpController)
+        addTeardownBlock { await controller.shutdown() }
+        _ = try await scheduler.waitForPrompt(1)
+        var live = true
+        fixture.harness.beforeProviderInputProof = { live = false }
+        session.pendingACPSteeringInstructions = [.init(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            providerText: "replacement", attachments: [], taggedFileAttachments: [], draftText: "local input",
+            optimisticUserItemID: nil, createdAt: Date(),
+            runtimeInputAdmission: .init(isCurrent: { live }, ownsCleanup: { true })
+        )]
+        let queued = await fixture.harness.service.submitQueuedACPSteeringIfSupported(session: session)
+        XCTAssertTrue(queued)
+        try await scheduler.waitForCancel()
+        try await AsyncTestWait.waitUntil("interrupted run releases its terminal after proof refusal") {
+            !session.runState.isActive && session.acpSteeringFlushTask == nil
+        }
+        XCTAssertFalse(live)
+        XCTAssertEqual(session.runState, .cancelled)
+        XCTAssertFalse(scheduler.hasPrompt(2))
+        XCTAssertEqual(fixture.harness.restoredDraftTexts, ["local input"])
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+    }
+
+    func testAntigravityActiveSteeringRejectsOversizeMessageBeforeWriteAndRetainsNotice() async throws {
+        let fixture = try makeFixture(agentKind: .antigravity, providerID: .antigravity)
+        let log = URL(fileURLWithPath: fixture.workspacePath).appendingPathComponent("prompts.jsonl")
+        fixture.provider.environment = ["ACP_OVERLAP_FIRST_PROMPT": "hold", "ACP_PROMPT_LOG": log.path]
+        let session = fixture.session
+        let origin = try fixture.harness.startCommand(for: session)
+        await fixture.harness.composition.startRun(
+            tabID: session.tabID, session: session, origin: origin,
+            initialUserMessage: "first", initialMessageForRun: "first", attachments: []
+        )
+        let controller = try XCTUnwrap(session.acpController)
+        addTeardownBlock { await controller.shutdown() }
+        let run = try XCTUnwrap(session.agentTask)
+        func promptCount() throws -> Int {
+            try String(contentsOf: log, encoding: .utf8).split(separator: "\n").count
+        }
+        try await AsyncTestWait.waitUntil("First steering prompt reached the provider", timeout: 15) {
+            (try? String(contentsOf: log, encoding: .utf8).contains("first")) == true
+        }
+        let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+        let note = "parked continuation after oversized steering"
+        let owner = try AgentSelfCompactOwner(
+            windowID: 1, workspaceID: XCTUnwrap(fixture.harness.host.workspaceManager?.activeWorkspaceID),
+            tabID: session.tabID, sessionID: binding.sessionID, persistentBindingGeneration: binding.generation,
+            bindingTransitionGeneration: session.bindingTransitionGeneration,
+            runID: XCTUnwrap(session.runID), runAttemptID: XCTUnwrap(session.activeRunAttemptID)
+        )
+        var state = AgentSelfCompactState()
+        _ = state.reserve(
+            note: note, idempotencyKey: "acp-budget", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes, owner: owner
+        )
+        state.active?.phase = .parked
+        session.selfCompactState = state
+        let noteID = try XCTUnwrap(state.parkedNote?.dispatchID)
+        enqueueOverseerMessage(in: fixture)
+        let receipts = fixture.harness.acceptedClaims.count
+        let attempts = fixture.harness.physicalNotAttemptedCount
+        let tooBig = String(repeating: "u", count: AgentProviderHandover.antigravityMaximumPromptBytes - 8000)
+        var budgetRefused = false
+        let sent = await fixture.harness.service.submitActiveACPPromptIfSupported(
+            session: session, messageForRun: tooBig, attachments: [], targetRunID: session.runID,
+            targetRunAttemptID: session.activeRunAttemptID, targetController: controller,
+            onBudgetRefusal: { budgetRefused = true }
+        )
+        XCTAssertFalse(sent)
+        XCTAssertTrue(budgetRefused)
+        XCTAssertEqual(fixture.harness.physicalNotAttemptedCount, attempts + 1)
+        XCTAssertEqual(fixture.harness.acceptedClaims.count, receipts)
+        XCTAssertEqual(fixture.provider.promptedMessages.count, 2, "The controller measured both serialized prompts")
+        XCTAssertEqual(try promptCount(), 1, "No oversized prompt reached the provider")
+        XCTAssertEqual(session.selfCompactState.parkedNote?.dispatchID, noteID)
+
+        // The queue must restore exactly the original local input and leave the notice available.
+        let original = AgentTaggedFileAttachment(relativePath: "Original.swift", displayName: "Original.swift")
+        let newer = AgentTaggedFileAttachment(relativePath: "New.swift", displayName: "New.swift")
+        session.pendingTaggedFileAttachments = [newer]
+        session.pendingACPSteeringInstructions = [.init(
+            id: UUID(), targetRunID: session.runID, targetRunAttemptID: session.activeRunAttemptID,
+            providerText: tooBig, attachments: [], taggedFileAttachments: [original], draftText: "oversized draft",
+            optimisticUserItemID: nil, createdAt: Date()
+        )]
+        session.pendingNonCodexUserInputTokenQueue = [23]
+        let queued = await fixture.harness.service.submitQueuedACPSteeringIfSupported(session: session)
+        XCTAssertTrue(queued)
+        await session.acpSteeringFlushTask?.value
+        XCTAssertEqual(fixture.harness.restoredDraftTexts, ["oversized draft"])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [original, newer])
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
+        XCTAssertEqual(fixture.harness.physicalNotAttemptedCount, attempts + 2)
+        XCTAssertEqual(fixture.harness.acceptedClaims.count, receipts)
+        XCTAssertEqual(try promptCount(), 1)
+        XCTAssertEqual(session.selfCompactState.parkedNote?.dispatchID, noteID)
+
+        let retry = await fixture.harness.service.submitActiveACPPromptIfSupported(
+            session: session, messageForRun: "shorter", attachments: [], targetRunID: session.runID,
+            targetRunAttemptID: session.activeRunAttemptID, targetController: controller
+        )
+        XCTAssertTrue(retry)
+        guard retry else { return }
+        await run.value
+        XCTAssertEqual(try promptCount(), 2)
+        XCTAssertTrue(try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.contains(String(repeating: "m", count: 16000)))
+        XCTAssertEqual(try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.components(separatedBy: note).count, 2)
+        XCTAssertNil(session.selfCompactState.parkedNote)
+        XCTAssertEqual(fixture.harness.acceptedClaims.count, receipts + 1)
+        XCTAssertNotNil(fixture.harness.acceptedClaims.last?.overseerMessage)
+    }
+
+    func testAntigravityOrdinarySendOverBudgetWithOverseerMessageFailsWithoutHandoverRecoveryOrReceipt() async throws {
+        let fixture = try makeFixture(agentKind: .antigravity, providerID: .antigravity)
+        enqueueOverseerMessage(in: fixture)
+
+        // Exceeds Antigravity's 192,000-byte ceiling on an ordinary send (no provider switch staged).
+        let hugeUserMessage = String(repeating: "u", count: AgentProviderHandover.antigravityMaximumPromptBytes)
+        await startRun(fixture, message: hugeUserMessage)
+
+        XCTAssertEqual(fixture.session.runState, .failed)
+        let errorText = try XCTUnwrap(fixture.session.items.last(where: { $0.kind == .error })?.text)
+        XCTAssertFalse(errorText.lowercased().contains("handover"), "ordinary over-budget prompt must not report handover failure: \(errorText)")
+        XCTAssertTrue(errorText.contains("\(AgentProviderHandover.antigravityMaximumPromptBytes)"), errorText)
+        XCTAssertEqual(fixture.harness.recoverUnwrittenProviderSwitchCount, 0, "ordinary send without provider switch must not enter provider-switch recovery")
+        XCTAssertNil(fixture.session.providerSessionID, "over-budget fresh Antigravity prompt must clear newly installed provider session identity")
+        XCTAssertTrue(fixture.harness.acceptedClaims.isEmpty, "pending overseer message must stay unreceipted on definite-not-written failure")
+        XCTAssertEqual(fixture.harness.physicalNotAttemptedCount, 1)
+
+        // A subsequent within-budget send still receives the unreceipted overseer message.
+        fixture.session.runState = .idle
+        await startRun(fixture, message: "short retry")
+        let delivered = try XCTUnwrap(fixture.provider.promptedMessages.last)
+        XCTAssertTrue(delivered.userMessage.contains("<message>"))
+        XCTAssertTrue(delivered.userMessage.contains(String(repeating: "m", count: 16000)))
+        XCTAssertEqual(fixture.harness.acceptedClaims.count, 1)
+        XCTAssertNotNil(fixture.harness.acceptedClaims.first?.overseerMessage)
     }
 
     private func startRun(_ fixture: Fixture, message: String, localComposerCandidate: UUID? = nil) async {
@@ -563,6 +752,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.contains("ACP-REUSE-CORRECTION"))
         try input.assertConsumed()
         await input.correction("ACP-STEER-CORRECTION")
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         fixture.session.runState = .running
         _ = AgentModeProcessRunIdentity.ensureProcessRunID(for: fixture.session)
         fixture.session.beginRunAttempt(source: "test.localInput.acp.steer")
@@ -722,6 +913,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         // Steering owes a fresh supplement only when membership moved.
         fixture.harness.publishInventory(revision: 2, targetCount: 2)
         let controller = try XCTUnwrap(fixture.session.acpController)
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         fixture.session.runState = .running
         // Run identity is installed through the process-identity owner; `ensureProcessRunID` is the
         // reuse-or-create operation that replaced direct `runID` assignment.
@@ -802,6 +995,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         }
 
         let before = fixture.provider.promptedMessages.count
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         await controller.test_holdNextSteeringInterrupt()
         let steering = Task {
             await fixture.harness.service.test_submitACPActivePrompt(
@@ -844,6 +1039,8 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
 
         fixture.harness.publishInventory(revision: 2, targetCount: 2)
         let controller = try XCTUnwrap(fixture.session.acpController)
+        let preparedForSteer = await controller.prepareForNextTurn()
+        XCTAssertTrue(preparedForSteer)
         fixture.session.runState = .running
         fixture.session.beginRunAttempt(source: "test.acp.failed-steer")
 
@@ -854,6 +1051,14 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             controller: controller
         )
         XCTAssertFalse(sent, "the rejected steer must report failure so the batch requeues")
+        XCTAssertEqual(
+            fixture.provider.promptedMessages.count,
+            2,
+            "the rejected steer must actually reach the scripted server rather than short-circuiting before write"
+        )
+        XCTAssertTrue(
+            try XCTUnwrap(fixture.provider.promptedMessages.last).userMessage.contains("acp steering")
+        )
         XCTAssertEqual(
             fixture.harness.acceptedClaims.count,
             1,

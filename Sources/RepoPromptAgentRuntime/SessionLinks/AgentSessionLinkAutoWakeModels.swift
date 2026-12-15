@@ -106,8 +106,10 @@ package struct AgentSessionLinkAutoWakeAttempt {
     package var admissionBasis: AgentSessionLinkWakeAdmissionDecision.Basis
     /// Original idle-route candidacy, not catalog proof. Can upgrade only before acquisition.
     package var routineQuietCandidate = false
-    /// Frozen only at the physical boundary, so a later edge can never be suppressed as though it
-    /// had been included in already-immutable provider text.
+    /// Only retries of this physical wake may disregard its own interval stamp.
+    package var acquiredInterval: (stamp: AgentSessionLinkOversightWakeDispatch, priorDeadline: ContinuousClock.Instant?)?
+    /// Acquisition freezes status and attention. Overlapping handoffs add only released messages
+    /// and never retract evidence from an earlier provider call.
     package var attemptedFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
     package var physicalOutcome: AgentSessionLinkPhysicalDispatchOutcome
     package var phase: Phase
@@ -119,6 +121,12 @@ package struct AgentSessionLinkAutoWakeAttempt {
         AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity?
     {
         admissionBasis.requiredAttentionOccurrence
+    }
+
+    package var requiredOverseerMessageOccurrence:
+        AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity?
+    {
+        admissionBasis.requiredOverseerMessageOccurrence
     }
 
     /// Whether the user's own `Wake now` reserved this attempt.
@@ -217,6 +225,8 @@ package enum AgentSessionLinkWakeAdmissionDecision: Equatable {
         /// physical acquisition can fail closed if it stops being pending under the exact current
         /// grant.
         case purposefulAttention(AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity)
+        /// Exact message occurrence admitted under the purposeful wake policy.
+        case purposefulOverseerMessage(AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity)
         /// The observer's own user asked for pending updates to be processed now.
         ///
         /// Ignores routine selection, snooze, the interval, and failure suppression for this attempt
@@ -249,8 +259,15 @@ package extension AgentSessionLinkWakeAdmissionDecision.Basis {
     /// nothing for a routine or manual one.
     var requiredAttentionOccurrence: AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity? {
         switch self {
-        case .routineStatusOrOverflow, .manual, .periodic: nil
+        case .routineStatusOrOverflow, .purposefulOverseerMessage, .manual, .periodic: nil
         case let .purposefulAttention(occurrence): occurrence
+        }
+    }
+
+    var requiredOverseerMessageOccurrence: AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity? {
+        switch self {
+        case .routineStatusOrOverflow, .purposefulAttention, .manual, .periodic: nil
+        case let .purposefulOverseerMessage(occurrence): occurrence
         }
     }
 }

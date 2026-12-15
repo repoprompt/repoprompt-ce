@@ -45,6 +45,10 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         get async { await controller.hasTurnInFlight }
     }
 
+    var supportsCooperativeSteering: Bool {
+        get async { await controller.supportsCooperativeSteering }
+    }
+
     var events: AsyncStream<NativeAgentRuntimeEvent> {
         get async { await controller.events }
     }
@@ -115,6 +119,14 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
 
     func sendUserMessage(_ text: String, configuration: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
         try await controller.sendUserMessage(text, configuration: configuration)
+    }
+
+    func sendUserMessage(
+        _ text: String,
+        configuration: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID {
+        try await controller.sendUserMessage(text, configuration: configuration, delivery: delivery)
     }
 
     func sendUserMessage(_ text: String) async throws -> UUID {

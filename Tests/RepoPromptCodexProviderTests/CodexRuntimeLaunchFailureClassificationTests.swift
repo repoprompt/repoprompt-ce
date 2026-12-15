@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+import RepoPromptCodexProvider
 import XCTest
 
 final class CodexRuntimeLaunchFailureClassificationTests: XCTestCase {

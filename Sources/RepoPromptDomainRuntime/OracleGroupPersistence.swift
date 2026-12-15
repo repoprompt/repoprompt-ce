@@ -352,6 +352,15 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
         owner: OracleConversationOwner,
         expectedRevision: UInt64
     ) async throws {
+        try await delete(groupID: groupID, owner: owner, expectedRevision: expectedRevision, validateDeletion: { _ in })
+    }
+
+    package func delete(
+        groupID: OracleGroupID,
+        owner: OracleConversationOwner,
+        expectedRevision: UInt64,
+        validateDeletion: @escaping @Sendable (OracleGroupDocument) throws -> Void
+    ) async throws {
         guard let group = try await load(groupID: groupID, owner: owner) else {
             throw OraclePersistenceError.notFound
         }
@@ -379,7 +388,8 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
                 try files.deleteGroups(
                     [current],
                     from: allGroups,
-                    retainingArtifacts: self.artifactReservations.artifactIDs()
+                    retainingArtifacts: self.artifactReservations.artifactIDs(),
+                    validateDeletion: validateDeletion
                 )
             }
         }
@@ -421,14 +431,16 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
 
     package func deleteAllGroups(
         ownerKind: String,
-        identifierPrefix: String
+        identifierPrefix: String,
+        validateDeletion: @escaping @Sendable (OracleGroupDocument) throws -> Void = { _ in }
     ) async throws {
-        try await deleteAllGroups {
+        try await deleteAllGroups(validateDeletion: validateDeletion) {
             $0.owner.kind == ownerKind && $0.owner.identifier.hasPrefix(identifierPrefix)
         }
     }
 
     private func deleteAllGroups(
+        validateDeletion: @escaping @Sendable (OracleGroupDocument) throws -> Void = { _ in },
         matching predicate: @escaping @Sendable (OracleGroupDocument) -> Bool
     ) async throws {
         let groups = try await perform { files in
@@ -457,7 +469,8 @@ package actor DomainOracleConversationStore: OracleGroupStore, OracleArtifactSto
                 try files.deleteGroups(
                     owned,
                     from: allGroups,
-                    retainingArtifacts: self.artifactReservations.artifactIDs()
+                    retainingArtifacts: self.artifactReservations.artifactIDs(),
+                    validateDeletion: validateDeletion
                 )
             }
         }
@@ -1213,7 +1226,8 @@ private struct OracleStorageFiles: @unchecked Sendable {
     func deleteGroups(
         _ removed: [OracleGroupDocument],
         from allGroups: [OracleGroupDocument],
-        retainingArtifacts reservedArtifacts: Set<String>
+        retainingArtifacts reservedArtifacts: Set<String>,
+        validateDeletion: (OracleGroupDocument) throws -> Void
     ) throws {
         let removedIDs = Set(removed.map(\.group.id))
         var index = try loadIndex()
@@ -1228,6 +1242,8 @@ private struct OracleStorageFiles: @unchecked Sendable {
         writes.append(contentsOf: removedArtifacts.map {
             .remove(relativePath: relative(artifactURL($0)))
         })
+        // Revalidate after the claims and index work, before the journal makes removal durable.
+        try removed.forEach(validateDeletion)
         try commit(writes)
     }
 

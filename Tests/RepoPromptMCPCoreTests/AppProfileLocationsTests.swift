@@ -2,9 +2,15 @@ import Foundation
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPCore
 import RepoPromptShared
+import RepoPromptTestSandboxPreflight
 import XCTest
 
 final class AppProfileLocationsTests: XCTestCase {
+    func testStandaloneCoreBundleInstallsIsolatedStandardPreferences() {
+        XCTAssertTrue(rp_test_sandbox_preflight_passed())
+        XCTAssertTrue(rp_test_is_isolated_defaults(Unmanaged.passUnretained(UserDefaults.standard).toOpaque()))
+    }
+
     func testReleaseLocationsStayStableAndDebugUsesSiblingNamespaces() {
         let home = URL(fileURLWithPath: "/Users/profile-fixture", isDirectory: true)
         let release = AppProfileLocations(identity: .repoPromptCE(.release), homeDirectory: home)

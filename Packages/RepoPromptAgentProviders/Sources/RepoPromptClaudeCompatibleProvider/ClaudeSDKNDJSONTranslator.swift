@@ -199,6 +199,16 @@ public struct ClaudeSDKNDJSONTranslator {
             return [ClaudeProviderStreamResult(type: "task_progress", text: fragments.joined(separator: " — "))]
         }
 
+        if subtype == "informational" {
+            if let content = firstString(in: json, keys: ["content", "message"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !content.isEmpty
+            {
+                return [ClaudeProviderStreamResult(type: "system", text: content)]
+            }
+            return [Self.unrepresentedActivity]
+        }
+
         if let message = firstString(in: json, keys: ["message"]), !message.isEmpty {
             return [ClaudeProviderStreamResult(type: "system", text: message)]
         }

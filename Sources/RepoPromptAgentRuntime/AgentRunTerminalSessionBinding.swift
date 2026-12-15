@@ -13,7 +13,7 @@ import RepoPromptDomainRuntime
 package struct AgentRunTerminalSessionBinding {
     package struct Hooks {
         package var flushQuietToolObservations: (@MainActor () async -> Bool)?
-        package var quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
+        package var quietToolObservationsAreComplete: AgentDispatchCondition = { true }
         var sealQuietCheckIn: @MainActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in }
         let flushPendingAssistantDelta: @MainActor () -> Void
         let finalizeStreamingItems: @MainActor () -> Void
@@ -41,17 +41,19 @@ package struct AgentRunTerminalSessionBinding {
         /// Domain publication can finish after a local rebind. Its committed result is not
         /// permission to consume or dispatch work on that different incarnation.
         var permitsTerminalSuccessor: @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true }
+        /// An already arriving provider turn can keep the accepted queue intact until it finishes.
+        package var deferQueuedFollowUp: @MainActor (AgentRunTerminalCommitRevision) -> Bool = { _ in false }
         let startFollowUpRun: @MainActor (AgentRunPendingInstruction) -> Void
         /// Post-publication, post-successor terminal observation; provider work must be deferred.
         var onSelfCompactTerminalSettled: @MainActor (
             AgentRunTerminalCommitRevision,
             AgentRunTerminalPublicationResult,
-            @escaping @MainActor () -> Bool
+            @escaping AgentDispatchCondition
         ) -> Void = { _, _, _ in }
 
         package init(
             flushQuietToolObservations: (@MainActor () async -> Bool)? = nil,
-            quietToolObservationsAreComplete: @escaping @MainActor () -> Bool = { true },
+            quietToolObservationsAreComplete: @escaping AgentDispatchCondition = { true },
             sealQuietCheckIn: @escaping @MainActor (AgentRunOwnership, AgentSessionRunState, Bool, Bool) -> Void = { _, _, _, _ in },
             flushPendingAssistantDelta: @escaping @MainActor () -> Void,
             finalizeStreamingItems: @escaping @MainActor () -> Void,
@@ -80,7 +82,7 @@ package struct AgentRunTerminalSessionBinding {
             onSelfCompactTerminalSettled: @escaping @MainActor (
                 AgentRunTerminalCommitRevision,
                 AgentRunTerminalPublicationResult,
-                @escaping @MainActor () -> Bool
+                @escaping AgentDispatchCondition
             ) -> Void = { _, _, _ in }
         ) {
             self.flushQuietToolObservations = flushQuietToolObservations
@@ -113,9 +115,10 @@ package struct AgentRunTerminalSessionBinding {
     private let ownershipValidator: @MainActor (AgentRunOwnership, UUID?) -> Bool
     private let providerDrainGenerationProvider: @MainActor () -> UInt64
     private let terminalTurnIDProvider: @MainActor () -> UUID?
-    private let queuedFollowUpProvider: @MainActor () -> String?
+    private let queuedFollowUpProvider: @MainActor () -> AgentRunPendingInstruction?
     private let followUpPendingSetter: @MainActor (Bool) -> Void
     private let firstQueuedFollowUpRemover: @MainActor () -> AgentRunPendingInstruction?
+    private let preservesStaleQueuedInput: AgentDispatchCondition
     private let errorAppender: @MainActor (String) -> Void
     private let activeStateFinisher: @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void
     private let processRunIdentityRetainer: @MainActor (UUID, UUID) -> Void
@@ -130,9 +133,10 @@ package struct AgentRunTerminalSessionBinding {
         validatesOwnership: @escaping @MainActor (AgentRunOwnership, UUID?) -> Bool,
         providerDrainGeneration: @escaping @MainActor () -> UInt64,
         terminalTurnID: @escaping @MainActor () -> UUID?,
-        queuedFollowUp: @escaping @MainActor () -> String?,
+        queuedFollowUp: @escaping @MainActor () -> AgentRunPendingInstruction?,
         setFollowUpPending: @escaping @MainActor (Bool) -> Void,
         removeFirstQueuedFollowUp: @escaping @MainActor () -> AgentRunPendingInstruction?,
+        preservesStaleQueuedInput: @escaping AgentDispatchCondition = { false },
         appendError: @escaping @MainActor (String) -> Void,
         finishActiveState: @escaping @MainActor (AgentRunOwnership, AgentSessionRunState, String) -> Void,
         retainProcessRunIdentity: @escaping @MainActor (UUID, UUID) -> Void,
@@ -149,6 +153,7 @@ package struct AgentRunTerminalSessionBinding {
         queuedFollowUpProvider = queuedFollowUp
         followUpPendingSetter = setFollowUpPending
         firstQueuedFollowUpRemover = removeFirstQueuedFollowUp
+        self.preservesStaleQueuedInput = preservesStaleQueuedInput
         errorAppender = appendError
         activeStateFinisher = finishActiveState
         processRunIdentityRetainer = retainProcessRunIdentity
@@ -169,12 +174,18 @@ package struct AgentRunTerminalSessionBinding {
         terminalTurnIDProvider()
     }
 
-    var queuedFollowUp: String? {
+    var queuedFollowUp: AgentRunPendingInstruction? {
         queuedFollowUpProvider()
     }
 
     func setFollowUpPending(_ pending: Bool) {
         followUpPendingSetter(pending)
+    }
+
+    /// A queued composer turn has no transcript row to fall back to. Keep it
+    /// editable if publication loses authority before committing a successor.
+    func discardStaleFollowUp() {
+        if !preservesStaleQueuedInput() { _ = firstQueuedFollowUpRemover() }
     }
 
     @discardableResult

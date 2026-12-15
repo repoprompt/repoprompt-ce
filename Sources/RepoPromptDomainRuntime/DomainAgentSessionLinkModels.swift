@@ -316,6 +316,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
     package let idleSince: Date?
     package let waitingOn: DomainAgentSessionWaitingOn?
     package let pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?
+    package let pendingApprovalID: UUID?
     package let latestVisibleAssistantPreview: String?
     package let visibleRowCount: Int
     package let lastActivityAt: Date
@@ -334,6 +335,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
             && board.hasSamePublishedState(as: other.board) && idleForSend == other.idleForSend
             && idleSince == other.idleSince && waitingOn == other.waitingOn
             && pendingInteractionKind == other.pendingInteractionKind
+            && pendingApprovalID == other.pendingApprovalID
             && latestVisibleAssistantPreview == other.latestVisibleAssistantPreview
             && visibleRowCount == other.visibleRowCount && lastActivityAt == other.lastActivityAt
             && context == other.context
@@ -351,6 +353,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
         idleSince: Date? = nil,
         waitingOn: DomainAgentSessionWaitingOn? = nil,
         pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?,
+        pendingApprovalID: UUID? = nil,
         latestVisibleAssistantPreview: String?,
         visibleRowCount: Int,
         lastActivityAt: Date,
@@ -372,6 +375,7 @@ package struct DomainAgentSessionObservationSnapshot: Hashable, Sendable {
         self.idleSince = status == .idle && pendingInteractionKind == nil ? idleSince : nil
         self.waitingOn = waitingOn
         self.pendingInteractionKind = pendingInteractionKind
+        self.pendingApprovalID = pendingApprovalID
         self.latestVisibleAssistantPreview = DomainAgentSessionLinkTextBudget.normalized(
             latestVisibleAssistantPreview,
             maxBytes: DomainAgentSessionLinkTextBudget.assistantPreviewMaxBytes
@@ -396,6 +400,7 @@ package struct DomainAgentSessionManagedObservationRequirement: Hashable, Sendab
 
 /// One authorized target row: sanitized snapshot plus the successor wait cursor.
 package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
+    package let targetWorkspaceID: UUID?
     package let sessionID: UUID
     package let linkID: UUID
     package let linkGeneration: UInt64
@@ -409,8 +414,10 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
         linkGeneration: UInt64,
         snapshot: DomainAgentSessionObservationSnapshot,
         changeSequence: UInt64,
-        waitCursor: String
+        waitCursor: String,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.sessionID = sessionID
         self.linkID = linkID
         self.linkGeneration = linkGeneration
@@ -423,6 +430,7 @@ package struct DomainAgentSessionLinkTargetState: Hashable, Sendable {
 // MARK: - Inventory
 
 package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
+    package let targetWorkspaceID: UUID?
     package let sourceScopeID: UUID?
     package let linkID: UUID
     package let generation: UInt64
@@ -442,8 +450,10 @@ package struct DomainAgentSessionLinkInventoryItem: Hashable, Sendable {
         displayName: String?,
         capabilities: Set<DomainAgentSessionLinkCapability>,
         createdAt: Date,
-        sourceScopeID: UUID? = nil
+        sourceScopeID: UUID? = nil,
+        targetWorkspaceID: UUID? = nil
     ) {
+        self.targetWorkspaceID = targetWorkspaceID
         self.sourceScopeID = sourceScopeID
         self.linkID = linkID
         self.generation = generation

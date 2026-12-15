@@ -54,7 +54,7 @@ extension ContextBuilderAgentViewModel {
                 _ = coordinator.settle(ContextBuilderRouteSettlementCoordinator.Settlement.cancelled)
                 return
             }
-            let outcome = await lease.releaseWhenRoutedIndefinitely(
+            let outcome = await lease.observeDiscoveryRoute(
                 progressReporter: { [weak record] progress in
                     guard let record else { return }
                     let phase: ContextBuilderMCPProgressPhase = switch progress {
@@ -540,36 +540,6 @@ extension ContextBuilderAgentViewModel {
         return (snapshot, workspaceID)
     }
 
-    // REMOVED: installTabContextForAgent functions
-    // Tab context is now installed automatically by the routing layer via connection policy
-
-    // REMOVED: waitForConnectionID - use MCPBootstrapLease.releaseWhenRouted instead
-
-    // REMOVED: resolveConnectionID - routing layer handles this now
-
-    /// Finds connection IDs for a runID that belong to the specified agent type.
-    /// This filters out host MCP connections (e.g., Claude Desktop) that may share
-    /// the same runID, ensuring we only terminate the spawned agent connection.
-    @MainActor
-    func agentConnectionIDs(for runID: UUID, agent: AgentProviderKind) async -> [UUID] {
-        guard let agentClientName = agent.mcpClientNameHint else { return [] }
-
-        // Get all connection candidates for a run
-        let candidateIDs = mcpServer.runRouteBindings.connectionIDs(forRunID: runID)
-        guard !candidateIDs.isEmpty else { return [] }
-
-        // Filter by client name via ServerNetworkManager
-        var matches: [UUID] = []
-        for cid in candidateIDs {
-            let clientName = await ServerNetworkManager.shared.clientIdentifier(forConnection: cid)
-            if clientName == agentClientName {
-                matches.append(cid)
-            }
-        }
-        debugLog("agentConnectionIDs: runID=\(runID) agent=\(agentClientName) candidates=\(candidateIDs.count) matches=\(matches.count)")
-        return matches
-    }
-
     /// Retains the exact committed tab snapshot on the owning run record and, in DEBUG, notifies
     /// the test capture hook at the precise commit seam. Both the synthetic-routing and real
     /// final-context commits route through here so the observable commit provenance is identical
@@ -947,45 +917,15 @@ extension ContextBuilderAgentViewModel {
         )
     }
 
-    func clearTabContextForAgent(agent: AgentProviderKind, runID: UUID) async {
-        mcpServer.discardDetachedContextBuilderTabContext(route: mcpServer.routeResources, runID: runID)
-        guard activeAgentRuns.remove(runID) != nil else {
-            debugLog("clearTabContextForAgent: runID=\(runID) not tracked, skipping")
-            return
-        }
-        debugLog("clearTabContextForAgent: runID=\(runID)")
-
-        let windowID = mcpServer.windowID
-        let agentClientName = agent.mcpClientNameHint
-
-        // Find only agent-owned connections for this run (excludes host MCP connections)
-        let agentConnections = await agentConnectionIDs(for: runID, agent: agent)
-
-        for cid in agentConnections {
-            debugLog("clearTabContextForAgent: terminating agent connection \(cid) runID=\(runID)")
-            await ServerNetworkManager.shared.terminateConnection(
-                cid,
-                reason: .runCancelled,
-                message: "context builder run cancelled/errored"
-            )
-
-            mcpServer.removeTabContext(
-                route: mcpServer.routeResources,
-                forConnectionID: cid,
-                clientName: agentClientName,
-                windowID: nil,
-                runID: runID
-            )
-        }
-
-        // Run-level cleanup: ensure runID mappings & pending contexts are dropped
-        if let clientName = agentClientName {
-            mcpServer.removeTabContext(
-                route: mcpServer.routeResources,
-                forConnectionID: nil,
-                clientName: clientName,
-                windowID: windowID,
-                runID: runID
+    /// Connection teardown belongs to the lease that installed the policy.
+    /// A retry can reuse both a client name and a provider session token.
+    func discardDiscoveryContext(agent: AgentProviderKind, runID: UUID) {
+        guard activeAgentRuns.remove(runID) != nil else { return }
+        let route = mcpServer.routeResources
+        mcpServer.discardDetachedContextBuilderTabContext(route: route, runID: runID)
+        if let client = agent.mcpClientNameHint {
+            _ = route.runRouteBindings.pendingRunScopedTabContexts.pop(
+                clientName: client, windowID: route.identity.routeID, runID: runID
             )
         }
     }

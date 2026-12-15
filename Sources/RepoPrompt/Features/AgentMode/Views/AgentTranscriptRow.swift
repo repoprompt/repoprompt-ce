@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
@@ -345,7 +346,7 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
                 showRunScopedToolCancel: inputs.cancelRunID != nil, cancelActiveToolsAction: cancelAction
             ),
             promptManager: promptManager,
-            handoffConfig: inputs.runInteraction.canForkCurrentSession ? handoffConfig : nil,
+            handoffConfig: !isToolRow && inputs.runInteraction.canForkCurrentSession ? handoffConfig : nil,
             rawToolResultPayload: inputs.rawToolResultPayload,
             rawToolResultPayloadRenderRevision: inputs.rawToolResultPayloadRenderRevision,
             showRunScopedToolCancel: inputs.cancelRunID != nil,

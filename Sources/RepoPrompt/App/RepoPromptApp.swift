@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import Logging
 import RepoPromptAgentRuntime
+import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptProcess
@@ -88,6 +89,9 @@ struct RepoPromptSwiftUIApp: App {
             MessageTimestampFormatter.warmUp()
         }
 
+        // Start decoding the canonical MCP tool catalog early, off the main thread.
+        MCPCanonicalToolSchemaCache.startPreparing()
+
         SentryTelemetryBootstrap.start()
 
         AgentSessionDataServiceAppIntegration.installHooks()
@@ -161,19 +165,12 @@ struct RepoPromptSwiftUIApp: App {
         WindowGroup(id: "main", for: UUID.self) { requestID in
             // IMPORTANT: Each time a new SwiftUI window/scene is created,
             // we instantiate a fresh WindowContentView (and thus a new WindowState)
-            WindowContentView(openRequestID: requestID.wrappedValue)
-                .environment(\.navigateToLoadedAgentSession) { sessionID in
-                    await AppDeepLinkRouter.shared.routeLoadedAgentSession(sessionID: sessionID)
-                }
-                .environmentObject(versionManager)
-                .environmentObject(appDelegate.sparkleManager)
-                .environmentObject(windowStatesManager)
-                .environmentObject(fontScale)
-                .toolbarRole(.automatic)
-                .frame(minWidth: 948, idealWidth: 1080, minHeight: 600)
-                // Override environment font
-                .environment(\.font, fontScale.preset.font)
-                .environment(\.repoPromptFontScalePreset, fontScale.preset)
+            MainWindowRoot(
+                content: WindowContentView(openRequestID: requestID.wrappedValue),
+                versionManager: versionManager,
+                sparkleManager: appDelegate.sparkleManager,
+                fontScale: fontScale
+            )
         }
         .handlesExternalEvents(matching: [])
         // .windowStyle(.hiddenTitleBar)
@@ -190,7 +187,11 @@ struct RepoPromptSwiftUIApp: App {
             }
 
             // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
-            MainWindowCommands(title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow))
+            MainWindowCommands(
+                title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow),
+                versionManager: versionManager,
+                sparkleManager: appDelegate.sparkleManager
+            )
 
             // macOS standard "Settings…" (⌘,) menu item
             CommandGroup(replacing: .appSettings) {

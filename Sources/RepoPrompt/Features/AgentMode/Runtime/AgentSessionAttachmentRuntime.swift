@@ -7,6 +7,20 @@ import RepoPromptDomainRuntime
 /// and fences their in-memory publication to the exact incarnation that requested them.
 @MainActor
 final class AgentSessionAttachmentRuntime {
+    static let activeSendRefusalMessage = "Files are still attached to your draft. Send them after this turn finishes."
+
+    /// The follow-up payload carries text only. Waiting replies, native steering and
+    /// serial Codex submissions already have attachment-aware delivery owners.
+    static func refusesFiles(_ files: [AgentFileAttachment], for session: AgentTabSession, links: AgentSessionLinkExecutionRuntime) -> Bool {
+        guard !files.isEmpty else { return false }
+        if session.terminalCommitInProgress { return true }
+        switch links.inputRouting(for: session, hasImages: true).composer {
+        case .followUp: return true
+        case .start: return session.activeRunOwnership != nil
+        case .waitingInstruction, .restartClaudeForImages, .steer, .codex: return false
+        }
+    }
+
     struct Configuration {
         let location: (AgentTabSession) -> AgentSessionAttachmentLocation?
         let locationIsCurrent: (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool
@@ -105,7 +119,7 @@ final class AgentSessionAttachmentRuntime {
                   session.currentRestorationBindingToken == restoration
             else { return }
             let result = await AgentSessionDataService.shared.retainConsumedAttachments(
-                attachments, sessionID: sessionID, store: store, workspaceDirectory: location.workspaceDirectory
+                attachments, sessionID: sessionID, store: store, workspaceDirectory: location.workspaceDirectory, location: location.sessionLocation
             )
             let movedPaths = attachments.filter { result.retained[$0.id] != nil }
                 .compactMap(AgentImageAttachmentAvailabilityResolver.path(for:))
@@ -152,7 +166,8 @@ final class AgentSessionAttachmentRuntime {
                   session.currentRestorationBindingToken == restoration
             else { return }
             let repaired = await Task.detached(priority: .utility) {
-                store.repairMissingPaths(attachments, sessionID: sessionID)
+                if let placement = location.sessionLocation, (try? placement.validateAgent(sessionID)) == nil { return [UUID: AgentFileAttachment]() }
+                return store.repairMissingPaths(attachments, sessionID: sessionID)
             }.value
             guard await configuration.locationIsCurrent(location, session),
                   membership.isCurrent,
@@ -243,12 +258,12 @@ final class AgentSessionAttachmentRuntime {
     }
 
     @discardableResult
-    func reserveAttachmentsForTurn(_ attachments: [AgentFileAttachment], session: AgentTabSession) -> UUID? {
+    func reserveAttachmentsForTurn(_ attachments: [AgentFileAttachment], session: AgentTabSession, reservationID: UUID? = nil) -> UUID? {
         guard !attachments.isEmpty else {
             session.attachmentTurnState = .idle
             return nil
         }
-        let reservationID = UUID()
+        let reservationID = reservationID ?? UUID()
         session.attachmentTurnState = .reserved(reservationID: reservationID, attachments: attachments)
         session.attachmentRetentionPlacement = configuration.flatMap { configuration in
             configuration.location(session).map { location in
@@ -298,12 +313,22 @@ final class AgentSessionAttachmentRuntime {
         retainConsumedAttachmentFiles(attachments, session: session)
     }
 
+    /// A terminal event can arrive while a live steer is still awaiting a reply.
+    /// Until delivery is known, neither restore its files nor schedule their removal.
+    private var unsettledSteerReservations: Set<UUID> = []
+
+    func protectSteerReservation(_ id: UUID?) -> @MainActor () -> Void {
+        guard let id, unsettledSteerReservations.insert(id).inserted else { return {} }
+        return { [weak self] in self?.unsettledSteerReservations.remove(id) }
+    }
+
     func finalizeAttachmentsForTurn(
         for session: AgentTabSession,
         reservationID: UUID? = nil,
         disposition: DomainAgentRunAttachmentTurnDisposition
     ) {
         let attachments: [AgentFileAttachment]
+        let keepUnconfirmedFiles: Bool
         switch session.attachmentTurnState {
         case .idle:
             if disposition == .deleteFiles {
@@ -319,9 +344,10 @@ final class AgentSessionAttachmentRuntime {
                 return
             }
             attachments = storedAttachments
+            keepUnconfirmedFiles = unsettledSteerReservations.contains(storedID)
         }
 
-        switch disposition {
+        switch keepUnconfirmedFiles ? .keepFiles : disposition {
         case .restoreToPending:
             let existingIDs = Set(session.pendingFileAttachments.map(\.id))
             let unique = attachments.filter { !existingIDs.contains($0.id) }

@@ -1,7 +1,6 @@
 import Foundation
-import RepoPromptCodexProvider
 
-enum CodexOverrides {
+package enum CodexOverrides {
     private static let forcedDisabledConfig: [String: Bool] = [
         "features.apps": false,
         "features.memories": false,
@@ -18,28 +17,42 @@ enum CodexOverrides {
         "features.computer_use": true
     ]
 
-    typealias ReasoningSummary = CodexProcessConfiguration.ReasoningSummary
-    typealias FeaturePolicy = CodexProcessConfiguration.FeaturePolicy
+    package typealias ReasoningSummary = CodexProcessConfiguration.ReasoningSummary
+    package typealias FeaturePolicy = CodexProcessConfiguration.FeaturePolicy
 
-    struct ToolPolicy {
-        var toolOutputTokenLimit: Int
-        var shellToolEnabled: Bool?
-        var webSearchRequestEnabled: Bool?
-        var multiAgentEnabled: Bool?
+    package struct ToolPolicy {
+        package var toolOutputTokenLimit: Int
+        package var shellToolEnabled: Bool?
+        package var webSearchRequestEnabled: Bool?
+        package var multiAgentEnabled: Bool?
 
         /// The deprecated features.multi_agent flag controls only the V1 fallback.
         /// The V2 flag takes precedence over agents.enabled, including for Astra.
-        var multiAgentOverrides: [(key: String, value: Bool)] {
+        package var multiAgentOverrides: [(key: String, value: Bool)] {
             guard let multiAgentEnabled else { return [] }
             if multiAgentEnabled { return [("agents.enabled", true)] }
             return [("agents.enabled", false), ("features.multi_agent_v2", false)]
         }
 
         /// Keep reasoning summaries enabled for newer Codex models that now default them off.
-        var modelReasoningSummary: ReasoningSummary? = .auto
+        package var modelReasoningSummary: ReasoningSummary?
+
+        package init(
+            toolOutputTokenLimit: Int,
+            shellToolEnabled: Bool? = nil,
+            webSearchRequestEnabled: Bool? = nil,
+            multiAgentEnabled: Bool? = nil,
+            modelReasoningSummary: ReasoningSummary? = .auto
+        ) {
+            self.toolOutputTokenLimit = toolOutputTokenLimit
+            self.shellToolEnabled = shellToolEnabled
+            self.webSearchRequestEnabled = webSearchRequestEnabled
+            self.multiAgentEnabled = multiAgentEnabled
+            self.modelReasoningSummary = modelReasoningSummary
+        }
     }
 
-    enum MCPPolicy {
+    package enum MCPPolicy {
         case disableAll(exceptBroken: Set<String>)
         case enableOnlyRepoPrompt(repoPromptNormalizedName: String, exceptBroken: Set<String>)
         case enableSelected(
@@ -49,7 +62,7 @@ enum CodexOverrides {
         )
     }
 
-    static func cliConfigArgs(
+    package static func cliConfigArgs(
         toolPolicy: ToolPolicy,
         featurePolicy: FeaturePolicy = .defaultDisabled
     ) -> [String] {
@@ -75,7 +88,7 @@ enum CodexOverrides {
         return args
     }
 
-    static func appServerConfigMap(
+    package static func appServerConfigMap(
         toolPolicy: ToolPolicy,
         featurePolicy: FeaturePolicy = .defaultDisabled
     ) -> [String: Any] {
@@ -101,8 +114,8 @@ enum CodexOverrides {
         return overrides
     }
 
-    static func cliMCPServerArgs(
-        entries: [MCPIntegrationHelper.CodexServerEntry],
+    package static func cliMCPServerArgs(
+        entries: [CodexExecServerEntry],
         policy: MCPPolicy
     ) -> [String] {
         var args: [String] = []
@@ -112,8 +125,8 @@ enum CodexOverrides {
         return args
     }
 
-    static func appServerMCPServerMap(
-        entries: [MCPIntegrationHelper.CodexServerEntry],
+    package static func appServerMCPServerMap(
+        entries: [CodexExecServerEntry],
         policy: MCPPolicy
     ) -> [String: Any] {
         var overrides: [String: Any] = [:]
@@ -173,7 +186,7 @@ enum CodexOverrides {
     }
 
     private static func mcpServerOverrideEntries(
-        entries: [MCPIntegrationHelper.CodexServerEntry],
+        entries: [CodexExecServerEntry],
         policy: MCPPolicy
     ) -> [(String, Bool)] {
         var overrides: [(String, Bool)] = []
@@ -206,7 +219,7 @@ enum CodexOverrides {
                 }
             }
             if !didEnableRepoPrompt {
-                let cliComponent = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: repoPromptName)
+                let cliComponent = CodexExecServerEntry.cliPathComponent(forNormalizedServerName: repoPromptName)
                 overrides.append((cliComponent, true))
             }
         case let .enableSelected(enabledNames, repoPromptName, exceptBroken):
@@ -238,7 +251,7 @@ enum CodexOverrides {
             }
 
             if !didEnableRepoPrompt {
-                let cliComponent = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: repoPromptName)
+                let cliComponent = CodexExecServerEntry.cliPathComponent(forNormalizedServerName: repoPromptName)
                 overrides.append((cliComponent, true))
             }
         }

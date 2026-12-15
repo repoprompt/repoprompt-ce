@@ -735,7 +735,8 @@ extension WorkspaceManagerViewModel {
         expected expectedSessionID: UUID?,
         replacement sessionID: UUID?,
         forTabID tabID: UUID,
-        inWorkspaceID workspaceID: UUID? = nil
+        inWorkspaceID workspaceID: UUID? = nil,
+        restoreForegroundDraft: Bool = false
     ) -> Bool {
         for workspaceIndex in workspaces.indices where workspaces[workspaceIndex].consolidatedIntoWorkspaceID == nil
             && (workspaceID == nil || workspaces[workspaceIndex].id == workspaceID)
@@ -743,6 +744,7 @@ extension WorkspaceManagerViewModel {
             if let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tabID }) {
                 guard workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID == expectedSessionID else { return false }
                 workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID = sessionID
+                if restoreForegroundDraft, sessionID == nil { workspaces[workspaceIndex].composeTabs[tabIndex].isForegroundAgentDraft = true }
                 workspaces[workspaceIndex].composeTabs[tabIndex].lastModified = Date()
                 workspaces[workspaceIndex].dateModified = Date()
                 markWorkspaceDirty(workspaceID: workspaces[workspaceIndex].id)
@@ -752,6 +754,7 @@ extension WorkspaceManagerViewModel {
             if let stashedIndex = workspaces[workspaceIndex].stashedTabs.firstIndex(where: { $0.tab.id == tabID }) {
                 guard workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.activeAgentSessionID == expectedSessionID else { return false }
                 workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.activeAgentSessionID = sessionID
+                if restoreForegroundDraft, sessionID == nil { workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.isForegroundAgentDraft = true }
                 workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.lastModified = Date()
                 workspaces[workspaceIndex].dateModified = Date()
                 markWorkspaceDirty(workspaceID: workspaces[workspaceIndex].id)
@@ -802,15 +805,19 @@ extension WorkspaceManagerViewModel {
               active.activeComposeTabID == tabID
         else { return }
 
-        beginApplyingTabContext(forTabID: tabID)
-        defer { endApplyingTabContext(forTabID: tabID) }
+        // A coordinated mirror already fences the transient file UI. Keep editor
+        // saves available while the selection loads. An uncoordinated apply still
+        // needs the full suspension to avoid capturing a partial selection.
+        let suspendTab = selectionCoordinator?.isApplyingSelectionMirror != true
+        if suspendTab { beginApplyingTabContext(forTabID: tabID) }
+        defer { if suspendTab { endApplyingTabContext(forTabID: tabID) } }
         await fileManager.applyStoredSelection(selection)
         promptViewModel.tokenCountingViewModel.markDirty(.selection)
     }
 
     /// Publishes canonical selection for the exact tab; only the active tab updates the file UI.
     @MainActor
-    func applyStoredSelectionMirrorForReadFileAutoSelection(
+    func applyStoredSelectionMirror(
         for identity: WorkspaceSelectionIdentity
     ) async -> WorkspaceSelectionCoordinator.SelectionMirrorOutcome {
         guard !Task.isCancelled else { return .cancelled }

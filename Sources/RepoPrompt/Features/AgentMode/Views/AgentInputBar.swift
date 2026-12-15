@@ -32,6 +32,9 @@ struct AgentComposerActions {
     /// Retained closures must refresh when an unbound draft changes destination without changing ID.
     var presentationIdentity: AnyHashable?
     var prepareReprompt: (AgentComposerSubmitTarget, String) -> Bool = { _, _ in false }
+    var queueMessage: (_ tabID: UUID, _ rawDraftSnapshot: String?) -> AgentModeViewModel.QueueComposerMessageResult = { _, _ in .notEligible }
+    var cancelQueuedMessage: (_ tabID: UUID, _ id: UUID) -> Bool = { _, _ in false }
+    var promoteQueuedMessage: (_ tabID: UUID, _ id: UUID) -> AgentModeViewModel.UserTurnSubmissionResult = { _, _ in .blocked(message: "") }
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
     let storeDraft: (_ tabID: UUID, _ text: String, _ acknowledgedSequence: UInt64) -> Void
     let loadDraft: (_ tabID: UUID) -> AgentComposerDraftSnapshot
@@ -39,8 +42,9 @@ struct AgentComposerActions {
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     let cancelRouting: (_ tabID: UUID) async -> Void
-    let attachFiles: (_ tabID: UUID, _ urls: [URL]) async -> Void
-    let reportAttachmentFailures: (_ tabID: UUID, _ failures: [AgentAttachmentFailure]) -> Void
+    var beginAttachmentPaste: (UUID) -> AnyCancellable? = { _ in nil }
+    let prepareFileAttachment: (_ tabID: UUID) -> (([URL]) async -> Void)?
+    var acknowledgeAttachmentNotice: (AgentImageAttachmentNoticeProps) -> Void = { _ in }
     let removePendingAttachment: (_ tabID: UUID, _ attachmentID: UUID) -> Void
     let commitTaggedFile: (_ tabID: UUID, _ suggestion: MentionSuggestion, _ displayName: String) -> Void
     let removeTaggedFile: (_ tabID: UUID, _ attachmentID: UUID) -> Void

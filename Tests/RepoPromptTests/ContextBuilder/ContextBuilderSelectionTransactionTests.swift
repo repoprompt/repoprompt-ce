@@ -1587,6 +1587,62 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         XCTAssertEqual(result.committedTab?.tab.selection, discoveredSelection)
     }
 
+    func testOwnedRetryRestoresDetachedSelectionOnRollbackAndCommitsOnlyTheLastChild() async throws {
+        try await checkOwnedRetryRollback(detachFirst: true)
+    }
+
+    func testOwnedRetryPreservesLiveSelectionWithoutRevivingDisplacedAuthority() async throws {
+        try await checkOwnedRetryRollback(detachFirst: false)
+    }
+
+    private func checkOwnedRetryRollback(detachFirst: Bool) async throws {
+        let fixture = try await makeFixture(name: "owned-discovery-retry")
+        defer { fixture.cleanup() }
+        let initial = StoredSelection(selectedPaths: [fixture.fileA.path])
+        try await fixture.seedCanonical(initial)
+        let server = fixture.window.mcpServer
+        let route = server.routeResources
+        let routing = server.makeRunRouting(route: route)
+        let bindings = route.runRouteBindings
+        let runID = fixture.runID
+        let name = "retry-\(runID)"
+        func receipt() -> MCPRunRoutingCleanupReceipt {
+            MCPRunRoutingCleanupReceipt(
+                managerIdentity: ObjectIdentifier(ServerNetworkManager.shared), policyID: UUID(),
+                runID: runID, routeID: fixture.window.windowID, routingAuthorityGeneration: 1,
+                routingWaitGeneration: UUID(), routeOwner: route
+            )
+        }
+        let context = try fixture.makeContext(selection: initial)
+        server.installFrozenTabContext(route: route, clientID: nil, clientName: name, context: context)
+        let first = fixture.connectionID
+        _ = try XCTUnwrap(routing.install(route, receipt(), first, name, nil))
+        let discovered = StoredSelection(selectedPaths: [fixture.fileB.path])
+        bindings.tabContextByConnectionID[first]?.selection = discovered
+        if detachFirst {
+            XCTAssertTrue(server.detachContextBuilderTabContextForDiscoveryTeardown(route: route, connectionID: first, runID: runID))
+        }
+        XCTAssertNil(routing.install(route, receipt(), UUID(), name, UUID()))
+        let failed = UUID()
+        let pending = try XCTUnwrap(routing.install(route, receipt(), failed, name, nil))
+        XCTAssertEqual(bindings.tabContextByConnectionID[failed]?.selection, discovered)
+        XCTAssertEqual(routing.rollback(route, pending.token, name, nil), .restored)
+        XCTAssertEqual(server.contextBuilderFinalContextConnectionID(route: route, runID: runID), first)
+        XCTAssertFalse(bindings.hasCurrentMapping(runID: runID, connectionID: first))
+        let last = UUID()
+        _ = try XCTUnwrap(routing.install(route, receipt(), last, name, context.tabID))
+        XCTAssertEqual(bindings.tabContextByConnectionID[last]?.selection, discovered)
+        let final = StoredSelection(selectedPaths: [fixture.fileC.path])
+        bindings.tabContextByConnectionID[last]?.selection = final
+        XCTAssertTrue(server.detachContextBuilderTabContextForDiscoveryTeardown(route: route, connectionID: last, runID: runID))
+        XCTAssertEqual(server.contextBuilderFinalContextConnectionID(route: route, runID: runID), last)
+        let result = await server.commitContextBuilderTabContext(
+            route: route, connectionID: last, expectedRunID: runID, isStillCurrent: { true }
+        )
+        XCTAssertEqual(result.outcome, .committed)
+        XCTAssertEqual(result.committedTab?.tab.selection, final)
+    }
+
     func testRolledBackPendingPolicyReplacementKeepsDisplacedDiscoveryContext() async throws {
         let storageRoot = try makeTestDirectory(name: "DiscoveryHandoffRollback")
         let runtime = MCPDomainRuntime(configuration: .init(
@@ -1894,7 +1950,7 @@ private actor PolicyRefreshConnection: MCPServerConnection {
         nil
     }
 
-    func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws {}
+    func start(approvalHandler: @escaping @Sendable (MCP.Client.Info) async -> Bool) async throws {}
     func stop() async {}
     func abortForExecutionWatchdog(context: MCPExecutionWatchdogTerminalContext) async {}
     func notifyToolListChanged() async {}

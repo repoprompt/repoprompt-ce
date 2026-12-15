@@ -721,7 +721,7 @@ extension AgentModeViewModel {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
         let draftOrigin = providerSwitchClaim?.attempt.draftOrigin ?? .session
-        let usesSessionAttachments = remoteAttachments == nil && draftOrigin.usesSessionAttachments
+        let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
         let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
         let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
         if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
@@ -866,6 +866,10 @@ extension AgentModeViewModel {
         if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
             activeWorkflow, routeToolSupport: (originatingHost ?? runtimeHost).effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy
         ) { return .blocked(message: reason.message) }
+
+        if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: originatingHost?.scope.linkExecution ?? linkExecutionRuntime) {
+            return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        }
 
         // An unloaded payload may restore a pending switch. Its composer remains untouched until
         // hydration and actual input admission finish.

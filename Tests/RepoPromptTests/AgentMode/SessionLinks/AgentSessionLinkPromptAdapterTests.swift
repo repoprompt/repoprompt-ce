@@ -8,7 +8,7 @@ import RepoPromptCodexProvider
 import RepoPromptSecureStorage
 import RepoPromptShared
 @_spi(TestSupport) @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import XCTest
 
 // MARK: - Shared support
@@ -441,6 +441,85 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertNil(session.agentTask)
     }
 
+    func testCodexCancelledBeforeEntryRetiresOnlyTheAttemptItCreated() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        XCTAssertNil(session.activeRunOwnership)
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            attachmentHooks: command.writer.scope.attachments.makeRunHooks()
+        )
+        var entered = false
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: {
+                entered = true
+                withUnsafeCurrentTask { $0?.cancel() }
+                return true
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        let file = AgentFileAttachment(source: .url("https://example.invalid/unwritten.png"))
+        let ticket = session.codexDispatchSerialGate.issueTicket()
+        defer { session.codexDispatchSerialGate.finish(ticket) }
+        let fence = AgentRunStartStopFence(session: session)
+        let outcome = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command, initialMessageForRun: "file",
+            attachments: [file], fallbackContext: .init(
+                queueID: UUID(), providerText: "file", attachments: [file], taggedFileAttachments: [],
+                draftText: "file", optimisticUserItemID: nil, origin: .manual, dispatchTicket: ticket,
+                stopFence: fence, isLocalUserInput: true
+            ), stopFence: fence
+        )
+        guard case .preDispatchRejected = outcome else { return XCTFail("No coordinator send was attempted") }
+        XCTAssertTrue(entered)
+        XCTAssertNil(session.activeRunOwnership)
+        XCTAssertNil(session.agentTask)
+        XCTAssertEqual(session.attachmentTurnState, .idle)
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+    }
+
+    func testCodexRunnerRejectsFilesBeforeReplacingTheNewlyActiveTurnReservation() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let original = AgentFileAttachment(source: .localFile(path: "/tmp/active-image.png"))
+        let later = AgentFileAttachment(source: .localFile(path: "/tmp/waiting-image.png"))
+        let owner = session.beginRunAttempt(source: "test.codex.earlierProducer")
+        let preparing = Task<Void, Never> {}
+        session.agentTask = preparing
+        defer { session.agentTask = nil }
+        let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() }, attachmentHooks: command.writer.scope.attachments.makeRunHooks())
+        let runner = CodexIntegratedAgentModeRunner(
+            mcpServerEnabler: { XCTFail("Refusal must happen before provider preparation")
+                return false
+            }, codexCoordinator: fixture.coordinator, hooks: harness.hooks
+        )
+        // The first producer owns startup before publishing a run state or reserving any files.
+        XCTAssertFalse(session.runState.isActive)
+        let early = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "during startup", attachments: [later], fallbackContext: nil
+        )
+        guard case .preDispatchRejected = early else { return XCTFail("An existing startup already owns the attempt") }
+        XCTAssertEqual(session.attachmentTurnState, .idle)
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertEqual(session.agentTask, preparing)
+
+        session.runState = .running
+        let reservation = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let result = await runner.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialMessageForRun: "look at this too", attachments: [later], fallbackContext: nil
+        )
+        guard case let .preDispatchRejected(message) = result,
+              case let .reserved(heldID, heldFiles) = session.attachmentTurnState
+        else { return XCTFail("The delayed file send must be refused without taking the current reservation") }
+        XCTAssertFalse(message.isEmpty)
+        XCTAssertEqual(heldID, reservation)
+        XCTAssertEqual(heldFiles, [original])
+        XCTAssertEqual(session.activeRunOwnership, owner)
+    }
+
     func testCodexEarlyWaitsCannotPublishThroughAReplacementWriterOrAttempt() async throws {
         for boundary in ["observer", "drain"] {
             for drift in ["none", "reacquire", "retire", "successor", "cancelReacquired", "stop"] {
@@ -563,7 +642,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(replacement.startedTurns.count, 1, file: file, line: line)
     }
 
-    private func prepareAutoWake(_ fixture: Fixture) throws -> UUID {
+    private func makeWakeSnapshot(_ fixture: Fixture) throws -> AgentSessionLinkPassiveStatusNotices.Snapshot {
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(
             fixture.viewModel,
             tabID: fixture.tabID
@@ -578,10 +657,9 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             persistentBindingGeneration: UUID(),
             bindingTransitionGeneration: 1
         )
-        let queueEpoch = UUID()
-        let snapshot = AgentSessionLinkPassiveStatusNotices.Snapshot(
+        return AgentSessionLinkPassiveStatusNotices.Snapshot(
             observerEndpoint: endpoint,
-            queueEpoch: queueEpoch,
+            queueEpoch: UUID(),
             queueRevision: 1,
             linkSetRevision: 1,
             isEnabled: true,
@@ -606,14 +684,19 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 isEffectivelySelected: true
             )]
         )
+    }
+
+    private func prepareAutoWake(_ fixture: Fixture) throws -> UUID {
+        let snapshot = try makeWakeSnapshot(fixture)
+        let endpoint = snapshot.observerEndpoint
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: endpoint)
         fixture.session.oversight.autoWakeOnUpdates = true
         let wakeID = UUID()
         fixture.session.oversight.pendingAutoWake = AgentSessionLinkAutoWakeAttempt(
             wakeID: wakeID,
             observerEndpoint: endpoint,
-            queueEpoch: queueEpoch,
-            queueRevision: 1,
+            queueEpoch: snapshot.queueEpoch,
+            queueRevision: snapshot.queueRevision,
             wakeFingerprint: snapshot.wakeEligibilityFingerprint,
             admissionBasis: .routineStatusOrOverflow,
             attemptedFingerprint: nil,
@@ -967,6 +1050,10 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         try await assertManagedCodexFinalWriterFence(reacquire: true, rejectAfterAttempt: true)
     }
 
+    func testManagedCodexMismatchAfterStopWithdrawsRefusedInput() async throws {
+        try await assertManagedCodexFinalWriterFence(reacquire: false, rejectAfterAttempt: true)
+    }
+
     private func assertManagedCodexFinalWriterFence(reacquire: Bool, rejectAfterAttempt: Bool = false) async throws {
         let fixture = try makeFixture()
         let vm = fixture.viewModel
@@ -1010,6 +1097,13 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             fixture.controller.steerHandler = { _, _ in
                 physicalAttempts += 1
                 await gate.enterAndWait()
+                if !reacquire {
+                    session.stopState.invalidateScheduledStarts()
+                    throw CodexTurnSteerError.expectedTurnMismatch(
+                        expectedTurnID: "active-turn", actualTurnID: "turn-2",
+                        failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                    )
+                }
                 throw CodexTurnSteerError.noActiveTurn(.init(
                     method: "turn/steer", code: nil, message: "definitive rejection after writer loss", data: nil
                 ))
@@ -1097,6 +1191,14 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             XCTAssertEqual(session.codexPendingTurnKind, pendingKind)
             XCTAssertTrue(session.codexFallbackQueue.isEmpty)
             XCTAssertNil(session.codexFallbackDispatchInFlight)
+        } else if rejectAfterAttempt {
+            XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
+            XCTAssertFalse(stopFence.permitsStart(of: session))
+            XCTAssertEqual(physicalAttempts, 1)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertTrue(session.items.filter { $0.kind == .user }.isEmpty)
+            XCTAssertTrue(session.pendingTurnRuntimeAnchors.isEmpty)
+            XCTAssertNil(session.codexPendingAuthRetryTurn)
         } else {
             guard case let .delivered(delivery) = outcome else { return XCTFail("Current writer failed: \(outcome)") }
             XCTAssertEqual(delivery.deliveryState, .steered)
@@ -1444,6 +1546,96 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
     }
 
+    func testExpectedTurnRetryRechecksOverseerMessageBeforeSecondSteer() async throws {
+        for scenario in ["accepted", "withdrawn", "differentReceipt", "lostReconciliation", "returnedOriginal", "laterSubmission"] {
+            let withdraw = scenario == "withdrawn"
+            let fixture = try makeFixture()
+            fixture.controller.canReconcile = scenario != "lostReconciliation"
+            let session = fixture.session
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let owner = session.beginRunAttempt(source: "test.message.mismatch")
+            let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
+            XCTAssertEqual(prime, .sent)
+            fixture.controller.markActiveTurn(id: "turn-1")
+            await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
+
+            let observer = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            let source = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let fence = DomainAgentSessionLinkRevocationFence()
+            let grant = DomainAgentSessionLinkGrant(id: ref.linkID, generation: ref.generation, observer: observer, target: source, createdAt: .distantPast, capabilities: [.poll])
+            runtime.test_agentSessionLinkOverseerMessageProof = { _ in
+                .init(grant: grant, fence: fence, consent: nil, now: { .distantPast })
+            }
+            runtime.agentSessionLinkPublishPromptInventory(.init(
+                observerSessionID: observer.sessionID, linkSetRevision: 2,
+                items: [.init(targetSessionID: source.sessionID, displayName: "Worker", capabilityNames: ["poll"], reference: ref)]
+            ), to: observer)
+            var queue = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            queue.enable(samples: [.init(reference: ref, targetEndpoint: source, targetSessionID: source.sessionID, displayName: "Worker", status: .idle)], linkSetRevision: 2)
+            XCTAssertEqual(queue.enqueueOverseerMessage(reference: ref, sourceEndpoint: source, linkSetRevision: 2, body: "private update"), .accepted)
+            let occurrence = try XCTUnwrap(queue.snapshot.overseerMessages.first?.occurrence)
+            runtime.agentSessionLinkPublishPassiveStatusNotices(queue.snapshot, to: observer)
+
+            var writes: [String] = []
+            fixture.controller.steerHandler = { @MainActor text, expected in
+                writes.append(text)
+                if writes.count == 1 {
+                    if withdraw { fence.revoke() } // Keep the route and published inventory unchanged.
+                    throw CodexTurnSteerError.expectedTurnMismatch(
+                        expectedTurnID: expected, actualTurnID: "turn-2",
+                        failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                    )
+                }
+                XCTAssertEqual(expected, "turn-2")
+                if scenario == "returnedOriginal" { return CodexTurnSteerReceipt(acceptedTurnID: "turn-1") }
+                return CodexTurnSteerReceipt(acceptedTurnID: scenario == "differentReceipt" ? "turn-3" : expected)
+            }
+            let successor = AgentTabSession.CodexPendingAuthRetryTurn(
+                text: "next input", attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil,
+                attachmentReservationID: nil, expectedTurnID: "turn-2", auditTurnID: nil,
+                monitoringDispatchID: .codexNativeSend(UUID())
+            )
+            if scenario == "laterSubmission" {
+                fixture.controller.onPrepareReconciliation = { session.codexPendingAuthRetryTurn = successor }
+            }
+            defer {
+                fixture.controller.steerHandler = nil
+                fixture.controller.onPrepareReconciliation = nil
+            }
+            let outcome = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "local steer", attachments: [])
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(writes.count, 2)
+            XCTAssertEqual(writes.first?.contains("private update"), true)
+            let accepted = try XCTUnwrap(writes.last)
+            XCTAssertEqual(accepted.components(separatedBy: "local steer").count, 2)
+            XCTAssertEqual(accepted.contains("private update"), !withdraw)
+            if scenario == "laterSubmission" {
+                XCTAssertEqual(session.codexPendingAuthRetryTurn, successor)
+                XCTAssertEqual(fixture.controller.preparedTurnIDs, ["turn-2"])
+            } else {
+                let receipt = session.codexPendingAuthRetryTurn?.monitoringClaim?.passive?.receipt
+                XCTAssertEqual(receipt?.deliveredOverseerMessageOccurrences ?? [], withdraw ? [] : [occurrence])
+            }
+            XCTAssertNil(session.oversight.overseerMessageOwners[occurrence])
+            if scenario == "returnedOriginal" {
+                XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, "turn-1")
+            }
+            if withdraw {
+                runtime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+                let nextID = AgentSessionLinkPromptDispatchID.codexNativeSend(UUID())
+                let next = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(for: session, dispatchID: nextID))
+                let nextProof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: next)
+                XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: nextID))
+                let released = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: nextID, claim: next, proof: nextProof)
+                XCTAssertEqual(released.claim?.overseerMessage?.occurrence, occurrence)
+                runtime.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: nextID)
+            }
+        }
+    }
+
     func testLocalInputCodexExpectedTurnRetryUsesBaselineWithoutHarvestingNewCorrection() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
@@ -1496,6 +1688,239 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertFalse(fresh.contains("FIRST-HANDOFF-CORRECTION"))
         XCTAssertEqual(proofCalls, 2)
         try input.assertConsumed()
+    }
+
+    func testMismatchRetryStopsAtInvalidatedFence() async throws {
+        try await assertMismatchRetry(.stop)
+    }
+
+    func testMismatchRetryDoesNotQueueAcceptedWrite() async throws {
+        try await assertMismatchRetry(.acceptedOtherTurn)
+    }
+
+    func testMismatchRetryReconcilesReceiptAfterTargetStarted() async throws {
+        try await assertMismatchRetry(.earlyTarget)
+    }
+
+    func testMismatchRetryAcceptedOnOriginalTurnClearsProvisionalTarget() async throws {
+        try await assertMismatchRetry(.acceptedOriginalTurn)
+    }
+
+    func testMismatchRetryKeepsReceiptWhenReconciliationFails() async throws {
+        try await assertMismatchRetry(.unreconciled)
+    }
+
+    func testMismatchRetryDoesNotQueueUncertainWrite() async throws {
+        try await assertMismatchRetry(.uncertain)
+    }
+
+    func testUnconfirmedLiveSteerRetryKeepsFilesOutOfTheNextDraft() async throws {
+        try await assertMismatchRetry(.uncertain, liveAttachments: true)
+    }
+
+    func testEarlyTurnFailureCannotRequeueFilesDuringUnconfirmedSteerRetry() async throws {
+        try await assertMismatchRetry(.uncertain, liveAttachments: true, earlyFailure: true)
+    }
+
+    func testMismatchRetryWithCurrentOwner() async throws {
+        try await assertMismatchRetry(.unchanged)
+    }
+
+    func testMismatchRetryQueuesDefinitiveRejectionOnce() async throws {
+        try await assertMismatchRetry(.rejected)
+    }
+
+    func testMismatchRetryAcknowledgesAcceptanceAfterWriterReacquisition() async throws {
+        try await assertMismatchRetry(.reacquiredDuringWrite)
+    }
+
+    func testMismatchRetryAcknowledgesAcceptanceAfterWriterReacquisitionDuringPreparation() async throws {
+        try await assertMismatchRetry(.reacquiredDuringPreparation)
+    }
+
+    private enum MismatchScenario {
+        case stop, earlyTarget, acceptedOtherTurn, acceptedOriginalTurn, unreconciled, uncertain, unchanged, rejected
+        case reacquiredDuringWrite, reacquiredDuringPreparation
+    }
+
+    private func assertMismatchRetry(_ scenario: MismatchScenario, liveAttachments: Bool = false, earlyFailure: Bool = false) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.mismatch")
+        let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
+        XCTAssertEqual(prime, .sent)
+        await fixture.inventory.publishCodex(revision: 2, targetCount: 1)
+        fixture.controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
+        // Keep a no-active-turn fallback observable until we inspect it.
+        fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        defer {
+            fixture.controller.steerHandler = nil
+            fixture.controller.onPrepareReconciliation = nil
+            session.codexFallbackPumpTask?.cancel()
+        }
+
+        fixture.controller.canReconcile = scenario != .unreconciled
+        let fence = AgentRunStartStopFence(session: session)
+        var fallback: AgentTabSession.CodexFallbackSubmissionContext?
+        var successorAuth: AgentTabSession.CodexPendingAuthRetryTurn?
+        @MainActor func reacquireWriter() {
+            guard let command = try? fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID),
+                  let receipt = AgentSessionRuntimeStore.WriterReceipt(command),
+                  var auth = session.codexPendingAuthRetryTurn else { return XCTFail("Missing originating writer or auth payload") }
+            let scope = command.writer.scope
+            let members = scope.sessions
+            scope.replaceSessions(members.filter { $0.key != session.tabID })
+            scope.replaceSessions(members)
+            XCTAssertEqual(receipt.disposition(for: session), .claimLost)
+            XCTAssertTrue((try? fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))?.isCurrent == true)
+            XCTAssertEqual(session.activeRunOwnership, owner)
+            XCTAssertTrue(session.codexController === fixture.controller)
+            auth.text = "successor input"
+            auth.monitoringClaim = nil
+            auth.monitoringDispatchID = nil
+            successorAuth = auth
+            session.codexPendingAuthRetryTurn = auth
+            _ = session.updateRunningStatus("Successor working", source: .transport)
+        }
+        if scenario == .reacquiredDuringWrite || scenario == .reacquiredDuringPreparation {
+            let attempt = session.codexSteerAckTracker.beginAttempt()
+            session.codexSteerAckTracker.authorizeDispatch(attemptID: attempt)
+            fallback = .init(
+                queueID: UUID(), providerText: "ordinary steer", attachments: [], taggedFileAttachments: [],
+                draftText: "", optimisticUserItemID: nil, origin: .mcp(attemptID: attempt), dispatchTicket: nil, stopFence: fence
+            )
+            if scenario == .reacquiredDuringPreparation {
+                fixture.controller.onPrepareReconciliation = { reacquireWriter() }
+            }
+        }
+        var turns: [String] = []
+        var payloads: [String] = []
+        fixture.controller.steerHandler = { @MainActor text, expected in
+            turns.append(expected)
+            payloads.append(text)
+            if turns.count == 1 {
+                if scenario == .stop {
+                    XCTAssertTrue(fence.permitsStart(of: session))
+                    session.stopState.invalidateScheduledStarts()
+                    XCTAssertFalse(fence.permitsStart(of: session))
+                    XCTAssertEqual(session.activeRunOwnership, owner)
+                }
+                throw CodexTurnSteerError.expectedTurnMismatch(
+                    expectedTurnID: expected, actualTurnID: "turn-2",
+                    failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                )
+            }
+            switch scenario {
+            case .acceptedOriginalTurn:
+                return CodexTurnSteerReceipt(acceptedTurnID: "turn-1")
+            case .earlyTarget:
+                await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: expected), session: session, sourceController: fixture.controller)
+                XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, expected)
+                XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+                return CodexTurnSteerReceipt(acceptedTurnID: "turn-3")
+            case .reacquiredDuringWrite:
+                reacquireWriter()
+                return CodexTurnSteerReceipt(acceptedTurnID: "turn-3")
+            case .acceptedOtherTurn, .reacquiredDuringPreparation:
+                return CodexTurnSteerReceipt(acceptedTurnID: "turn-3")
+            case .uncertain:
+                if earlyFailure {
+                    await fixture.coordinator.test_handleCodexNativeEvent(
+                        .turnCompleted(turnID: expected, status: .failed), session: session, sourceController: fixture.controller
+                    )
+                    XCTAssertEqual(session.runState, .failed)
+                }
+                throw CancellationError()
+            case .rejected:
+                throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+            case .unchanged, .unreconciled, .stop:
+                return CodexTurnSteerReceipt(acceptedTurnID: expected)
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-retry-\(UUID())")
+        let file = AgentAttachmentStore.managedStorageRootURL(for: root).appendingPathComponent("steer.png")
+        let bytes = Data([1, 2, 3])
+        let runtime = fixture.viewModel.attachmentRuntime
+        let configuration = runtime.configuration
+        if liveAttachments {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: file, options: .withoutOverwriting)
+            runtime.configuration = .canonical { _ in .init(workspaceDirectory: root, retainedRoot: nil) }
+        }
+        defer {
+            if liveAttachments {
+                runtime.configuration = configuration
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+        let submitted = AgentFileAttachment(source: .localFile(path: file.path))
+        let newer = AgentFileAttachment(source: .localFile(path: "/nonexistent-newer-draft.png"))
+        var reservation: UUID?
+        if liveAttachments {
+            let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+            reservation = try XCTUnwrap(command.writer.scope.attachments.reserveAttachmentsForTurn([submitted], session: session))
+            session.pendingFileAttachments = [newer]
+        }
+        let outcome = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "ordinary steer", attachments: liveAttachments ? [submitted] : [],
+            fallbackContext: fallback, stopFence: fence, attachmentReservationID: reservation,
+            terminalizeRejectedSend: !liveAttachments
+        )
+        if liveAttachments {
+            XCTAssertEqual(session.attachmentTurnState, .idle)
+            XCTAssertEqual(session.pendingFileAttachments, [newer])
+            await runtime.waitForRetention(for: session)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
+        XCTAssertEqual(turns, scenario == .stop ? ["turn-1"] : ["turn-1", "turn-2"])
+        let first = try XCTUnwrap(payloads.first)
+        MonitorSupplementAssertions.assertCarriesExactlyOneSupplement(first, userContent: "ordinary steer")
+        XCTAssertEqual(payloads.last, first)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        XCTAssertNil(session.codexFallbackDispatchInFlight)
+        XCTAssertEqual(session.codexFallbackQueue.count, scenario == .rejected ? 1 : 0)
+        switch scenario {
+        case .stop:
+            XCTAssertEqual(outcome, .cancelled)
+            XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+        case .reacquiredDuringWrite, .reacquiredDuringPreparation:
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(fixture.controller.preparedTurnIDs, scenario == .reacquiredDuringWrite ? [] : ["turn-3"])
+            XCTAssertEqual(session.codexPendingAuthRetryTurn, try XCTUnwrap(successorAuth))
+            XCTAssertEqual(session.runningStatusText, "Successor working")
+            XCTAssertEqual(fixture.viewModel.agentSessionLinkPromptClaimStore.test_lastAcceptedRevision(observerSessionID: fixture.sessionID), 2)
+            guard case let .mcp(attemptID)? = fallback?.origin else { return XCTFail("Missing original attempt") }
+            let terminal = await session.codexSteerAckTracker.awaitTerminalState(attemptID: attemptID, timeoutSeconds: 1)
+            XCTAssertEqual(terminal, .steerAccepted)
+        case .acceptedOriginalTurn:
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertTrue(fixture.controller.preparedTurnIDs.isEmpty)
+            XCTAssertNil(session.codexPendingSteerLifecycleReconciliation)
+        case .earlyTarget:
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(fixture.controller.preparedTurnIDs, ["turn-3"])
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.priorIdentity.turnID, "turn-2")
+            await fixture.coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-3", status: .completed), session: session, sourceController: fixture.controller)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertEqual(session.lastTerminalCommitRevision?.ownership, owner)
+        case .acceptedOtherTurn, .unchanged, .unreconciled:
+            XCTAssertEqual(outcome, .sent)
+            let accepted = scenario == .acceptedOtherTurn ? "turn-3" : "turn-2"
+            XCTAssertEqual(fixture.controller.preparedTurnIDs, [accepted])
+            XCTAssertEqual(session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, accepted)
+        case .uncertain:
+            if earlyFailure {
+                guard case .stale = outcome else { return XCTFail("Expected a settled turn, got \(outcome)") }
+            } else {
+                guard case .failed = outcome else { return XCTFail("Expected uncertain send failure, got \(outcome)") }
+            }
+        case .rejected:
+            guard case let .queuedFallback(queueID, .noActiveTurn) = outcome else { return XCTFail("Expected final rejection, got \(outcome)") }
+            XCTAssertEqual(session.codexFallbackQueue.first?.id, queueID)
+        }
     }
 
     func testLocalInputRealAuthorityCodexFallbackHarvestsOnlyAtPhysicalDrain() async throws {
@@ -1657,6 +2082,205 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
 
     // MARK: Queued fallback
 
+    func testCodexIdleFallbackActivatesManagedFileAfterPriorReservation() async throws {
+        try await checkManagedIdleFallback(loseReceipt: false)
+    }
+
+    func testUnconfirmedFallbackKeepsManagedCopyWithoutReattachingIt() async throws {
+        try await checkManagedIdleFallback(loseReceipt: true)
+    }
+
+    private func checkManagedIdleFallback(loseReceipt: Bool) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.fallback.files")
+        let original = AgentFileAttachment(source: .url("https://example.invalid/first.png"))
+        let id = try XCTUnwrap(fixture.viewModel.attachmentRuntime.reserveAttachmentsForTurn([original], session: session))
+        let start = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "first", attachments: [original], attachmentReservationID: id
+        )
+        XCTAssertEqual(start, .sent)
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller
+        )
+        fixture.controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        fixture.controller.steerFailure = .noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+        try png.write(to: image)
+        defer { try? FileManager.default.removeItem(at: image) }
+        await fixture.viewModel.attachFiles(tabID: session.tabID, urls: [image]).value
+        let file = try XCTUnwrap(session.pendingFileAttachments.first)
+        guard case let .localFile(path) = file.source else { return XCTFail("Expected managed image") }
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        XCTAssertNotEqual(path, image.path)
+        XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "second", tabID: session.tabID), .submitted)
+        try await AsyncTestWait.waitUntil("file enters fallback") { !session.codexFallbackQueue.isEmpty }
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(entry.attachments, [file])
+        XCTAssertEqual(session.attachmentTurnState, .consumed(reservationID: id, attachments: [original]))
+        let pump = try XCTUnwrap(session.codexFallbackPumpTask)
+        if loseReceipt { fixture.controller.setStartFailure(true) {} }
+        fixture.controller.threadRuntimeStatus = .idle
+        await pump.value
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        if loseReceipt {
+            XCTAssertEqual(session.attachmentTurnState, .idle)
+            XCTAssertFalse(session.draftText.contains("second"))
+        } else {
+            XCTAssertEqual(session.attachmentTurnState, try .consumed(reservationID: XCTUnwrap(entry.attachmentReservationID), attachments: [file]))
+        }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), png)
+    }
+
+    func testQueuedResetWithdrawsControlledRequest() async throws {
+        try await checkQueuedReset(.controlled)
+    }
+
+    func testQueuedResetWithdrawsLinkedRequest() async throws {
+        try await checkQueuedReset(.linked)
+    }
+
+    func testQueuedResetWithdrawsLinkedRequestWithHandoff() async throws {
+        try await checkQueuedReset(.linkedWithHandoff)
+    }
+
+    func testQueuedResetPreservesLeadingResponseAfterCondensedPrefix() async throws {
+        try await checkQueuedReset(.leading)
+    }
+
+    func testQueuedResetRestoresManualInputOnceAndRetiresItsSavedRequest() async throws {
+        try await checkQueuedReset(.manual)
+    }
+
+    private enum QueuedResetCase { case controlled, linked, linkedWithHandoff, leading, manual }
+
+    private func checkQueuedReset(_ scenario: QueuedResetCase) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let controller = fixture.controller
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let owner = session.beginRunAttempt(source: "test.codex.queuedReset")
+        let prime = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: session, ownership: owner, text: "prime", attachments: []
+        )
+        XCTAssertEqual(prime, .sent)
+        controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: controller
+        )
+        // Keep the fallback pump from draining B before control is torn down.
+        controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        defer { session.codexFallbackPumpTask?.cancel() }
+
+        func submit(_ text: String) async throws -> (UUID, CodexSteerAckTracker.TerminalState) {
+            let tracker = session.codexSteerAckTracker
+            let attempt = tracker.beginAttempt()
+            let result = fixture.viewModel.submitUserTurn(
+                text: text, tabID: fixture.tabID, codexAttemptID: attempt, isLocalComposerInput: false
+            )
+            guard result == .submitted else {
+                tracker.cancel(attemptID: attempt)
+                XCTFail("Unexpected submission result for \(text): \(result)")
+                throw CancellationError()
+            }
+            tracker.authorizeDispatch(attemptID: attempt)
+            let receipt = await tracker.awaitTerminalState(attemptID: attempt, timeoutSeconds: 5)
+            let row = try XCTUnwrap(session.items.last { $0.kind == .user && $0.text == text })
+            return (row.id, receipt)
+        }
+
+        func snapshot() -> AgentTranscript {
+            AgentSessionTranscriptRefreshRuntime.prepareSave(
+                for: session, isActiveOwnedForSave: true, perfRecorder: session.perfRecorder, diagnosticPresentationID: "test"
+            ).snapshot.transcript
+        }
+
+        let prior = AgentChatItem.user("condensed", sequenceIndex: session.nextSequenceIndex)
+        session.transcript.turns.append(.init(
+            request: .init(from: prior), retentionTier: .condensed, terminalState: .completed,
+            startedAt: prior.timestamp, completedAt: prior.timestamp
+        ))
+        session.nextSequenceIndex = prior.sequenceIndex + 1
+        var earlier: [UUID] = []
+        if scenario != .leading {
+            let (a, first) = try await submit("accepted A")
+            XCTAssertEqual(first, .steerAccepted)
+            earlier.append(a)
+        }
+        controller.steerFailure = .noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        let b: UUID
+        if scenario == .linked || scenario == .linkedWithHandoff {
+            if scenario == .linkedWithHandoff {
+                session.pendingHandoff = .init(payload: "prior context", createdAt: Date())
+            }
+            let vm = fixture.viewModel
+            let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+                tabID: session.tabID, sessionID: fixture.sessionID, tabName: "Review", isWindowClosing: false
+            ))
+            let result = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+                to: candidate, request: .init(
+                    linkID: UUID(), linkGeneration: 1, observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()),
+                    observerDisplayName: "Manager", message: "queued B", workflow: nil
+                ),
+                liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                commitAuthorization: { .committed }
+            )
+            guard case let .delivered(receipt) = result else { return XCTFail("Unexpected linked delivery \(result)") }
+            XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+            let row = try XCTUnwrap(session.items.last { $0.crossSessionAttribution != nil && $0.kind == .user })
+            if scenario == .linkedWithHandoff {
+                let wrapped = try XCTUnwrap(row.dispatchedProviderText)
+                XCTAssertEqual(session.codexFallbackQueue.first?.providerText, "prior context\n\n" + wrapped)
+            }
+            b = row.id
+        } else if scenario == .manual {
+            let file = AgentFileAttachment(source: .url("https://example.invalid/queued.png"))
+            session.pendingFileAttachments = [file]
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued B", tabID: session.tabID, rawDraftText: "queued B"), .submitted)
+            try await AsyncTestWait.waitUntil("manual input enters fallback") { !session.codexFallbackQueue.isEmpty }
+            let pending = try XCTUnwrap(session.codexFallbackQueue.first)
+            XCTAssertEqual(pending.attachments, [file])
+            XCTAssertEqual(pending.origin, .manual)
+            b = try XCTUnwrap(pending.optimisticUserItemID)
+        } else {
+            let (id, queued) = try await submit("queued B")
+            let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+            XCTAssertEqual(queued, .durablyQueued(queueID: entry.id))
+            b = id
+        }
+        controller.steerFailure = nil
+        let reply = AgentChatItem.assistant("intervening reply", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(reply)
+        let (c, last) = try await submit("accepted C")
+        XCTAssertEqual(last, .steerAccepted)
+        let entry = try XCTUnwrap(session.codexFallbackQueue.first)
+        XCTAssertEqual(entry.optimisticUserItemID, b)
+        XCTAssertEqual(entry.state, .queued)
+
+        // Materialize B before cancellation so the save must reconcile an existing turn.
+        let before = snapshot()
+        let prefix = try XCTUnwrap(before.turns.first)
+        XCTAssertEqual(prefix.retentionTier, .condensed)
+        XCTAssertEqual(before.turns.compactMap { $0.request?.id }, [prior.id] + earlier + [b, c])
+        await fixture.viewModel.teardownMCPControl(for: session, cleanupSessionStore: false)
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        if scenario == .manual {
+            XCTAssertEqual(session.draftText, "queued B")
+            XCTAssertEqual(session.pendingFileAttachments, entry.attachments)
+        }
+        XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), earlier + [c])
+
+        let decoded = try JSONDecoder().decode(AgentTranscript.self, from: JSONEncoder().encode(snapshot()))
+        XCTAssertEqual(decoded.turns.first, prefix)
+        XCTAssertEqual(decoded.turns.compactMap { $0.request?.id }, [prior.id] + earlier + [c])
+        XCTAssertEqual(decoded.turns.dropFirst().map(\.id), [earlier.first ?? reply.id, c])
+        XCTAssertEqual(AgentTranscriptIO.workingSourceItems(from: decoded).map(\.id), earlier + [reply.id, c])
+    }
+
     func testQueuedFallbackComposesAtDrainTimeWithCurrentMembership() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
@@ -1747,10 +2371,8 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         MonitorSupplementAssertions.assertNotPersisted(in: fixture.session)
     }
 
-    func testLocalCodexStartDiscardsManagedMetadataRevokedDuringPermissionPreparation() async throws {
-        #if DEBUG
-            let fixture = try makeFixture()
-            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+    #if DEBUG
+        private func publishManagedStatus(_ fixture: Fixture) async throws -> (DomainAgentSessionLinkAuthority, DomainAgentSessionLinkReference) {
             let observer = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
             let target = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
             let authority = DomainAgentSessionLinkAuthority(identity: .init(
@@ -1765,7 +2387,10 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                   case let .activated(activation) = await authority.activateLink(
                       reservation: reservation, initialSnapshot: observation, sourcePublicationSequence: 1
                   )
-            else { return XCTFail("Expected an active Manage grant") }
+            else {
+                XCTFail("Expected an active Manage grant")
+                throw CancellationError()
+            }
             let reference = DomainAgentSessionLinkReference(linkID: activation.grant.id, generation: activation.grant.generation)
             let links = fixture.viewModel.linkExecutionRuntime
             links.agentSessionLinkPublishPromptInventory(.init(
@@ -1782,6 +2407,68 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 )],
                 unacknowledgedOverflowCount: 0, overflowProduced: 0
             ), to: observer)
+            return (authority, reference)
+        }
+    #endif
+
+    func testMismatchRetryDropsRevokedManageMetadata() async throws {
+        try await assertManagedRetryBaseline(revoke: true)
+    }
+
+    func testMismatchRetryKeepsAuthorizedManageMetadata() async throws {
+        try await assertManagedRetryBaseline(revoke: false)
+    }
+
+    private func assertManagedRetryBaseline(revoke: Bool) async throws {
+        #if DEBUG
+            let fixture = try makeFixture()
+            let session = fixture.session
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let owner = session.beginRunAttempt(source: "test.codex.mismatch.manage")
+            let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
+            XCTAssertEqual(prime, .sent)
+            fixture.controller.markActiveTurn(id: "turn-1")
+            await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
+            let (authority, reference) = try await publishManagedStatus(fixture)
+            fixture.viewModel.test_agentSessionLinkManagedMetadataProof = { observer, requirements in
+                XCTAssertEqual(requirements.map(\.reference), [reference])
+                return await authority.managedObservationAuthorizations(observer: observer, requirements: requirements)
+            }
+            var payloads: [String] = []
+            fixture.controller.steerHandler = { @MainActor text, expected in
+                payloads.append(text)
+                if payloads.count == 1 {
+                    XCTAssertTrue(text.contains("Managed worker"))
+                    if revoke {
+                        guard case .revoked = await authority.revoke(linkID: reference.linkID, generation: reference.generation, reason: .userRequested) else {
+                            XCTFail("Manage grant did not revoke")
+                            throw CancellationError()
+                        }
+                    }
+                    throw CodexTurnSteerError.expectedTurnMismatch(
+                        expectedTurnID: expected, actualTurnID: "turn-2",
+                        failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                    )
+                }
+                return CodexTurnSteerReceipt(acceptedTurnID: expected)
+            }
+            defer {
+                fixture.controller.steerHandler = nil
+                fixture.viewModel.test_agentSessionLinkManagedMetadataProof = nil
+            }
+            let outcome = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "ordinary steer", attachments: [])
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(payloads.count, 2)
+            XCTAssertEqual(payloads.last, revoke ? "ordinary steer" : payloads.first)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        #endif
+    }
+
+    func testLocalCodexStartDiscardsManagedMetadataRevokedDuringPermissionPreparation() async throws {
+        #if DEBUG
+            let fixture = try makeFixture()
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let (authority, reference) = try await publishManagedStatus(fixture)
             let permissionGate = TestReleaseFence(name: "local Codex permission preparation")
             fixture.controller.setTurnPermissionPreparationGate(permissionGate)
             var proofCalls = 0
@@ -1929,6 +2616,181 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         #endif
     }
 
+    func testScheduledCompletionHandsOffManagedQueueDespiteLostReceipt() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true)
+    }
+
+    func testScheduledCompletionBeforeSuccessfulReceiptHandsOffManagedQueue() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: false)
+    }
+
+    func testScheduledCompletionWithLostReceiptStillCancelsUnrelatedHookWaiter() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true, overlap: .hookWaiter)
+    }
+
+    func testScheduledCompletionKeepsManagedQueueWhenIdleReadReturnsBeforeLostReceipt() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true, overlap: .idleRead)
+    }
+
+    func testScheduledCompletionSkipsExpiredRouteBeforeLostReceipt() async throws {
+        try await checkScheduledCompletionHandoff(lostReceipt: true, overlap: .expiredRoute)
+    }
+
+    private enum CompletionOverlap { case hookWaiter, idleRead, expiredRoute }
+
+    private func checkScheduledCompletionHandoff(lostReceipt: Bool, overlap: CompletionOverlap? = nil) async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        let controller = fixture.controller
+        let vm = fixture.viewModel
+        let gate = CatalogAuthorityGate()
+        addTeardownBlock { await gate.open() }
+        controller.setStartGate(gate, fail: false, loseFirstReceipt: lostReceipt)
+        await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+        let snapshot = try makeWakeSnapshot(fixture)
+        let entry = try XCTUnwrap(snapshot.entries.first)
+        vm.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(.init(
+            observerSessionID: fixture.sessionID, linkSetRevision: snapshot.linkSetRevision,
+            items: [.init(
+                targetSessionID: entry.targetSessionID, displayName: entry.displayName,
+                capabilityNames: ["poll", "read", "send_when_idle", "wait"], reference: entry.reference
+            )]
+        ), to: snapshot.observerEndpoint)
+        session.oversight.autoWakeOnUpdates = true
+        vm.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snapshot, to: snapshot.observerEndpoint)
+        let wake = try XCTUnwrap(session.oversight.pendingAutoWake?.task)
+        defer {
+            wake.cancel()
+            session.codexFallbackPumpTask?.cancel()
+            session.codexFallbackSuccessorDispatchTask?.cancel()
+            vm.test_setTerminalPublicationOverride(nil)
+        }
+        try await gate.waitUntilEntered(timeout: 8)
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .dispatching)
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        // Hold idle polling until the completion has consumed the authoritative turn.
+        controller.threadRuntimeStatus = .active(activeFlags: ["turn"])
+        controller.markActiveTurn(id: "turn-1")
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "turn-1"), session: session, sourceController: controller
+        )
+        XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnID, "turn-1")
+        let idleRead = CatalogAuthorityGate()
+        if overlap == .idleRead {
+            addTeardownBlock { await idleRead.open() }
+            controller.setSnapshotGate(idleRead)
+        }
+        let expired = "earlier instruction with an expiring route"
+        let message = "managed follow-up after scheduled wake"
+        let candidate = try XCTUnwrap(vm.agentSessionLinkCandidate(
+            tabID: fixture.tabID, sessionID: fixture.sessionID, tabName: "Observer", isWindowClosing: false
+        ))
+        var steerTargets: [String] = []
+        controller.steerHandler = { payload, turnID in
+            steerTargets.append(turnID)
+            XCTAssertTrue(payload.contains(overlap == .expiredRoute && steerTargets.count == 1 ? expired : message))
+            throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
+        }
+        defer { controller.steerHandler = nil }
+        var routeIsCurrent = true
+        if overlap == .expiredRoute {
+            let sink = AgentSessionLinkManagedSteerSink()
+            XCTAssertTrue(vm.submitNoncomposerSteer(
+                tabID: fixture.tabID, session: session, displayText: expired,
+                turn: .init(endpoint: snapshot.observerEndpoint, providerText: expired, sink: sink),
+                route: .codex, routeIsCurrent: { routeIsCurrent }
+            ))
+            let outcome = await sink.awaitOutcome(timeoutSeconds: 5)
+            XCTAssertEqual(outcome, .delivered(.queuedFollowUp))
+        }
+        let result = await vm.linkExecutionRuntime.agentSessionLinkPerformSteer(
+            to: candidate, request: .init(
+                linkID: UUID(), linkGeneration: 1, observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID()),
+                observerDisplayName: "Manager", message: message, workflow: nil
+            ),
+            liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+            commitAuthorization: { .committed }
+        )
+        guard case let .delivered(receipt) = result else { return XCTFail("Expected queued steer, got \(result)") }
+        XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
+        XCTAssertEqual(session.codexFallbackQueue.count, overlap == .expiredRoute ? 2 : 1)
+        let head = try XCTUnwrap(session.codexFallbackQueue.last)
+        routeIsCurrent = false
+        XCTAssertEqual(head.optimisticUserItemID, receipt.targetItemID)
+        XCTAssertEqual(head.blockingTurn?.turnID, "turn-1")
+        if overlap == .idleRead {
+            try await idleRead.waitUntilEntered(timeout: 5)
+        }
+
+        var publications: [AgentRunTerminalCommitRevision] = []
+        vm.test_setTerminalPublicationOverride { revision, _, _ in
+            publications.append(revision)
+            return .accepted(successorEpoch: nil)
+        }
+        let completion = Task { @MainActor in
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller
+            )
+        }
+        defer { completion.cancel() }
+        try await AsyncTestWait.waitUntil("completion consumed before the start receipt") {
+            session.codexAuthoritativeActiveTurn == nil
+        }
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertTrue(publications.isEmpty)
+        XCTAssertEqual(fixture.startedTurns.count, 1)
+        var waiter: Task<Void, Never>?
+        defer { waiter?.cancel() }
+        if overlap == .idleRead {
+            controller.threadRuntimeStatus = .idle
+            await idleRead.open()
+            try await AsyncTestWait.waitUntil("in-flight idle read retired without taking the queue") {
+                session.codexFallbackPumpTask == nil || session.codexFallbackQueue.first != head
+            }
+            XCTAssertEqual(session.codexFallbackQueue.first?.blockingTurn, head.blockingTurn)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+        }
+        if overlap == .hookWaiter {
+            let waiting = session.codexHookGateCoalescedContinuations.count
+            waiter = Task { @MainActor in
+                do {
+                    try await fixture.coordinator.test_gateFirstTurnForProjectHooks(session: session, controller: controller)
+                    XCTFail("The completed turn must not authorize an unrelated waiter")
+                } catch is CancellationError {
+                    // A lost receipt still cancels ordinary gate waiters.
+                } catch {
+                    XCTFail("Unexpected hook gate error: \(error)")
+                }
+            }
+            try await AsyncTestWait.waitUntil("unrelated hook waiter joined") {
+                session.codexHookGateCoalescedContinuations.count == waiting + 1
+            }
+        }
+        await gate.open()
+        var settled = false
+        let join = Task { @MainActor in
+            await completion.value
+            await wake.value
+            await waiter?.value
+            await session.codexFallbackSuccessorDispatchTask?.value
+            settled = true
+        }
+        defer { join.cancel() }
+        try await AsyncTestWait.waitUntil("wake, completion and successor dispatch returned", timeout: 8) { settled }
+
+        XCTAssertEqual(steerTargets, overlap == .expiredRoute ? ["turn-1", "turn-1"] : ["turn-1"])
+        XCTAssertFalse(fixture.startedTurns.contains { $0.contains(expired) })
+        XCTAssertEqual(publications.map(\.ownership), [owner])
+        XCTAssertEqual(publications.first?.terminalState, .completed)
+        XCTAssertEqual(publications.first?.providerSuccessorID, head.id)
+        XCTAssertFalse(session.items.contains { $0.kind == .error })
+        XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.id, head.id)
+        XCTAssertEqual(session.codexFallbackDispatchInFlight?.state, .awaitingLifecycleStart)
+        XCTAssertEqual(fixture.startedTurns.count, 2)
+        XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains(message))
+    }
+
     // MARK: Auto-wake dispatch identity
 
     /// The Auto-wake dispatch identity is exactly one canonical UUID after the reserved prefix.
@@ -1948,7 +2810,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             AgentSessionLinkPromptDispatchID.claudeNativeSend(UUID()),
             .headlessRun(runID: UUID()),
             .acpPromptTurn(runAttemptID: UUID()),
-            .acpActiveSteering(runAttemptID: UUID()),
+            .acpActiveSteering(batchID: UUID()),
             .waitingContinuation(waitID: UUID())
         ] {
             XCTAssertFalse(dispatchID.isAutoWakeFamily, dispatchID.rawValue)
@@ -2166,6 +3028,213 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         let refreshed = await fixture.authRecovery.didRefresh
         XCTAssertTrue(refreshed)
         XCTAssertEqual(fixture.startedTurns.count, 1, "accepted managed bytes still need live Manage at auth replay")
+    }
+
+    func testProviderSwitchAdmissionAndPhysicalDispatchPreserveRequiredOverseerMessageOccurrence() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        session.selectedModelRaw = fixture.viewModel.defaultModelRaw(for: .codexExec)
+        let observer = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        let t1 = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let t2 = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 3, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let r1 = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let r2 = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let inventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 1,
+            items: [
+                .init(targetSessionID: t1.sessionID, displayName: "T1", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: r1),
+                .init(targetSessionID: t2.sessionID, displayName: "T2", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: r2)
+            ]
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+        reducer.setAutoWakeLanes([
+            .init(reference: r1, targetEndpoint: t1, targetSessionID: t1.sessionID, isEffectivelySelected: false),
+            .init(reference: r2, targetEndpoint: t2, targetSessionID: t2.sessionID, isEffectivelySelected: false)
+        ])
+        reducer.enable(
+            samples: [
+                .init(reference: r1, targetEndpoint: t1, targetSessionID: t1.sessionID, displayName: "T1", status: .idle, idleForSend: true),
+                .init(reference: r2, targetEndpoint: t2, targetSessionID: t2.sessionID, displayName: "T2", status: .idle, idleForSend: true)
+            ],
+            linkSetRevision: 1
+        )
+        XCTAssertEqual(reducer.enqueueOverseerMessage(reference: r1, sourceEndpoint: t1, linkSetRevision: 1, body: String(repeating: "a", count: 50)), .accepted)
+        XCTAssertEqual(reducer.enqueueOverseerMessage(reference: r2, sourceEndpoint: t2, linkSetRevision: 1, body: String(repeating: "B", count: 2000)), .accepted)
+        let snap = reducer.snapshot
+        let requiredMessage = try XCTUnwrap(snap.overseerMessages.last)
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap, to: observer)
+
+        // Stage a ready provider-switch handover.
+        let request = AgentChatItem.user("retained source history", sequenceIndex: 0)
+        let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
+        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
+        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
+        let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
+        let saveURL = FileManager.default.temporaryDirectory.appendingPathComponent("provider-switch-msg-\(UUID().uuidString).json")
+        fixture.viewModel.test_setAgentSessionSaver { _, _, _ in saveURL }
+
+        // Reserve a message-required wake specifically targeting the second message occurrence.
+        let wakeID = UUID()
+        let attempt = AgentSessionLinkAutoWakeAttempt(
+            wakeID: wakeID,
+            observerEndpoint: observer,
+            queueEpoch: snap.queueEpoch,
+            queueRevision: snap.queueRevision,
+            wakeFingerprint: snap.wakeEligibilityFingerprint,
+            admissionBasis: .purposefulOverseerMessage(requiredMessage.occurrence),
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil
+        )
+        session.oversight.pendingAutoWake = attempt
+
+        let admission = await fixture.viewModel.linkExecutionRuntime.providerSwitchSendAdmission(
+            session: session,
+            input: "",
+            autoWakeID: wakeID
+        )
+        guard case let .success(.some(preparation)) = admission else {
+            return XCTFail("Expected required-occurrence provider-switch admission to succeed, got \(admission)")
+        }
+        let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
+            preparation,
+            session: session,
+            stopFence: .init(session: session)
+        )
+        XCTAssertNotNil(messages, "Expected handover preparation to stay current for required occurrence")
+
+        // Physical dispatch admission must also compute the instructions digest with the exact required occurrence.
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "test.providerSwitch.requiredMessage")
+        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: session,
+            dispatchID: .autoWake(wakeID: wakeID)
+        ))
+        XCTAssertEqual(claim.overseerMessage?.occurrence, requiredMessage.occurrence)
+        XCTAssertTrue(
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+                for: session,
+                dispatchID: .autoWake(wakeID: wakeID)
+            ),
+            "physical dispatch admission must match instructions digest for the required overseer message occurrence"
+        )
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .dispatching)
+    }
+
+    func testAuthRecoveryReplayAllowsMessageOnlyAcceptedClaimWithLiveProofAndRefusesWhenRevoked() async throws {
+        // 1. Legitimate message-only accepted claim (no managedMetadataRequirements) obtains proof and replays intact.
+        do {
+            let fixture = try makeFixture()
+            let observer = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
+            let target = DomainAgentSessionLinkEndpointIdentity(
+                windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let inventory = AgentSessionLinkPromptInventory(
+                observerSessionID: observer.sessionID,
+                linkSetRevision: 1,
+                items: [.init(targetSessionID: target.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: ref)]
+            )
+            fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+            await fixture.inventory.republishCurrentCodexCatalog()
+            var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            reducer.enable(
+                samples: [.init(reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+                linkSetRevision: 1
+            )
+            XCTAssertEqual(
+                reducer.enqueueOverseerMessage(reference: ref, sourceEndpoint: target, linkSetRevision: 1, body: "Substantive message for replay"),
+                .accepted
+            )
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: observer)
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+
+            fixture.session.beginRunAttempt(source: "test.codex.auth.message-only-replay")
+            _ = await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session,
+                ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
+                text: "ordinary prompt",
+                attachments: []
+            )
+            let original = try XCTUnwrap(fixture.startedTurns.last)
+            XCTAssertTrue(original.contains("Substantive message for replay"))
+            let acceptedClaim = try XCTUnwrap(fixture.session.codexPendingAuthRetryTurn?.monitoringClaim)
+            XCTAssertNotNil(acceptedClaim.overseerMessage)
+            XCTAssertTrue(acceptedClaim.managedMetadataRequirements.isEmpty, "test must cover message-only claim without managed metadata")
+
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .errorNotification(.init(message: "external auth is active", willRetry: false, threadID: nil, turnID: nil, itemID: nil)),
+                session: fixture.session,
+                sourceController: fixture.controller
+            )
+            XCTAssertEqual(fixture.startedTurns.count, 2)
+            let replay = try XCTUnwrap(fixture.startedTurns.last)
+            XCTAssertEqual(replay, original, "authorized message-only accepted claim must obtain proof and replay intact")
+            XCTAssertTrue(replay.contains("Substantive message for replay"))
+        }
+
+        // 2. Same message-only accepted claim when live proof fails strips the message cleanly on ordinary replay.
+        do {
+            let fixture = try makeFixture()
+            let observer = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
+            let target = DomainAgentSessionLinkEndpointIdentity(
+                windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let inventory = AgentSessionLinkPromptInventory(
+                observerSessionID: observer.sessionID,
+                linkSetRevision: 1,
+                items: [.init(targetSessionID: target.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: ref)]
+            )
+            fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+            await fixture.inventory.republishCurrentCodexCatalog()
+            var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            reducer.enable(
+                samples: [.init(reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+                linkSetRevision: 1
+            )
+            XCTAssertEqual(
+                reducer.enqueueOverseerMessage(reference: ref, sourceEndpoint: target, linkSetRevision: 1, body: "Revoked message for replay"),
+                .accepted
+            )
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: observer)
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+
+            fixture.session.beginRunAttempt(source: "test.codex.auth.message-revoked-replay")
+            _ = await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session,
+                ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
+                text: "ordinary prompt",
+                attachments: []
+            )
+            XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains("Revoked message for replay"))
+
+            // Revoke live proof before auth recovery replay.
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in nil }
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .errorNotification(.init(message: "external auth is active", willRetry: false, threadID: nil, turnID: nil, itemID: nil)),
+                session: fixture.session,
+                sourceController: fixture.controller
+            )
+            XCTAssertEqual(fixture.startedTurns.count, 2)
+            let replay = try XCTUnwrap(fixture.startedTurns.last)
+            XCTAssertFalse(replay.contains("Revoked message for replay"), "unauthorized message must be stripped on ordinary replay")
+            XCTAssertTrue(replay.contains("ordinary prompt"))
+        }
     }
 
     func testAuthRecoveryReplayOfSettledAutoWakeRefusesWhenPromptContextIsWithheld() async throws {
@@ -4594,9 +5663,16 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
 
     private var configuration = SessionLinkNativeConfigurationFixture()
     private(set) var sentMessages: [String] = []
+    private(set) var sentDeliveries: [NativeAgentRuntimeUserMessageDelivery] = []
+    private(set) var permissionResponses: [(id: String, decision: AgentApprovalDecision)] = []
     private(set) var inputBoundaryCalls: [String] = []
     private var immediateReplyDuringSend = false
     private var rejectBeforeWrite = false
+    private var cooperativeSteeringSupported = false
+
+    func setSupportsCooperativeSteering(_ enabled: Bool) {
+        cooperativeSteeringSupported = enabled
+    }
 
     func setRejectBeforeWrite(_ enabled: Bool) {
         rejectBeforeWrite = enabled
@@ -4673,6 +5749,10 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
         turnInFlight
     }
 
+    var supportsCooperativeSteering: Bool {
+        cooperativeSteeringSupported
+    }
+
     var events: AsyncStream<NativeAgentRuntimeEvent> {
         if let stream {
             return stream
@@ -4727,13 +5807,26 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     }
 
     func sendUserMessage(_ text: String, configuration proof: NativeAgentRuntimeConfigurationProof) async throws -> UUID {
+        try await sendUserMessage(text, configuration: proof, delivery: .standard)
+    }
+
+    func sendUserMessage(
+        _ text: String,
+        configuration proof: NativeAgentRuntimeConfigurationProof,
+        delivery: NativeAgentRuntimeUserMessageDelivery
+    ) async throws -> UUID {
         try configuration.validate(proof)
+        if delivery == .cooperativeNext, !cooperativeSteeringSupported {
+            await sendSuspension?()
+            throw NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
+        }
         if rejectBeforeWrite {
             await sendSuspension?()
             throw NativeAgentRuntimeControllerError.configurationNotCurrent
         }
-        inputBoundaryCalls.append("send")
+        inputBoundaryCalls.append(delivery == .cooperativeNext ? "send:cooperative" : "send")
         sentMessages.append(text)
+        sentDeliveries.append(delivery)
         if immediateReplyDuringSend {
             let id = UUID()
             lastSentTurnID = id
@@ -4793,6 +5886,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     }
 
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        permissionResponses.append((id, decision))
         inputBoundaryCalls.append("permission:\(id):\(decision)")
     }
 }
@@ -4901,7 +5995,14 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         await gate?.enterAndWait()
     }
 
+    private var snapshotGate: CatalogAuthorityGate?
+
+    fileprivate func setSnapshotGate(_ gate: CatalogAuthorityGate) {
+        lock.withLock { snapshotGate = gate }
+    }
+
     private var startGate: CatalogAuthorityGate?
+    private var loseFirstStartReceipt = false
     private var failStartAfterGate = false
     private var startSuspension: (@Sendable () async -> Void)?
 
@@ -4912,15 +6013,20 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         }
     }
 
-    fileprivate func setStartGate(_ gate: CatalogAuthorityGate, fail: Bool) {
-        lock.withLock { startGate = gate
+    fileprivate func setStartGate(_ gate: CatalogAuthorityGate, fail: Bool, loseFirstReceipt: Bool = false) {
+        lock.withLock {
+            startGate = gate
             failStartAfterGate = fail
+            loseFirstStartReceipt = loseFirstReceipt
         }
     }
 
     /// When set, `steerUserTurn` throws it instead of accepting, which is how the runtime lands in
     /// the queued-fallback path.
     var steerFailure: CodexTurnSteerError?
+    @MainActor var canReconcile = true
+    @MainActor var onPrepareReconciliation: (() -> Void)?
+    @MainActor private(set) var preparedTurnIDs: [String] = []
     /// Intercepts each physical steer attempt to drive the actual bounded transport retry.
     var steerHandler: (@MainActor @Sendable (String, String) async throws -> CodexTurnSteerReceipt)?
     /// Runtime status the queued-fallback pump reads. Idle unless a test deliberately holds it.
@@ -5023,9 +6129,14 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         }
         let sendGate = lock.withLock { self.sendGate }
         await sendGate?.enterAndWait()
-        let (gate, fail, suspension) = lock.withLock { (startGate, failStartAfterGate, startSuspension) }
+        let (gate, fail, suspension, lostReceipt) = lock.withLock {
+            (startGate, failStartAfterGate, startSuspension, loseFirstStartReceipt && submissionNumber == 1)
+        }
         await suspension?()
         if let gate { _ = await gate.requirement() }
+        if lostReceipt {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
         if fail { throw NativeAgentRuntimeControllerError.processNotRunning }
         return CodexTurnStartReceipt(provisionalSubmissionID: "sub-\(submissionNumber)")
     }
@@ -5057,7 +6168,10 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
         includeTurns _: Bool,
         timeout _: TimeInterval?
     ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-        CodexNativeSessionController.ThreadSnapshot(
+        if let gate = lock.withLock({ snapshotGate }) {
+            _ = await gate.requirement()
+        }
+        return CodexNativeSessionController.ThreadSnapshot(
             conversationID: "monitor-thread",
             rolloutPath: nil,
             model: nil,
@@ -5071,9 +6185,13 @@ final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefault
 
     func prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
         expectedCurrentTurnID _: String,
-        acceptedDispatchTurnID _: String
+        acceptedDispatchTurnID: String
     ) async -> Bool {
-        true
+        await MainActor.run {
+            preparedTurnIDs.append(acceptedDispatchTurnID)
+            onPrepareReconciliation?()
+            return canReconcile
+        }
     }
 
     func reconcileAndInterruptCurrentTurn() async throws -> CodexTurnInterruptReceipt {
@@ -5117,13 +6235,13 @@ actor MonitorStubCodexAuthRecovery: CodexManagedAuthRecovering {
     }
 
     func startManagedChatgptLogin(
-        openURL _: @MainActor @escaping @Sendable (URL) -> Void
+        openURL _: @escaping @Sendable (URL) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
         .failed(message: "unused")
     }
 
     func startManagedChatgptDeviceCodeLogin(
-        presentDeviceCode _: @MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void
+        presentDeviceCode _: @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) async -> Void
     ) async -> CodexManagedChatgptLoginResult {
         .failed(message: "unused")
     }
