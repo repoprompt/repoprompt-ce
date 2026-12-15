@@ -1,12 +1,36 @@
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptFileSystem
+import RepoPromptSettingsCore
 import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
 final class WorkspaceGitignorePolicyIdentityTests: XCTestCase {
+    #if DEBUG
+        @MainActor
+        func testGlobalIgnoreLookupUsesCanonicalRulesWithoutMigratingTestPreferences() async throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
+            let defaults = UserDefaults.standard
+            let key = IgnoreSettingsDefaults.globalIgnoreDefaultsKey
+            let versionKey = IgnoreSettingsDefaults.globalIgnoreDefaultsVersionKey
+            let prior = defaults.object(forKey: key)
+            let version = defaults.object(forKey: versionKey)
+            defer {
+                defaults.set(prior, forKey: key)
+                defaults.set(version, forKey: versionKey)
+            }
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: versionKey)
+            let manager = FileSystemAppIntegration.makeIgnoreRulesManager()
+            let content = await manager.resolvedGlobalIgnoreContent()
+            XCTAssertEqual(content, IgnoreSettingsDefaults.canonicalGlobalIgnoreDefaults)
+            XCTAssertNil(defaults.object(forKey: key))
+            XCTAssertNil(defaults.object(forKey: versionKey))
+        }
+    #endif
+
     func testGitignorePreferenceControlsSharedAgentCatalogWithoutDisablingRepositoryExcludes() async throws {
         let fixture = try ReviewGitRepositoryFixture(name: #function)
         defer { fixture.cleanup() }
