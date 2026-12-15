@@ -298,12 +298,22 @@ final class AgentSessionAttachmentRuntime {
         retainConsumedAttachmentFiles(attachments, session: session)
     }
 
+    /// A terminal event can arrive while a live steer is still awaiting a reply.
+    /// Until delivery is known, neither restore its files nor schedule their removal.
+    private var unsettledSteerReservations: Set<UUID> = []
+
+    func protectSteerReservation(_ id: UUID?) -> @MainActor () -> Void {
+        guard let id, unsettledSteerReservations.insert(id).inserted else { return {} }
+        return { [weak self] in self?.unsettledSteerReservations.remove(id) }
+    }
+
     func finalizeAttachmentsForTurn(
         for session: AgentTabSession,
         reservationID: UUID? = nil,
         disposition: DomainAgentRunAttachmentTurnDisposition
     ) {
         let attachments: [AgentFileAttachment]
+        let keepUnconfirmedFiles: Bool
         switch session.attachmentTurnState {
         case .idle:
             if disposition == .deleteFiles {
@@ -319,9 +329,10 @@ final class AgentSessionAttachmentRuntime {
                 return
             }
             attachments = storedAttachments
+            keepUnconfirmedFiles = unsettledSteerReservations.contains(storedID)
         }
 
-        switch disposition {
+        switch keepUnconfirmedFiles ? .keepFiles : disposition {
         case .restoreToPending:
             let existingIDs = Set(session.pendingFileAttachments.map(\.id))
             let unique = attachments.filter { !existingIDs.contains($0.id) }

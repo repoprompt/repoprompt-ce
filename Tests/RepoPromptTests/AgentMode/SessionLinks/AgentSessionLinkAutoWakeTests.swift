@@ -1039,6 +1039,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     func testCanonicalActiveCodexInputOutlivesItsComposerClaim() async throws {
+        try await assertCanonicalActiveCodexInput(stopDuringMismatch: false)
+    }
+
+    func testCanonicalActiveCodexMismatchAfterStopReportsNotDispatchedAndPreservesNewDraft() async throws {
+        try await assertCanonicalActiveCodexInput(stopDuringMismatch: true)
+    }
+
+    private func assertCanonicalActiveCodexInput(stopDuringMismatch: Bool) async throws {
         let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
         let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true,
@@ -1081,11 +1089,34 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         ), claim: claim, host: host)
         submissions.release(claim)
         XCTAssertNil(session.composerStartCancellation, "Another input must be admissible while the provider queue is held")
+        var attemptedTurns: [String] = []
+        if stopDuringMismatch {
+            controller.steerHandler = { @MainActor _, expected in
+                attemptedTurns.append(expected)
+                // A newer edit prevents automatic rollback. The diagnostic must still distinguish
+                // a refused steer from an unconfirmed write.
+                session.draftText = "Later unsent draft typing"
+                session.stopState.invalidateScheduledStarts()
+                throw CodexTurnSteerError.expectedTurnMismatch(
+                    expectedTurnID: expected, actualTurnID: "turn-2",
+                    failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                )
+            }
+        }
+        defer { controller.steerHandler = nil }
         session.codexDispatchSerialGate.finish(ticket)
         guard case .queued = admission else { return XCTFail("Expected the admitted input producer") }
         await fixture.scope.messageDelivery.drain(for: ObjectIdentifier(session))
 
         XCTAssertEqual(controller.startedTurns.count, 1)
+        if stopDuringMismatch {
+            XCTAssertEqual(attemptedTurns, ["turn-1"])
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(session.items.compactMap(\.recoveryDiagnostic).filter { $0.reason == "agentInput" }.map(\.outcome), ["notDispatched"])
+            XCTAssertEqual(session.items.filter { $0.id == row.id }.map(\.text), [message])
+            XCTAssertEqual(session.draftText, "Later unsent draft typing")
+            return
+        }
         XCTAssertEqual(controller.steeredTurns.count, 1)
         XCTAssertTrue(controller.steeredTurns.first?.contains(message) == true)
         XCTAssertEqual(session.items.count(where: { $0.id == row.id }), 1)
