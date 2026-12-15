@@ -620,19 +620,27 @@ extension AgentModeViewModel {
                     newlyRequiredRepairWorkspaceIDs: []
                 )
             }
-            return sessionLifecycleAuthority.reconcileProjection(
+            var hostCommitOwners: [AgentSessionHostWorkspaceActivation] = []
+            let outcome = sessionLifecycleAuthority.reconcileProjection(
                 projectedWorkspaces: projected,
                 currentWorkspaces: current,
-                claims: agentSessionLifecycleProtectionClaims(in: current),
+                claims: agentSessionLifecycleProtectionClaims(in: current, hostCommitOwners: &hostCommitOwners),
                 repairBaselines: repairBaselines
             )
+            for owner in hostCommitOwners {
+                owner.settleHostContextCommits(outcome.adoptedHostContextCommitIDs)
+            }
+            return outcome
         }
     }
 
     private func agentSessionLifecycleProtectionClaims(
-        in workspaces: [WorkspaceModel]
+        in workspaces: [WorkspaceModel],
+        hostCommitOwners: inout [AgentSessionHostWorkspaceActivation]
     ) -> [AgentSessionLifecycleAuthority.ProtectionClaim] {
         let ownedWorkspaceID = workspaceManager?.activeWorkspaceID
+        var owners: [AgentSessionHostWorkspaceActivation] = []
+        defer { hostCommitOwners = owners }
         return workspaces.flatMap { workspace in
             workspace.composeTabs.compactMap { tab in
                 let sessionID = tab.activeAgentSessionID
@@ -645,6 +653,7 @@ extension AgentModeViewModel {
                     return nil
                 }
                 let liveSession: AgentTabSession?
+                var hostContextCommit: AgentSessionLifecycleAuthority.HostContextCommit?
                 if let sessionID, runtimeHost.workspaceActivation == nil, let local = sessions[tab.id],
                    local.activeAgentSessionID == sessionID, !local.qualifiedRestorationReadiness.isCreating
                 {
@@ -661,6 +670,10 @@ extension AgentModeViewModel {
                     // this window's selected workspace cannot override the actual presenter.
                     guard activation.lifecycleProjectionOwner === sessionIndexStore else { return nil }
                     liveSession = writer.session
+                    hostContextCommit = activation.unadoptedHostContextCommit(for: tab)
+                    if hostContextCommit != nil, !owners.contains(where: { $0 === activation }) {
+                        owners.append(activation)
+                    }
                 } else {
                     liveSession = nil
                 }
@@ -681,7 +694,8 @@ extension AgentModeViewModel {
                     isLive: isLive,
                     isActive: workspace.activeComposeTabID == tab.id,
                     isPinned: tab.isPinned,
-                    hasActiveRun: liveSession?.runState.isActive == true
+                    hasActiveRun: liveSession?.runState.isActive == true,
+                    hostContextCommit: hostContextCommit
                 )
             }
         }
