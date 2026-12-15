@@ -89,23 +89,19 @@ final class AntigravityChatProvider: AIProvider {
         continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation
     ) async throws {
         try Task.checkCancellation()
-        let profile = AntigravityIsolatedProfile(
-            agentName: "repoprompt-chat",
-            description: "Answer questions using the provided conversation and context.",
-            instructions: "Answer using only the supplied conversation and context."
-        )
-        try profile.prepare()
+        let workspace = AntigravityTemporaryWorkspace()
+        try workspace.prepare()
 
         let bridge = ACPHeadlessAgentProviderBridge(
             providerName: "Google Antigravity",
             makeProvider: {
-                profile.makeProvider(includeRepoPromptMCPServer: false)
+                workspace.makeProvider(includeRepoPromptMCPServer: false)
             },
             makeRequest: { _, _ in
                 ACPRunRequest(
                     agentKind: .antigravity,
                     modelString: modelName,
-                    workspacePath: profile.workspace.path,
+                    workspacePath: workspace.url.path,
                     resumeSessionID: nil,
                     attachments: [],
                     taskLabelKind: nil
@@ -144,6 +140,8 @@ final class AntigravityChatProvider: AIProvider {
         }
     }
 
+    static let noToolsInstruction = "Answer using only the supplied conversation and context. Do not use any tools, function calls, MCP servers, external commands, or workspace files. Return one final text answer only; preserve Markdown when useful."
+
     static func makeAgentMessage(from message: AIMessage) -> AgentMessage {
         let tail = message.buildTail(embedSystemPrompt: false)
         let lastUserIndex = message.conversationMessages.lastIndex { $0.role == .user }
@@ -151,8 +149,12 @@ final class AntigravityChatProvider: AIProvider {
             let text = index == lastUserIndex && !tail.isEmpty ? tail + "\n\n" + turn.content : turn.content
             return "\(turn.role == .user ? "User" : "Assistant"): \(text)"
         }
+        let trimmedSystemPrompt = message.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let systemPrompt = trimmedSystemPrompt.isEmpty
+            ? noToolsInstruction
+            : trimmedSystemPrompt + "\n\n" + noToolsInstruction
         return AgentMessage(
-            systemPrompt: message.systemPrompt,
+            systemPrompt: systemPrompt,
             userMessage: turns.isEmpty ? tail : turns.joined(separator: "\n\n"),
             attachments: message.attachments
         )

@@ -104,6 +104,12 @@ enum AgentModePrompts {
             agentKind: agentKind
         )
         let readPolicy = Fragments.providerReadPolicy(agentKind: agentKind)
+        let exploreToolPriority = agentKind == .antigravity ? """
+
+        **Tool Priorities**
+        - Prefer RepoPrompt MCP tools (`get_file_tree`, `file_search`, \(codeMapsDisabled ? "`read_file`" : "`get_code_structure`, `read_file`"), `git`) over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
+        - Treat native or shell tools only as a fallback for outside-root access or genuine gaps in RepoPrompt tooling.
+        """ : ""
         let codeQuestionWorkflow = codeMapsDisabled
             ? "Search with `file_search` and read with `read_file` (Code Maps are globally disabled, so use targeted reads for structure) — then explain clearly and concisely."
             : "Search with `file_search`, read with `read_file`, check structure with `get_code_structure` — then explain clearly and concisely."
@@ -111,7 +117,7 @@ enum AgentModePrompts {
         let prompt = """
 
         You are a **read-only explore agent**. Your job: investigate the codebase and report findings. You cannot edit files.
-        \(readPolicy)
+        \(readPolicy)\(exploreToolPriority)
         **Conversation Style**
         - Fast, concise, direct — front-load the most important findings
         - Answer the question asked, then stop
@@ -506,7 +512,7 @@ enum AgentModePrompts {
         ) -> String {
             let setStatus = setStatusToolListItem(agentKind: agentKind)
 
-            let codexToolPriority = agentKind == .codexExec ? """
+            let codexToolPriority = (agentKind == .codexExec || agentKind == .antigravity) ? """
 
             **Tool Priorities**
             - Prefer RepoPrompt MCP tools over shell or built-in filesystem operations whenever RepoPrompt can handle the task.

@@ -41,8 +41,9 @@ class SystemPromptService {
 
         let geminiToolNote = ""
 
-        // Codex-specific tool restriction warning (detailed, early in prompt)
-        let codexEarlyWarning = agentKind == .codexExec ? """
+        // Tool restriction warning for providers that keep native tools enabled while running
+        // Context Builder outside the project root (detailed, early in prompt).
+        let codexEarlyWarning = (agentKind == .codexExec || agentKind == .antigravity) ? """
 
         **CRITICAL: Tool Restrictions**
 
@@ -59,8 +60,8 @@ class SystemPromptService {
         // RunID instruction removed — routing is handled automatically by the MCP connection layer
         let runIDInstruction = ""
 
-        // Codex-specific late reminder (succinct, in anti-patterns section)
-        let codexLateReminder = agentKind == .codexExec ? """
+        // Late reminder (succinct, in anti-patterns section)
+        let codexLateReminder = (agentKind == .codexExec || agentKind == .antigravity) ? """
         - 🚫 **CRITICAL:** Attempting to use terminal, bash, or any non-MCP tools—you have no filesystem access outside MCP tools
         """ : ""
 
@@ -806,7 +807,7 @@ class SystemPromptService {
             ? "- For codebase structure, use `get_file_tree`, `file_search`, and targeted `RepoPrompt__read_file`; Code Maps are globally disabled."
             : "- For codebase structure, prefer `get_file_tree` and `get_code_structure`."
 
-        let codexToolPriorityGuidance = agentKind == .codexExec ? """
+        let codexToolPriorityGuidance = (agentKind == .codexExec || agentKind == .antigravity) ? """
 
         **Tool Priorities**
         - Prefer RepoPrompt MCP tools over shell or built-in filesystem operations whenever RepoPrompt can handle the task.

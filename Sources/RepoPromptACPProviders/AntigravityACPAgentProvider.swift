@@ -18,8 +18,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
     private let prepareSessionHome: @Sendable () throws -> URL
     private let installedCLI: @Sendable () -> String?
     private let includeRepoPromptMCPServer: Bool
-    private let isolatedProfile: URL?
-    private let customAgentName: String?
+    private let requiresInstalledCLI: Bool
     private let toolNames: ACPToolNameResolution
 
     package init(
@@ -30,8 +29,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
         toolNames: ACPToolNameResolution,
         installedCLI: @escaping @Sendable () -> String? = { nil },
         includeRepoPromptMCPServer: Bool = true,
-        isolatedProfile: URL? = nil,
-        customAgentName: String? = nil
+        requiresInstalledCLI: Bool = false
     ) {
         self.executablePath = executablePath
         self.harnessPath = harnessPath
@@ -40,13 +38,12 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
         self.toolNames = toolNames
         self.installedCLI = installedCLI
         self.includeRepoPromptMCPServer = includeRepoPromptMCPServer
-        self.isolatedProfile = isolatedProfile
-        self.customAgentName = customAgentName
+        self.requiresInstalledCLI = requiresInstalledCLI
     }
 
     package func support(for _: ACPRunRequest) async throws -> ACPSupportResult {
         if installedCLI() != nil { return .supported }
-        guard isolatedProfile == nil else {
+        guard !requiresInstalledCLI else {
             throw AIProviderError.invalidConfiguration(detail: "Install the Antigravity CLI and sign in with agy to run this task.")
         }
         let managed = installedRuntime()
@@ -60,21 +57,12 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
     package func makeLaunchConfiguration(for request: ACPRunRequest) throws -> ACPLaunchConfiguration {
         let managed = installedRuntime()
         // Existing managed profiles retain their original runtime and session storage.
-        // Isolated runs require the current CLI's explicit profile/customization controls.
-        if managed == nil || isolatedProfile != nil, let cli = installedCLI() {
+        // Headless discovery and chat require the installed CLI rather than the legacy managed runtime.
+        if managed == nil || requiresInstalledCLI, let cli = installedCLI() {
             let identity = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: cli)
             var arguments = ["acp"]
             if request.autoApproveAllToolPermissions {
                 arguments.append(Self.yoloLaunchArgument)
-            }
-            if let isolatedProfile {
-                arguments += ["--gemini-dir", isolatedProfile.path]
-            }
-            if isolatedProfile != nil || !includeRepoPromptMCPServer {
-                arguments.append("--include-default-customizations=false")
-            }
-            if let customAgentName {
-                arguments += ["--agent", customAgentName]
             }
             return ACPLaunchConfiguration(
                 providerID: providerID,
@@ -87,7 +75,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
                 expectedExecutableIdentity: identity
             )
         }
-        guard isolatedProfile == nil else {
+        guard !requiresInstalledCLI else {
             throw AIProviderError.invalidConfiguration(detail: "The installed Antigravity CLI is unavailable.")
         }
         let command = managed?.command ?? executablePath
@@ -131,7 +119,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
     }
 
     package func preferredAuthMethodID(context: ACPAuthenticationContext) -> String? {
-        if isolatedProfile != nil || (installedCLI() != nil && installedRuntime() == nil) {
+        if requiresInstalledCLI || (installedCLI() != nil && installedRuntime() == nil) {
             return nil
         }
         return "oauth-personal"

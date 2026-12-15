@@ -198,19 +198,42 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         ))
     }
 
-    func testIsolatedDiscoveryProfileExposesOnlyInjectedMCP() throws {
-        let profile = AntigravityIsolatedProfile(agentName: "fixture", description: "Fixture")
-        try profile.prepare()
-        let agent = profile.url.appendingPathComponent("antigravity-cli/agents/fixture.md")
-        let configuration = try String(contentsOf: agent, encoding: .utf8)
-        XCTAssertTrue(configuration.contains("\ntools: []\nsubagent: false\ncommandExecutionPolicy: off\n"))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: profile.workspace.path), [])
-        let request = ACPRunRequest(agentKind: .antigravity, modelString: "fixture", workspacePath: profile.workspace.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+    func testTemporaryWorkspaceStaysEmptyAndExposesOnlyInjectedMCP() throws {
+        let workspace = AntigravityTemporaryWorkspace()
+        try workspace.prepare()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: workspace.url.path), [])
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: "fixture", workspacePath: workspace.url.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
         let mcpServer = RepoPromptMCPServerConfiguration(command: "/usr/bin/true")
-        let discovery = try profile.makeProvider(includeRepoPromptMCPServer: true).makeSessionConfiguration(for: request, mcpServer: mcpServer)
-        let oracle = try profile.makeProvider(includeRepoPromptMCPServer: false).makeSessionConfiguration(for: request, mcpServer: mcpServer)
+        let discovery = try workspace.makeProvider(includeRepoPromptMCPServer: true).makeSessionConfiguration(for: request, mcpServer: mcpServer)
+        let oracle = try workspace.makeProvider(includeRepoPromptMCPServer: false).makeSessionConfiguration(for: request, mcpServer: mcpServer)
         XCTAssertEqual(discovery.mcpServers, [mcpServer])
         XCTAssertTrue(oracle.mcpServers.isEmpty)
+    }
+
+    func testChatProviderAppendsNoToolsInstruction() {
+        let emptySystem = AIMessage(systemPrompt: "  ", userMessage: "Hello")
+        XCTAssertEqual(
+            AntigravityChatProvider.makeAgentMessage(from: emptySystem).systemPrompt,
+            AntigravityChatProvider.noToolsInstruction
+        )
+
+        let withSystem = AIMessage(systemPrompt: "Be concise.", userMessage: "Hello")
+        XCTAssertEqual(
+            AntigravityChatProvider.makeAgentMessage(from: withSystem).systemPrompt,
+            "Be concise.\n\n" + AntigravityChatProvider.noToolsInstruction
+        )
+    }
+
+    func testAntigravityPromptsSteerTowardRepoPromptMCPTools() {
+        let discover = SystemPromptService.discoverPrompt(agentKind: .antigravity)
+        XCTAssertTrue(discover.contains("**CRITICAL: Tool Restrictions**"))
+        XCTAssertTrue(discover.contains("Attempting to use terminal, bash, or any non-MCP tools"))
+
+        for role in [nil, AgentModelCatalog.TaskLabelKind.engineer, .explore] {
+            let prompt = SystemPromptService.agentModePrompt(agentKind: .antigravity, taskLabelKind: role)
+            XCTAssertTrue(prompt.contains("**Tool Priorities**"), "Missing Tool Priorities for role \(String(describing: role))")
+            XCTAssertTrue(prompt.contains("Prefer RepoPrompt MCP tools"), "Missing MCP preference for role \(String(describing: role))")
+        }
     }
 }
 

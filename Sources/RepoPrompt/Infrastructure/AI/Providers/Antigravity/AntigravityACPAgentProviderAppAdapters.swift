@@ -10,8 +10,7 @@ extension AntigravityACPAgentProvider {
         executablePath: String = "agy_acp_server.par",
         harnessPath: String? = nil,
         includeRepoPromptMCPServer: Bool = true,
-        isolatedProfile: URL? = nil,
-        customAgentName: String? = nil
+        requiresInstalledCLI: Bool = false
     ) {
         self.init(
             executablePath: executablePath,
@@ -26,62 +25,33 @@ extension AntigravityACPAgentProvider {
             toolNames: ACPAppToolNameResolution.current,
             installedCLI: { AntigravityCLILocator.installedCommand() },
             includeRepoPromptMCPServer: includeRepoPromptMCPServer,
-            isolatedProfile: isolatedProfile,
-            customAgentName: customAgentName
+            requiresInstalledCLI: requiresInstalledCLI
         )
     }
 }
 
-/// A disposable profile shared by prompt-only chat and MCP-only discovery.
-final class AntigravityIsolatedProfile {
-    private let root = FileManager.default.temporaryDirectory
+/// A disposable empty workspace shared by prompt-only chat and MCP-only discovery.
+final class AntigravityTemporaryWorkspace {
+    let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("RepoPromptAntigravity-\(UUID().uuidString)", isDirectory: true)
-    private let agentName: String
-    private let description: String
-    private let instructions: String
-
-    var workspace: URL {
-        root.appendingPathComponent("workspace", isDirectory: true)
-    }
-
-    var url: URL {
-        root.appendingPathComponent("profile", isDirectory: true)
-    }
-
-    init(agentName: String, description: String, instructions: String = "") {
-        self.agentName = agentName
-        self.description = description
-        self.instructions = instructions
-    }
 
     func prepare() throws {
-        let files = FileManager.default
-        try files.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try files.createDirectory(at: workspace, withIntermediateDirectories: true)
-        let agents = url.appendingPathComponent("antigravity-cli/agents", isDirectory: true)
-        try files.createDirectory(at: agents, withIntermediateDirectories: true)
-        try """
-        ---
-        name: \(agentName)
-        description: \(description)
-        tools: []
-        subagent: false
-        commandExecutionPolicy: off
-        ---
-        \(instructions)
-        """.write(to: agents.appendingPathComponent("\(agentName).md"), atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
     }
 
     func makeProvider(includeRepoPromptMCPServer: Bool) -> AntigravityACPAgentProvider {
         AntigravityACPAgentProvider(
             includeRepoPromptMCPServer: includeRepoPromptMCPServer,
-            isolatedProfile: url,
-            customAgentName: agentName
+            requiresInstalledCLI: true
         )
     }
 
     deinit {
-        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: url)
     }
 }
 
@@ -89,18 +59,18 @@ final class AntigravityACPHeadlessAgentProvider: HeadlessAgentProvider {
     private let bridge: ACPHeadlessAgentProviderBridge
 
     init(modelString: String?) {
-        let profile = AntigravityIsolatedProfile(agentName: "repoprompt-discovery", description: "Context Builder Agent")
+        let workspace = AntigravityTemporaryWorkspace()
         bridge = ACPHeadlessAgentProviderBridge(
             providerName: "Google Antigravity",
             makeProvider: {
-                try profile.prepare()
-                return profile.makeProvider(includeRepoPromptMCPServer: true)
+                try workspace.prepare()
+                return workspace.makeProvider(includeRepoPromptMCPServer: true)
             },
             makeRequest: { _, _ in
                 ACPRunRequest(
                     agentKind: .antigravity,
                     modelString: modelString,
-                    workspacePath: profile.workspace.path,
+                    workspacePath: workspace.url.path,
                     resumeSessionID: nil,
                     attachments: [],
                     taskLabelKind: nil
