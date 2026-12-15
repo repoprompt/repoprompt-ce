@@ -134,8 +134,17 @@ extension WindowState {
         }
     }
 
+    private var sessionWindow: NSWindow? {
+        nsWindow?.tabGroup?.selectedWindow ?? nsWindow
+    }
+
     var frameDescriptor: String? {
-        nsWindow.map { NSStringFromRect($0.frame) }
+        if let frame = pendingRestorePlacement?.frame { return NSStringFromRect(frame) }
+        return sessionWindow.map { NSStringFromRect($0.frame) }
+    }
+
+    var sessionMiniaturized: Bool? {
+        pendingRestorePlacement?.isMiniaturized ?? sessionWindow?.isMiniaturized
     }
 
     var tabGroupPosition: (group: ObjectIdentifier, index: Int)? {
@@ -162,52 +171,34 @@ extension WindowState {
                     // Host is registered but its NSWindow has not attached yet; wait for reconcile.
                     return
                 }
-                if hostWindow !== window, hostWindow.tabGroup?.windows.contains(window) != true {
-                    Self.attachRestoredTab(
-                        window,
-                        orderIndex: restoredTabOrderIndex,
-                        toHost: hostWindow,
-                        manager: manager
-                    )
+                if hostWindow !== window, let group = hostWindow.tabGroup {
+                    pendingRestorePlacement = nil
+                    guard !group.windows.contains(window) else { return }
+                    let selected = group.selectedWindow ?? hostWindow
+                    let index = group.windows.firstIndex { tab in
+                        guard let order = manager.allWindows.first(where: { $0.nsWindow === tab })?.restoredTabOrderIndex,
+                              let childOrder = restoredTabOrderIndex else { return false }
+                        return order > childOrder
+                    } ?? group.windows.count
+                    group.insertWindow(window, at: index)
+                    if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
+                        group.selectedWindow = selected
+                    }
+                    return
                 }
-                pendingRestorePlacement = nil
-                return
             }
-            // Host already closed: fall back to the cascaded frame.
+            // A closed host leaves this window with its own saved placement.
         }
         if let frame = placement.frame {
-            window.setFrame(frame, display: true)
+            window.setFrame(frame, display: window.isVisible)
         }
         pendingRestorePlacement = nil
-    }
-
-    /// Inserts a restored tab into `hostWindow`'s tab group while preserving snapshot order even
-    /// when the preferred (last-active) tab restored first in the launch window.
-    private static func attachRestoredTab(
-        _ child: NSWindow,
-        orderIndex: Int?,
-        toHost hostWindow: NSWindow,
-        manager: WindowStatesManager
-    ) {
-        guard let orderIndex,
-              let groupWindows = hostWindow.tabGroup?.windows,
-              !groupWindows.isEmpty
-        else {
-            hostWindow.addTabbedWindow(child, ordered: .above)
-            return
-        }
-        let existingIndices: [(window: NSWindow, orderIndex: Int)] = groupWindows.compactMap { tabWindow in
-            guard let state = manager.allWindows.first(where: { $0.nsWindow === tabWindow }),
-                  let index = state.restoredTabOrderIndex
-            else { return nil }
-            return (tabWindow, index)
-        }
-        if let successor = existingIndices.first(where: { $0.orderIndex > orderIndex }) {
-            successor.window.addTabbedWindow(child, ordered: .below)
-        } else if let predecessor = existingIndices.last(where: { $0.orderIndex < orderIndex }) {
-            predecessor.window.addTabbedWindow(child, ordered: .above)
-        } else {
-            hostWindow.addTabbedWindow(child, ordered: .above)
+        switch placement.presentation(for: openIntent) {
+        case .unchanged: break
+        case .background: window.orderBack(nil)
+        case .miniaturized:
+            if !window.isVisible { window.orderBack(nil) }
+            window.miniaturize(nil)
         }
     }
 
@@ -230,6 +221,20 @@ extension WindowState {
         focusObservedWindow = window
 
         let nc = NotificationCenter.default
+
+        let changes = [
+            NSWindow.didMoveNotification,
+            NSWindow.didResizeNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        Publishers.MergeMany(changes.map { nc.publisher(for: $0, object: window) })
+            .debounce(for: .milliseconds(200), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, !isClosing else { return }
+                windowStatesManager?.persistWindowSession(reason: "windowPlacement")
+            }
+            .store(in: &focusCancellables)
 
         nc.publisher(for: NSWindow.didBecomeKeyNotification, object: window)
             .receive(on: RunLoop.main)

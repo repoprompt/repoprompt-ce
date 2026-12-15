@@ -256,6 +256,7 @@ extension WindowState {
             workspaceInstanceNumber: workspaceInstanceNumber(for: workspace.id),
             mcpToolsEnabled: terminationMCPToolsPreference ?? mcpServer.windowToolsAreRequested,
             frame: frameDescriptor,
+            isMiniaturized: sessionMiniaturized,
             lastFocusedAt: manager.lastUserFocusedAt(forWindowID: windowID)
         )
     }
@@ -305,6 +306,7 @@ extension WindowState {
             return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
         case var .preserve(entry):
             entry.frame = frameDescriptor ?? entry.frame
+            entry.isMiniaturized = sessionMiniaturized ?? entry.isMiniaturized
             return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
         case .captureLive:
             guard let workspace else {
@@ -332,6 +334,7 @@ extension WindowState {
                 retained.lastFocused = manager.isWindowDurablyLastFocused(windowID) ?? isCurrentlyFocused
                 retained.lastFocusedAt = manager.lastUserFocusedAt(forWindowID: windowID) ?? retained.lastFocusedAt
                 retained.frame = frameDescriptor ?? retained.frame
+                retained.isMiniaturized = sessionMiniaturized ?? retained.isMiniaturized
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: retained)
             }
             let entry = makeLiveSessionEntry(for: workspace)

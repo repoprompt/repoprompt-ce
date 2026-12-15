@@ -8,11 +8,12 @@
 //  window creation from non-SwiftUI contexts like WindowStatesManager.
 //
 
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Enables programmatic opening of new windows from non-SwiftUI contexts.
 ///
-/// Each programmatic open passes a unique value into SwiftUI's window group. A scene claims
+/// Each programmatic open passes a unique value to the new window. A window claims
 /// only the intent for its own value, even when windows arrive out of order or after cancellation.
 ///
 /// Usage:
@@ -32,6 +33,49 @@ final class AppWindowOpener: ObservableObject {
     }
 
     private var openMainWindowImpl: ((UUID) -> Void)?
+    private var restoreContent: (@MainActor (WindowState) -> MainWindowRoot)?
+    private var restoredWindows: [Int: NSWindow] = [:]
+
+    var canRestoreWindows: Bool {
+        restoreContent != nil
+    }
+
+    func installRestoreContent(versionManager: VersionManager, sparkleManager: SparkleUpdaterManager) {
+        restoreContent = { state in
+            MainWindowRoot(
+                content: WindowContentView(restoredState: state),
+                versionManager: versionManager,
+                sparkleManager: sparkleManager,
+                fontScale: .shared
+            )
+        }
+    }
+
+    /// SwiftUI's scene opener has no background ordering option. Attach and place the
+    /// window before its first order, including for tabs that never appear at launch.
+    private func openRestoredWindow(requestID: UUID, content: (WindowState) -> MainWindowRoot) {
+        let state = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime, openRequestID: requestID)
+        let controller = NSHostingController(rootView: content(state))
+        controller.sceneBridgingOptions = .all
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.toolbarStyle = .unified
+        window.setContentSize(NSSize(width: 1080, height: 720))
+        window.center()
+        restoredWindows[state.windowID] = window
+        state.attachWindow(window)
+        WindowStatesManager.shared.registerWindowState(state)
+    }
+
+    func windowWillClose(_ state: WindowState) {
+        guard let window = restoredWindows.removeValue(forKey: state.windowID) else { return }
+        // Keep the host alive through AppKit's close notification.
+        Task { @MainActor [window] in
+            WindowContentView.close(state)
+            window.contentViewController = nil
+        }
+    }
+
     @Published private(set) var pendingDockWindowRequestCount = 0
     private var queuedURLWindowInFlight = false
     @Published private(set) var pendingURLWindowRequest = false
@@ -101,7 +145,11 @@ final class AppWindowOpener: ObservableObject {
                 intent: intent, expiresAt: now.advanced(by: Self.pendingIntentLifetime)
             )
         }
-        impl(requestID)
+        if case .restore = intent, let restoreContent {
+            openRestoredWindow(requestID: requestID, content: restoreContent)
+        } else {
+            impl(requestID)
+        }
     }
 
     /// Nil is SwiftUI's own launch/reopen window. A stale or cancelled scene value still
@@ -127,6 +175,7 @@ final class AppWindowOpener: ObservableObject {
     #if DEBUG
         func resetForTesting() {
             openMainWindowImpl = nil
+            restoreContent = nil
             pendingDockWindowRequestCount = 0
             queuedURLWindowInFlight = false
             pendingURLWindowRequest = false
@@ -152,6 +201,8 @@ enum WindowOpenError: Error, LocalizedError {
 
 struct MainWindowCommands: Commands {
     let title: String
+    let versionManager: VersionManager
+    let sparkleManager: SparkleUpdaterManager
     @Environment(\.openWindow) private var openWindow
     @ObservedObject private var opener = AppWindowOpener.shared
 
@@ -161,6 +212,7 @@ struct MainWindowCommands: Commands {
                 opener.requestMainWindowFromDock()
             }
             .onChange(of: opener.pendingURLWindowRequest, initial: true) { _, _ in
+                opener.installRestoreContent(versionManager: versionManager, sparkleManager: sparkleManager)
                 opener.install { openWindow(id: "main", value: $0) }
             }
             .onChange(of: opener.pendingDockWindowRequestCount, initial: true) { _, _ in

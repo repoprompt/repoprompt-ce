@@ -55,6 +55,8 @@ struct WindowSessionEntry: Codable, Equatable {
     var mcpToolsEnabled: Bool?
     /// Serialized `NSWindow.frame` string (`NSStringFromRect`); optional for backward compatibility.
     var frame: String?
+    /// Absent on older snapshots, which restore as visible.
+    var isMiniaturized: Bool?
     /// Snapshot-local tab-group identifier for windows that were native tabs of one window.
     var tabGroup: Int?
     /// Durable timestamp of when the user last focused this window (survives app deactivation before quit).
@@ -73,6 +75,7 @@ struct WindowSessionEntry: Codable, Equatable {
         workspaceInstanceNumber: Int? = nil,
         mcpToolsEnabled: Bool? = nil,
         frame: String? = nil,
+        isMiniaturized: Bool? = nil,
         tabGroup: Int? = nil,
         lastFocusedAt: Date? = nil,
         restoreFailureCount: Int? = nil
@@ -87,6 +90,7 @@ struct WindowSessionEntry: Codable, Equatable {
         self.workspaceInstanceNumber = workspaceInstanceNumber
         self.mcpToolsEnabled = mcpToolsEnabled
         self.frame = frame
+        self.isMiniaturized = isMiniaturized
         self.tabGroup = tabGroup
         self.lastFocusedAt = lastFocusedAt
         self.restoreFailureCount = restoreFailureCount
@@ -866,6 +870,9 @@ class WindowStatesManager: ObservableObject {
     private func configureRestoreCoordinator() {
         restoreCoordinator.openWindow = { [weak self] slotID in
             guard let self else { return }
+            guard customOpenMainWindow != nil || AppWindowOpener.shared.canRestoreWindows else {
+                throw WindowOpenError.openerUnavailable
+            }
             try triggerMainWindowOpen(intent: .restore(slotID: slotID))
         }
         restoreCoordinator.discardPendingSlotIntent = { [weak self] slotID in
@@ -891,14 +898,6 @@ class WindowStatesManager: ObservableObject {
             state.applyRestorePlacement(placement)
             state.applyWindowRestoreEntry(entry, completion: completion)
         }
-        restoreCoordinator.focusWindow = { [weak self] windowID in
-            guard let self, let state = window(withID: windowID), !state.isClosing else { return }
-            lastUserFocusedWindowID = windowID
-            if lastUserFocusedAtByWindowID[windowID] == nil {
-                lastUserFocusedAtByWindowID[windowID] = Date()
-            }
-            state.nsWindow?.makeKeyAndOrderFront(nil)
-        }
         restoreCoordinator.isOpenerAvailable = { [weak self] in
             guard let self else { return false }
             if let customIsOpenerAvailable {
@@ -907,7 +906,7 @@ class WindowStatesManager: ObservableObject {
             if customOpenMainWindow != nil {
                 return true
             }
-            return AppWindowOpener.shared.isAvailable
+            return AppWindowOpener.shared.canRestoreWindows
         }
         restoreCoordinator.onRestoreProgress = { [weak self] in
             guard let self else { return }
@@ -1198,7 +1197,7 @@ class WindowStatesManager: ObservableObject {
         // Listen for focus changes in the window state:
         state.onFocusChanged = { [weak self, weak state] isFocused in
             guard let self, let state else { return }
-            if isFocused, !restoreCoordinator.isRestoreInProgress {
+            if isFocused {
                 lastUserFocusedWindowID = state.windowID
                 lastUserFocusedAtByWindowID[state.windowID] = Date()
             }
@@ -1208,7 +1207,7 @@ class WindowStatesManager: ObservableObject {
             persistWindowSession(reason: "focusChanged:\(isFocused)")
         }
 
-        if state.isCurrentlyFocused, !restoreCoordinator.isRestoreInProgress, lastUserFocusedWindowID == nil {
+        if state.isCurrentlyFocused, lastUserFocusedWindowID == nil {
             lastUserFocusedWindowID = state.windowID
             lastUserFocusedAtByWindowID[state.windowID] = Date()
         }
@@ -1373,7 +1372,10 @@ class WindowStatesManager: ObservableObject {
     func persistWindowSessionImmediately(reason: String = "unspecified") async {
         guard !suppressSessionWritesForRun else { return }
         guard !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
-        guard restoreCoordinator.shouldPersistNow(reason: reason) else {
+        // Once termination cancels the opening loop, a deferred close can never flush.
+        // Only merge after loading has validated the snapshot and installed all slots.
+        let interrupted = isTerminating && restoreCoordinator.phase == .opening
+        guard interrupted || restoreCoordinator.shouldPersistNow(reason: reason) else {
             // Preserve the on-disk snapshot: it is still the authoritative record of
             // the previous session while restore has not finished applying it.
             #if DEBUG
@@ -1381,7 +1383,7 @@ class WindowStatesManager: ObservableObject {
             #endif
             return
         }
-        let snapshot = captureCurrentSession()
+        let snapshot = captureCurrentSession(interrupted: interrupted)
         await windowSessionWriter.writeImmediately(snapshot)
     }
 
@@ -1393,7 +1395,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Captures all live windows (keeping native tab groups contiguous in on-screen tab order)
     /// plus any unopened/failed restore slots so a partial restore never shrinks the saved session.
-    private func captureCurrentSession() -> WindowSessionSnapshot {
+    private func captureCurrentSession(interrupted: Bool = false) -> WindowSessionSnapshot {
         var tabGroupIndices: [ObjectIdentifier: Int] = [:]
         func tabGroupIndex(for window: WindowState) -> Int? {
             guard let identity = window.tabGroupPosition?.group else { return nil }
@@ -1418,6 +1420,9 @@ class WindowStatesManager: ObservableObject {
             return candidate
         }
 
+        if interrupted {
+            return restoreCoordinator.interruptedSnapshot(candidates: candidates, excluding: explicitlyClosingWindowIDs)
+        }
         return WindowSessionSnapshotBuilder.build(
             version: WindowSessionSnapshotBuilder.currentVersion,
             candidates: candidates,
