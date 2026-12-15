@@ -1159,16 +1159,8 @@ extension ServerNetworkManager {
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
         // an intermediate route fence, not the final fence after all owner reads below.
         let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope, canConfigureOwnWake) = await MainActor.run {
-            let endpoint = routeToken.observerEndpoint
             let bridge = AgentSessionLinkRuntimeBridge.shared
-            let canConfigureOwnWake: Bool = if !bridge.isFrozenForShutdown,
-                                               GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
-                                               let session = WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint),
-                                               session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
-                                               session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration
-            {
-                session.parentSessionID == nil
-            } else { false }
+            let canConfigureOwnWake = WindowStatesManager.canListSelfConfigureWake(for: routeToken.observerEndpoint, runID: runID)
             return (
                 bridge.overseerBootstrapState(for: routeToken.observerEndpoint),
                 bridge.overseerBootstrapRefusal(for: routeToken.observerEndpoint)?.isPermanent == false,

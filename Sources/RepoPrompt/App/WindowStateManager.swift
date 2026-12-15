@@ -1,5 +1,6 @@
 import RepoPromptACPProviders
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -496,6 +497,16 @@ class WindowStatesManager: ObservableObject {
     func modelRoutingWindow(withID id: Int) -> WindowState? {
         guard !isTerminating else { return nil }
         return indexedRegisteredWindow(withID: id)
+    }
+
+    /// Catalog visibility only. The tool revalidates the caller and route at mutation time.
+    static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) -> Bool {
+        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
+              GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
+              let session = shared.agentSessionLinkCatalogSession(for: endpoint),
+              session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
+              session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration else { return false }
+        return session.parentSessionID == nil
     }
 
     private func indexedRegisteredWindow(withID id: Int) -> WindowState? {
