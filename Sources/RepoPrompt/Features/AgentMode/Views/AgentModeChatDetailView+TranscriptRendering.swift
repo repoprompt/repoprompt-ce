@@ -759,7 +759,7 @@ extension AgentModeChatDetailView {
 
     func messagesStack() -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            LazyVStack(alignment: .leading, spacing: 12) {
+            TranscriptRowStack(rowCount: transcriptSnapshot.renderEntries?.entries.count ?? 0, spacing: 12) {
                 messageRowsContent
             }
             liveTranscriptTail
@@ -1481,7 +1481,7 @@ extension AgentModeChatDetailView {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return LazyVStack(alignment: .leading, spacing: 6) {
+        return TranscriptRowStack(rowCount: block.rows.count, spacing: 6) {
             ForEach(block.rows) { item in
                 transcriptRowView(
                     item: item,
@@ -1501,7 +1501,7 @@ extension AgentModeChatDetailView {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return LazyVStack(alignment: .leading, spacing: 0) {
+        return TranscriptRowStack(rowCount: entries.count, spacing: 0) {
             ForEach(entries) { entry in
                 VStack(alignment: .leading, spacing: 0) {
                     switch entry.content {

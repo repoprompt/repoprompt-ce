@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import OSLog
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 /// Single decision authority for Agent compose-tab/session identity transitions.
 ///
@@ -152,6 +154,45 @@ final class AgentSessionLifecycleAuthority {
         let bindingTransitionGeneration: UInt64
     }
 
+    /// The exact tab content an independent host wrote to the canonical store for its live carrier
+    /// (`context_builder` discovery's prompt and selection commit). The owning window
+    /// never saw that write, so its claim still carries the pre-commit payload. Only a projection
+    /// showing exactly this content proves the canonical tab is newer rather than damaged.
+    struct HostContextCommit: Equatable {
+        let id: UUID
+        let sessionID: UUID?
+        let name: String
+        let selection: StoredSelection
+        let promptText: String
+        let contextOverrides: ContextBuilderOverrides
+
+        init(id: UUID = UUID(), sessionID: UUID?, committedTab tab: ComposeTabState) {
+            self.id = id
+            self.sessionID = sessionID
+            name = tab.name
+            selection = tab.selection
+            promptText = tab.promptText
+            contextOverrides = tab.contextOverrides
+        }
+
+        func matches(_ tab: ComposeTabState) -> Bool {
+            tab.activeAgentSessionID == sessionID
+                && tab.name == name
+                && tab.selection == selection
+                && tab.promptText == promptText
+                && tab.contextOverrides == contextOverrides
+        }
+
+        func applying(to tab: ComposeTabState) -> ComposeTabState {
+            var next = tab
+            next.name = name
+            next.selection = selection
+            next.promptText = promptText
+            next.contextOverrides = contextOverrides
+            return next
+        }
+    }
+
     struct ProtectionClaim: Equatable {
         let identity: Identity
         let tab: ComposeTabState
@@ -159,6 +200,8 @@ final class AgentSessionLifecycleAuthority {
         let isActive: Bool
         let isPinned: Bool
         let hasActiveRun: Bool
+        /// A host commit the window has not adopted yet, only for a live independent-host carrier.
+        var hostContextCommit: HostContextCommit?
 
         var isProtected: Bool {
             isLive || isPinned
@@ -255,6 +298,11 @@ final class AgentSessionLifecycleAuthority {
         let protectedClaimCount: Int
         /// Newly owed dirty/diagnostic notifications, not all applied repairs.
         let newlyRequiredRepairWorkspaceIDs: Set<UUID>
+        /// Host commits this projection carried through; their owners consume them exactly once.
+        var adoptedHostContextCommitIDs: Set<UUID> = []
+        /// Tabs whose payload now comes from a host commit. A presented tab must refresh its live UI,
+        /// or the window's next capture would snapshot the pre-commit prompt and selection again.
+        var adoptedHostContextTabs: Set<WorkspaceSelectionIdentity> = []
     }
 
     enum ProjectionRepairBaseline: Equatable {
@@ -446,6 +494,8 @@ final class AgentSessionLifecycleAuthority {
         var protectedWorkspaceIDs = Set<UUID>()
         var protectedClaimCount = 0
         var newlyRequiredRepairWorkspaceIDs = Set<UUID>()
+        var adoptedHostContextCommitIDs = Set<UUID>()
+        var adoptedHostContextTabs = Set<WorkspaceSelectionIdentity>()
 
         for (workspaceID, workspaceClaims) in claimsByWorkspace {
             guard let currentWorkspace = currentByID[workspaceID] else { continue }
@@ -541,6 +591,18 @@ final class AgentSessionLifecycleAuthority {
                         preserved.name = next.composeTabs[index].name
                         preserved.lastModified = max(preserved.lastModified, next.composeTabs[index].lastModified)
                     }
+                    // An independent host's own commit for this live carrier is newer than the
+                    // window's payload, not damage. Carry exactly that content through once;
+                    // any other canonical difference still yields to the window's claim.
+                    if let commit = claim.hostContextCommit,
+                       commit.sessionID == claim.identity.sessionID,
+                       commit.matches(next.composeTabs[index])
+                    {
+                        preserved = commit.applying(to: preserved)
+                        preserved.lastModified = max(preserved.lastModified, next.composeTabs[index].lastModified)
+                        adoptedHostContextCommitIDs.insert(commit.id)
+                        adoptedHostContextTabs.insert(WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
+                    }
                     preservedTabsByID[tabID] = preserved
                     next.composeTabs[index] = preserved
                     if let sessionID = preserved.activeAgentSessionID {
@@ -589,7 +651,9 @@ final class AgentSessionLifecycleAuthority {
             workspaces: reconciled,
             protectedWorkspaceIDs: protectedWorkspaceIDs,
             protectedClaimCount: protectedClaimCount,
-            newlyRequiredRepairWorkspaceIDs: newlyRequiredRepairWorkspaceIDs
+            newlyRequiredRepairWorkspaceIDs: newlyRequiredRepairWorkspaceIDs,
+            adoptedHostContextCommitIDs: adoptedHostContextCommitIDs,
+            adoptedHostContextTabs: adoptedHostContextTabs
         )
     }
 

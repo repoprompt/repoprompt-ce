@@ -3,6 +3,7 @@ import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -694,6 +695,50 @@ final class AgentProjectionTabIndexTests: XCTestCase {
             XCTAssertEqual(authority.test_projectionTabIndexVisits, 6000)
             XCTAssertEqual(authority.test_projectionCarrierVisits, 1500)
         #endif
+    }
+
+    func testHostContextCommitProjectsThroughOnlyWhenCanonicalShowsExactlyThatCommit() throws {
+        let session = UUID()
+        let local = ComposeTabState(name: "Manual title", activeAgentSessionID: session, promptText: "Window payload")
+        let current = WorkspaceModel(name: "Current", repoPaths: [], composeTabs: [local], activeComposeTabID: local.id)
+        var hostCommitted = local
+        hostCommitted.name = "Review PR"
+        hostCommitted.promptText = "Discovery prompt"
+        hostCommitted.selection = StoredSelection(selectedPaths: ["/repo/Discovered.swift"])
+        let commit = AgentSessionLifecycleAuthority.HostContextCommit(sessionID: session, committedTab: hostCommitted)
+        var projected = current
+        projected.composeTabs = [hostCommitted]
+
+        var committedClaim = claim(local, in: current)
+        committedClaim.hostContextCommit = commit
+        let adopted = AgentSessionLifecycleAuthority().reconcileProjection(
+            projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [committedClaim]
+        )
+        XCTAssertEqual(try XCTUnwrap(adopted.workspaces.first).composeTabs, [hostCommitted])
+        XCTAssertEqual(adopted.adoptedHostContextCommitIDs, [commit.id])
+        XCTAssertEqual(adopted.protectedClaimCount, 0, "Adopting the host's own commit is not a repair")
+        XCTAssertTrue(adopted.newlyRequiredRepairWorkspaceIDs.isEmpty)
+
+        // Older or foreign canonical bytes remain damage to the live carrier.
+        var stale = hostCommitted
+        stale.promptText = "Older canonical prompt"
+        projected.composeTabs = [stale]
+        let repaired = AgentSessionLifecycleAuthority().reconcileProjection(
+            projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [committedClaim]
+        )
+        XCTAssertEqual(try XCTUnwrap(repaired.workspaces.first).composeTabs, [local])
+        XCTAssertTrue(repaired.adoptedHostContextCommitIDs.isEmpty)
+
+        // A commit made for another session binding never projects through.
+        let foreign = AgentSessionLifecycleAuthority.HostContextCommit(sessionID: UUID(), committedTab: hostCommitted)
+        var foreignClaim = claim(local, in: current)
+        foreignClaim.hostContextCommit = foreign
+        projected.composeTabs = [hostCommitted]
+        let rejected = AgentSessionLifecycleAuthority().reconcileProjection(
+            projectedWorkspaces: [projected], currentWorkspaces: [current], claims: [foreignClaim]
+        )
+        XCTAssertEqual(try XCTUnwrap(rejected.workspaces.first).composeTabs, [local])
+        XCTAssertTrue(rejected.adoptedHostContextCommitIDs.isEmpty)
     }
 
     private func claim(_ tab: ComposeTabState, in workspace: WorkspaceModel) -> AgentSessionLifecycleAuthority.ProtectionClaim {

@@ -1699,3 +1699,270 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
         XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
     }
 }
+
+/// Regression coverage for issue #2105: scrolling a settled transcript could hang the app.
+///
+/// `LazyVStack` estimates unbuilt rows from the average of built ones. Where tall messages meet short
+/// tool cards, that estimate swung the document height by thousands of points per scroll, and SwiftUI
+/// could re-place rows forever inside one run-loop turn. The hang itself is probabilistic; the moving
+/// height that causes it is not, so the height is the assertion and the hang is only guarded against.
+@MainActor
+final class AgentTranscriptScrollLivelockTests: XCTestCase {
+    private static let toolNames = ["read_file", "apply_edits", "file_search", "bash", "agent_explore", "get_file_tree", "file_actions"]
+    /// Tool results per turn. The final turn's newest results stay presented as standalone cards.
+    private static let toolCounts = [75, 27, 90, 36, 19, 7, 24]
+
+    private var ownedStates: [WindowState] = []
+
+    override func tearDown() async throws {
+        for state in ownedStates {
+            await state.tearDown()
+        }
+        ownedStates = []
+        try await super.tearDown()
+    }
+
+    func testScrollingSettledTranscriptKeepsDocumentHeightConstant() async throws {
+        let source = Self.transcriptItems()
+        let (state, window) = try await mountTranscript(source)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        let snapshot = state.agentModeViewModel.ui.transcript.snapshot
+        let toolResults = state.agentModeViewModel.activeSession?.transcript.allActivities.filter { $0.itemKind == .toolResult } ?? []
+        XCTAssertGreaterThanOrEqual(toolResults.count, 270)
+        XCTAssertEqual(Set(toolResults.compactMap { $0.toolExecution?.toolName }), Set(Self.toolNames))
+        XCTAssertTrue(toolResults.allSatisfy { $0.toolExecution?.resultJSON?.contains("summary_only") == true })
+        XCTAssertGreaterThanOrEqual(snapshot.presentation.visibleBlocks.count(where: { $0.kind == .standaloneTool }), 8)
+
+        let watchdog = MainThreadWatchdog(limit: 15)
+        defer { watchdog.stop() }
+
+        let scrollView = try await settledScrollView(in: window, watchdog: watchdog)
+        let settledHeight = try XCTUnwrap(scrollView.documentView).frame.height
+        XCTAssertGreaterThan(settledHeight, scrollView.contentSize.height * 3, "The transcript must be tall enough to scroll")
+
+        var heights = settledHeight ... settledHeight
+        var worstStep = 0.0
+        var steps = 0
+        // The transcript opens at its newest row: up to the top, back down, then across the tail again.
+        for (delta, target) in [(60, 0), (-60, CGFloat.infinity), (90, settledHeight * 0.4), (-45, CGFloat.infinity)] {
+            try sendWheel(0, phase: .began, to: scrollView)
+            while steps < 2000 {
+                let visible = scrollView.documentVisibleRect
+                let height = scrollView.documentView?.frame.height ?? 0
+                if delta > 0 ? visible.minY <= max(target, 1) : visible.maxY >= height - 1 { break }
+                let start = ProcessInfo.processInfo.systemUptime
+                try sendWheel(delta, phase: .changed, to: scrollView)
+                await Self.runLoopTurn()
+                worstStep = max(worstStep, ProcessInfo.processInfo.systemUptime - start)
+                // Let AppKit go idle, which is when SwiftUI prefetches rows.
+                try await Task.sleep(for: .milliseconds(4))
+                watchdog.beat()
+                let updated = scrollView.documentView?.frame.height ?? 0
+                heights = min(heights.lowerBound, updated) ... max(heights.upperBound, updated)
+                steps += 1
+            }
+            try sendWheel(0, phase: .ended, to: scrollView)
+        }
+
+        let range = "\(Int(heights.lowerBound))...\(Int(heights.upperBound))"
+        print("TRANSCRIPT_SCROLL entries=\(snapshot.renderEntries?.entries.count ?? -1) tools=\(toolResults.count) settled=\(Int(settledHeight)) heights=\(range) steps=\(steps) worstStepMS=\(Int(worstStep * 1000))")
+        XCTAssertGreaterThan(steps, 150, "The scroll must travel through the transcript")
+        XCTAssertLessThan(steps, 2000, "The scroll never reached its targets")
+        XCTAssertEqual(heights.lowerBound, settledHeight, accuracy: 1, "Static content changed height while scrolling: \(range)")
+        XCTAssertEqual(heights.upperBound, settledHeight, accuracy: 1, "Static content changed height while scrolling: \(range)")
+        XCTAssertLessThan(worstStep, 1, "One scroll step held the main thread")
+    }
+
+    // MARK: - Scrolling
+
+    private func sendWheel(_ deltaY: Int, phase: CGScrollPhase, to scrollView: NSScrollView) throws {
+        let event = try XCTUnwrap(CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: Int32(deltaY), wheel2: 0, wheel3: 0
+        ))
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        try scrollView.scrollWheel(with: XCTUnwrap(NSEvent(cgEvent: event)))
+    }
+
+    private static func runLoopTurn() async {
+        await withCheckedContinuation { continuation in
+            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                continuation.resume()
+            }
+            CFRunLoopWakeUp(CFRunLoopGetMain())
+        }
+    }
+
+    /// Waits until the transcript is laid out and its height has stopped changing.
+    private func settledScrollView(in window: NSWindow, watchdog: MainThreadWatchdog) async throws -> NSScrollView {
+        func tallest(in view: NSView) -> NSScrollView? {
+            ([view as? NSScrollView] + view.subviews.map(tallest))
+                .compactMap(\.self)
+                .max { ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        var lastHeight: CGFloat = 0
+        var unchangedSince = ProcessInfo.processInfo.systemUptime
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            watchdog.beat()
+            let now = ProcessInfo.processInfo.systemUptime
+            let scrollView = window.contentView.flatMap(tallest)
+            let height = scrollView?.documentView?.frame.height ?? 0
+            if abs(height - lastHeight) > 0.5 {
+                lastHeight = height
+                unchangedSince = now
+            } else if let scrollView, height > scrollView.contentSize.height, now - unchangedSince > 0.75 {
+                return scrollView
+            }
+        }
+        return try XCTUnwrap(nil, "The transcript did not settle; last height \(lastHeight)")
+    }
+
+    // MARK: - Fixture
+
+    private enum Refused: Error { case providerLaunch }
+
+    /// Hosts the production chat view over a settled session projected by the production pipeline.
+    private func mountTranscript(_ source: [AgentChatItem]) async throws -> (WindowState, NSWindow) {
+        _ = NSApplication.shared
+        let state = WindowState(
+            agentModeViewModelFactory: { windowID, prompt, manager, server in
+                let vm = AgentModeViewModel(
+                    testWindowID: windowID,
+                    codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
+                    claudeControllerFactory: { _, _, _, _ in MonitorFakeNativeController() },
+                    headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1) },
+                    acpProviderFactory: { _, _ in throw Refused.providerLaunch },
+                    acpControllerFactory: { _, _ in throw Refused.providerLaunch },
+                    connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                    mcpRunRoutingCleaner: { _, _, _ in },
+                    mcpServerEnabler: { false },
+                    testMCPServer: server,
+                    testWorkspaceFileContextStore: prompt.workspaceFileContextStore
+                )
+                vm.promptManager = prompt
+                vm.workspaceManager = manager
+                return vm
+            },
+            contextBuilderProviderFactory: { _, _, _, _ in AgentSessionLinkCapturingHeadlessProvider(failuresRemaining: 1) }
+        )
+        ownedStates.append(state)
+        await state.workspaceManager.awaitInitialized()
+        let sessionID = UUID()
+        let tab = ComposeTabState(name: "Synthetic scroll", activeAgentSessionID: sessionID)
+        let workspace = WorkspaceModel(name: "Transcript scroll", repoPaths: [], ephemeralFlag: true, composeTabs: [tab], activeComposeTabID: tab.id)
+        state.workspaceManager.workspaces = [workspace]
+        let switched = await state.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "transcriptScrollLivelock")
+        XCTAssertEqual(switched, .switched)
+        state.promptManager.loadComposeTabsFromWorkspace(workspace)
+        let vm = state.agentModeViewModel
+        await vm.handleWorkspaceSwitch(workspace)
+        vm.test_setCurrentTabIDOverride(tab.id)
+        _ = await vm.ensureSessionReady(tabID: tab.id)
+
+        let session = vm.session(for: tab.id)
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.markCurrentBindingHydrated()
+        session.runState = .completed
+        session.items = source
+        session.nextSequenceIndex = source.count
+        vm.refreshDerivedTranscriptState(for: session, reason: .manualRefresh)
+        vm.updateBindingsFromSession(session)
+
+        let view = AgentModeChatDetailView(
+            agentModeVM: vm, transcriptUI: vm.ui.transcript, runInteractionUI: vm.ui.runInteraction,
+            statusPillsUI: vm.ui.statusPills, openContextDrawerFiles: {},
+            contextBuilderAgentVM: state.contextBuilderAgentViewModel, isContextBuilderQuestionPresented: false,
+            oracleViewModel: state.oracleViewModel, promptManager: state.promptManager,
+            workspaceSearchService: state.workspaceSearchService, selectionCoordinator: state.selectionCoordinator,
+            stressHarness: nil, runtimeVM: vm.ui.runtimeMetrics.runtimeVM, windowID: state.windowID, currentTabID: tab.id,
+            codexManagedLoginAction: CodexManagedLoginAction(
+                ownerID: ObjectIdentifier(vm),
+                browser: { _ in throw Refused.providerLaunch }, deviceCode: { _ in throw Refused.providerLaunch }
+            )
+        )
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1250, height: 860), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: view.environment(\.agentWindowIsFocused, false))
+        host.sizingOptions = []
+        host.frame = window.contentLayoutRect
+        host.autoresizingMask = [.width, .height]
+        window.contentView = host
+        return (state, window)
+    }
+
+    /// Long requests and answers around runs of collapsed tool results, as a restored session has them.
+    private static func transcriptItems() -> [AgentChatItem] {
+        var items: [AgentChatItem] = []
+        func append(_ kind: AgentChatItemKind, _ text: String, tool: String? = nil) {
+            let index = items.count
+            items.append(AgentChatItem(
+                id: id(index), timestamp: Date(timeIntervalSince1970: 1_800_000_000 + Double(index)), kind: kind, text: text,
+                toolName: tool, toolInvocationID: tool.map { _ in id(100_000 + index) },
+                toolResultJSON: tool.map { summaryJSON(tool: $0, index: index) },
+                toolIsError: tool.map { _ in false }, sequenceIndex: index
+            ))
+        }
+        for (turn, toolCount) in toolCounts.enumerated() {
+            append(.user, paragraphs([7, 2, 4, 3, 1, 1, 2][turn]))
+            append(.assistant, "Reading the synthetic sources first.")
+            for tool in 0 ..< toolCount {
+                if tool > 0, tool % 25 == 0 { append(.assistant, "Checked another group of synthetic files.") }
+                append(.toolResult, "", tool: toolNames[(turn + tool) % toolNames.count])
+            }
+            append(.assistant, paragraphs([14, 9, 12, 8, 5, 4, 10][turn]))
+        }
+        return items
+    }
+
+    private static func paragraphs(_ count: Int) -> String {
+        (0 ..< count).map { index in
+            "Synthetic paragraph \(index). " + String(repeating: "The placement of this row depends on its height. ", count: 3 + index * 5 % 9)
+        }.joined(separator: "\n\n")
+    }
+
+    private static func summaryJSON(tool: String, index: Int) -> String {
+        """
+        {"status":"success","summary_only":true,"render_summary":{"schema_version":1,"tool_name":"\(tool)","title":"Synthetic \(tool)","subtitle":"Synthetic\(index).swift","status":"success"}}
+        """
+    }
+
+    private static func id(_ value: Int) -> UUID {
+        UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value + 1))!
+    }
+}
+
+/// Ends the process when the main thread stops returning to the event loop. A livelocked main thread
+/// can never fail an assertion, so without this the suite would hang until the runner's own timeout.
+private final class MainThreadWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastBeat = ProcessInfo.processInfo.systemUptime
+    private let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+
+    init(limit: TimeInterval) {
+        timer.schedule(deadline: .now() + 1, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let stalled = ProcessInfo.processInfo.systemUptime - lock.withLock { self.lastBeat }
+            if stalled > limit {
+                fatalError("Transcript scroll livelock (#2105): the main thread has not returned to the event loop for \(Int(stalled)) s")
+            }
+        }
+        timer.resume()
+    }
+
+    func beat() {
+        lock.withLock { lastBeat = ProcessInfo.processInfo.systemUptime }
+    }
+
+    func stop() {
+        timer.cancel()
+    }
+}

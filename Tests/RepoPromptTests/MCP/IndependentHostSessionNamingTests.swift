@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import XCTest
 
 #if DEBUG
@@ -628,6 +629,146 @@ import XCTest
             authority: DomainWorkspaceAuthorityClient
         ) async throws -> String {
             try await canonicalTab(tabID: tabID, in: workspaceID, authority: authority).name
+        }
+    }
+
+    /// A host-side context commit (context_builder discovery) writes the live session's tab
+    /// straight to the canonical store. The presenting window must adopt that content instead of
+    /// treating it as damage, restoring its stale payload (`stale_projection_reconciled`) and
+    /// saving it back over the commit, which advanced the context revision under a review-mode
+    /// context_builder run (`superseded`).
+    @MainActor
+    final class IndependentHostContextCommitProjectionTests: XCTestCase {
+        func testHostContextCommitSurvivesOwningWindowProjectionAndSave() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+                let runtime = AppDomainRuntimeComposition.shared.runtime
+                let window = WindowState(domainRuntime: runtime)
+                WindowStatesManager.shared.registerWindowState(window)
+                let registration = try await AppDomainRuntimeComposition.shared.register(window.mcpServer.windowMCPToolCatalogService)
+                await window.workspaceManager.awaitInitialized()
+
+                let sessionID = UUID()
+                var tab = ComposeTabState(id: UUID(), name: "Review PR", activeAgentSessionID: sessionID)
+                tab.promptText = "Prompt before discovery"
+                var workspace = WorkspaceModel(name: "Host Context Commit Projection", repoPaths: [])
+                workspace.composeTabs = [tab]
+                workspace.activeComposeTabID = tab.id
+
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: window.windowID)
+                let fileURL = window.workspaceManager.workspaceFileURL(for: workspace)
+                var attempts: [(AgentTabSession, AgentRunOwnership)] = []
+                var createdWorkspace = false
+                var events: [AgentSessionLifecycleAuthority.Event] = []
+                AgentSessionLifecycleAuthority.setEventObserverForTesting { events.append($0) }
+
+                @MainActor
+                func cleanup() async {
+                    AgentSessionLifecycleAuthority.setEventObserverForTesting(nil)
+                    for (session, attempt) in attempts {
+                        _ = session.endRunAttempt(ifCurrent: attempt, source: "host context commit projection cleanup")
+                    }
+                    await window.agentModeViewModel.test_retireAndCancelFixture()
+                    await window.tearDown()
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    if createdWorkspace {
+                        _ = await authority.delete(workspaceID: workspace.id, expectedCatalogRevision: nil, expectedWorkspaceRevision: nil)
+                        let dir = fileURL.deletingLastPathComponent()
+                        if FileManager.default.fileExists(atPath: dir.path) {
+                            try? FileManager.default.removeItem(at: dir)
+                        }
+                    }
+                    await AppDomainRuntimeComposition.shared.unregister(registration.handle)
+                }
+
+                @MainActor
+                func canonicalTab() async throws -> (tab: ComposeTabState, contextRevision: UInt64?) {
+                    let rawSnapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let snapshot = try XCTUnwrap(rawSnapshot)
+                    let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                    let found = try XCTUnwrap(decoded.composeTabs.first { $0.id == tab.id })
+                    let revision = snapshot.contexts.first { $0.metadata.identity.contextID == tab.id }?.revisions.workingRevision
+                    return (found, revision)
+                }
+
+                @MainActor
+                func windowTab() -> ComposeTabState? {
+                    window.workspaceManager.workspace(withID: workspace.id)?.composeTabs.first { $0.id == tab.id }
+                }
+
+                do {
+                    let created = try await authority.create(workspace, fileURL: fileURL)
+                    XCTAssertEqual(created.disposition, .applied)
+                    createdWorkspace = true
+                    let persisted = AgentSession(
+                        id: sessionID, workspaceID: workspace.id, composeTabID: tab.id,
+                        name: tab.name, agentKind: AgentProviderKind.claudeCode.rawValue
+                    )
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+
+                    let projection = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                    let refreshed = await projection.refreshForAgentAdmission()
+                    XCTAssertTrue(refreshed)
+                    let switched = await window.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+                    XCTAssertTrue(switched.didSwitch)
+
+                    let vm = window.agentModeViewModel
+                    let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    XCTAssertTrue(adopted)
+                    window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
+                    let session = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
+                    XCTAssertTrue(session.permitsBoundOperationAndSave)
+                    let activation = try XCTUnwrap(vm.runtimeHost.workspaceActivation, "session must run on the independent host")
+                    session.installRunID(UUID())
+                    attempts.append((session, session.beginRunAttempt(source: "host context commit projection")))
+
+                    // The production host commit used by context_builder discovery.
+                    let newPrompt = "Prompt written by context_builder discovery"
+                    let newSelection = StoredSelection(selectedPaths: ["/fixture/Sources/Discovered.swift"])
+                    // Settle the window's own unsaved fixture state so only the host commit differs.
+                    _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    await window.workspaceManager.debugDrainScheduledSaves()
+                    events.removeAll()
+                    let rawSnapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let snapshot = try XCTUnwrap(rawSnapshot)
+                    let command = try XCTUnwrap(SessionAdminWindows.command(for: sessionID))
+                    let receipt = try await activation.commitHostContext(
+                        selection: newSelection, previous: tab.selection, prompt: newPrompt,
+                        in: snapshot, command: command, connectionID: UUID(), validatesOrigin: { true }
+                    )
+                    XCTAssertNotNil(receipt)
+                    let committed = try await canonicalTab()
+                    XCTAssertEqual(committed.tab.promptText, newPrompt)
+
+                    try await AsyncTestWait.waitUntil("presenting window adopts the host commit") {
+                        windowTab()?.promptText == newPrompt
+                    }
+                    XCTAssertEqual(windowTab()?.selection, newSelection)
+                    XCTAssertEqual(window.promptManager.promptText, newPrompt, "The presented tab's editor shows the committed prompt")
+                    XCTAssertFalse(
+                        events.contains { $0.reason == "stale_projection_reconciled" },
+                        "A host commit is not projection damage"
+                    )
+
+                    // The window's next save (the app's autosave) must not write a stale payload back.
+                    _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+                    await window.workspaceManager.debugDrainScheduledSaves()
+                    let afterSave = try await canonicalTab()
+                    XCTAssertEqual(afterSave.tab.promptText, newPrompt)
+                    XCTAssertEqual(afterSave.tab.selection, newSelection)
+                    XCTAssertEqual(afterSave.contextRevision, committed.contextRevision, "Review mode requires an unchanged context revision")
+
+                    // Adoption is one-shot: a later unsaved window edit still wins over the same canonical bytes.
+                    var edited = try XCTUnwrap(windowTab())
+                    edited.promptText = "Unsaved window edit"
+                    window.workspaceManager.updateComposeTabStoredOnly(edited)
+                    XCTAssertNil(activation.unadoptedHostContextCommit(for: edited), "An adopted commit must not be offered again")
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
         }
     }
 #endif

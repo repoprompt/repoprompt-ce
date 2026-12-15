@@ -173,8 +173,12 @@
             XCTAssertGreaterThanOrEqual(long.rows, short.rows * 8, "The long fixture must expose its history to the renderer")
             XCTAssertEqual(long.viewport.width, short.viewport.width, accuracy: 0.5)
             XCTAssertEqual(long.viewport.height, short.viewport.height, accuracy: 0.5)
-            XCTAssertLessThanOrEqual(long.built, short.built + 5)
-            XCTAssertLessThanOrEqual(long.measured, short.measured + 5)
+            // The short history is small enough for exact layout, which builds every row. The long one
+            // must stay lazy and build only what is near the viewport.
+            XCTAssertTrue(TranscriptRowStackPolicy.usesExactLayout(rowCount: short.rows))
+            XCTAssertFalse(TranscriptRowStackPolicy.usesExactLayout(rowCount: long.rows))
+            XCTAssertLessThanOrEqual(long.built, 10)
+            XCTAssertLessThanOrEqual(long.measured, 10)
         }
 
         /// Reproduce a settled, tool-heavy transcript, including stored summaries, expandable
