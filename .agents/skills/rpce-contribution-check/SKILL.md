@@ -1,6 +1,6 @@
 ---
 name: rpce-contribution-check
-description: Validate RepoPrompt CE contributions before committing, pushing, or mutating GitHub state. Use before every commit, push, PR-ready check, history rewrite, branch/fork deletion, or visible live-app lifecycle action. Enforces staged-index and outgoing-range secret scanning, repository guardrails, clean push boundaries, path-selected `pr-ready` validation, and immediate approval gates.
+description: Validate RepoPrompt CE contributions before committing, pushing, or running destructive GitHub actions. Enforces staged-index and outgoing-range secret scanning, repository guardrails, clean push boundaries, and narrowest-first validation.
 ---
 
 # RepoPrompt CE Contribution Check
@@ -33,18 +33,20 @@ Run the repository-local preflight before every commit and push. Follow `AGENTS.
 4. Check [references/validation-matrix.md](references/validation-matrix.md) to verify required focused, `pr-ready`, release, or smoke evidence is recorded for the changed boundary.
 5. Push only the intended current branch (`push` mode validates only the current branch against its upstream, or `origin/main` for a new topic branch—not tags, `--all`, `--mirror`, or arbitrary refspecs), then monitor the GitHub Actions run.
 
-## Path-selected PR-ready lane
+## Optional heavyweight PR-ready lane
 
-Run when preparing local PR evidence, when requested by a maintainer, or when the validation matrix calls for it:
+Do **not** run `pr-ready` for routine changes — focused module/suite tests plus `make dev-lint` and hosted CI are sufficient. Use `pr-ready` only when explicitly requested or when changing shared test infrastructure, `Package.swift`, or cross-cutting boundaries:
 
 ```bash
 .agents/skills/rpce-contribution-check/scripts/preflight.sh pr-ready
 ```
 
-`pr-ready` reruns the push safety gate, then runs path-selected heavyweight lanes for the outgoing range (conductor selftests, CI runner selftests, Swift lint, root/provider tests, product builds, generated Xcode workspace validation). If conductor reports `global-wait`, wait on the ticket—do not bypass the daemon with parallel direct builds. `pr-ready` does not replace explicit release validation, live smoke, or destructive-action approval.
+`pr-ready` reruns the push safety gate, then runs path-selected heavyweight lanes for the outgoing range (conductor/CI selftests, Swift lint, root/provider tests, product builds, generated Xcode workspace validation). If conductor reports `global-wait`, wait on the ticket instead of bypassing it with parallel direct builds.
 
-## Mandatory approval gates
+## Confirmation gates
 
-Obtain **immediate explicit user approval** (never bundled from an earlier request) before:
-- force-push, history rewrite, branch deletion, fork deletion, credential rotation, or any other GitHub-visible destructive mutation;
-- launching, relaunching, or stopping a visible RepoPrompt CE app.
+Obtain explicit user confirmation before destructive or external-impact actions:
+- force-push, history rewrite, branch/fork deletion, credential rotation, public release/tag mutations, or other destructive GitHub changes;
+- replacing the user's installed production app (`/Applications/RepoPrompt CE.app`).
+
+Launching or relaunching the local **debug** app (`make dev-run`, `make dev-smoke-launch`, `./conductor app relaunch`) does not require a separate approval gate when live testing calls for it; prefer non-disruptive `make dev-smoke` when an up-to-date debug app is already running.
