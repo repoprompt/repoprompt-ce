@@ -11,6 +11,12 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
 
     static let yoloLaunchArgument = "--dangerously-skip-permissions"
 
+    /// An interactive session may omit MCP. Tool and permission policy follows
+    /// the operation, independently of the server list or the selected runtime.
+    package enum Operation {
+        case agentMode, contextBuilder, chat, modelDiscovery
+    }
+
     package let providerID: ACPProviderID = .antigravity
     package let executablePath: String
     package let harnessPath: String?
@@ -18,8 +24,11 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
     private let prepareSessionHome: @Sendable () throws -> URL
     private let installedCLI: @Sendable () -> String?
     private let includeRepoPromptMCPServer: Bool
-    private let isolatedProfile: URL?
-    private let customAgentName: String?
+    let operation: Operation
+    private var requiresInstalledCLI: Bool {
+        operation == .chat || operation == .contextBuilder
+    }
+
     private let toolNames: ACPToolNameResolution
 
     package init(
@@ -30,8 +39,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
         toolNames: ACPToolNameResolution,
         installedCLI: @escaping @Sendable () -> String? = { nil },
         includeRepoPromptMCPServer: Bool = true,
-        isolatedProfile: URL? = nil,
-        customAgentName: String? = nil
+        operation: Operation = .agentMode
     ) {
         self.executablePath = executablePath
         self.harnessPath = harnessPath
@@ -39,14 +47,18 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
         self.prepareSessionHome = prepareSessionHome
         self.toolNames = toolNames
         self.installedCLI = installedCLI
-        self.includeRepoPromptMCPServer = includeRepoPromptMCPServer
-        self.isolatedProfile = isolatedProfile
-        self.customAgentName = customAgentName
+        self.operation = operation
+        self.includeRepoPromptMCPServer = includeRepoPromptMCPServer && (operation == .agentMode || operation == .contextBuilder)
+    }
+
+    var headlessToolPolicy: AntigravityHeadlessToolPolicy? {
+        guard operation != .agentMode else { return nil }
+        return AntigravityHeadlessToolPolicy(allowsRepoPrompt: includeRepoPromptMCPServer, toolNames: toolNames)
     }
 
     package func support(for _: ACPRunRequest) async throws -> ACPSupportResult {
         if installedCLI() != nil { return .supported }
-        guard isolatedProfile == nil else {
+        guard !requiresInstalledCLI else {
             throw AIProviderError.invalidConfiguration(detail: "Install the Antigravity CLI and sign in with agy to run this task.")
         }
         let managed = installedRuntime()
@@ -58,23 +70,17 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
     }
 
     package func makeLaunchConfiguration(for request: ACPRunRequest) throws -> ACPLaunchConfiguration {
+        guard operation == .agentMode || !request.autoApproveAllToolPermissions else {
+            throw AIProviderError.invalidConfiguration(detail: "Full Access is only available in interactive Antigravity sessions.")
+        }
         let managed = installedRuntime()
         // Existing managed profiles retain their original runtime and session storage.
-        // Isolated runs require the current CLI's explicit profile/customization controls.
-        if managed == nil || isolatedProfile != nil, let cli = installedCLI() {
+        // Context Builder and Chat require the installed CLI. Model polling follows Agent Mode.
+        if managed == nil || requiresInstalledCLI, let cli = installedCLI() {
             let identity = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: cli)
             var arguments = ["acp"]
             if request.autoApproveAllToolPermissions {
                 arguments.append(Self.yoloLaunchArgument)
-            }
-            if let isolatedProfile {
-                arguments += ["--gemini-dir", isolatedProfile.path]
-            }
-            if isolatedProfile != nil || !includeRepoPromptMCPServer {
-                arguments.append("--include-default-customizations=false")
-            }
-            if let customAgentName {
-                arguments += ["--agent", customAgentName]
             }
             return ACPLaunchConfiguration(
                 providerID: providerID,
@@ -87,7 +93,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
                 expectedExecutableIdentity: identity
             )
         }
-        guard isolatedProfile == nil else {
+        guard !requiresInstalledCLI else {
             throw AIProviderError.invalidConfiguration(detail: "The installed Antigravity CLI is unavailable.")
         }
         let command = managed?.command ?? executablePath
@@ -131,7 +137,7 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
     }
 
     package func preferredAuthMethodID(context: ACPAuthenticationContext) -> String? {
-        if isolatedProfile != nil || (installedCLI() != nil && installedRuntime() == nil) {
+        if requiresInstalledCLI || (installedCLI() != nil && installedRuntime() == nil) {
             return nil
         }
         return "oauth-personal"
@@ -161,5 +167,85 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
 
     package func normalizeError(_ error: Error) -> Error {
         error
+    }
+}
+
+/// Checks what the CLI reports. Tool metadata cannot authorize a permission request
+/// or prevent a native action that the user's CLI settings already allowed.
+struct AntigravityHeadlessToolPolicy {
+    let allowsRepoPrompt: Bool
+    let toolNames: ACPToolNameResolution
+    private var openCalls: [Data: String] = [:]
+    private(set) var violation: String?
+
+    init(allowsRepoPrompt: Bool, toolNames: ACPToolNameResolution) {
+        self.allowsRepoPrompt = allowsRepoPrompt
+        self.toolNames = toolNames
+    }
+
+    mutating func check(_ update: [String: Any], forCurrentSession: Bool) -> String? {
+        guard forCurrentSession, allowsRepoPrompt, matchesRepoPromptCall(update) else {
+            let scope = allowsRepoPrompt ? "Context Builder only accepts RepoPrompt tools." : "This operation does not accept tool calls."
+            violation = "Antigravity reported an unexpected tool call. \(scope) Check your CLI permissions for actions that may have already run."
+            return violation
+        }
+        return nil
+    }
+
+    private mutating func matchesRepoPromptCall(_ update: [String: Any]) -> Bool {
+        guard let kind = update["sessionUpdate"] as? String, kind == "tool_call" || kind == "tool_call_update",
+              let id = update["toolCallId"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              update["toolCall"] == nil else { return false }
+        let key = Data(id.utf8)
+        let previous = openCalls[key]
+        // A status-only update can follow an identified call. Never inherit across a
+        // new call, a completed ID or a conflicting machine name.
+        var name = kind == "tool_call_update" ? previous : nil
+        for field in ["toolName", "name", "tool"] where update[field] != nil {
+            guard let raw = update[field] as? String, let qualified = reportedName(raw),
+                  name == nil || name == qualified else { return false }
+            name = qualified
+        }
+        if let title = update["title"] as? String {
+            let label = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let qualified = reportedName(label)
+            // A display label can accompany a stable name. An explicit server
+            // attribution must agree with it, including on a later update.
+            let lowercase = label.lowercased()
+            if qualified != nil || lowercase.hasPrefix("mcp_") || lowercase.hasPrefix("run mcp_") || label.contains(" (")
+                || ACPRuntimeEventParsing.repoPromptToolName(from: ["title": label], toolNames: toolNames) != nil
+            {
+                guard let qualified, name == nil || name == qualified else { return false }
+                name = qualified
+            }
+        }
+        guard let name, previous == nil || previous == name else { return false }
+        switch (update["status"] as? String)?.lowercased() {
+        case "completed", "failed", "cancelled":
+            openCalls.removeValue(forKey: key)
+        default:
+            guard previous != nil || openCalls.count < 256 else { return false }
+            openCalls[key] = name
+        }
+        return true
+    }
+
+    /// Check the actual server before generic normalization can coalesce aliases
+    /// used by other providers. A plain native tool such as read_file is ambiguous.
+    private func reportedName(_ raw: String) -> String? {
+        let server = RepoPromptMCPServerConfiguration.defaultServerName
+        let name: String
+        if let prefix = ["mcp_\(server)_", "mcp__\(server)__", "Run mcp_\(server)_"].first(where: { raw.hasPrefix($0) }) {
+            name = String(raw.dropFirst(prefix.count))
+        } else if raw.hasSuffix(" (\(server))") {
+            name = String(raw.dropLast(server.count + 3))
+        } else if raw.hasPrefix("\(server)-") {
+            name = String(raw.dropFirst(server.count + 1).prefix { $0 != ":" })
+        } else {
+            return nil
+        }
+        guard let canonical = toolNames.canonicalRepoPromptToolName(name),
+              canonical == name || (canonical == "ask_user" && name == "ask_user_question") else { return nil }
+        return canonical
     }
 }

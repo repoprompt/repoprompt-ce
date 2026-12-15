@@ -764,7 +764,11 @@ extension CLIProvidersSettingsView {
                         .foregroundColor(.secondary)
                 }
 
-                if viewModel.isAntigravityRuntimeInstalled, !viewModel.isAntigravityCLIInstalled {
+                if viewModel.isAntigravityCLIInstalled {
+                    Text("Chat, Oracle and Context Builder use an empty folder. Your Antigravity CLI settings still apply. Global hooks and tools you already allow may run without asking, even if RepoPrompt rejects the response.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if viewModel.isAntigravityRuntimeInstalled {
                     Text("Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat.")
                         .font(.caption)
                         .foregroundColor(.secondary)

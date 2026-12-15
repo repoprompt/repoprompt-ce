@@ -144,12 +144,18 @@ package final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
             do {
                 _ = try await controller.bootstrap()
                 try await beforePrompt(controller, request)
+                if let antigravity = provider as? AntigravityACPAgentProvider, antigravity.operation != .agentMode {
+                    // Normalize any advertised mode after model selection and before the prompt.
+                    try await controller.applyAntigravityPermissionMode("default", yolo: false, allowPrivilegeIncrease: false)
+                }
                 try Task.checkCancellation()
                 let maximumTextBytes = provider.providerID == .antigravity ? AntigravityACPAgentProvider.maximumPromptTextBytes : nil
                 try await controller.prompt(message, request: request, maximumTextBytes: maximumTextBytes)
                 await controller.shutdown()
                 let terminalError = await forwardTask.value
                 try Task.checkCancellation()
+                // A tool report may arrive after the prompt RPC has completed.
+                try await controller.checkAntigravityHeadlessToolUsage()
                 if let terminalError {
                     continuation.finish(throwing: AIProviderError.invalidConfiguration(detail: terminalError))
                 } else {
@@ -194,7 +200,7 @@ package final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
                         decision: .acceptForSession
                     )
                 case .declineUnsupported:
-                    let reason = request.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let reason = controller.providerID == .antigravity ? "" : request.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let message = reason.isEmpty
                         ? "\(providerName) requested tool approval, which is not supported in headless discovery runs."
                         : "\(providerName) requested tool approval during headless discovery: \(reason)"
