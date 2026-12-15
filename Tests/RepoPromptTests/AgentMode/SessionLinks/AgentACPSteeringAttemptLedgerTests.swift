@@ -83,7 +83,15 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         let receipt = ACPAgentSessionController.PromptWriteReceipt()
         XCTAssertNotNil(ledger.reserveBatch(batchID: batchID, entries: [makeInstruction(text: "Uncertain B")], writeReceipt: receipt))
 
-        ledger.recordUncertainWrite(batchID: batchID)
+        let prior = ledger.predecessorProvenance
+        ledger.finishPrompt(batchID: UUID(), confirmedMessages: nil)
+        XCTAssertEqual(ledger.predecessorProvenance, prior)
+        XCTAssertTrue(ledger.canWrite(batchID: batchID))
+
+        ledger.finishPrompt(batchID: batchID, confirmedMessages: nil)
+        XCTAssertEqual(ledger.phase, .awaitingTerminal)
+        XCTAssertNil(ledger.inFlight)
+        XCTAssertNil(ledger.reserveBatch(batchID: UUID(), entries: [makeInstruction(text: "Next")], writeReceipt: .init()))
         XCTAssertEqual(ledger.predecessorProvenance, .unknown)
         XCTAssertTrue(ledger.interruptedMessages(excluding: [], isManagedCurrent: { _, _ in true }).isEmpty)
     }
@@ -149,12 +157,16 @@ final class AgentACPSteeringAttemptLedgerTests: XCTestCase {
         let ledgerB = AgentACPSteeringAttemptLedger(ownership: ownershipB, initiallyReady: true)
         let receiptB = ACPAgentSessionController.PromptWriteReceipt()
         let entryB = makeInstruction(text: "Admitted before Stop")
-        XCTAssertNotNil(ledgerB.reserveBatch(batchID: UUID(), entries: [entryB], writeReceipt: receiptB))
+        let admittedBatchID = UUID()
+        XCTAssertNotNil(ledgerB.reserveBatch(batchID: admittedBatchID, entries: [entryB], writeReceipt: receiptB))
 
         XCTAssertTrue(receiptB.tryClaimWriteAdmission())
         XCTAssertFalse(receiptB.isRevokedBeforeWrite)
         XCTAssertFalse(receiptB.mayHaveBeenWritten, "Write admission is distinct from positive-byte write evidence")
         let takenB = ledgerB.close(ownership: ownershipB, reason: "stop")
         XCTAssertNil(takenB, "Once controller claims write admission, recovery must treat batch as non-reclaimable")
+        ledgerB.finishPrompt(batchID: admittedBatchID, confirmedMessages: [.init(sourceID: entryB.id, providerText: entryB.providerText)])
+        XCTAssertEqual(ledgerB.phase, .closed(reason: "stop"), "A late response cannot reopen a closed attempt")
+        XCTAssertNil(ledgerB.inFlight)
     }
 }

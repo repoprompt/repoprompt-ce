@@ -419,6 +419,53 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.session.items.contains { $0.text == message.message })
     }
 
+    func testPromptResponseKeepsNextSteerPendingUntilTerminalConsumption() async throws {
+        // This fixture leaves the controller's event stream unconsumed. Join the
+        // response task first so the app still shows a running attempt in both cases.
+        for failed in [true, false] {
+            let fixture = try await makeFixture(failPromptsContaining: failed ? "Written B" : nil)
+            let session = fixture.session
+            let service = fixture.viewModel.runService
+            let ownership = try XCTUnwrap(session.activeRunOwnership)
+            let outcome = await steer(fixture, request: request("Written B"))
+            guard case let .delivered(receipt) = outcome else { return XCTFail("Missing B write receipt") }
+            XCTAssertEqual(receipt.deliveryState, .providerPromptWritten)
+            await session.acpSteeringFlushTask?.value
+            XCTAssertEqual(session.runState, .running)
+            let ledger = try XCTUnwrap(session.acpSteeringAttemptLedger)
+            XCTAssertFalse(ledger.isReady)
+            XCTAssertNil(ledger.inFlight)
+
+            let (batch, sink) = mixedSteeringBatch(fixture)
+            let next = try XCTUnwrap(batch.last)
+            let nextID = try XCTUnwrap(next.managed?.attributedItemID)
+            session.pendingACPSteeringInstructions = [next]
+            session.pendingNonCodexUserInputTokenQueue = [7]
+            let retained = await service.submitQueuedACPSteeringIfSupported(session: session)
+            XCTAssertTrue(retained)
+            XCTAssertNil(session.acpSteeringFlushTask, "No new prompt can race the terminal event")
+            XCTAssertNil(sink.outcome)
+            XCTAssertTrue(session.pendingInstructions.isEmpty)
+
+            service.settleACPSteeringForTerminal(
+                session: session, ownership: ownership, controller: fixture.controller,
+                terminalState: failed ? .failed : .completed
+            )
+            XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+            XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
+            XCTAssertTrue(session.items.contains { $0.id == receipt.targetItemID })
+            XCTAssertEqual(fixture.provider.promptedMessages.count, 1)
+            if failed {
+                guard case .notAccepted = sink.outcome else { return XCTFail("Failed turn must withdraw the next steer") }
+                XCTAssertFalse(session.items.contains { $0.id == nextID })
+                XCTAssertTrue(session.pendingInstructions.isEmpty)
+            } else {
+                XCTAssertEqual(sink.outcome, .delivered(.queuedFollowUp))
+                XCTAssertEqual(session.pendingInstructions.map(\.providerText), [next.providerText])
+            }
+        }
+    }
+
     func testMixedLocalAndManagedBatchSettlesManagedOnly() async throws {
         let fixture = try await makeFixture()
         let local = AgentModeViewModel.TabSession.ACPSteeringInstruction(
@@ -2165,8 +2212,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             )
         }
         try await AsyncTestWait.waitUntil("C is queued while B is outstanding", timeout: 3.0) {
-            !session.pendingACPSteeringInstructions.isEmpty || !session.pendingInstructions.isEmpty
+            session.pendingACPSteeringInstructions.contains {
+                $0.targetRunAttemptID == session.activeRunAttemptID && $0.providerText.contains("Pending Managed C")
+            }
         }
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
 
         // B fails on transport (uncertain write B + failed terminal).
         fixture.scheduler.fail(2, message: "transport failure during B")
@@ -2182,6 +2232,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         } else {
             XCTFail("Expected C to be withdrawn (.blocked(.steerNotAccepted)) on B failure, got \(outcomeC)")
         }
+        try await AsyncTestWait.waitUntil("B failure is published", timeout: 4.0) {
+            session.runState == .failed
+        }
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertFalse(session.items.contains { $0.text == "Pending Managed C" })
+        XCTAssertEqual(session.items.count(where: { $0.id == deliveryB.targetItemID }), 1)
         XCTAssertFalse(fixture.scheduler.hasPrompt(3), "C must not auto-launch after failure and B must never replay")
     }
 
@@ -2308,8 +2365,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             )
         }
         try await AsyncTestWait.waitUntil("C queued during B", timeout: 3.0) {
-            !session.pendingACPSteeringInstructions.isEmpty || !session.pendingInstructions.isEmpty
+            session.pendingACPSteeringInstructions.contains {
+                $0.targetRunAttemptID == attemptA && $0.providerText.contains("Managed C rollover")
+            }
         }
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
 
         // Complete A and B cleanly; C must roll over onto the same healthy process with a new attempt.
         fixture.scheduler.complete(1, stopReason: "end_turn")

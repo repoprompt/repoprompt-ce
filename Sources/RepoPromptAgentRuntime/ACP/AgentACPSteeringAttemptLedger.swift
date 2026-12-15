@@ -36,6 +36,7 @@ package final class AgentACPSteeringAttemptLedger {
     package enum Phase: Equatable {
         case starting
         case ready
+        case awaitingTerminal
         case closed(reason: String)
     }
 
@@ -170,11 +171,18 @@ package final class AgentACPSteeringAttemptLedger {
         predecessorProvenance = messages.isEmpty ? .none : .confirmed(messages)
     }
 
-    package func recordUncertainWrite(batchID: UUID) {
-        if inFlight?.batchID == batchID {
-            inFlight = nil
+    /// The prompt RPC and the event consumer finish independently. Once the
+    /// provider has the prompt, only the terminal consumer can decide whether
+    /// the next queued instruction should roll over or be withdrawn.
+    package func finishPrompt(batchID: UUID, confirmedMessages: [ReplayableUserIntent]?) {
+        guard inFlight?.batchID == batchID else { return }
+        if let confirmedMessages {
+            recordConfirmedWrite(batchID: batchID, messages: confirmedMessages)
+        } else {
+            predecessorProvenance = .unknown
         }
-        predecessorProvenance = .unknown
+        inFlight = nil
+        if phase == .ready { phase = .awaitingTerminal }
     }
 
     package func releaseInFlight(batchID: UUID) {
