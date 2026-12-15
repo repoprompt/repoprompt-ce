@@ -877,10 +877,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         package let targetRunAttemptID: UUID?
         /// The steering text we actually send to the provider (may include workflow wrapping, etc.)
         package let providerText: String
-        /// The active ACP prompt's user text when this steering was queued. Some
-        /// providers drop the cancelled prompt from provider history, so the flush
-        /// re-bundles this with `providerText` after session/cancel.
-        package let interruptedPromptProviderText: String?
         package let attachments: [AgentFileAttachment]
         package let taggedFileAttachments: [AgentTaggedFileAttachment]
         /// The original user-typed text to restore into the composer on failure/cancel.
@@ -900,7 +896,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             targetRunID: UUID?,
             targetRunAttemptID: UUID?,
             providerText: String,
-            interruptedPromptProviderText: String?,
             attachments: [AgentFileAttachment],
             taggedFileAttachments: [AgentTaggedFileAttachment],
             draftText: String,
@@ -915,7 +910,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             self.targetRunID = targetRunID
             self.targetRunAttemptID = targetRunAttemptID
             self.providerText = providerText
-            self.interruptedPromptProviderText = interruptedPromptProviderText
             self.attachments = attachments
             self.taggedFileAttachments = taggedFileAttachments
             self.draftText = draftText
@@ -931,7 +925,17 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Lifecycle disposal withdraws only rows from the exact binding that accepted the steer.
     /// A queued-follow-up receipt is already settled and no longer lives in this steering queue.
     package func settlePendingManagedACPSteeringAsNotAccepted() {
-        for instruction in pendingACPSteeringInstructions {
+        let pending = pendingACPSteeringInstructions
+        let inFlightUnwritten: [ACPSteeringInstruction] = if let batch = acpSteeringAttemptLedger?.inFlight,
+                                                             batch.writeReceipt.tryRevokeBeforeWrite()
+        {
+            batch.entries
+        } else {
+            []
+        }
+        acpSteeringAttemptLedger?.closeWithoutClaimingLocalDrafts(reason: "session.lifecycleDisposal")
+        acpSteeringAttemptLedger = nil
+        for instruction in inFlightUnwritten + pending {
             guard let managed = instruction.managed else { continue }
             let candidate = managed.endpoint
             if tabID == candidate.tabID,
@@ -951,6 +955,20 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
+    package func admitsManagedACPSteering(_ managed: ACPSteeringManagedContext) -> Bool {
+        guard managed.liveness?().permitsDelivery != false else { return false }
+        let endpoint = managed.endpoint
+        return tabID == endpoint.tabID
+            && activeAgentSessionID == endpoint.sessionID
+            && persistentSessionBindingIdentity?.generation == endpoint.persistentBindingGeneration
+            && bindingTransitionGeneration == endpoint.bindingTransitionGeneration
+            && !bindingTransitionInProgress
+            && items.contains {
+                $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+            }
+    }
+
+    package var acpSteeringAttemptLedger: AgentACPSteeringAttemptLedger?
     package var pendingACPSteeringInstructions: [ACPSteeringInstruction] = [] {
         didSet {
             if oldValue.count != pendingACPSteeringInstructions.count {
@@ -1790,6 +1808,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
         acpSteeringFlushID = nil
+        acpSteeringAttemptLedger?.closeWithoutClaimingLocalDrafts(reason: "cancelEphemeralRuntimeState")
+        acpSteeringAttemptLedger = nil
         clearClaudeReasoningStatus(clearDisplayedStatus: true)
         agentTask?.cancel()
         agentTask = nil

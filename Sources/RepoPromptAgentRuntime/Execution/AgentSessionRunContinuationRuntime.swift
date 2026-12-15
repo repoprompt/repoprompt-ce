@@ -6,11 +6,10 @@ import RepoPromptInstrumentation
 @MainActor
 package final class AgentSessionRunContinuationRuntime {
     package struct Launch {
-        package let start: @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
+        package typealias Start = @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
+        package let start: Start
 
-        package init(
-            start: @escaping @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
-        ) {
+        package init(start: @escaping Start) {
             self.start = start
         }
     }
@@ -106,6 +105,7 @@ package final class AgentSessionRunContinuationRuntime {
         guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims,
               !owner.isRetiring, stopFence.permitsStart(of: session)
         else {
+            withdrawACPManagedFollowUpRows(instruction.acpManagedContext, session: session, owner: owner)
             if owner.sessions[session.tabID] === session,
                stopFence.binding == session.persistentSessionBindingIdentity,
                let draft = instruction.localDraftText
@@ -134,14 +134,30 @@ package final class AgentSessionRunContinuationRuntime {
             #endif
             guard session.scheduledACPFollowUp?.id == scheduled.id else { return }
             let outcome = AgentRunStartOutcomeRecorder()
+            var revoked = false
             if owner.sessions[session.tabID] === session, !owner.isRetiring,
                !owner.hasReleasedWriterClaims, stopFence.permitsStart(of: session)
             {
-                await launch?.start(session, instruction.retainingStopFence(stopFence), outcome)
+                if let current = recomposeACPManagedFollowUpIfNeeded(instruction, session: session, owner: owner) {
+                    outcome.acpInitialProvenance = current.acpManagedContext?.segments.map {
+                        .init(
+                            sourceID: $0.optimisticUserItemID ?? $0.id,
+                            providerText: $0.providerText,
+                            managed: $0.managed,
+                            runtimeInputAdmission: $0.runtimeInputAdmission
+                        )
+                    }
+                    await launch?.start(session, current.retainingStopFence(stopFence), outcome)
+                } else {
+                    revoked = true
+                }
             }
             guard let settled = session.scheduledACPFollowUp, settled.id == scheduled.id else { return }
             session.scheduledACPFollowUp = nil
-            if outcome.outcome.didStart {
+            if outcome.outcome.didStart || revoked {
+                for item in settled.queuedInstructions where !item.stopFence.permitsStart(of: session) {
+                    withdrawACPManagedFollowUpRows(item.instruction.acpManagedContext, session: session, owner: owner)
+                }
                 let eligible = settled.queuedInstructions.filter { $0.stopFence.permitsStart(of: session) }
                 let cancelledDrafts = settled.queuedInstructions
                     .filter { !$0.stopFence.permitsStart(of: session) }
@@ -156,8 +172,19 @@ package final class AgentSessionRunContinuationRuntime {
                     for next in eligible {
                         scheduleTypedACPFollowUp(session: session, instruction: next.instruction, capturedStopFence: next.stopFence, launch: launch)
                     }
+                    // A revoked head produced no run whose terminal could advance the FIFO.
+                    while revoked, session.scheduledACPFollowUp == nil, !session.pendingInstructions.isEmpty,
+                          owner.sessions[session.tabID] === session, !owner.isRetiring, !owner.hasReleasedWriterClaims
+                    {
+                        let next = session.pendingInstructions.removeFirst()
+                        scheduleTypedACPFollowUp(session: session, instruction: next, launch: launch)
+                    }
                 }
             } else if owner.sessions[session.tabID] === session {
+                withdrawACPManagedFollowUpRows(settled.instruction.acpManagedContext, session: session, owner: owner)
+                for item in settled.queuedInstructions {
+                    withdrawACPManagedFollowUpRows(item.instruction.acpManagedContext, session: session, owner: owner)
+                }
                 let drafts = ([AgentTabSession.ScheduledACPFollowUp.QueuedInstruction(
                     instruction: settled.instruction, stopFence: settled.stopFence
                 )] + settled.queuedInstructions)
@@ -171,6 +198,103 @@ package final class AgentSessionRunContinuationRuntime {
                 session.mcpFollowUpRunPending = false
                 owner.appHooks.onObservedMCPStateChange(session)
             }
+        }
+    }
+
+    /// Revalidates each segment of a coalesced ACP managed rollover in FIFO order. Withdraws
+    /// only revoked/invalid managed segments and recomposes surviving siblings so one invalid
+    /// producer never discards still-authorized siblings.
+    private func recomposeACPManagedFollowUpIfNeeded(
+        _ instruction: AgentTabSession.PendingInstruction,
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) -> AgentTabSession.PendingInstruction? {
+        guard let context = instruction.acpManagedContext else { return instruction }
+        var surviving: [AgentTabSession.ACPSteeringInstruction] = []
+        var revokedManaged: [AgentTabSession.ACPSteeringManagedContext] = []
+
+        for segment in context.segments {
+            if let managed = segment.managed {
+                let admissionOK = segment.runtimeInputAdmission?.isCurrent() != false
+                if admissionOK, session.admitsManagedACPSteering(managed) {
+                    surviving.append(segment)
+                } else {
+                    revokedManaged.append(managed)
+                }
+            } else {
+                surviving.append(segment)
+            }
+        }
+
+        if !revokedManaged.isEmpty {
+            withdrawACPManagedEntries(revokedManaged, session: session, owner: owner)
+        }
+        guard !surviving.isEmpty else { return nil }
+        if surviving.count == context.segments.count {
+            return instruction
+        }
+
+        let steeringTexts = surviving
+            .map(\.providerText)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !steeringTexts.isEmpty else { return nil }
+
+        let recomposedProviderText = steeringTexts.joined(separator: "\n\n")
+
+        let localDrafts = surviving
+            .filter { $0.managed == nil }
+            .map(\.draftText)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let survivingManagedContext: AgentRunPendingInstruction.ACPManagedFollowUpContext? =
+            surviving.contains(where: { $0.managed != nil })
+                ? .init(segments: surviving)
+                : nil
+
+        return AgentRunPendingInstruction(
+            providerText: recomposedProviderText,
+            localDraftText: localDrafts.isEmpty ? nil : localDrafts.joined(separator: "\n"),
+            stopFence: instruction.stopFence,
+            skipsSlashExpansion: instruction.skipsSlashExpansion,
+            acpManagedContext: survivingManagedContext
+        )
+    }
+
+    private func withdrawACPManagedFollowUpRows(
+        _ context: AgentRunPendingInstruction.ACPManagedFollowUpContext?,
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
+        guard let context else { return }
+        withdrawACPManagedEntries(context.managedEntries, session: session, owner: owner)
+    }
+
+    private func withdrawACPManagedEntries(
+        _ entries: [AgentTabSession.ACPSteeringManagedContext],
+        session: AgentTabSession,
+        owner: AgentSessionRuntimeStore.Scope
+    ) {
+        var removedRow = false
+        for managed in entries {
+            let candidate = managed.endpoint
+            if session.tabID == candidate.tabID,
+               session.activeAgentSessionID == candidate.sessionID,
+               session.persistentSessionBindingIdentity?.generation == candidate.persistentBindingGeneration,
+               session.bindingTransitionGeneration == candidate.bindingTransitionGeneration,
+               let index = session.items.firstIndex(where: {
+                   $0.id == managed.attributedItemID && $0.crossSessionAttribution == managed.attribution
+               })
+            {
+                _ = session.removeItem(at: index)
+                removedRow = true
+            }
+            managed.sink.resolve(.notAccepted(
+                message: "The ACP steer was withdrawn before the provider accepted it."
+            ))
+        }
+        if removedRow {
+            session.isDirty = true
+            owner.presentation.bindingChanged(session)
+            owner.persistence.scheduleSave(for: session)
         }
     }
 
