@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 /// Current child counts for passive lane-board observation. Source precedence matches
 /// `agent_manage.list_sessions`: live session > active-workspace index > persisted metadata.
@@ -8,16 +9,22 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
         package let sessionID: UUID
         package let parentSessionID: UUID?
         /// Only a live child with in-flight run state contributes to `running`.
-        package let isLiveInFlight: Bool
+        package var isLiveInFlight: Bool
+        package var name: String?
+        package var lastActivityAt: Date
 
         package init(
             sessionID: UUID,
             parentSessionID: UUID?,
-            isLiveInFlight: Bool
+            isLiveInFlight: Bool,
+            name: String? = nil,
+            lastActivityAt: Date = .distantPast
         ) {
             self.sessionID = sessionID
             self.parentSessionID = parentSessionID
             self.isLiveInFlight = isLiveInFlight
+            self.name = name
+            self.lastActivityAt = lastActivityAt
         }
     }
 
@@ -33,6 +40,28 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
 
     package private(set) var countsByParent: [UUID: Counts] = [:]
 
+    package typealias Child = DomainAgentSessionLaneBoard.Child
+    package private(set) var childrenByParent: [UUID: [Child]] = [:]
+
+    private var recordsByParent: [UUID: [Record]] = [:]
+    private var liveSlots: [UUID: (parent: UUID, offset: Int)] = [:]
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.countsByParent == rhs.countsByParent && lhs.childrenByParent == rhs.childrenByParent
+    }
+
+    /// A transition touches only this child's siblings, including during a multi-workspace poll.
+    package mutating func updateRunning(_ running: Bool, for id: UUID, activity: Date) -> UUID? {
+        guard let (parent, offset) = liveSlots[id],
+              recordsByParent[parent]?[offset].isLiveInFlight != running else { return nil }
+        recordsByParent[parent]?[offset].isLiveInFlight = running
+        recordsByParent[parent]?[offset].lastActivityAt = activity
+        countsByParent[parent]?.running += running ? 1 : -1
+        countsByParent[parent]?.finished += running ? -1 : 1
+        childrenByParent[parent] = Self.summaries(recordsByParent[parent] ?? [])
+        return parent
+    }
+
     package init() {}
 
     package init(persisted: [Record], index: [Record], live: [Record]) {
@@ -45,11 +74,18 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
             childrenByID[record.sessionID] = record
         }
         for record in live {
-            childrenByID[record.sessionID] = record
+            var current = record
+            if current.name == nil { current.name = childrenByID[record.sessionID]?.name }
+            childrenByID[record.sessionID] = current
         }
 
+        let liveIDs = Set(live.map(\.sessionID))
         for record in childrenByID.values {
             guard let parentID = record.parentSessionID else { continue }
+            if liveIDs.contains(record.sessionID) {
+                liveSlots[record.sessionID] = (parentID, recordsByParent[parentID]?.count ?? 0)
+            }
+            recordsByParent[parentID, default: []].append(record)
             var counts = countsByParent[parentID, default: Counts()]
             if record.isLiveInFlight {
                 counts.running += 1
@@ -57,6 +93,21 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
                 counts.finished += 1
             }
             countsByParent[parentID] = counts
+        }
+        childrenByParent = recordsByParent.mapValues(Self.summaries)
+    }
+
+    private static func summaries(_ records: [Record]) -> [Child] {
+        records.sorted {
+            if $0.isLiveInFlight != $1.isLiveInFlight { return !$0.isLiveInFlight }
+            if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt < $1.lastActivityAt }
+            return $0.sessionID.uuidString < $1.sessionID.uuidString
+        }.prefix(Child.limit).map { record in
+            let name = record.name.flatMap { title -> String? in
+                guard !title.contains("/"), !title.contains("\\") else { return nil }
+                return AgentSessionLinkTextRedactor.redact(title)
+            }
+            return Child(sessionID: record.sessionID, name: name, running: record.isLiveInFlight, lastActivityAt: record.lastActivityAt)
         }
     }
 

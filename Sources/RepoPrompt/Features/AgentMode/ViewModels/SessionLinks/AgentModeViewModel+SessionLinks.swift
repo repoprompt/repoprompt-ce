@@ -394,7 +394,8 @@ extension AgentModeViewModel {
         return Self.observationSnapshot(
             for: session,
             candidate: candidate,
-            subagentCounts: counts.map { (running: $0.running, finished: $0.finished) }
+            subagentCounts: counts.map { (running: $0.running, finished: $0.finished) },
+            children: counts == nil ? [] : agentSessionLinkSubagentCensus.childrenByParent[candidate.sessionID] ?? []
         )
     }
 
@@ -428,9 +429,13 @@ extension AgentModeViewModel {
     }
 
     func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
+        // Independent production hosts share the workspace partition installed by WindowStatesManager.
+        guard runtimeHost.route.identity.kind != .independent else { return }
+        let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
+        let live = activeWorkspaceID.map { runtimeSessionStore.store.censusSessions(workspaceID: $0) } ?? Array(sessions.values)
         if reconcileLiveObservers {
             agentSessionLinkChildRunSubscriptions.removeAll()
-            for session in sessions.values {
+            for session in live {
                 agentSessionLinkChildRunSubscriptions[session.tabID] = session.$runState
                     .dropFirst()
                     .receive(on: DispatchQueue.main)
@@ -442,38 +447,11 @@ extension AgentModeViewModel {
             }
         }
 
-        let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
-        let persisted: [AgentSessionLinkSubagentCensus.Record] =
-            agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID
-                ? agentSessionLinkPersistedSubagentMeta.compactMap {
-                    guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0.id) else { return nil }
-                    return .init(sessionID: $0.id, parentSessionID: $0.parentSessionID, isLiveInFlight: false)
-                }
-                : []
-        let index = ownerValidatedSessionIndex.values.compactMap { entry -> AgentSessionLinkSubagentCensus.Record? in
-            guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: entry.id) else { return nil }
-            return .init(sessionID: entry.id, parentSessionID: entry.parentSessionID, isLiveInFlight: false)
-        }
-        var knownParentBySessionID: [UUID: UUID] = [:]
-        for record in persisted {
-            if let parentID = record.parentSessionID { knownParentBySessionID[record.sessionID] = parentID }
-        }
-        for record in index {
-            if let parentID = record.parentSessionID { knownParentBySessionID[record.sessionID] = parentID }
-        }
-        let live = sessions.values.compactMap { session -> AgentSessionLinkSubagentCensus.Record? in
-            guard let sessionID = session.activeAgentSessionID,
-                  !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
-            else { return nil }
-            let isInFlight = session.runState.isActive
-            return .init(
-                sessionID: sessionID,
-                parentSessionID: session.parentSessionID
-                    ?? (session.hasLoadedPersistedState ? nil : knownParentBySessionID[sessionID]),
-                isLiveInFlight: isInFlight
-            )
-        }
-        let updated = AgentSessionLinkSubagentCensus(persisted: persisted, index: index, live: live)
+        let updated = AgentSessionLinkSubagentCensus(
+            metadata: agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID ? agentSessionLinkPersistedSubagentMeta : [],
+            entries: ownerValidatedSessionIndex,
+            sessions: live
+        )
         let changedParents = updated.changedParents(comparedTo: agentSessionLinkSubagentCensus)
         agentSessionLinkSubagentCensus = updated
         agentSessionLinkCensusWorkspaceID = activeWorkspaceID
@@ -600,7 +578,8 @@ extension AgentModeViewModel {
     static func observationSnapshot(
         for session: TabSession,
         candidate: AgentSessionLinkEndpointCandidate,
-        subagentCounts: (running: Int, finished: Int)?
+        subagentCounts: (running: Int, finished: Int)?,
+        children: [DomainAgentSessionLaneBoard.Child] = []
     ) -> DomainAgentSessionObservationSnapshot {
         let projection = statusProjection(for: session)
         let blockers = sendBlockers(sendReadinessInputs(
@@ -616,7 +595,7 @@ extension AgentModeViewModel {
             board: laneBoard(
                 for: session,
                 blockers: blockers,
-                subagentCounts: subagentCounts
+                subagentCounts: subagentCounts, children: children
             ),
             idleForSend: blockers.isEmpty,
             waitingOn: session.oversight.waitingOn,
@@ -635,7 +614,8 @@ extension AgentModeViewModel {
     static func laneBoard(
         for session: TabSession,
         blockers: [SendBlocker],
-        subagentCounts: (running: Int, finished: Int)?
+        subagentCounts: (running: Int, finished: Int)?,
+        children: [DomainAgentSessionLaneBoard.Child] = []
     ) -> DomainAgentSessionLaneBoard {
         let runOutcome: DomainAgentSessionLaneBoard.RunOutcome = switch session.runState {
         case .idle: .none
@@ -657,7 +637,7 @@ extension AgentModeViewModel {
             sendBlockers: blockers.map(\.rawValue),
             subagentRunning: subagentCounts?.running ?? 0,
             subagentFinished: subagentCounts?.finished ?? 0,
-            subagentCountsKnown: subagentCounts != nil
+            subagentCountsKnown: subagentCounts != nil, children: children
         )
     }
 

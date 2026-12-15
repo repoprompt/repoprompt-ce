@@ -273,6 +273,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
+    let linkCensuses = NSMapTable<NSUUID, AgentSessionLinkCensusStore>.strongToWeakObjects()
 
     private init(
         windowSessionFileURL: URL = WindowSessionStore.sessionFileURL(),

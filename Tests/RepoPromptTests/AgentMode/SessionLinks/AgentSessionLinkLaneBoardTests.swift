@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -540,6 +541,95 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         try await AsyncTestWait.waitUntil("parent board observed child cleanup") { observedEmpty }
     }
 
+    func testCrossScopeWritersOverrideIndexAndRespectCommittedDeletion() async throws {
+        let runtime = AgentSessionRuntimeStore()
+        let local = runtime.makeScope()
+        let detached = runtime.makeScope()
+        defer {
+            local.removeAllSessions()
+            detached.removeAllSessions()
+        }
+        let workspace = UUID()
+        let parent = UUID()
+        let registry = AgentSessionDeletionRegistry.test_instance(scopePersistenceMode: .ephemeral)
+        let childID = UUID()
+        let entry = AgentSessionIndexEntry(
+            id: childID, tabID: UUID(), name: "Indexed", savedAt: Date(), itemCount: 0, autoEditEnabled: false,
+            parentSessionID: parent, hasUnknownConversationContent: false, isMCPOriginated: true,
+            worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+        )
+        let stale = AgentSessionMeta(
+            id: childID, composeTabID: nil, name: "Stale", lastModified: Date(), itemCount: 0, agentKind: nil, agentModel: nil,
+            lastRunState: nil, acpModelParameterSelections: [], parentSessionID: UUID(), createdByOverseerSessionID: nil,
+            isMCPOriginated: true, worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+        )
+        func census() -> AgentSessionLinkSubagentCensus {
+            .init(metadata: [stale], entries: [childID: entry], sessions: runtime.censusSessions(workspaceID: workspace), deletion: registry)
+        }
+        XCTAssertEqual(census().counts(for: parent).finished, 1)
+        for (scope, id) in [(local, UUID()), (detached, childID)] {
+            let child = AgentTabSession(tabID: UUID())
+            child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: id, workspaceID: workspace))
+            child.parentSessionID = parent
+            child.runState = .running
+            scope.installSession(child)
+        }
+        XCTAssertEqual(census().counts(for: parent), .init(running: 2))
+        XCTAssertTrue(runtime.censusSessions(workspaceID: UUID()).isEmpty)
+        let attempt = try registry.beginDurableDeletion(sessionID: childID)
+        XCTAssertEqual(census().counts(for: parent).running, 2)
+        await registry.didCommitDurableDeletion(attempt)
+        XCTAssertEqual(census().counts(for: parent), .init(running: 1))
+    }
+
+    func testManagedChildDetailsAreBoundedIdleFirstAndDoNotAdvancePublishedState() throws {
+        typealias Census = AgentSessionLinkSubagentCensus
+        let parent = UUID()
+        let start = Date(timeIntervalSince1970: 100)
+        var records = (0 ..< 52).map { index in
+            Census.Record(
+                sessionID: UUID(), parentSessionID: parent, isLiveInFlight: index == 0,
+                name: index == 1 ? "  first\n child " : "private/path", lastActivityAt: start.addingTimeInterval(Double(index))
+            )
+        }
+        func board() -> DomainAgentSessionLaneBoard {
+            let census = Census(persisted: [], index: [], live: Array(records.reversed()))
+            let counts = census.counts(for: parent)
+            return .init(
+                runOutcome: .none, failureReason: nil, sendBlockers: [],
+                subagentRunning: counts.running, subagentFinished: counts.finished, subagentCountsKnown: true,
+                children: census.childrenByParent[parent] ?? []
+            )
+        }
+        let initial = board()
+        let value = AgentSessionLinkResponseRenderer.laneBoardValue(initial, includeChildren: true)
+        let counts = try XCTUnwrap(value.objectValue?["subagents"]?.objectValue)
+        XCTAssertEqual(counts["total"], .int(52))
+        XCTAssertEqual(counts["running"], .int(1))
+        XCTAssertEqual(counts["finished"], .int(51))
+        XCTAssertEqual(counts["children_omitted"], .int(2))
+        guard case let .array(children)? = counts["children"] else { return XCTFail("Missing managed children") }
+        XCTAssertEqual(children.count, 50)
+        XCTAssertEqual(children.first, .object([
+            "name": .string("first child"), "session_id": .string(records[1].sessionID.uuidString),
+            "last_activity_at": .string(AgentMCPToolHelpers.timestamp(records[1].lastActivityAt)), "running": .bool(false)
+        ]))
+        XCTAssertEqual(children[1].objectValue?["name"], .null)
+        XCTAssertNil(AgentSessionLinkResponseRenderer.laneBoardValue(initial).objectValue?["subagents"]?.objectValue?["children"])
+        var changing = Census(persisted: [], index: [], live: records)
+        XCTAssertEqual(changing.updateRunning(true, for: records[1].sessionID, activity: start), parent)
+        XCTAssertEqual(changing.childrenByParent[parent]?.count, 50)
+        XCTAssertEqual(changing.childrenByParent[parent]?.first?.sessionID, records[2].sessionID)
+        records[1].lastActivityAt = start.addingTimeInterval(500)
+        XCTAssertNotEqual(board(), initial)
+        XCTAssertTrue(initial.hasSamePublishedState(as: board()))
+        records = Array(records.prefix(2))
+        records[1].name = String(repeating: "é", count: 100)
+        XCTAssertEqual(board().children.map(\.running), [false, true])
+        XCTAssertEqual(board().children.first?.name?.utf8.count, 120)
+        XCTAssertFalse(initial.hasSamePublishedState(as: board()))
+    }
+
     /// Measures only the in-memory census build plus projection, not metadata I/O or bridge refresh.
     func testThirtyTwoTargetProjectionsFromOneLargeInMemoryCensusStayBounded() {
         typealias Record = AgentSessionLinkSubagentCensus.Record
@@ -657,6 +747,9 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             return false
         }
 
+        let descriptor = AgentSessionWorkspaceDescriptor(workspace)
+        let empty = try await AgentSessionDataService.shared.linkCensusMetadata(for: descriptor)
+        XCTAssertEqual(empty?.count, 0)
         let missing = await viewModel.agentSessionLinkPersistedSubagentMetaLoader(workspace)
         XCTAssertNil(missing, "a missing index reads as unavailable")
         XCTAssertFalse(indexFileExists(), "the poll/wait census path must never backfill the index")
@@ -673,6 +766,8 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let unindexed = await viewModel.agentSessionLinkPersistedSubagentMetaLoader(workspace)
         XCTAssertNil(unindexed)
+        let unavailable = try await AgentSessionDataService.shared.linkCensusMetadata(for: descriptor)
+        XCTAssertNil(unavailable)
         XCTAssertFalse(indexFileExists(), "the census must not backfill even an existing store")
 
         // Only the full listing path backfills the explicitly seeded empty store.
@@ -708,7 +803,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
     ) -> DomainAgentSessionObservationSnapshot {
         .init(
             sessionID: id(1), displayName: "Worker", providerDisplayName: nil, status: .idle,
-            board: .init(runOutcome: outcome, failureReason: nil, sendBlockers: [], subagentRunning: helpers ?? 0, subagentFinished: 0, subagentCountsKnown: helpers != nil),
+            board: .init(runOutcome: outcome, failureReason: nil, sendBlockers: [], subagentRunning: helpers ?? 0, subagentFinished: helpers == 2 ? 1 : 0, subagentCountsKnown: helpers != nil),
             idleForSend: false, pendingInteractionKind: pending ? .question : nil,
             latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: at, context: context
         )
@@ -751,6 +846,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
                     for attribute in [
                         "context_used_percent=\"\(percent)\"", "context_count_confidence=\"\(confidence)\"",
                         "run_outcome=\"\(outcome.rawValue)\"", "has_pending_interaction=\"true\"",
+                        "direct_helpers=\"\(helpers.map { String($0 == 0 ? 0 : $0 + 1) } ?? "unknown")\"",
                         "direct_running_helpers=\"\(helpers.map(String.init) ?? "unknown")\""
                     ] {
                         XCTAssertEqual(rendered.fragment.components(separatedBy: attribute).count - 1, 2, attribute)
@@ -766,6 +862,7 @@ final class AgentSessionLinkManagedMetadataTests: XCTestCase {
         XCTAssertFalse(unmanaged.fragment.contains("context_used_percent="))
         XCTAssertFalse(unmanaged.fragment.contains("run_outcome="))
         XCTAssertFalse(unmanaged.fragment.contains("has_pending_interaction="))
+        XCTAssertFalse(unmanaged.fragment.contains("direct_helpers="))
         XCTAssertFalse(unmanaged.fragment.contains("direct_running_helpers="))
         XCTAssertFalse(unmanaged.fragment.contains("Managed metadata"))
     }

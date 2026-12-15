@@ -256,6 +256,47 @@ package final class AgentSessionRuntimeStore {
     }
 
     private var scopes: [UUID: WeakScope] = [:]
+    private var writerObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
+
+    /// Like settlement observation, a burst needs only one reread of settled state.
+    package func observeWriterBindings() -> AsyncStream<Void> {
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeWriterObserver(id) }
+        }
+        writerObservers[id] = continuation
+        return stream
+    }
+
+    private func removeWriterObserver(_ id: UUID) {
+        writerObservers[id] = nil
+    }
+
+    private func noteWriterBindingsChanged() {
+        for observer in writerObservers.values {
+            observer.yield(())
+        }
+    }
+
+    /// Batch projection only. Conflicting claims cannot supply live state.
+    package func censusSessions(workspaceID: UUID) -> [AgentTabSession] {
+        var seen = Set<UUID>()
+        var result: [UUID: AgentTabSession] = [:]
+        for scope in scopes.values.compactMap(\.value) {
+            for session in scope.sessions.values {
+                guard let id = session.activeAgentSessionID else { continue }
+                guard seen.insert(id).inserted else {
+                    result[id] = nil
+                    continue
+                }
+                guard session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
+                      !session.bindingTransitionInProgress else { continue }
+                result[id] = session
+            }
+        }
+        return Array(result.values)
+    }
 
     /// Retain the executable owner, not merely the weak writer census, through recovery.
     private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
@@ -462,6 +503,7 @@ package final class AgentSessionRuntimeStore {
                 }
                 scope.updateLiveSessionBindingIndex(tabID: session.tabID)
             }
+            noteWriterBindingsChanged()
         }
     }
 
@@ -751,6 +793,7 @@ package final class AgentSessionRuntimeStore {
             }
             presentation.refreshDetachedState()
             noteSettlementChanged()
+            store.noteWriterBindingsChanged()
         }
 
         fileprivate func holdsSlot(session: AgentTabSession, incarnationID: UUID, binding: AgentPersistentSessionBindingIdentity?) -> Bool {

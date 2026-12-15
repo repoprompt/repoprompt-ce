@@ -1834,7 +1834,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     package private(set) var persistenceMutationGeneration: UInt64 = 0
     package var saveRequestGeneration: UInt64 = 0
-    package var parentSessionID: UUID? {
+    @Published package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }

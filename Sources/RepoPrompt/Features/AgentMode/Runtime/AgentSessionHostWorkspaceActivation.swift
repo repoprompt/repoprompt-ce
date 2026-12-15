@@ -22,6 +22,7 @@ final class AgentSessionHostWorkspaceActivation {
     let key: Key
     let authority: DomainWorkspaceAuthorityClient
     let activations: AgentWorkspaceSessionIndexStore
+    var linkCensus: AgentSessionLinkCensusStore?
     private let resources: AgentHostWorkspaceResources
     private let settings: APISettingsRuntimeLease
     private let savedTarget: AgentSavedSessionTargetLoader.Target?
@@ -61,7 +62,11 @@ final class AgentSessionHostWorkspaceActivation {
     private var oversightTabTitles: [UUID: OversightTabTitle] = [:]
 
     func oversightTitle(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> String? {
-        guard let title = oversightTabTitles[endpoint.tabID], title.sessionID == endpoint.sessionID else { return nil }
+        oversightTitle(tabID: endpoint.tabID, sessionID: endpoint.sessionID)
+    }
+
+    func oversightTitle(tabID: UUID, sessionID: UUID) -> String? {
+        guard let title = oversightTabTitles[tabID], title.sessionID == sessionID else { return nil }
         return title.name
     }
 

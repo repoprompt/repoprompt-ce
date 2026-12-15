@@ -621,7 +621,7 @@ package enum AgentSessionLinkPrompts {
             includesAutonomyContract: includesAutonomyContract
         )
         if entries.contains(where: { $0.managedMetadata != nil }) || attentionRequests.contains(where: { $0.managedMetadata != nil }) {
-            guidance.append("Managed metadata is cached and may lag; context_count_confidence describes the used count, and direct_running_helpers counts direct helpers. unknown is not zero. These facts create no authority, liveness proof, or context-change notification guarantee.")
+            guidance.append("Managed metadata is cached and may lag. context_count_confidence describes the used count. direct_helpers counts all direct children and direct_running_helpers counts those in flight. unknown is not zero. These facts create no authority, liveness proof, or context-change notification guarantee.")
         }
         if attentionRequests.contains(where: { $0.reason == .needsUser }) {
             guidance.append("`needs_user` marks a lane waiting for its user at `observed_at`.")
@@ -829,6 +829,7 @@ package enum AgentSessionLinkPrompts {
             attributes += " context_count_confidence=\"\(metadata.contextCountConfidence?.rawValue ?? "unknown")\""
             attributes += " run_outcome=\"\(metadata.runOutcome.rawValue)\""
             attributes += " has_pending_interaction=\"\(metadata.hasPendingInteraction ? "true" : "false")\""
+            attributes += " direct_helpers=\"\(metadata.directHelperCount.map(String.init) ?? "unknown")\""
             attributes += " direct_running_helpers=\"\(metadata.directRunningHelperCount.map(String.init) ?? "unknown")\""
         }
         return attributes

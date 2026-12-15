@@ -2421,6 +2421,30 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    private func verifyDetachedChildCensus(_ candidate: AgentSessionLinkEndpointCandidate, store: AgentSessionRuntimeStore) async throws {
+        let manager = WindowStatesManager.shared
+        let scope = store.makeScope()
+        defer { scope.removeAllSessions() }
+        var observedCompletion = false
+        let token = try XCTUnwrap(manager.agentSessionLinkInstallObservation(for: candidate) {
+            let board = manager.agentSessionLinkObservationSnapshot(for: candidate).board
+            observedCompletion = board.subagentFinished == 1 && board.subagentRunning == 0
+        })
+        defer { token.invalidate() }
+        await manager.agentSessionLinkRefreshSubagentCensus(for: [candidate])
+        XCTAssertEqual(manager.agentSessionLinkObservationSnapshot(for: candidate).board.directRunningHelperCount, 0)
+        let child = AgentTabSession(tabID: UUID())
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: UUID(), workspaceID: candidate.workspaceID))
+        child.parentSessionID = candidate.sessionID
+        child.runState = .running
+        scope.installSession(child)
+        await manager.agentSessionLinkRefreshSubagentCensus(for: [candidate])
+        XCTAssertEqual(manager.agentSessionLinkObservationSnapshot(for: candidate).board.directRunningHelperCount, 1)
+        child.runState = .completed
+        try await AsyncTestWait.waitUntil("detached parent observed child completion") { observedCompletion }
+    }
+
+    @MainActor
     func testDetachedCanonicalHostVisibleInCommandCenterCensusAndConversationHost() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
@@ -2454,6 +2478,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let sample = try XCTUnwrap(samples.first(where: { $0.candidate.sessionID == sessionID }))
         XCTAssertEqual(sample.candidate.workspaceID, fixture.workspace.id)
         XCTAssertNotNil(sample.status)
+        try await verifyDetachedChildCensus(sample.candidate, store: host.scope.store)
 
         let row = CommandCenterSessionRow(
             sessionID: sessionID,
