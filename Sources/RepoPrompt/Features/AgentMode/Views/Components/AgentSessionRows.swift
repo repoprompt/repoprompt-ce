@@ -1209,10 +1209,10 @@ struct AgentSessionRow: View {
         Group {
             if isSelected {
                 RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                    .fill(highlightColor.opacity(isActive ? 0.45 : 0.3))
+                    .fill(highlightColor.opacity(selectedRowOpacity))
             } else if isActive {
                 RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                    .fill(highlightColor.opacity(0.32))
+                    .fill(highlightColor.opacity(color == nil ? 0.15 : 0.32))
             } else if let color {
                 // A coloured chat always keeps a soft background in its colour.
                 RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
@@ -1325,6 +1325,11 @@ struct AgentSessionRow: View {
     /// plate. Orange is the same hue used elsewhere for MCP affordances
     /// (file drawer chips, in-progress streaming badge, etc).
     private static let mcpAccentColor = Color.orange
+
+    private var selectedRowOpacity: Double {
+        if color == nil { return isActive ? 0.28 : 0.18 }
+        return isActive ? 0.45 : 0.3
+    }
 
     private var highlightColor: Color {
         color?.color ?? .accentColor

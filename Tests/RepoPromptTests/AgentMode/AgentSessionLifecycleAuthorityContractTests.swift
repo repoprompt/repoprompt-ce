@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 @MainActor
@@ -441,9 +442,18 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             XCTAssertNil(preservedDraft.activeAgentSessionID)
             XCTAssertEqual(preservedWorkspace.activeComposeTabID, draftTab.id)
 
-            // A delayed full-document save must not let an older pin or name win.
+            // A delayed full-document save must not overwrite presentation edits.
             // The running session still owns unrelated canonical content.
             prompt.renameComposeTab(draftTab.id, to: "Pinned draft")
+            let before = agentVM.sidebarSessions(for: prompt.currentComposeTabs)
+            let modified = manager.composeTab(with: draftTab.id)?.lastModified
+            XCTAssertTrue(agentVM.setSidebarSessionColor(
+                .blue, workspaceID: workspace.id, tabID: draftTab.id, expectedSessionID: nil
+            ))
+            let after = agentVM.sidebarSessions(for: prompt.currentComposeTabs)
+            XCTAssertEqual(after.map(\.tabID), before.map(\.tabID))
+            XCTAssertEqual(after.first { $0.tabID == draftTab.id }?.color, .blue)
+            XCTAssertEqual(manager.composeTab(with: draftTab.id)?.lastModified, modified)
             var oldTab = draftTab
             oldTab.promptText = "canonical prompt"
             var older = canonicalWithoutDraft
@@ -452,9 +462,10 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             let edited = try XCTUnwrap(manager.composeTab(with: draftTab.id))
             XCTAssertTrue(edited.isPinned)
             XCTAssertEqual(edited.name, "Pinned draft")
+            XCTAssertEqual(edited.color, "blue")
             XCTAssertEqual(edited.promptText, "canonical prompt")
 
-            // The first-send carrier can still predate both presentation edits.
+            // The first-send carrier can still predate these presentation edits.
             let firstSendSessionID = UUID()
             var boundCanonicalTab = oldTab
             boundCanonicalTab.activeAgentSessionID = firstSendSessionID
@@ -469,7 +480,31 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             XCTAssertEqual(boundTab.name, "Pinned draft")
             XCTAssertFalse(boundTab.isForegroundAgentDraft)
             XCTAssertEqual(boundTab.promptText, "canonical prompt")
+            XCTAssertEqual(boundTab.color, "blue")
+            XCTAssertFalse(agentVM.setSidebarSessionColor(
+                .red, workspaceID: workspace.id, tabID: draftTab.id, expectedSessionID: nil
+            ), "An unbound row menu cannot recolour a newly bound session")
+            XCTAssertEqual(manager.composeTab(with: draftTab.id)?.color, "blue")
             await agentVM.prepareForWindowClose()
+        }
+
+        func testClearingDraftColorSurvivesOlderProjectionWithoutMaskingOtherFields() throws {
+            var draft = ComposeTabState(name: "Draft", color: "teal")
+            draft.isForegroundAgentDraft = true
+            var workspace = WorkspaceModel(name: "Drafts", repoPaths: [], composeTabs: [draft], activeComposeTabID: draft.id)
+            let manager = makeManager([workspace], windowID: WindowState.reserveWindowIDForTesting())
+            manager.activeWorkspace = workspace
+            let prompt = manager.promptViewModel
+            prompt.attachWorkspaceManager(manager)
+            prompt.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+            prompt.promptText = "Unsaved local text"
+            XCTAssertTrue(prompt.setComposeTabColor(nil, for: draft.id))
+            XCTAssertEqual(prompt.promptText, "Unsaved local text")
+            workspace.composeTabs[0].name = "Canonical name"
+            project([workspace], to: manager, sequence: 1)
+            let applied = try XCTUnwrap(manager.composeTab(with: draft.id))
+            XCTAssertNil(applied.color)
+            XCTAssertEqual(applied.name, "Canonical name")
         }
 
         func testSavedForegroundDraftReopensAndCanUnpinWithoutExposingPlainComposeTabs() async throws {

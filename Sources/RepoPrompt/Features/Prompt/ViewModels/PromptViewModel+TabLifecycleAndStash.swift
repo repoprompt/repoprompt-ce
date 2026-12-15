@@ -884,12 +884,14 @@ extension PromptViewModel {
     @MainActor
     func setComposeTabColor(_ color: WorkspaceColor?, for tabID: UUID) -> Bool {
         guard let manager = workspaceManager, let workspace = manager.activeWorkspace,
-              manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID) != nil
+              manager.canPresentComposeTab(workspaceID: workspace.id, tabID: tabID),
+              let current = manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID)
         else { return false }
+        guard current.color != color?.rawValue else { return true }
         let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [tabID]) { _, tab in
             tab.color = color?.rawValue
         }
-        guard !changed.isEmpty else { return true }
+        guard changed.contains(tabID) else { return false }
         if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()

@@ -81,10 +81,6 @@ struct AgentChatOptionsMenuSnapshot: Equatable {
     /// still validate. Carrying the exact incarnation here closes that gap. `nil` means the current
     /// session is not an eligible oversight endpoint and the item is not offered.
     let copySessionIDTarget: AgentSessionCopyIDTarget?
-    /// The window's (workspace's) colour shown as the dot before the title.
-    var windowColor: WorkspaceColor?
-    /// Whether the titled window can be coloured right now (read when the menu opens).
-    var canSetWindowColor = false
 
     init(
         target: AgentChatOptionsMenuTarget,
@@ -133,8 +129,14 @@ struct AgentChatOptionsMenuActions {
     let copyHandoffPrompt: (AgentChatOptionsMenuTarget) -> Void
     let copySessionID: (AgentSessionCopyIDTarget) -> Void
     let delete: (AgentChatOptionsMenuTarget) -> Void
-    /// Sets the window (workspace) colour. `Window Color` is offered only when set.
-    var setWindowColor: ((WorkspaceColor?) -> Void)?
+    /// Toolbar actions outlive a workspace activation. Capture the checked colour and
+    /// its activation-bound setter together when building each menu.
+    var windowColorMenu: ((UUID) -> WindowColorMenu?)?
+
+    struct WindowColorMenu {
+        let current: WorkspaceColor?
+        let select: (WorkspaceColor?) -> Void
+    }
 }
 
 /// A plain closure-backed menu item for the `Color` submenu (no keyboard shortcut).
@@ -210,8 +212,8 @@ enum AgentChatOptionsMenuPresenter {
             shortcutName: .renameAgentSession,
             handler: { actions.rename(target) }
         ))
-        if let setWindowColor = actions.setWindowColor, snapshot.canSetWindowColor {
-            menu.addItem(colorMenuItem(title: "Window Color", current: snapshot.windowColor, select: setWindowColor))
+        if let colors = actions.windowColorMenu?(target.workspaceID) {
+            menu.addItem(colorMenuItem(title: "Window Color", current: colors.current, select: colors.select))
         }
         if target.agentSessionID != nil {
             menu.addItem(AgentChatOptionsMenuItem(

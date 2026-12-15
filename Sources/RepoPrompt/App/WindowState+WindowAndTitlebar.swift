@@ -592,14 +592,11 @@ extension WindowState {
                 tabName: tab.name
             )
         }
-        var snapshot = AgentChatOptionsMenuSnapshot(
+        return AgentChatOptionsMenuSnapshot(
             target: target,
             isPinned: tab.isPinned,
             copySessionIDTarget: copySessionIDTarget
         )
-        snapshot.windowColor = workspaceAccent.state.color
-        snapshot.canSetWindowColor = workspaceAccent.menuAction != nil
-        return snapshot
     }
 
     /// Keyboard actions reuse the titlebar's captured, revalidated targets and confirmation UI.
@@ -647,12 +644,14 @@ extension WindowState {
             delete: { [weak self] target in
                 self?.confirmDeleteAgentChatFromTitlebar(target: target)
             },
-            // Resolved at selection time: the toolbar builds these actions once, so capturing the
-            // current setter here would leave a stale (or missing) one for later activations.
-            setWindowColor: { [weak self] color in self?.workspaceAccent.menuAction?(color) }
+            windowColorMenu: { [weak self] workspaceID in
+                guard let self, workspaceAccent.state.workspaceID == workspaceID,
+                      let select = workspaceAccent.menuAction
+                else { return nil }
+                return .init(current: workspaceAccent.state.color, select: select)
+            }
         )
     }
-
 
     /// Titlebar Copy Session ID.
     ///

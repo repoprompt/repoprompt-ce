@@ -14,7 +14,7 @@ A workspace color belongs to the workspace, not to a window: a saved workspace s
 - The app trims and lowercases the value when it reads the file.
 - Builds from before this feature ignore the key and drop it the next time they save that workspace.
 - The value is an id, not a hex color, so the palette can be retuned without migrating files.
-- Session colors use the same ids under each compose tab's `color` key (`composeTabs[].color`, owner `ComposeTabState`), with the same None, unknown-id, and normalization rules. A session color is presentation-only: it does not change the tab's `lastModified` or the workspace's execution digest.
+- Session colors use the same ids under each compose tab's `color` key (`composeTabs[].color` or `stashedTabs[].tab.color`, owner `ComposeTabState`), with the same None, unknown-id, and normalization rules. A session color is presentation-only: it does not change the tab's `lastModified` or the workspace's execution digest.
 
 ## Palette
 
@@ -41,7 +41,7 @@ For compatibility with existing files and readers, the saved ids stay the same: 
 
 ## Where it shows
 
-- Window (workspace) color: an 8 pt dot before the window title, shown only when a color is set. Set it from **Window Color** in the `…` menu beside the title, or by clicking the dot. It also shows as a dot in the workspace picker and a sticker in Manage Workspaces.
+- Window (workspace) color: an 8 pt dot before the window title, shown only when a color is set. Set it from **Window Color** in the `…` menu beside the title, by right-clicking the title, or by clicking the dot. Each open menu belongs to that workspace activation. Switching workspaces invalidates an open menu even if the original workspace is restored. It also shows as a dot in the workspace picker and a sticker in Manage Workspaces.
 - Chat (session) color: the chat's sidebar row keeps a soft background in its color, stronger when the chat is open or selected (the usual selection strength). There is no separate dot. Set it by right-clicking the chat and choosing **Color**.
 
 Each color menu lists None and the palette, with a checkmark on the current choice. The System workspace and consolidated recovery copies cannot be colored.

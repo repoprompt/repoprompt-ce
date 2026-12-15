@@ -1529,6 +1529,20 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         _ = await window.workspaceManager.switchWorkspace(to: first, saveState: false, reason: "titleColorStaleFirst")
         await resolveTitle(window)
         let stale = try XCTUnwrap(window.workspaceAccent.menuAction)
+        let actions = window.agentChatTitleClusterMenuActions()
+        func openMenu(for workspaceID: UUID) -> NSMenu {
+            let target = AgentChatOptionsMenuTarget(
+                windowID: window.windowID, workspaceID: workspaceID, tabID: UUID(), agentSessionID: UUID(), tabName: "Chat"
+            )
+            return AgentChatOptionsMenuPresenter.makeMenu(snapshot: .init(target: target, isPinned: false), actions: actions)
+        }
+
+        func pickPink(in menu: NSMenu) throws {
+            let pink = try XCTUnwrap(menu.item(withTitle: "Window Color")?.submenu?.item(withTitle: "Pink"))
+            XCTAssertTrue(try NSApplication.shared.sendAction(XCTUnwrap(pink.action), to: pink.target, from: pink))
+        }
+
+        let staleMenu = openMenu(for: first.id)
         let stalePicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
 
         _ = await window.workspaceManager.switchWorkspace(to: second, saveState: false, reason: "titleColorStaleSecond")
@@ -1537,6 +1551,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         stale(.red)
 
         stalePicker(.red)
+        try pickPink(in: staleMenu)
+        XCTAssertNil(openMenu(for: first.id).item(withTitle: "Window Color"))
         XCTAssertNil(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
         XCTAssertNil(window.workspaceManager.workspace(withID: second.id)?.color)
@@ -1549,8 +1565,11 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await resolveTitle(window)
         stale(.teal)
         stalePicker(.teal)
+        try pickPink(in: staleMenu)
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
         XCTAssertEqual(window.workspaceManager.workspace(withID: second.id)?.color, "red")
+        try pickPink(in: openMenu(for: first.id))
+        XCTAssertEqual(window.workspaceManager.workspace(withID: first.id)?.color, "pink")
         let currentPicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
         // A same-workspace refresh invalidates root reads without switching the menu target.
         window.workspaceManager.cancelRootReconciliationForLifecycleTransition()

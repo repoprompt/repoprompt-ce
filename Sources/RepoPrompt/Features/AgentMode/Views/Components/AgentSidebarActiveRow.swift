@@ -325,10 +325,10 @@ struct AgentSidebarActiveRow: View, Equatable {
             isPinned: session.isPinned,
             color: session.color,
             onSetColor: { color in
-                guard let workspaceID = model.workspaceID, let agentModeVM = actions.agentModeVM,
-                      agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-                else { return }
-                agentModeVM.promptManager?.setComposeTabColor(color, for: session.tabID)
+                guard let workspaceID = model.workspaceID else { return }
+                actions.agentModeVM?.setSidebarSessionColor(
+                    color, workspaceID: workspaceID, tabID: session.tabID, expectedSessionID: session.sessionID
+                )
             },
             isMCPControlled: session.isMCPControlled,
             runState: model.runState,

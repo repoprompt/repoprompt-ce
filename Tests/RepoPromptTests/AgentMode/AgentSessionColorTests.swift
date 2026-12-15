@@ -43,14 +43,15 @@ final class AgentSessionColorTests: XCTestCase {
         let target = AgentChatOptionsMenuTarget(
             windowID: 1, workspaceID: UUID(), tabID: UUID(), agentSessionID: UUID(), tabName: "Chat"
         )
-        var snapshot = AgentChatOptionsMenuSnapshot(target: target, isPinned: false)
-        snapshot.windowColor = .teal
-        snapshot.canSetWindowColor = true
+        let snapshot = AgentChatOptionsMenuSnapshot(target: target, isPinned: false)
         func actions(setWindowColor: ((WorkspaceColor?) -> Void)?) -> AgentChatOptionsMenuActions {
             AgentChatOptionsMenuActions(
                 togglePin: { _ in }, rename: { _ in }, stash: { _ in },
                 copyHandoffPrompt: { _ in }, copySessionID: { _ in }, delete: { _ in },
-                setWindowColor: setWindowColor
+                windowColorMenu: { workspaceID in
+                    guard workspaceID == target.workspaceID, let setWindowColor else { return nil }
+                    return .init(current: .teal, select: setWindowColor)
+                }
             )
         }
 
@@ -74,7 +75,7 @@ final class AgentSessionColorTests: XCTestCase {
         XCTAssertEqual(chosen, [.pink, nil])
     }
 
-    func testColorIsPresentationStateThatRefreshesTheSidebarSignature() {
+    func testColorPresentationLeavesModificationDateAlone() {
         var tab = ComposeTabState(name: "Chat", activeAgentSessionID: UUID())
         var presentation = WorkspaceManagerViewModel.ComposeTabPresentation(tab)
         presentation.color = WorkspaceColor.pink.rawValue
