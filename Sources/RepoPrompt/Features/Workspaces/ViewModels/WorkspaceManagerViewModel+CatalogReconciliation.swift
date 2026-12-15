@@ -753,31 +753,40 @@ extension WorkspaceManagerViewModel {
                 bumpStateVersion(for: workspaceID)
             }
         }
-        presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [])
+        presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [:])
         // Projection-issue recovery is scoped by witness at `applyDomainWorkspaceCatalog`.
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
         return true
     }
 
-    /// An independent host committed these tabs' prompt and selection canonically. The stored model
-    /// already holds them; fence the selection and refresh a presented tab's live editor and file
-    /// UI so the window's next capture cannot snapshot the pre-commit state back over the commit.
-    func presentAdoptedHostContextCommits(_ identities: Set<WorkspaceSelectionIdentity>) {
-        for identity in identities {
-            guard let tab = composeTab(for: identity) else { continue }
-            selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
-            guard !isSwitchingWorkspace, let active = activeWorkspace, active.id == identity.workspaceID,
+    /// Host writes are not tab switches. Avoid replaying a stale editor, folder
+    /// expansion or subview when only the canonical file selection has changed.
+    func presentAdoptedHostContextCommits(
+        _ commits: [WorkspaceSelectionIdentity: AgentSessionLifecycleAuthority.HostContextCommit]
+    ) {
+        for (identity, commit) in commits {
+            guard let tab = composeTab(for: identity), tab.activeAgentSessionID == commit.after.sessionID else { continue }
+            let changedSelection = commit.before.selection != commit.after.selection && tab.selection == commit.after.selection
+            if changedSelection {
+                selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
+            }
+            guard !isSwitchingWorkspace, activeWorkspaceID == identity.workspaceID,
+                  promptViewModel.presentedComposeTabSelection?.workspaceID == identity.workspaceID,
                   promptViewModel.activeComposeTabID == identity.tabID
             else { continue }
-            promptViewModel.refreshComposeTabsFromWorkspace(active, syncPromptTextFor: identity.tabID)
+            if commit.before.promptText != commit.after.promptText, tab.promptText == commit.after.promptText,
+               promptViewModel.promptText == commit.before.promptText
+            {
+                promptViewModel.promptText = tab.promptText
+            }
+            guard changedSelection else { continue }
             Task { @MainActor [weak self] in
-                guard let self, let current = composeTab(for: identity), current.selection == tab.selection,
-                      activeWorkspaceID == identity.workspaceID, promptViewModel.activeComposeTabID == identity.tabID
+                guard let self, !isSwitchingWorkspace, activeWorkspaceID == identity.workspaceID,
+                      promptViewModel.activeComposeTabID == identity.tabID,
+                      let current = composeTab(for: identity), current.activeAgentSessionID == tab.activeAgentSessionID,
+                      current.selection == tab.selection
                 else { return }
-                beginApplyingTabContext(forTabID: identity.tabID)
-                await applyComposeTabState(current)
-                selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(current.selection, for: identity)
-                endApplyingTabContext(forTabID: identity.tabID)
+                _ = await applyStoredSelectionMirror(for: identity)
             }
         }
     }
