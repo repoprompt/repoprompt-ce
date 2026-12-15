@@ -23,7 +23,7 @@ Protect meaningful contracts at the lowest faithful layer—optimize for regress
 | **Root app tests** (`Tests/RepoPromptTests`) | App-coupled view models, actors, persistence, fixtures, subprocess adapters, in-process MCP, deterministic concurrency | `make dev-test FILTER=RepoPromptTests.<Suite>/testMethod` |
 | **App-backed Sentry privacy** (`Tests/RepoPromptSentryTests`) | Sentry-enabled integration privacy | `REPOPROMPT_ENABLE_SENTRY=1 ./conductor test --module RepoPromptSentryTests --full-log` |
 | **Runtime diagnostics** (`Sources/RepoPrompt/Features/Diagnostics`) | Assembled-app-only rendering, routing churn, or performance probes lacking a hard pass/fail threshold (require bounded scenario, redacted machine-readable output, entry point, and cleanup) | Explicit diagnostic entry point |
-| **Live / packaged smoke** | Real app/MCP wiring, bundle layout, embedded helpers, signing, provenance | `make dev-smoke` (non-disruptive; approval required to launch/stop visible app) |
+| **Live / packaged smoke** | Real app/MCP wiring, bundle layout, embedded helpers, signing, provenance | `make dev-smoke` (or `make dev-smoke-launch` if a fresh debug build is needed) |
 | **Structural guardrail** | Narrow invariants unenforceable by compiler/lint/tests | `make guardrails` |
 
 Never rely on live smoke as the sole protection for deterministic logic.
@@ -32,7 +32,7 @@ Never rely on live smoke as the sole protection for deterministic logic.
 
 - **Commit only** tests that assert exact observable outcomes (including negative boundaries), cover one coherent contract (use labeled tables only for equivalent cases), control time/randomness/env/resources, and clean up temporary state.
 - **Avoid / redesign:** invocation-only, no-crash, non-nil-only, source-shape, constant-restatement, arbitrary-sleep (`Task.sleep` for synchronization), coverage-chasing, and omnibus tests—unless that exact property is the contract and no stronger oracle exists. Use gates, continuations, or controllable clocks for concurrency.
-- **Broadening validation:** Run the focused module/suite first; broaden to the full target or `make dev-test` when touching shared infrastructure, package boundaries, generated surfaces, or the test harness.
+- **Broadening validation:** Run the focused module/suite first (`make dev-test MODULE=<Target>Tests` or `FILTER=<Suite>`). Only broaden to full `make dev-test` when touching shared infrastructure, package boundaries, generated surfaces, or the test harness — hosted CI runs the full sharded suite.
 - **Performance work:** Define workload, acceptance threshold, comparable environment, and sample validity before measuring; keep diagnostics separate from benchmarks and never invent a repo-wide test-count scoreboard.
 
 ## Handoff

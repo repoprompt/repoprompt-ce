@@ -5,7 +5,7 @@ description: Build local RepoPrompt CE release candidates or guide a maintainer 
 
 # RepoPrompt CE Release
 
-Read [docs/releasing.md](../../../docs/releasing.md) before any production release action. Before every tag, commit, or push, run `rpce-contribution-check` and obtain immediate explicit approval for any destructive or visible-app action.
+Read [docs/releasing.md](../../../docs/releasing.md) before any production release action. Before every tag, commit, or push, run `rpce-contribution-check` and obtain explicit confirmation before any destructive/release-publishing action or replacing `/Applications/RepoPrompt CE.app`.
 
 ## 1. Contributor / verification candidate (secret-free)
 
@@ -22,7 +22,7 @@ Report the ZIP, `SHA256SUMS`, and external artifact manifest written under `dist
 
 For host-native release-mode local testing signed by the user's own self-signed identity (not notarized, never uploaded or distributed):
 - Double-click [Install RepoPrompt CE Local Production.command](../../../Install%20RepoPrompt%20CE%20Local%20Production.command) in Finder (requires Python 3), or
-- Obtain immediate user approval before replacing/launching the visible app, then run:
+- Obtain user confirmation before replacing `/Applications/RepoPrompt CE.app`, then run:
 
 ```bash
 CONFIRM_LOCAL_PRODUCTION_INSTALL=1 make dev-install-local-production

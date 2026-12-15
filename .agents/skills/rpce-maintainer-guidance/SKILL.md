@@ -32,16 +32,6 @@ Load [references/guidance-sources.md](references/guidance-sources.md) only when 
 - **Balance cost and quality in defaults:** Model defaults and reasoning tiers are product policy, not a catalog dump. Reserve expensive tiers for explicit high-value work, and always verify model names/efforts against live runtime metadata (historical recommendations expire quickly).
 - **Validate proportionally:** Reproduce CE bugs on the CE app and `rpce-cli-debug` (never an analogous non-CE app). Start with narrow unit/module tests (`make dev-test MODULE=<Target>Tests` or `FILTER=<Suite>`), then live MCP/UI verification for cross-layer flows.
 
-## Review output format
+## Review & planning output
 
-When reviewing or planning a change, include a concise `Maintainer-guidance check`:
-
-- **User impact & invariant:**
-- **Root-cause confidence:** `confirmed` | `plausible` | `unknown`
-- **Authority:** owning source of truth
-- **State-safety risks:**
-- **Scale & observability risks:**
-- **Recommended scope:** `now` | `investigate` | `issue` | `follow-up` | `decline`
-- **Validation boundary:**
-
-Never treat this block as rubber-stamp ceremony—call out missing evidence, conflicts, and stale assumptions directly.
+Keep assessments direct and concise. Surface: observable user impact & invariant, root-cause confidence (`confirmed` / `plausible` / `unknown`), owning authority, state-safety or scale risks (when applicable), recommended scope (`now` / `investigate` / `issue` / `follow-up` / `decline`), and narrowest validation boundary. Call out missing evidence, conflicts, and stale assumptions directly.
