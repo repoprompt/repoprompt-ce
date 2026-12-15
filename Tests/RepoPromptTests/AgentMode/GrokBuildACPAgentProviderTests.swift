@@ -419,6 +419,104 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
         // The wire confirms the base model id, never the effort.
         XCTAssertEqual(request.expectedConfirmationModelRaw, "grok-4.5")
     }
+
+    // MARK: - session/set_model acknowledgements
+
+    private func modelStateAcknowledgement(current: String, effort: String?) -> [String: Any] {
+        var currentEntry: [String: Any] = ["modelId": current, "name": current]
+        if let effort {
+            currentEntry["_meta"] = ["supportsReasoningEffort": true, "reasoningEffort": effort]
+        }
+        return ["_meta": ["modelState": [
+            "currentModelId": current,
+            "availableModels": [currentEntry, ["modelId": "grok-4.5", "name": "Grok 4.5"]],
+            "_meta": ["acceptsUnlistedModelIds": true]
+        ]]]
+    }
+
+    func testLegacyOkAcknowledgementConfirmsBaseOnly() throws {
+        let (provider, _) = try makeProvider(config: GrokBuildAgentConfig())
+        let request = provider.makeDirectModelSelectionRequest(sessionID: "s1", baseModelRaw: "grok-4.7", reasoningEffortRaw: "low")
+        XCTAssertEqual(
+            provider.parseDirectModelSelectionAcknowledgement(["_meta": ["model": ["Ok": "GROK-4.7"]]], for: request),
+            .confirmed(effortConfirmed: false)
+        )
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(["_meta": ["model": ["Ok": "grok-4.6"]]], for: request) else {
+            return XCTFail("expected a mismatched Ok to be ambiguous")
+        }
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(
+            ["_meta": ["model": ["Ok": "grok-4.7", "Err": "nope"]]], for: request
+        ) else {
+            return XCTFail("expected a mixed Ok/Err acknowledgement to be ambiguous")
+        }
+    }
+
+    func testLegacyErrAcknowledgementIsRejection() throws {
+        let (provider, _) = try makeProvider(config: GrokBuildAgentConfig())
+        let request = provider.makeDirectModelSelectionRequest(sessionID: "s1", baseModelRaw: "grok-4.7", reasoningEffortRaw: nil)
+        XCTAssertEqual(
+            provider.parseDirectModelSelectionAcknowledgement(["_meta": ["model": ["Err": "unknown model"]]], for: request),
+            .rejected(reason: "unknown model")
+        )
+    }
+
+    /// Unified grok agent-host 2.0.x (verified on 2.0.13 and 2.0.21) acknowledges with
+    /// `_meta.modelState`, echoing the applied effort on the current model's entry.
+    func testUnifiedModelStateAcknowledgementConfirmsModelAndEffort() throws {
+        let (provider, _) = try makeProvider(config: GrokBuildAgentConfig())
+        let request = provider.makeDirectModelSelectionRequest(sessionID: "s1", baseModelRaw: "grok-4.7", reasoningEffortRaw: "high")
+        XCTAssertEqual(
+            provider.parseDirectModelSelectionAcknowledgement(modelStateAcknowledgement(current: "grok-4.7", effort: "high"), for: request),
+            .confirmed(effortConfirmed: true)
+        )
+        // A base-only echo has the same strength as the legacy Ok.
+        XCTAssertEqual(
+            provider.parseDirectModelSelectionAcknowledgement(modelStateAcknowledgement(current: "grok-4.7", effort: nil), for: request),
+            .confirmed(effortConfirmed: false)
+        )
+        // A model-only request never claims effort confirmation.
+        let modelOnly = provider.makeDirectModelSelectionRequest(sessionID: "s1", baseModelRaw: "grok-4.7", reasoningEffortRaw: nil)
+        XCTAssertEqual(
+            provider.parseDirectModelSelectionAcknowledgement(modelStateAcknowledgement(current: "grok-4.7", effort: "high"), for: modelOnly),
+            .confirmed(effortConfirmed: false)
+        )
+    }
+
+    func testUnifiedModelStateMismatchesAreAmbiguous() throws {
+        let (provider, _) = try makeProvider(config: GrokBuildAgentConfig())
+        let request = provider.makeDirectModelSelectionRequest(sessionID: "s1", baseModelRaw: "grok-4.7", reasoningEffortRaw: "low")
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(
+            modelStateAcknowledgement(current: "grok-4.6", effort: "low"), for: request
+        ) else {
+            return XCTFail("expected a different current model to be ambiguous")
+        }
+        guard case let .ambiguous(description) = provider.parseDirectModelSelectionAcknowledgement(
+            modelStateAcknowledgement(current: "grok-4.7", effort: "high"), for: request
+        ) else {
+            return XCTFail("expected a different echoed effort to be ambiguous")
+        }
+        XCTAssertTrue(description.contains("'high' instead of 'low'"), description)
+        var mixed = modelStateAcknowledgement(current: "grok-4.7", effort: "low")
+        var mixedMeta = try XCTUnwrap(mixed["_meta"] as? [String: Any])
+        mixedMeta["model"] = ["Ok": "grok-4.7"]
+        mixed["_meta"] = mixedMeta
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(mixed, for: request) else {
+            return XCTFail("expected both acknowledgement shapes at once to be ambiguous")
+        }
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement([:], for: request) else {
+            return XCTFail("expected a missing acknowledgement to be ambiguous")
+        }
+    }
+
+    func testInvalidParamsErrorIsDefinitiveSelectionRejection() throws {
+        let (provider, _) = try makeProvider(config: GrokBuildAgentConfig())
+        XCTAssertEqual(
+            provider.directModelSelectionRejectionReason(responseErrorCode: -32602, message: "Invalid params: Cannot use this model: x"),
+            "Invalid params: Cannot use this model: x"
+        )
+        XCTAssertNil(provider.directModelSelectionRejectionReason(responseErrorCode: -32603, message: "Internal error"))
+        XCTAssertNil(provider.directModelSelectionRejectionReason(responseErrorCode: nil, message: "Internal error"))
+    }
 }
 
 extension GrokBuildACPAgentProviderTests {

@@ -217,6 +217,86 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         XCTAssertTrue(harness.recordedMethods("session/prompt").isEmpty)
     }
 
+    /// Unified grok agent-host 2.0.x (the Grok Build + Cursor CLI merge) acknowledges
+    /// `session/set_model` with `_meta.modelState` instead of `_meta.model.Ok`. Regression
+    /// coverage for "did not confirm model … acknowledgement nil" on every explicit model.
+    func testUnifiedModelStateAcknowledgementAppliesModelAndEffortBeforePrompt() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "modelState")
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.after?.currentModelRaw, "grok-4.6")
+        XCTAssertEqual(outcome.after?.currentEffortRaw, "low")
+        XCTAssertEqual(outcome.harness.recordedMethods("session/set_model").count, 1)
+        XCTAssertEqual(outcome.harness.recordedMethods("session/prompt").count, 1)
+    }
+
+    func testUnifiedModelStateWithDifferentEffortInvalidatesDirectAuthority() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "modelStateWrongEffort")
+        XCTAssertTrue(
+            outcome.failure?.contains("Grok Build did not confirm model 'grok-4.6-low'") == true,
+            "unexpected failure: \(outcome.failure ?? "none")"
+        )
+        XCTAssertNil(outcome.after?.currentModelRaw)
+        XCTAssertNil(outcome.after?.currentEffortRaw)
+        XCTAssertTrue(outcome.harness.recordedMethods("session/prompt").isEmpty)
+    }
+
+    func testUnifiedInvalidParamsRejectionPreservesDirectAuthority() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "invalidParams")
+        XCTAssertTrue(
+            outcome.failure?.contains("Grok Build rejected model 'grok-4.6-low'") == true,
+            "unexpected failure: \(outcome.failure ?? "none")"
+        )
+        XCTAssertEqual(outcome.after?.currentModelRaw, "grok-4.6")
+        XCTAssertEqual(outcome.after?.currentEffortRaw, "xhigh")
+        XCTAssertTrue(outcome.harness.recordedMethods("session/prompt").isEmpty)
+    }
+
+    private func selectModelThenPrompt(
+        _ model: String,
+        ackShape: String
+    ) async throws -> (failure: String?, after: ACPDiscoveredSessionModels?, harness: Harness) {
+        let harness = try makeHarness(advertiseConfigOptions: true)
+        let provider = EnvForwardingGrokProvider(
+            config: GrokBuildAgentConfig(
+                commandName: harness.scriptPath,
+                additionalPathHints: [],
+                includeRepoPromptMCPServer: false
+            ),
+            extraEnvironment: [
+                "ACP_RECORD_PATH": harness.recordURL.path,
+                "ACP_SET_MODEL_ACK_SHAPE": ackShape
+            ]
+        )
+        let request = ACPRunRequest(
+            agentKind: .grokBuild,
+            modelString: model,
+            workspacePath: harness.workspace.path,
+            resumeSessionID: nil,
+            attachments: [],
+            taskLabelKind: nil
+        )
+        let controller = try ACPAgentSessionController(
+            provider: provider,
+            runRequest: request,
+            allowsProviderProcessLaunchForTesting: true
+        )
+        var failure: String?
+        do {
+            _ = try await controller.bootstrap()
+            let initial = await controller.currentDiscoveredSessionModels()
+            XCTAssertEqual(initial?.currentModelRaw, "grok-4.6")
+            XCTAssertEqual(initial?.currentEffortRaw, "xhigh")
+            try await controller.setSessionModel(model)
+            try await controller.prompt(AgentMessage(userMessage: "hi"), request: request)
+        } catch {
+            failure = error.localizedDescription
+        }
+        // Inspect authority before shutdown, which clears all snapshots.
+        let after = await controller.currentDiscoveredSessionModels()
+        await controller.shutdown()
+        return (failure, after, harness)
+    }
+
     func testSetModelTimeoutInvalidatesDirectAuthority() async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
@@ -598,6 +678,9 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         post_selection_effort_id = os.environ.get("ACP_POST_SELECTION_EFFORT_ID")
         withhold_set_model_response = os.environ.get("ACP_WITHHOLD_SET_MODEL_RESPONSE") == "1"
         post_ack_different_base_report = os.environ.get("ACP_POST_ACK_DIFFERENT_BASE_REPORT") == "1"
+        # "legacy" (grok 1.0.x `_meta.model.Ok`), or the unified grok agent-host 2.0.x shapes:
+        # "modelState" (echoes the sent effort), "modelStateWrongEffort", "invalidParams".
+        set_model_ack_shape = os.environ.get("ACP_SET_MODEL_ACK_SHAPE", "legacy")
         selected_model = "grok-4.6"
         late_effort_report_pending = False
 
@@ -686,11 +769,27 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                 if withhold_set_model_response:
                     # Consume the request but leave the peer and both pipes open until shutdown.
                     continue
+                if set_model_ack_shape == "invalidParams":
+                    print(json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {
+                        "code": -32602, "message": "Invalid params",
+                        "data": "Cannot use this model: " + str(params.get("modelId"))}}), flush=True)
+                    continue
                 selected_model = params.get("modelId")
                 if effort_report_order == "before":
                     config_update(reported_effort_id)
                 late_effort_report_pending = effort_report_order == "after" or post_selection_effort_id is not None
-                respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
+                if set_model_ack_shape.startswith("modelState"):
+                    sent_effort = (params.get("_meta") or {}).get("reasoningEffort")
+                    echoed_effort = "high" if set_model_ack_shape == "modelStateWrongEffort" else sent_effort
+                    current_entry = {"modelId": selected_model, "name": selected_model}
+                    if echoed_effort is not None:
+                        current_entry["_meta"] = {"supportsReasoningEffort": True, "reasoningEffort": echoed_effort}
+                    respond(request_id, {"_meta": {"modelState": {
+                        "currentModelId": selected_model,
+                        "availableModels": [current_entry],
+                        "_meta": {"acceptsUnlistedModelIds": True}}}})
+                else:
+                    respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
                 if post_ack_different_base_report:
                     config_update("eff-high", model="grok-4.6")
             elif method == "session/prompt":
@@ -807,5 +906,16 @@ extension EnvForwardingGrokProvider: ACPDirectSessionModelProvider {
             baseModelRaw: baseModelRaw,
             reasoningEffortRaw: reasoningEffortRaw
         )
+    }
+
+    func parseDirectModelSelectionAcknowledgement(
+        _ result: [String: Any],
+        for request: ACPDirectModelSelectionRequest
+    ) -> ACPDirectModelSelectionAcknowledgement {
+        inner.parseDirectModelSelectionAcknowledgement(result, for: request)
+    }
+
+    func directModelSelectionRejectionReason(responseErrorCode: Int?, message: String) -> String? {
+        inner.directModelSelectionRejectionReason(responseErrorCode: responseErrorCode, message: message)
     }
 }

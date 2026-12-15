@@ -306,12 +306,12 @@ extension ACPAgentSessionController {
                     baseModelRaw: baseModel,
                     reasoningEffortRaw: resolvedEffort?.rawValue
                 )
-                // A rejected direct selection preserves the session's current model. Grok
-                // answers `session/set_model` with `_meta.model` = {"Ok": id} | {"Err": …};
-                // the Err variant is a failure even though the RPC itself succeeded. Fail
-                // closed: only an `Ok` echoing the requested base model may update local
-                // model authority — missing, malformed, or mismatched acknowledgements leave
-                // the session's real current model unknown, so local state must not move.
+                // A rejected direct selection preserves the session's current model. The
+                // provider owns the acknowledgement wire shape (it changed between grok 1.0.x
+                // and the unified 2.0.x agent-host). Fail closed: only a confirmed echo of the
+                // requested base model may update local model authority — missing, malformed,
+                // or mismatched acknowledgements leave the session's real current model
+                // unknown, so local state must not move.
                 let selectionBaselineSequence = inboundMessageSequence
                 let selectionResponse: RequestResponse
                 do {
@@ -320,34 +320,42 @@ extension ACPAgentSessionController {
                         params: selectionRequest.params
                     )
                 } catch {
-                    // A throw here (timeout, EOF, cancellation, decode failure) is also an
-                    // ambiguous post-dispatch outcome: the request may have been applied.
+                    if case let ControllerError.requestFailed(message, code) = error,
+                       let reason = directProvider.directModelSelectionRejectionReason(
+                           responseErrorCode: code,
+                           message: message
+                       )
+                    {
+                        // A definitive provider refusal: the session's current model is
+                        // untouched, so local authority stays valid.
+                        throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(reason)", code: code)
+                    }
+                    // Any other throw (timeout, EOF, cancellation, decode failure, other error
+                    // response) is an ambiguous post-dispatch outcome: the request may have
+                    // been applied.
                     invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: snapshotOptions)
                     throw error
                 }
-                let modelOutcome = (selectionResponse.result["_meta"] as? [String: Any])?["model"] as? [String: Any]
-                let hasOk = modelOutcome?.keys.contains("Ok") == true
-                let hasErr = modelOutcome?.keys.contains("Err") == true
-                if hasErr, !hasOk {
-                    // An exclusive Err is a confirmed rejection: the session's current model
-                    // is untouched, so local authority stays valid.
-                    let modelError = modelOutcome?["Err"] ?? "unknown"
-                    throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(modelError)")
-                }
-                guard !hasErr,
-                      hasOk,
-                      let confirmedModel = modelOutcome?["Ok"] as? String,
-                      confirmedModel.trimmingCharacters(in: .whitespacesAndNewlines)
-                      .caseInsensitiveCompare(selectionRequest.expectedConfirmationModelRaw) == .orderedSame
-                else {
-                    // Ambiguous post-send outcome (missing/malformed/mixed/mismatched ack):
-                    // the server may or may not have applied anything, and neither the
-                    // requested nor the prior model is confirmed. Invalidate current
-                    // model/effort authority so stale state can never short-circuit a
-                    // corrective selection; the advertised options remain live and valid.
+                let effortConfirmedByAcknowledgement: Bool
+                switch directProvider.parseDirectModelSelectionAcknowledgement(
+                    selectionResponse.result,
+                    for: selectionRequest
+                ) {
+                case let .confirmed(effortConfirmed):
+                    effortConfirmedByAcknowledgement = effortConfirmed
+                case let .rejected(reason):
+                    // An exclusive rejection is confirmed: the session's current model is
+                    // untouched, so local authority stays valid.
+                    throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(reason)")
+                case let .ambiguous(description):
+                    // Ambiguous post-send outcome: the server may or may not have applied
+                    // anything, and neither the requested nor the prior model is confirmed.
+                    // Invalidate current model/effort authority so stale state can never
+                    // short-circuit a corrective selection; the advertised options remain
+                    // live and valid.
                     invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: snapshotOptions)
                     throw ControllerError.protocolViolation(
-                        "Grok Build did not confirm model '\(canonicalModel)': unexpected session/set_model acknowledgement \(String(describing: modelOutcome))"
+                        "Grok Build did not confirm model '\(canonicalModel)': \(description)"
                     )
                 }
                 #if DEBUG
@@ -367,17 +375,25 @@ extension ACPAgentSessionController {
                 let updatedOptions = discoveredSessionModels?.options
                     ?? host.resolvedModelSnapshot(for: provider.providerID)?.options
                     ?? []
-                // The Ok confirms only the base. Preserve effort only from a report that
-                // arrived after dispatch and names this acknowledged base; a newer model-only
-                // or mode-only snapshot cannot turn old effort into fresh confirmation.
+                // A base-only acknowledgement confirms only the base. Preserve effort only
+                // from a report that arrived after dispatch and names this acknowledged base;
+                // a newer model-only or mode-only snapshot cannot turn old effort into fresh
+                // confirmation. An acknowledgement that echoed the exact requested effort
+                // confirms it, unless a report for this base arrived after the acknowledgement.
                 let reported = discoveredSessionModels
-                let hasFreshEffortReport = reported?.currentModelRaw == baseModel
+                let reportNamesBase = reported?.currentModelRaw == baseModel
+                let hasFreshEffortReport = reportNamesBase
                     && reported?.currentEffortInboundSequence.map { $0 > selectionBaselineSequence } == true
-                let updated = ACPDiscoveredSessionModels(
+                let hasPostAcknowledgementEffortReport = reportNamesBase
+                    && reported?.currentEffortInboundSequence.map { $0 > selectionResponse.inboundSequence } == true
+                var updated = ACPDiscoveredSessionModels(
                     options: updatedOptions,
                     currentModelRaw: baseModel,
                     currentEffortRaw: hasFreshEffortReport ? reported?.currentEffortRaw : nil
                 )
+                if effortConfirmedByAcknowledgement, !hasPostAcknowledgementEffortReport, let resolvedEffort {
+                    updated.currentEffortRaw = resolvedEffort.rawValue
+                }
                 discoveredSessionModels = updated
                 publishDiscoveredSessionModelsIfGloballyAuthoritative(updated)
                 return

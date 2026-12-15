@@ -1078,6 +1078,17 @@ private struct FixtureProvider: ACPAgentProvider, ACPDirectSessionModelProvider 
     func makeDirectModelSelectionRequest(sessionID: String, baseModelRaw: String, reasoningEffortRaw _: String?) -> ACPDirectModelSelectionRequest {
         ACPDirectModelSelectionRequest(method: "session/set_model", params: ["sessionId": sessionID, "modelId": baseModelRaw], expectedConfirmationModelRaw: baseModelRaw)
     }
+
+    func parseDirectModelSelectionAcknowledgement(_ result: [String: Any], for request: ACPDirectModelSelectionRequest) -> ACPDirectModelSelectionAcknowledgement {
+        let confirmed = ((result["_meta"] as? [String: Any])?["model"] as? [String: Any])?["Ok"] as? String
+        return confirmed == request.expectedConfirmationModelRaw
+            ? .confirmed(effortConfirmed: false)
+            : .ambiguous(description: "fixture expected Ok \(request.expectedConfirmationModelRaw)")
+    }
+
+    func directModelSelectionRejectionReason(responseErrorCode _: Int?, message _: String) -> String? {
+        nil
+    }
 }
 
 private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {

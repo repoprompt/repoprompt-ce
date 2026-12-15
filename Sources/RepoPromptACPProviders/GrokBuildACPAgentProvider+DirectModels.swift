@@ -291,4 +291,77 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
             expectedConfirmationModelRaw: expectedConfirmationModelRaw
         )
     }
+
+    /// Grok has shipped two `session/set_model` acknowledgement shapes:
+    /// - grok 1.0.x: `_meta.model` = `{"Ok": id}` | `{"Err": …}`, confirming only the base.
+    /// - unified grok agent-host 2.0.x (verified against 2.0.13 and 2.0.21):
+    ///   `_meta.modelState` = `{currentModelId, availableModels: [{modelId, _meta:
+    ///   {reasoningEffort?}}], _meta}`, where the current model's entry echoes the applied
+    ///   effort wire value. Rejections arrive as JSON-RPC errors instead of an `Err` variant.
+    /// Anything else, including both shapes at once, is ambiguous.
+    package func parseDirectModelSelectionAcknowledgement(
+        _ result: [String: Any],
+        for request: ACPDirectModelSelectionRequest
+    ) -> ACPDirectModelSelectionAcknowledgement {
+        func trimmed(_ value: Any?) -> String? {
+            (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func isExpectedModel(_ value: Any?) -> Bool {
+            trimmed(value)?.caseInsensitiveCompare(request.expectedConfirmationModelRaw) == .orderedSame
+        }
+
+        let meta = result["_meta"] as? [String: Any]
+        let legacyOutcome = meta?["model"] as? [String: Any]
+        let modelState = meta?["modelState"] as? [String: Any]
+        let unexpected = ACPDirectModelSelectionAcknowledgement.ambiguous(
+            description: "unexpected session/set_model acknowledgement \(String(describing: meta))"
+        )
+
+        switch (legacyOutcome, modelState) {
+        case let (legacyOutcome?, nil):
+            let hasOk = legacyOutcome.keys.contains("Ok")
+            let hasErr = legacyOutcome.keys.contains("Err")
+            if hasErr, !hasOk {
+                return .rejected(reason: String(describing: legacyOutcome["Err"] ?? "unknown"))
+            }
+            guard !hasErr, hasOk, isExpectedModel(legacyOutcome["Ok"]) else {
+                return .ambiguous(description: "unexpected session/set_model acknowledgement \(String(describing: legacyOutcome))")
+            }
+            return .confirmed(effortConfirmed: false)
+        case let (nil, modelState?):
+            guard isExpectedModel(modelState["currentModelId"]) else { return unexpected }
+            guard let requestedEffort = trimmed((request.params["_meta"] as? [String: Any])?["reasoningEffort"]),
+                  !requestedEffort.isEmpty
+            else {
+                return .confirmed(effortConfirmed: false)
+            }
+            let currentEntry = (modelState["availableModels"] as? [[String: Any]])?
+                .first { isExpectedModel($0["modelId"]) }
+            guard let reportedEffort = trimmed((currentEntry?["_meta"] as? [String: Any])?["reasoningEffort"]),
+                  !reportedEffort.isEmpty
+            else {
+                // Base-only echo: same confirmation strength as the 1.0.x `Ok`.
+                return .confirmed(effortConfirmed: false)
+            }
+            guard reportedEffort.caseInsensitiveCompare(requestedEffort) == .orderedSame else {
+                // Grok has silently kept a previous effort for unknown values before; a
+                // different echoed effort means the request was not applied as sent.
+                return .ambiguous(
+                    description: "session/set_model reported reasoning effort '\(reportedEffort)' instead of '\(requestedEffort)'"
+                )
+            }
+            return .confirmed(effortConfirmed: true)
+        default:
+            return unexpected
+        }
+    }
+
+    /// Unified grok agent-host 2.0.x answers an unknown model with JSON-RPC
+    /// `-32602 Invalid params` ("Cannot use this model: …") before applying anything.
+    package func directModelSelectionRejectionReason(
+        responseErrorCode: Int?,
+        message: String
+    ) -> String? {
+        responseErrorCode == -32602 ? message : nil
+    }
 }
