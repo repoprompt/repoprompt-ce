@@ -977,7 +977,7 @@ import XCTest
             workspace.composeTabs = [foreground, lane]
             workspace.activeComposeTabID = foreground.id
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
-                try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+                try await fixture.withScopedRuntime {
                     let window = fixture.makeWindow()
                     let manager = WindowStatesManager.shared
                     await window.workspaceManager.awaitInitialized()
@@ -994,6 +994,7 @@ import XCTest
                     manager.beginPreparedOversightPreparation(sessionID)
                     defer { manager.endPreparedOversightPreparation(sessionID) }
                     let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                    try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
                     let viewModel = window.agentModeViewModel
                     let store = viewModel.ui.runningSessionTranscript
                     writer.session.isPreparingInitialWorktree = true
@@ -1095,7 +1096,7 @@ import XCTest
             workspace.composeTabs = [foreground, carrier]
             workspace.activeComposeTabID = foreground.id
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
-                try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+                try await fixture.withScopedRuntime {
                     let window = fixture.makeWindow()
                     let manager = WindowStatesManager.shared
                     await window.workspaceManager.awaitInitialized()
@@ -1115,6 +1116,7 @@ import XCTest
                     XCTAssertEqual(idle, .routed)
                     XCTAssertEqual(window.promptManager.activeComposeTabID, carrier.id)
                     let viewModel = window.agentModeViewModel
+                    fixture.ownAgentHostForCleanup(viewModel.runtimeHost)
                     let idleSession = try XCTUnwrap(viewModel.sessions[carrier.id])
                     XCTAssertEqual(idleSession.activeAgentSessionID, idleID)
                     XCTAssertNil(viewModel.ui.runningSessionTranscript.transcript)
@@ -1123,6 +1125,7 @@ import XCTest
                     manager.beginPreparedOversightPreparation(runningID)
                     defer { manager.endPreparedOversightPreparation(runningID) }
                     let writer = try await manager.prepareSavedOversightTarget(runningID, isStillAuthorized: { true }).get()
+                    try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: runningID)
                     let runID = UUID()
                     writer.session.installRunID(runID)
                     writer.session.runState = .running
@@ -1153,7 +1156,7 @@ import XCTest
             workspace.stashedTabs = [StashedTab(tab: carrier)]
             workspace.activeComposeTabID = foreground.id
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
-                try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+                try await fixture.withScopedRuntime {
                     let manager = WindowStatesManager.shared
                     let first = fixture.makeWindow(), latest = fixture.makeWindow()
                     for window in [first, latest] {
@@ -1180,6 +1183,7 @@ import XCTest
                     defer { releasePreparation() }
                     let writer = try await manager.prepareSavedOversightTarget(targetID, isStillAuthorized: { true }).get()
                     let host = try XCTUnwrap(writer.scope.executableHost)
+                    fixture.ownSavedHostForCleanup(host, sessionID: targetID)
                     let links = try XCTUnwrap(host.scope.linkExecution)
                     let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: carrier.id))
                     let candidate = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
@@ -1220,6 +1224,7 @@ import XCTest
                         }
                         XCTAssertEqual(first.promptManager.activeComposeTabID, foreground.id)
                         XCTAssertNil(first.agentModeViewModel.sessions[carrier.id])
+                        fixture.ownAgentHostForCleanup(latest.agentModeViewModel.runtimeHost)
                         let reattached = try XCTUnwrap(latest.agentModeViewModel.sessions[carrier.id])
                         XCTAssertFalse(reattached === writer.session)
                         XCTAssertEqual(reattached.activeAgentSessionID, targetID)
@@ -7883,6 +7888,30 @@ import XCTest
             let gate = Gate()
             gates.append(gate)
             return gate
+        }
+
+        /// The windows and session writers borrow the selected runtime. Join them
+        /// on both exits before the composition restores its normal registry.
+        func withScopedRuntime(_ body: () async throws -> Void) async throws {
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+                do {
+                    try await body()
+                } catch {
+                    await shutdown()
+                    throw error
+                }
+                await shutdown()
+            }
+        }
+
+        func ownSavedHostForCleanup(_ host: AgentSessionRuntimeHost, sessionID: UUID) {
+            ownedJoins.append {
+                guard !host.scope.hasReleasedWriterClaims else { return }
+                // Ending a preparation schedules cleanup but does not await the writer.
+                let drain = WindowStatesManager.shared.startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
+                let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
+                XCTAssertEqual(result, .released)
+            }
         }
 
         func ownAgentHostForCleanup(_ host: AgentSessionRuntimeHost) {

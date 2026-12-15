@@ -30,6 +30,10 @@ extension AgentModeRunService {
         else { return false }
         let runAttemptID = ownership.attemptID
 
+        // The prompt has settled, but the event consumer still owns the outcome.
+        // Accept new input into the same queue without attempting another write.
+        if ledger.phase == .awaitingTerminal { return true }
+
         // During warm/fresh startup before consumer + A wire write complete, keep input
         // queued; `ledger.onReady` will start the flush once ready without polling.
         if ledger.phase == .starting {
@@ -315,7 +319,7 @@ extension AgentModeRunService {
                 if !sent, writeReceipt.mayHaveBeenWritten {
                     // A lost response or uncertain pipe write cannot prove that the provider
                     // missed the prompt. Do not replay it or release its managed idempotency key.
-                    ledger.recordUncertainWrite(batchID: batchID)
+                    ledger.finishPrompt(batchID: batchID, confirmedMessages: nil)
                     for sink in steeringBatch.compactMap({ $0.managed?.sink }) {
                         if writeReceipt.wasWritten {
                             sink.resolve(.delivered(.providerPromptWritten))
@@ -345,12 +349,11 @@ extension AgentModeRunService {
                     return
                 }
                 if sent {
-                    ledger.recordConfirmedWrite(batchID: batchID, messages: batchProvenance)
-                    ledger.releaseInFlight(batchID: batchID)
+                    ledger.finishPrompt(batchID: batchID, confirmedMessages: batchProvenance)
                     steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                     await hooks.continuation.signalMCPInstructionDelivered(session)
-                }
-                if !sent {
+                    return
+                } else {
                     // If the terminal cut or Stop already claimed and recovered this unwritten
                     // batch, do not double-recover or re-insert it.
                     guard !ledger.wasClaimedForRecovery(batchID: batchID) else { return }
