@@ -1175,6 +1175,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         set { draftRuntime.ledger = newValue }
     }
 
+    var peerIndexObservation: AnyCancellable?
+    var pendingPeerBindings: [UUID: AnyCancellable] = [:]
     var cancellables = Set<AnyCancellable>()
     // Derived UI availability; execution authority stays in the registry and live binding.
     var oracleBackgroundLiveEpochs: [OracleBackgroundInvocationRegistry.Owner: UUID] = [:]

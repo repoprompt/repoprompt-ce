@@ -230,6 +230,7 @@ extension AgentModeViewModel {
         let order: Int
         let normalizedName: String
         let activeAgentSessionID: UUID?
+        var foreignParentSessionID: UUID?
         let isPinned: Bool
         let pinnedOrder: Int?
         let sidebarGroup: String?

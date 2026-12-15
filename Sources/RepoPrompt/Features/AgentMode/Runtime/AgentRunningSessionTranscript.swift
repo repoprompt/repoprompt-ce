@@ -18,40 +18,74 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     @Published private(set) var isDetached = false
     @Published private(set) var snapshot: Snapshot?
     private var observation: AnyCancellable?
+    private var deletion: AnyCancellable?
+    private var carrier: AnyCancellable?
 
-    init(writer: AgentSessionRuntimeStore.Writer, title: String) {
+    init(
+        writer: AgentSessionRuntimeStore.Writer, title: String,
+        carrierChanges: AnyPublisher<Void, Never>? = nil, selectionIsCurrent: (@MainActor () -> Bool)? = nil
+    ) {
         self.title = title
         isDetached = writer.hasDetachedCanonicalHost
-        isLoading = !writer.session.hasLoadedPersistedState || writer.session.terminalCommitInProgress
-        snapshot = isLoading ? nil : Self.makeSnapshot(writer.session)
+        refresh(writer.session, requiresAuthority: selectionIsCurrent != nil)
         let identity = writer.identity
+        deletion = AgentSessionDeletionRegistry.shared.observeDeletion(of: identity.sessionID) { [weak self] in
+            self?.invalidate()
+        }
+        // Published workspaces emit before the keyed carrier index is updated.
+        carrier = carrierChanges?.receive(on: DispatchQueue.main)
+            .sink { [weak self] in
+                if selectionIsCurrent?() == false { self?.invalidate() }
+            }
+        // A competing claim can appear in a different scope without touching this transcript.
+        let membership = writer.scope.store.writerRunStateChanges.filter { $0.contains(identity.sessionID) }.map { _ in () }
         observation = writer.scope.presentation.transcriptChanges(for: writer.session)
+            .merge(with: membership)
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self, weak scope = writer.scope, weak session = writer.session] _ in
                 guard let self else { return }
                 guard let scope, let session,
                       case let .unique(current) = scope.resolveWriter(workspaceID: identity.workspaceID, sessionID: identity.sessionID),
                       current.identity == identity, current.session === session,
-                      !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: identity.sessionID)
+                      !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: identity.sessionID),
+                      selectionIsCurrent == nil || (selectionIsCurrent?() == true && current.isRetainedTranscriptSource)
                 else {
-                    isLoading = false
-                    snapshot = nil
-                    observation?.cancel()
+                    invalidate()
                     return
                 }
                 let detached = current.hasDetachedCanonicalHost
                 if isDetached != detached { isDetached = detached }
-                // The terminal barrier publishes a new invalidation when it releases the committed view.
-                guard !session.terminalCommitInProgress else { return }
-                guard session.hasLoadedPersistedState else {
-                    isLoading = true
-                    snapshot = nil
-                    return
-                }
-                if isLoading { isLoading = false }
-                let updated = Self.makeSnapshot(session)
-                if snapshot != updated { snapshot = updated }
+                refresh(session, requiresAuthority: selectionIsCurrent != nil)
             }
+    }
+
+    private func invalidate() {
+        observation?.cancel()
+        deletion?.cancel()
+        carrier?.cancel()
+        isLoading = false
+        snapshot = nil
+    }
+
+    private func refresh(_ session: AgentTabSession, requiresAuthority: Bool) {
+        // Keep the last committed view until the terminal barrier releases.
+        if session.terminalCommitInProgress {
+            if snapshot == nil { isLoading = true }
+            return
+        }
+        let readiness = session.qualifiedRestorationReadiness
+        guard session.hasLoadedPersistedState, !requiresAuthority || readiness.isAuthoritative else {
+            snapshot = nil
+            if case .failedBeforeConfiguration = readiness.creationState?.phase {
+                isLoading = false
+            } else {
+                isLoading = !readiness.isInterrupted && readiness.terminalFailure == nil
+            }
+            return
+        }
+        if isLoading { isLoading = false }
+        let updated = Self.makeSnapshot(session)
+        if snapshot != updated { snapshot = updated }
     }
 
     private static func makeSnapshot(_ session: AgentTabSession) -> Snapshot {
@@ -74,6 +108,13 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         return AgentTranscriptProjectionBuilder.maskForLocalDisplay(
             presentation, archivedBlocks: [], hiddenSourceIDs: hidden
         ).presentation.visibleRows
+    }
+}
+
+extension AgentSessionRuntimeStore.Writer {
+    var isRetainedTranscriptSource: Bool {
+        !scope.isAwaitingWorkspaceAdoption && scope.sessionRemovalDrains[ObjectIdentifier(session)] == nil
+            && currentCanonicalHost?.workspaceActivation?.retainedCarrierSessionID == identity.sessionID
     }
 }
 

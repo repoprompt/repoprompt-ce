@@ -14,6 +14,7 @@ struct AgentModeSidebarSessionBuilder {
     let authoritativeSessionIDByTabID: [UUID: UUID]
     let sessionIndex: [UUID: AgentSessionIndexEntry]
     let sessionListSortDates: [UUID: Date]
+    var foreignParents: [UUID: UUID] = [:]
     /// Owner-validated restoration baseline; while present it alone positions rows and headings (§5.4).
     let restoreBaseline: AgentSidebarRestoreBaseline?
     let mcpControlledTabIDs: Set<UUID>
@@ -318,7 +319,8 @@ struct AgentModeSidebarSessionBuilder {
         )
         let savedAt = sidebarSavedAt(for: tab, liveSession: metadataLiveSession, indexEntry: entry)
         let activityDate = Self.sidebarActivityDate(lastUserMessageAt: lastUserMessageAt, savedAt: savedAt)
-        let resolvedParentSessionID = metadataLiveSession?.parentSessionID ?? entry?.parentSessionID
+        let resolvedParentSessionID = metadataLiveSession?.parentSessionID ?? foreignParents[tab.id]
+            ?? (entry?.id == resolvedSessionID ? entry?.parentSessionID : nil)
         let isMCPControlled = mcpControlledTabIDs.contains(tab.id)
         let worktree = sidebarRowWorktree(liveSession: metadataLiveSession, entry: entry)
         let mergeAttention = sidebarRowWorktreeMergeAttention(liveSession: metadataLiveSession, entry: entry)

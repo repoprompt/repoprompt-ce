@@ -514,6 +514,12 @@ extension AgentModeViewModel {
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
             sessionIndex: currentIndex,
             sessionListSortDates: ownerValidatedSessionListSortDates,
+            foreignParents: Dictionary(cacheKey.tabMetadataSignatures.compactMap { signature -> (UUID, UUID)? in
+                guard workspaceID == sessionIndexOwner?.workspaceID,
+                      let id = signature.activeAgentSessionID, let parent = signature.foreignParentSessionID,
+                      authoritativeSessionIDByTabID[signature.tabID] == id else { return nil }
+                return (signature.tabID, parent)
+            }, uniquingKeysWith: { first, _ in first }),
             restoreBaseline: ownerValidatedSidebarRestoreBaseline,
             mcpControlledTabIDs: mcpControlledTabIDs,
             perfRecorder: perfRecorder

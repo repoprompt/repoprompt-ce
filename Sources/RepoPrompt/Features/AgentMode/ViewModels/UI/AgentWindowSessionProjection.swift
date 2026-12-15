@@ -121,9 +121,13 @@ final class AgentWindowSessionStore: ObservableObject {
     }
 
     @Published private(set) var current: AgentWindowSessionProjection?
+    @Published var readOnly: (tabID: UUID, transcript: AgentRunningSessionTranscript?)?
+    var releaseObservation: AnyCancellable?
 
     func detach() {
         if current != nil { current = nil }
+        releaseObservation = nil
+        if readOnly != nil { readOnly = nil }
         drafts = drafts.filter { !$0.value.1.text.isEmpty }
     }
 
@@ -133,6 +137,67 @@ final class AgentWindowSessionStore: ObservableObject {
 }
 
 extension AgentModeViewModel {
+    /// An exact retained writer can supply rows without granting any interactive actions.
+    /// Only absence permits the ordinary disk restoration path to acquire a local writer.
+    func presentRetainedTranscriptIfNeeded(tabID: UUID) -> Bool {
+        guard canonicalWorkspaceHostPreparation != nil, sessions[tabID] == nil,
+              let sessionID = explicitActiveSessionID(for: tabID) else { return false }
+        let resolution = runtimeSessionStore.resolveWriter(sessionID: sessionID)
+        let blocked = AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID)
+        if case .unavailable(.absent) = resolution, !blocked { return false }
+        guard let owner = sessionIndexOwner, let manager = workspaceManager
+        else {
+            ui.sharedSession.readOnly = (tabID, nil)
+            return true
+        }
+        let readerScope = runtimeSessionStore.id
+        let generation = sessionActivationGeneration
+        let isCurrent: @MainActor () -> Bool = { [weak self, weak manager] in
+            guard let self, let manager, !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+                  sessionActivationGeneration == generation, runtimeSessionStore.id == readerScope, sessionIndexStore.isOwnerCurrent(owner),
+                  manager.activeWorkspaceID == owner.workspaceID, currentTabID == tabID else { return false }
+            let carriers = manager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID])
+            guard carriers.count == 1, let carrier = carriers.first else { return false }
+            return carrier.workspaceID == owner.workspaceID && carrier.stashedTabID == nil
+                && carrier.tab.id == tabID && carrier.tab.activeAgentSessionID == sessionID
+        }
+        guard isCurrent() else {
+            ui.sharedSession.readOnly = (tabID, nil)
+            return true
+        }
+        if blocked {
+            ui.sharedSession.readOnly = (tabID, nil)
+            guard AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) else { return true }
+            Task { [weak self] in
+                guard await AgentSessionDeletionRegistry.shared.waitForDeletionAttemptToSettle(sessionID: sessionID) == nil,
+                      isCurrent() else { return }
+                self?.onTabChanged(tabID)
+            }
+            return true
+        }
+        guard case let .unique(writer) = resolution, writer.scope !== runtimeSessionStore,
+              writer.binding.tabID == tabID, writer.session.tabID == tabID, owner.workspaceID == writer.identity.workspaceID,
+              writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == sessionID
+        else {
+            ui.sharedSession.readOnly = (tabID, nil)
+            return true
+        }
+        // Retirement can release the claim while this tab remains selected. Only confirmed
+        // absence permits re-entry into normal disk hydration, never another live incarnation.
+        ui.sharedSession.releaseObservation = runtimeSessionStore.store.writerRunStateChanges.sink { [weak self, weak scope = writer.scope] ids in
+            guard ids.contains(sessionID), scope?.isRetiring != false, let self, isCurrent(),
+                  !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
+                  case .unavailable(.absent) = runtimeSessionStore.resolveWriter(sessionID: sessionID) else { return }
+            onTabChanged(tabID)
+        }
+        let transcript = writer.isRetainedTranscriptSource ? AgentRunningSessionTranscript(
+            writer: writer, title: manager.composeTab(with: tabID)?.name ?? "Agent Session",
+            carrierChanges: manager.$workspaces.dropFirst().map { _ in () }.eraseToAnyPublisher(), selectionIsCurrent: isCurrent
+        ) : nil
+        ui.sharedSession.readOnly = (tabID, transcript)
+        return true
+    }
+
     func presentSharedSessionIfNeeded(tabID: UUID) -> Bool {
         guard canonicalWorkspaceHostPreparation != nil, sessions[tabID] == nil,
               let sessionID = explicitActiveSessionID(for: tabID),

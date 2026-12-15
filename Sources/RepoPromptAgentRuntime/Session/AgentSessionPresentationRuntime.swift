@@ -14,6 +14,31 @@ package enum AgentSessionHydrationProjection {
     case restored(AgentSessionIndexEntry)
 }
 
+package extension AgentSessionRuntimeStore {
+    /// Store-wide invalidation for readers that have no presentation attachment to the writer.
+    internal struct WriterChanges {
+        fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
+        fileprivate var pending: Set<UUID> = []
+    }
+
+    var writerRunStateChanges: AnyPublisher<Set<UUID>, Never> {
+        writerChanges.subject.eraseToAnyPublisher()
+    }
+
+    /// Deliver after synchronous replacement/rebinding has finished, including both sides of a conflict.
+    func invalidateWriterRunState(sessionID: UUID) {
+        let schedule = writerChanges.pending.isEmpty
+        writerChanges.pending.insert(sessionID)
+        guard schedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let changed = writerChanges.pending
+            writerChanges.pending = []
+            writerChanges.subject.send(changed)
+        }
+    }
+}
+
 /// Optional exact-object presentation attachment. This is not a writer registration or a run
 /// lifecycle owner: detach only stops projections. Runtime activity is updated even when no
 /// presenter exists, and a late detach token cannot disconnect a newer presenter.
@@ -419,5 +444,28 @@ package final class AgentSessionPresentationRuntime {
                 else { detachedSink?.turnFailed(session, error) }
             }
         )
+    }
+}
+
+package extension AgentSessionRuntimeStore {
+    internal typealias IndexCommits = PassthroughSubject<(WriterIdentity, AgentSessionIndexEntry), Never>
+
+    internal func publishIndexCommit(_ receipt: AgentSessionSaveRuntime.Receipt, writer: Writer, count: Int) {
+        let payload = receipt.payload
+        guard receipt.writerIdentity == writer.identity, receipt.binding == writer.restoration,
+              payload.id == writer.identity.sessionID, payload.workspaceID == writer.identity.workspaceID,
+              payload.composeTabID == writer.binding.tabID,
+              indexedWriter(workspaceID: writer.identity.workspaceID, sessionID: payload.id)?.identity == writer.identity else { return }
+        indexCommits.send((writer.identity, AgentSessionRestoreSupport.buildSidebarIndexEntry(
+            from: payload, tabID: writer.binding.tabID, name: payload.name, itemCount: count
+        )))
+    }
+
+    func observeIndexCommits(_ receive: @escaping (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AnyCancellable {
+        indexCommits.sink { [weak self] identity, entry in
+            // A previous subscriber can synchronously replace the binding.
+            guard self?.indexedWriter(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
+            receive(identity, entry)
+        }
     }
 }

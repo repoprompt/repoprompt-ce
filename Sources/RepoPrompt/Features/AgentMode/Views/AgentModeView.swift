@@ -120,7 +120,14 @@ struct AgentModeView: View {
                     max: sidebarMaxWidth
                 )
             } detail: {
-                if let projection = sharedSession.current, projection.tabID == currentTabID {
+                if let selection = sharedSession.readOnly, selection.tabID == currentTabID {
+                    if let transcript = selection.transcript {
+                        AgentRunningSessionTranscriptView(transcript: transcript, windowID: windowState.windowID, isSheet: false)
+                            .id(transcript.id)
+                    } else {
+                        ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
+                    }
+                } else if let projection = sharedSession.current, projection.tabID == currentTabID {
                     AgentSharedSessionView(
                         projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
                     )

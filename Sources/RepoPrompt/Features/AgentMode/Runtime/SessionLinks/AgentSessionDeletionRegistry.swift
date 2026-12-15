@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
@@ -67,6 +68,12 @@ final class AgentSessionDeletionRegistry {
     }
 
     private var statesBySession: [UUID: State] = [:]
+    private let committed = PassthroughSubject<UUID, Never>()
+
+    func observeDeletion(of sessionID: UUID, action: @escaping @MainActor () -> Void) -> AnyCancellable {
+        committed.filter { $0 == sessionID }.sink { _ in action() }
+    }
+
     /// Every admitted physical deletion, including overlaps and retries of an already-committed UUID.
     private var activeAttemptIDsBySession: [UUID: Set<UUID>] = [:]
     /// Shared completion for committed cleanup. Duplicate commit callers await the same authority/store work.
@@ -201,6 +208,7 @@ final class AgentSessionDeletionRegistry {
         // will observe `.committed`, abandon/revoke their own work, and therefore cannot deadlock the
         // observer that is waiting to invalidate the same UUID process-wide.
         resumeSettlementWaiters(for: token.sessionID)
+        committed.send(token.sessionID)
         #if DEBUG
             logTransition("committed", sessionID: token.sessionID)
         #endif

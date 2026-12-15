@@ -12,9 +12,10 @@ struct AgentRunningSessionTranscriptSheet: ViewModifier {
     }
 }
 
-private struct AgentRunningSessionTranscriptView: View {
+struct AgentRunningSessionTranscriptView: View {
     @ObservedObject var transcript: AgentRunningSessionTranscript
     let windowID: Int
+    var isSheet = true
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -32,14 +33,16 @@ private struct AgentRunningSessionTranscriptView: View {
                     Text(status(for: state))
                         .foregroundStyle(.secondary)
                 }
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+                if isSheet {
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
             }
             .padding()
             Divider()
             AgentSessionTranscriptRows(transcript: transcript, windowID: windowID)
         }
-        .frame(minWidth: 540, idealWidth: 760, minHeight: 340, idealHeight: 600)
+        .frame(minWidth: isSheet ? 540 : nil, idealWidth: isSheet ? 760 : nil, minHeight: isSheet ? 340 : nil, idealHeight: isSheet ? 600 : nil)
     }
 
     private func status(for state: AgentSessionRunState) -> String {

@@ -1566,6 +1566,13 @@ extension AgentModeViewModel {
     ) {
         guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         cancelSessionIndexRefresh()
+        peerIndexObservation = nil
+        pendingPeerBindings.removeAll()
+        if owner.workspaceID != nil {
+            peerIndexObservation = runtimeSessionStore.store.observeIndexCommits { [weak self] identity, entry in
+                self?.receivePeerIndexEntry(entry, from: identity, owner: owner)
+            }
+        }
         sessionIndexStore.installOwner(owner, workspace: workspace)
         lastSidebarContentFingerprint = nil
         #if DEBUG
@@ -1582,6 +1589,48 @@ extension AgentModeViewModel {
                 )
             }
         #endif
+    }
+
+    private func receivePeerIndexEntry(
+        _ entry: AgentSessionIndexEntry, from identity: AgentSessionRuntimeStore.WriterIdentity, owner: SessionIndexOwner
+    ) {
+        guard identity.workspaceID == owner.workspaceID, identity.scopeID != runtimeSessionStore.id,
+              !hasDetachedClosingPresentation, !hasPreparedForWindowClose, sessionIndexStore.isOwnerCurrent(owner),
+              let manager = workspaceManager, manager.activeWorkspaceID == owner.workspaceID,
+              !sessionIndexStore.sessionIndexLocalRemovals.contains(entry.id),
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: entry.id),
+              ownerValidatedSessionIndex[entry.id].map({ $0.tabID == entry.tabID }) != false else { return }
+        pendingPeerBindings[entry.tabID] = nil
+        let carriers = manager.sessionCarriers(sessionIDs: [entry.id], tabIDs: [entry.tabID])
+        guard carriers.count <= 1 else { return }
+        if let carrier = carriers.first {
+            guard carrier.workspaceID == owner.workspaceID, carrier.tab.id == entry.tabID else { return }
+            if carrier.tab.activeAgentSessionID == nil, entry.parentSessionID != nil {
+                // A new carrier may be absent, but an existing empty tab must first confirm its
+                // binding. Keep only its latest receipt and wait for the indexed publication.
+                pendingPeerBindings[entry.tabID] = manager.$workspaces.dropFirst().map { _ in () }
+                    .receive(on: DispatchQueue.main)
+                    .filter { [weak manager] in
+                        guard let tab = manager?.uniqueSessionCarrier(tabID: entry.tabID)?.tab else { return true }
+                        return tab.activeAgentSessionID != nil
+                    }
+                    .prefix(1).sink { [weak self] in
+                        guard let self, sessionIndexStore.isOwnerCurrent(owner) else { return }
+                        pendingPeerBindings[entry.tabID] = nil
+                        guard workspaceManager?.uniqueSessionCarrier(tabID: entry.tabID)?.tab.activeAgentSessionID == entry.id else { return }
+                        switch runtimeSessionStore.resolveWriter(sessionID: entry.id) {
+                        case .unavailable(.absent): break
+                        case let .unique(writer) where writer.identity == identity: break
+                        default: return
+                        }
+                        receivePeerIndexEntry(entry, from: identity, owner: owner)
+                    }
+                return
+            }
+            guard carrier.tab.activeAgentSessionID == entry.id else { return }
+        }
+        guard sessions[entry.tabID] == nil else { return }
+        sessionIndexStore.applyLocalUpsert(entry)
     }
 
     func publishSessionIndexReplacement(

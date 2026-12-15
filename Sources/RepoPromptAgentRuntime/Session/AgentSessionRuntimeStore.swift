@@ -256,9 +256,37 @@ package final class AgentSessionRuntimeStore {
     }
 
     private var scopes: [UUID: WeakScope] = [:]
+    // Only index membership. The installed session remains the sole source of run state.
+    private var scopeIDsBySessionID: [UUID: Set<UUID>] = [:]
+    var writerChanges = WriterChanges()
+
+    private func removeScope(_ id: UUID, from sessionID: UUID) {
+        scopeIDsBySessionID[sessionID]?.remove(id)
+        if scopeIDsBySessionID[sessionID]?.isEmpty == true { scopeIDsBySessionID.removeValue(forKey: sessionID) }
+        invalidateWriterRunState(sessionID: sessionID)
+    }
 
     /// Retain the executable owner, not merely the weak writer census, through recovery.
     private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
+
+    func indexedWriter(workspaceID: UUID, sessionID: UUID) -> Writer? {
+        guard let ids = scopeIDsBySessionID[sessionID],
+              case let .unique(writer) = resolveWriter(
+                  sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: ids.compactMap { scopes[$0] }
+              ), deletionStatus(sessionID) == .live else { return nil }
+        return writer
+    }
+
+    package func foreignParent(workspaceID: UUID, tabID: UUID, sessionID: UUID, excluding scopeID: UUID) -> UUID? {
+        guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+              writer.scope.id != scopeID, writer.binding.tabID == tabID, writer.session.tabID == tabID,
+              !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
+              writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
+              laneArchiveTargets[sessionID] == nil, writer.session.parentSessionID != sessionID else { return nil }
+        return writer.session.parentSessionID
+    }
+
+    let indexCommits = IndexCommits()
 
     package func retainDrain(_ drain: AgentSessionHostDrainRuntime, for scope: Scope) {
         precondition(drainingHosts[scope.id] == nil)
@@ -365,8 +393,14 @@ package final class AgentSessionRuntimeStore {
         #if DEBUG
             test_onWriterResolution?()
         #endif
+        return resolveWriter(sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID, candidates: scopes.values)
+    }
+
+    private func resolveWriter(
+        sessionID: UUID, expectedWorkspaceID: UUID?, candidates: some Sequence<WeakScope>
+    ) -> WriterResolution {
         var match: (Scope, AgentTabSession)?
-        for reference in scopes.values {
+        for reference in candidates {
             #if DEBUG
                 test_onWriterScopeVisit?()
             #endif
@@ -562,6 +596,13 @@ package final class AgentSessionRuntimeStore {
 
         deinit {
             detachedNotificationCleanup?()
+            let ids = Array(incarnations.sessionIDs)
+            guard !ids.isEmpty else { return }
+            DispatchQueue.main.async { [weak store, id] in
+                for sessionID in ids {
+                    store?.removeScope(id, from: sessionID)
+                }
+            }
         }
 
         package lazy var turnTiming = AgentSessionTurnTimingRuntime(presentation: presentation)
@@ -630,6 +671,7 @@ package final class AgentSessionRuntimeStore {
             // No successor can start in this scope. Park only user-queued turns before
             // cancellation or a failed run can strand them behind the drain's start barrier.
             for session in sessions.values {
+                presentation.transcriptSnapshotChanged(session)
                 let drafts = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
                 let changed = drafts != session.composerState.recoveredQueue
                 session.composerState.retire(with: drafts)
@@ -802,11 +844,23 @@ package final class AgentSessionRuntimeStore {
         }
 
         fileprivate func updateLiveSessionBindingIndex(tabID: UUID) {
+            if let previous = incarnations.claim(for: tabID)?.sessionID {
+                incarnations.remove(tabID: tabID)
+                if incarnations.tabIDs(for: previous).isEmpty {
+                    store.removeScope(id, from: previous)
+                } else {
+                    store.invalidateWriterRunState(sessionID: previous)
+                }
+            }
             guard let session = sessions[tabID] else {
                 incarnations.remove(tabID: tabID)
                 return
             }
             incarnations.install(tabID: tabID, sessionID: session.activeAgentSessionID)
+            if let sessionID = session.activeAgentSessionID {
+                store.scopeIDsBySessionID[sessionID, default: []].insert(id)
+                store.invalidateWriterRunState(sessionID: sessionID)
+            }
             noteSettlementChanged()
         }
     }
