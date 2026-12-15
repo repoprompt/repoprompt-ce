@@ -268,25 +268,29 @@ final class DockMenuTests: XCTestCase {
     }
 
     func testDockCommandCenterRequestCanBeServedBeforeAnyWorkspaceSceneAppears() throws {
-        let center = CommandCenterWindowOpener(isEnabled: { true })
+        let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
         var opens = 0
+        var workspaces = 0
+        func installActions() {
+            opener.installSceneActions(openMainWindow: { _ in workspaces += 1 }, openCommandCenter: { opens += 1 })
+        }
         let controller = DockMenuController(
             activateApplication: {},
             requestNewWindow: { XCTFail("Command Center should not open a workspace") },
-            requestCommandCenter: { center.show() },
+            requestCommandCenter: { opener.commandCenter.show() },
             commandCenterEnabled: { true }
         )
         let item = try XCTUnwrap(controller.makeMenu().items.last)
         let action = try XCTUnwrap(item.action)
         XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: nil))
         XCTAssertEqual(opens, 0)
-        center.install { opens += 1 }
+        installActions()
         XCTAssertEqual(opens, 1)
-        center.install { opens += 1 }
+        installActions()
         XCTAssertEqual(opens, 1)
         XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: nil))
         XCTAssertEqual(opens, 2)
-        XCTAssertFalse(AppWindowOpener.shared.isAvailable)
+        XCTAssertEqual(workspaces, 0)
     }
 
     func testDockRequestsQueueUntilOpenerIsInstalled() throws {

@@ -52,7 +52,7 @@ final class RestoredWorkspaceWindow: NSWindow {
 @MainActor
 final class AppWindowOpener: ObservableObject {
     static let shared = AppWindowOpener()
-    let commandCenter = CommandCenterWindowOpener()
+    let commandCenter: CommandCenterWindowOpener
 
     /// Unclaimed intents older than this are discarded so a failed open cannot tag a later window.
     nonisolated static let pendingIntentLifetime: Duration = .seconds(20)
@@ -81,8 +81,15 @@ final class AppWindowOpener: ObservableObject {
                 fontScale: .shared
             )
         }
-        install { openWindow(id: "main", value: $0) }
-        commandCenter.install { openWindow(id: "command-center") }
+        installSceneActions(
+            openMainWindow: { openWindow(id: "main", value: $0) },
+            openCommandCenter: { openWindow(id: "command-center") }
+        )
+    }
+
+    func installSceneActions(openMainWindow: @escaping (UUID) -> Void, openCommandCenter: @escaping () -> Void) {
+        install(openMainWindow: openMainWindow)
+        commandCenter.install(openCommandCenter)
     }
 
     /// SwiftUI's scene opener has no background ordering option. Attach and place the
@@ -116,7 +123,9 @@ final class AppWindowOpener: ObservableObject {
     private var pendingIntents: [UUID: PendingIntent] = [:]
     private let clock = ContinuousClock()
 
-    private init() {}
+    private init() {
+        commandCenter = CommandCenterWindowOpener()
+    }
 
     /// Installs the openWindow action from a SwiftUI view.
     /// MainWindowCommands supports zero-window startup; WindowContentView also installs on appearance.
@@ -209,6 +218,10 @@ final class AppWindowOpener: ObservableObject {
     }
 
     #if DEBUG
+        init(commandCenter: CommandCenterWindowOpener) {
+            self.commandCenter = commandCenter
+        }
+
         func resetForTesting() {
             openMainWindowImpl = nil
             restoreContent = nil
