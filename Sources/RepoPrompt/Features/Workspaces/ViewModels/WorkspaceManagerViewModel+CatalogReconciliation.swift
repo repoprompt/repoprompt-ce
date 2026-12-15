@@ -752,9 +752,33 @@ extension WorkspaceManagerViewModel {
                 bumpStateVersion(for: workspaceID)
             }
         }
+        presentAdoptedHostContextCommits(lifecycleProjection?.adoptedHostContextTabs ?? [])
         // Projection-issue recovery is scoped by witness at `applyDomainWorkspaceCatalog`.
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
         return true
+    }
+
+    /// An independent host committed these tabs' prompt and selection canonically. The stored model
+    /// already holds them; fence the selection and refresh a presented tab's live editor and file
+    /// UI so the window's next capture cannot snapshot the pre-commit state back over the commit.
+    func presentAdoptedHostContextCommits(_ identities: Set<WorkspaceSelectionIdentity>) {
+        for identity in identities {
+            guard let tab = composeTab(for: identity) else { continue }
+            selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
+            guard !isSwitchingWorkspace, let active = activeWorkspace, active.id == identity.workspaceID,
+                  promptViewModel.activeComposeTabID == identity.tabID
+            else { continue }
+            promptViewModel.refreshComposeTabsFromWorkspace(active, syncPromptTextFor: identity.tabID)
+            Task { @MainActor [weak self] in
+                guard let self, let current = composeTab(for: identity), current.selection == tab.selection,
+                      activeWorkspaceID == identity.workspaceID, promptViewModel.activeComposeTabID == identity.tabID
+                else { return }
+                beginApplyingTabContext(forTabID: identity.tabID)
+                await applyComposeTabState(current)
+                selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(current.selection, for: identity)
+                endApplyingTabContext(forTabID: identity.tabID)
+            }
+        }
     }
 
     /// Apply the window's tab selection after document and carrier reconciliation. This is a
