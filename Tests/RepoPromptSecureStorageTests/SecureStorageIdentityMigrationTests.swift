@@ -334,7 +334,7 @@ final class SecureStorageIdentityMigrationTests: XCTestCase {
         XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
             phase: .disabled,
             after: .absent,
-            hasLegacyFootprint: { false },
+            legacyFootprint: { .absent },
             hasSuccessorCredentials: { XCTFail("No legacy state to conflict with")
                 return true
             }
@@ -345,8 +345,8 @@ final class SecureStorageIdentityMigrationTests: XCTestCase {
         XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
             phase: nil,
             after: .absent,
-            hasLegacyFootprint: { XCTFail("Invalid phase")
-                return false
+            legacyFootprint: { XCTFail("Invalid phase")
+                return .absent
             },
             hasSuccessorCredentials: { XCTFail("Invalid phase")
                 return false
@@ -360,9 +360,9 @@ final class SecureStorageIdentityMigrationTests: XCTestCase {
                 XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
                     phase: .disabled,
                     after: outcome,
-                    hasLegacyFootprint: {
+                    legacyFootprint: {
                         if case .preparing = outcome { XCTFail("Preparing journal already establishes legacy state") }
-                        return true
+                        return .legacyCredentials
                     },
                     hasSuccessorCredentials: { hasSuccessorCredentials }
                 ), hasSuccessorCredentials ? .conflict : .needsPreparer)
@@ -370,17 +370,29 @@ final class SecureStorageIdentityMigrationTests: XCTestCase {
         }
     }
 
+    func testSuccessorNeverRecommendsNewPreparationForUnresolvedBridge() {
+        for hasCredentials in [true, false] {
+            XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+                phase: .disabled,
+                after: .absent,
+                legacyFootprint: { .unresolvedMigration },
+                hasSuccessorCredentials: { hasCredentials }
+            ), hasCredentials ? .conflict : .unresolvedMigration)
+        }
+        XCTAssertTrue(SecureStorageIdentityMigrationBootstrap.successorUnresolvedMigrationMessage.contains("support"))
+    }
+
     func testSuccessorFootprintProbeFailurePropagates() {
         XCTAssertThrowsError(try SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
             phase: .disabled,
             after: .absent,
-            hasLegacyFootprint: { throw TestStateError.failed },
+            legacyFootprint: { throw TestStateError.failed },
             hasSuccessorCredentials: { false }
         ))
         XCTAssertThrowsError(try SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
             phase: .disabled,
             after: .preparing,
-            hasLegacyFootprint: { false },
+            legacyFootprint: { .absent },
             hasSuccessorCredentials: { throw TestStateError.failed }
         ))
     }

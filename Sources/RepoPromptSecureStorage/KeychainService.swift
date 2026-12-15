@@ -664,8 +664,32 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
     static let appleDevelopmentDebugServiceNamePrefix = "com.repoprompt.ce.debug.apple-development."
 
     static let officialV2Shared = KeychainService(serviceName: officialV2ServiceName)
-    static let successorShared = KeychainService(serviceName: successorServiceName)
     static let debugShared = KeychainService(serviceName: debugServiceName)
+
+    /// A clean install trusts only the successor. The two-principal bridge
+    /// remains exclusive to authenticated migrations.
+    static func standaloneSuccessor(
+        bundleURL: URL,
+        secItemClient: SecItemClient = SystemSecItemClient(),
+        itemAccessProvider: SecKeychainItemAccessProvider = SystemSecKeychainItemAccessProvider()
+    ) throws -> KeychainService {
+        let requirement = RuntimeCodeSigningPolicy.successorDeveloperIDRequirement
+        let application = TrustedApplicationCodeRequirement(
+            descriptionPath: bundleURL.path,
+            codeURL: bundleURL,
+            requirementSource: requirement
+        )
+        return try KeychainService(
+            serviceName: successorServiceName,
+            secItemClient: secItemClient,
+            itemCreationAttributeProvider: TrustedApplicationsKeychainAttributeProvider(
+                descriptor: "RepoPrompt CE secure storage",
+                applications: [application]
+            ),
+            itemAccessValidator: ClassicKeychainACLValidator(requirementSources: [requirement]),
+            itemAccessProvider: itemAccessProvider
+        )
+    }
 
     static func appleDevelopmentDebugServiceName(teamIdentifier: String) -> String {
         let normalizedTeamIdentifier = teamIdentifier.lowercased()
@@ -705,9 +729,18 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
         return "\(identityMigrationBridgeServiceNamePrefix)\(attemptIdentifier)"
     }
 
+    enum LegacyMigrationFootprint: Equatable {
+        case absent
+        case legacyCredentials
+        case unresolvedMigration
+    }
+
     /// The classic search list is also the scope used by legacy and bridge reads.
     /// An attribute search can see service names without reading password data.
-    static func hasLegacyMigrationFootprint(secItemClient: SecItemClient = SystemSecItemClient()) throws -> Bool {
+    static func legacyMigrationFootprint(
+        secItemClient: SecItemClient = SystemSecItemClient()
+    ) throws -> LegacyMigrationFootprint {
+        var footprint = LegacyMigrationFootprint.absent
         let records = try migrationMetadata(secItemClient: secItemClient)
         for record in records {
             let attribute = record[kSecAttrService as String]
@@ -720,14 +753,18 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
                 // RepoPrompt service names are ASCII. Unrelated records can omit the attribute.
                 continue
             }
-            if service == legacyCanonicalServiceName || service == officialV2ServiceName
-                || service == identityMigrationLegacyStateServiceName
+            // With no readable journal a new preparation could discard the
+            // binding to a newer bridge. Check every record regardless of order.
+            if service == identityMigrationLegacyStateServiceName
                 || service.hasPrefix(identityMigrationBridgeServiceNamePrefix)
             {
-                return true
+                return .unresolvedMigration
+            }
+            if service == legacyCanonicalServiceName || service == officialV2ServiceName {
+                footprint = .legacyCredentials
             }
         }
-        return false
+        return footprint
     }
 
     static func hasSuccessorCredentials(secItemClient: SecItemClient = SystemSecItemClient()) throws -> Bool {
@@ -796,10 +833,27 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
         return try body()
     }
 
-    private func query(_ values: [String: Any], accessMode: KeychainAccessMode) -> [String: Any] {
+    private func query(
+        _ values: [String: Any],
+        accessMode: KeychainAccessMode,
+        validatedItem: AnyObject? = nil
+    ) -> [String: Any] {
         var query = values
         query.merge(itemIdentityAttributes) { _, replacement in replacement }
-        if accessMode.isNonInteractive {
+        if let validatedItem {
+            // A same-named item in another Keychain has not been authenticated.
+            query[kSecMatchItemList as String] = [validatedItem]
+        }
+        if itemAccessValidator != nil {
+            query[kSecUseDataProtectionKeychain as String] = false
+            if accessMode.isNonInteractive {
+                // A skipped item is indistinguishable from a missing item, and
+                // kSecUseAuthenticationUISkip is only valid for lookup queries.
+                let context = LAContext()
+                context.interactionNotAllowed = true
+                query[kSecUseAuthenticationContext as String] = context
+            }
+        } else if accessMode.isNonInteractive {
             query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip
         }
         return query
@@ -915,19 +969,20 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
                 throw KeychainError.invalidData
             }
 
-            if itemAccessValidator != nil {
-                do {
-                    try validateExistingItem(for: key, accessMode: accessMode)
-                } catch KeychainError.itemNotFound {
-                    // The atomic add below establishes the ACL for a new item.
-                }
+            let validatedItem: AnyObject?
+            do {
+                validatedItem = try validateExistingItem(for: key, accessMode: accessMode)
+            } catch KeychainError.itemNotFound {
+                // An item that appears after this lookup has an unknown ACL.
+                // Let the atomic add report a duplicate without updating it.
+                return try add(data, for: key, accessMode: accessMode)
             }
 
             let itemQuery = query([
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
                 kSecAttrAccount as String: key
-            ], accessMode: accessMode)
+            ], accessMode: accessMode, validatedItem: validatedItem)
 
             let attributes: [String: Any] = [
                 kSecValueData as String: data
@@ -1004,14 +1059,14 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
         accessMode: KeychainAccessMode = .interactive
     ) throws -> String {
         let data = try withLock {
-            try validateExistingItem(for: key, accessMode: accessMode)
+            let validatedItem = try validateExistingItem(for: key, accessMode: accessMode)
             let itemQuery = query([
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
                 kSecAttrAccount as String: key,
                 kSecReturnData as String: true,
                 kSecMatchLimit as String: kSecMatchLimitOne
-            ], accessMode: accessMode)
+            ], accessMode: accessMode, validatedItem: validatedItem)
 
             var result: AnyObject?
             let status = secItemClient.copyMatching(itemQuery as CFDictionary, &result)
@@ -1046,10 +1101,15 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: serviceName,
                 kSecAttrAccount as String: key
-            ], accessMode: accessMode)
+            ], accessMode: accessMode, validatedItem: validatedItem)
 
             let status = secItemClient.delete(itemQuery as CFDictionary)
-            if status == errSecSuccess || status == errSecItemNotFound { return }
+            if status == errSecSuccess || status == errSecItemNotFound {
+                if validatedItem != nil {
+                    try confirmDeletion(for: key, accessMode: accessMode)
+                }
+                return
+            }
 
             // SecItemDelete's classic-password safety guard compares descriptive
             // basenames, not code requirements. Older migration ACLs described the
@@ -1074,15 +1134,18 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
                 throw Self.keychainError(for: recoveryStatus)
             }
 
-            // Never follow a replacement item with another delete. The held
-            // reference may have become stale, or another matching item may remain.
-            // Confirm absence without reading any value before clearing UI state.
-            do {
-                _ = try lookupItemReference(for: key, accessMode: accessMode)
-            } catch KeychainError.itemNotFound {
-                return
-            }
-            throw KeychainError.deletionNotConfirmed
+            try confirmDeletion(for: key, accessMode: accessMode)
         }
+    }
+
+    /// The authenticated reference may have gone stale or another matching item
+    /// may remain. Confirm absence without reading or deleting the replacement.
+    private func confirmDeletion(for key: String, accessMode: KeychainAccessMode) throws {
+        do {
+            _ = try lookupItemReference(for: key, accessMode: accessMode)
+        } catch KeychainError.itemNotFound {
+            return
+        }
+        throw KeychainError.deletionNotConfirmed
     }
 }

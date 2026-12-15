@@ -123,6 +123,18 @@ without requesting password data. The legacy canonical service, the official V2 
 journal service, and any attempt-scoped bridge entries all require migration recovery. A
 preparing journal or an error inspecting Keychain state also blocks standalone storage.
 
+Standalone entries require a decrypt ACL containing only the successor Developer ID
+requirement. A read, update, or deletion targets the item whose ACL was checked. If a save
+finds no item, it attempts an atomic add. A concurrent insertion cannot turn that add into an
+update. Deletion verifies that no matching item remains, without reading or removing a
+replacement. The migration bridge continues to require both Developer ID identities.
+
+The previous official preparer copies from the V2 service. For older canonical credentials,
+review **Legacy secure storage repair** in the previous official app’s Settings and import
+the intended entries before returning to the successor. When a journal or bridge entry is
+visible but the journal cannot be resolved, contact support before running the preparer.
+Starting another migration from V2 could leave newer bridge values behind.
+
 This check covers the current classic Keychain search list. It cannot establish the history of
 an account or inspect a disconnected Keychain. If a committed bridge and standalone successor
 credentials are both visible at launch, the app pauses storage and update installation for
