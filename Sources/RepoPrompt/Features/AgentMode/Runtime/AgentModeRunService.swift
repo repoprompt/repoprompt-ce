@@ -200,18 +200,21 @@ final class AgentModeRunService {
         if session.mcpControlContext != nil, session.lastTerminalCommitRevision != nil {
             guard case .accepted = session.runLifecycle.lastTerminalPublicationResult else { return .refused(writer) }
         }
+        func queueAllowsAdoption() -> Bool {
+            listener.allowsAdoption(over: session.pendingInstructions, after: session.lastTerminalCommitRevision?.commitID)
+        }
         guard !Task.isCancelled, listener.isCurrent(), fence.permitsStart(of: session),
               listener.pendingProviderTurnID == turnID, listener.subscription == nil,
               listener.runtimeFailure == nil,
               !session.runLifecycle.terminalCommitInProgress,
               !session.runState.isActive, session.agentTask == nil,
-              session.pendingInstructions.isEmpty, session.operationAdmissionFailureMessage == nil
+              queueAllowsAdoption(), session.operationAdmissionFailureMessage == nil
         else { return listener.subscription != nil ? .accepted : .refused(writer) }
         let prepared = await writer.scope.mcp.prepareClaudeProviderEpoch(command: command, fence: fence)
         if let refusal = admissionRefusal() { return refusal }
         guard prepared, !Task.isCancelled, listener.isCurrent(), fence.permitsStart(of: session),
               listener.pendingProviderTurnID == turnID, listener.subscription == nil, listener.runtimeFailure == nil,
-              !session.runState.isActive, session.agentTask == nil, session.pendingInstructions.isEmpty,
+              !session.runState.isActive, session.agentTask == nil, queueAllowsAdoption(),
               session.operationAdmissionFailureMessage == nil
         else { return listener.subscription != nil ? .accepted : .refused(writer) }
         return claudeRunner.adoptProviderTurn(session: session, listener: listener, turnID: turnID) ? .accepted : .refused(writer)

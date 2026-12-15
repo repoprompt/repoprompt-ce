@@ -420,7 +420,7 @@ final class ClaudeAgentModeCoordinator {
         listener.onBusyChanged = { [weak self, weak session, weak listener] in
             guard let self, let session, let listener else { return }
             if listener.isBusy, session.activeRunOwnership == nil {
-                session.mcpFollowUpRunPending = true
+                session.markClaudeProviderTurnPending()
             }
             hostCapabilities.requestUIRefresh(session, false)
         }
@@ -428,7 +428,7 @@ final class ClaudeAgentModeCoordinator {
             guard let self, let session, let listener else { return }
             let fence = AgentRunStartStopFence(session: session)
             if session.activeRunOwnership == nil {
-                session.mcpFollowUpRunPending = true
+                session.markClaudeProviderTurnPending()
                 hostCapabilities.requestUIRefresh(session, false)
             }
             let installation = listener.installationWitness
@@ -616,14 +616,21 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
-    func bindingQuietDeclarationObservations(
+    func bindingTerminalObservations(
         _ binding: AgentRunTerminalSessionBinding, session: AgentTabSession,
         owner: AgentRunOwnership, runID: UUID
     ) -> AgentRunTerminalSessionBinding {
+        var binding = binding
+        if let listener = controllerListeners[session.tabID] {
+            let installation = listener.installationWitness
+            binding.hooks.deferQueuedFollowUp = { [weak listener, weak session] revision in
+                guard let listener, let session, listener.hasInstallation(installation), revision.ownership == owner else { return false }
+                return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
+            }
+        }
         #if DEBUG
             if session.test_flushQuietToolObservations != nil { return binding }
         #endif
-        var binding = binding
         binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
             guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
                   session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,

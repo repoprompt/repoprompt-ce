@@ -148,7 +148,11 @@ package final class ClaudeControllerEventListener {
     private var controllerID: ObjectIdentifier?
     private var generation: UInt64?
     package private(set) var subscription: ClaudeAttemptEventSubscription?
-    package private(set) var pendingProviderTurnID: UUID?
+    package private(set) var pendingProviderTurnID: UUID? {
+        didSet { deferredQueue = nil }
+    }
+
+    private var deferredQueue: (installation: UUID, commitID: UUID, instructions: [AgentRunPendingInstruction])?
     private var handoff: [NativeAgentRuntimeEvent] = []
     package private(set) var providerTurnIDs: Set<UUID> = []
     package var runtimeFailure: String?
@@ -183,6 +187,21 @@ package final class ClaudeControllerEventListener {
 
     package func hasInstallation(_ id: UUID) -> Bool {
         installationID == id
+    }
+
+    /// Only the provider turn waiting on this publication may run ahead of these instructions.
+    /// Keep the whole queue in place, including its first draft, until that turn settles.
+    package func deferFollowUps(_ instructions: [AgentRunPendingInstruction], after commitID: UUID) -> Bool {
+        guard publishingSubscription != nil, subscription == nil, pendingProviderTurnID != nil,
+              adoptionTask?.isCancelled == false, runtimeFailure == nil, isCurrent() else { return false }
+        deferredQueue = (installationID, commitID, instructions)
+        return true
+    }
+
+    package func allowsAdoption(over instructions: [AgentRunPendingInstruction], after commitID: UUID?) -> Bool {
+        guard let deferredQueue else { return instructions.isEmpty }
+        return deferredQueue.installation == installationID && deferredQueue.commitID == commitID
+            && deferredQueue.instructions == instructions
     }
 
     package func awaitTerminalPublication() async {

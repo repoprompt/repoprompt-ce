@@ -41,6 +41,8 @@ package struct AgentRunTerminalSessionBinding {
         /// Domain publication can finish after a local rebind. Its committed result is not
         /// permission to consume or dispatch work on that different incarnation.
         var permitsTerminalSuccessor: @MainActor (AgentRunTerminalCommitRevision, AgentRunTerminalPublicationResult) -> Bool = { _, _ in true }
+        /// An already arriving provider turn can keep the accepted queue intact until it finishes.
+        package var deferQueuedFollowUp: @MainActor (AgentRunTerminalCommitRevision) -> Bool = { _ in false }
         let startFollowUpRun: @MainActor (AgentRunPendingInstruction) -> Void
         /// Post-publication, post-successor terminal observation; provider work must be deferred.
         var onSelfCompactTerminalSettled: @MainActor (
