@@ -710,8 +710,15 @@ package final class KeychainService: SecureKeyValueStorageBackend, @unchecked Se
     static func hasLegacyMigrationFootprint(secItemClient: SecItemClient = SystemSecItemClient()) throws -> Bool {
         let records = try migrationMetadata(secItemClient: secItemClient)
         for record in records {
-            guard let service = record[kSecAttrService as String] as? String else {
-                throw KeychainError.invalidData
+            let attribute = record[kSecAttrService as String]
+            let service: String
+            if let name = attribute as? String {
+                service = name
+            } else if let bytes = attribute as? Data, let name = String(data: bytes, encoding: .utf8) {
+                service = name
+            } else {
+                // RepoPrompt service names are ASCII. Unrelated records can omit the attribute.
+                continue
             }
             if service == legacyCanonicalServiceName || service == officialV2ServiceName
                 || service == identityMigrationLegacyStateServiceName

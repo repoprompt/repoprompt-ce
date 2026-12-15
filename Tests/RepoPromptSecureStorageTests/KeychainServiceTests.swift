@@ -14,6 +14,8 @@ final class KeychainServiceTests: XCTestCase {
             XCTAssertEqual(query.boolValue(for: kSecReturnAttributes), true)
             XCTAssertNil(query.boolValue(for: kSecReturnData))
             result?.pointee = [
+                [:],
+                [kSecAttrService as String: Data([0xFF])],
                 [kSecAttrService as String: "unrelated.service"],
                 [kSecAttrService as String: KeychainService.successorServiceName]
             ] as NSArray
@@ -33,7 +35,11 @@ final class KeychainServiceTests: XCTestCase {
             KeychainService.identityMigrationBridgeServiceNamePrefix + "00000000-0000-0000-0000-000000000001"
         ] {
             let fake = FakeSecItemClient { _, result in
-                result?.pointee = [[kSecAttrService as String: service]] as NSArray
+                result?.pointee = [
+                    [:],
+                    [kSecAttrService as String: Data([0xFF])],
+                    [kSecAttrService as String: Data(service.utf8)]
+                ] as NSArray
                 return errSecSuccess
             }
             XCTAssertTrue(try KeychainService.hasLegacyMigrationFootprint(secItemClient: fake))

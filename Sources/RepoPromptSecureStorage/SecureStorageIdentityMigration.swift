@@ -793,12 +793,38 @@ package enum SecureStorageIdentityMigrationBootstrap {
         }
     }
 
-    static func successorStandaloneBackend(
+    enum SuccessorStorageDecision: Equatable {
+        case invalidConfiguration(String)
+        case standalone
+        case needsPreparer
+        case conflict
+    }
+
+    static func successorStorageDecision(
+        phase: Phase?,
         after outcome: SecureStorageIdentityMigrationCommittedStartupOutcome,
-        hasLegacyFootprint: () throws -> Bool
-    ) rethrows -> KeychainService? {
-        guard case .absent = outcome, try !hasLegacyFootprint() else { return nil }
-        return KeychainService.successorShared
+        hasLegacyFootprint: () throws -> Bool,
+        hasSuccessorCredentials: () throws -> Bool
+    ) rethrows -> SuccessorStorageDecision {
+        if let message = successorBlockedMessage(forPhase: phase) {
+            return .invalidConfiguration(message)
+        }
+        if case .absent = outcome, try !hasLegacyFootprint() {
+            return .standalone
+        }
+        return try hasSuccessorCredentials() ? .conflict : .needsPreparer
+    }
+
+    private static func blockSuccessorStorageConflict(bundle: Bundle) {
+        recordDiagnostic(
+            stage: "successor-storage-conflict",
+            outcome: .blocked,
+            bundle: bundle,
+            domain: .successorOfficialDeveloperID
+        )
+        blockOfficialStorageAndUpdates(
+            "Update installation is paused because this Mac has both legacy migration data and standalone RepoPrompt CE credentials. Contact RepoPrompt CE support before changing either store."
+        )
     }
 
     private static func prepareSuccessorStorage(
@@ -807,23 +833,26 @@ package enum SecureStorageIdentityMigrationBootstrap {
         committedOutcome: SecureStorageIdentityMigrationCommittedStartupOutcome
     ) {
         let domain = RuntimeSecureStorageDomain.successorOfficialDeveloperID
-        if let message = successorBlockedMessage(forPhase: phase) {
-            recordDiagnostic(stage: "configuration", outcome: .blocked, bundle: bundle, domain: domain)
-            blockOfficialStorageAndUpdates(message)
-            return
-        }
-
         do {
-            let backend = try successorStandaloneBackend(after: committedOutcome) {
-                try KeychainService.hasLegacyMigrationFootprint()
-            }
-            guard let backend else {
+            let decision = try successorStorageDecision(
+                phase: phase,
+                after: committedOutcome,
+                hasLegacyFootprint: { try KeychainService.hasLegacyMigrationFootprint() },
+                hasSuccessorCredentials: { try KeychainService.hasSuccessorCredentials() }
+            )
+            switch decision {
+            case let .invalidConfiguration(message):
+                recordDiagnostic(stage: "configuration", outcome: .blocked, bundle: bundle, domain: domain)
+                blockOfficialStorageAndUpdates(message)
+            case .standalone:
+                SecureKeyValueStorageFactory.installOfficialBackendOverride(KeychainService.successorShared)
+                recordDiagnostic(stage: "successor-storage", outcome: .succeeded, bundle: bundle, domain: domain)
+            case .needsPreparer:
                 recordDiagnostic(stage: "successor-storage", outcome: .blocked, bundle: bundle, domain: domain)
                 blockOfficialStorageAndUpdates(successorMissingBridgeMessage)
-                return
+            case .conflict:
+                blockSuccessorStorageConflict(bundle: bundle)
             }
-            SecureKeyValueStorageFactory.installOfficialBackendOverride(backend)
-            recordDiagnostic(stage: "successor-storage", outcome: .succeeded, bundle: bundle, domain: domain)
         } catch {
             recordDiagnostic(
                 stage: "successor-storage",
@@ -1046,10 +1075,7 @@ package enum SecureStorageIdentityMigrationBootstrap {
                 domain: domain
             )
         case .blocked(is SuccessorActivationError):
-            recordDiagnostic(stage: "successor-storage-conflict", outcome: .blocked, bundle: bundle, domain: domain)
-            blockOfficialStorageAndUpdates(
-                "Update installation is paused because this Mac has credentials in both the migrated and standalone RepoPrompt CE stores. Contact RepoPrompt CE support before changing either set of credentials."
-            )
+            blockSuccessorStorageConflict(bundle: bundle)
         case let .blocked(error):
             recordDiagnostic(
                 stage: "committed-bridge-resolve",
