@@ -16,9 +16,19 @@ struct WindowAccessor: NSViewRepresentable {
         Coordinator(callback: callback)
     }
 
+    private final class AttachmentView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.schedule(window: window)
+        }
+    }
+
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        context.coordinator.schedule(window: view.window)
+        // SwiftUI may finish updating before AppKit inserts the view into its window.
+        let view = AttachmentView(frame: .zero)
+        view.coordinator = context.coordinator
         return view
     }
 

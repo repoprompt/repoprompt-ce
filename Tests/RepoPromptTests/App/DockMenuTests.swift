@@ -267,6 +267,32 @@ final class DockMenuTests: XCTestCase {
         XCTAssertEqual(events, ["center", "activate"])
     }
 
+    func testDockCommandCenterRequestCanBeServedBeforeAnyWorkspaceSceneAppears() throws {
+        let opener = AppWindowOpener(commandCenter: CommandCenterWindowOpener(isEnabled: { true }))
+        var opens = 0
+        var workspaces = 0
+        func installActions() {
+            opener.installSceneActions(openMainWindow: { _ in workspaces += 1 }, openCommandCenter: { opens += 1 })
+        }
+        let controller = DockMenuController(
+            activateApplication: {},
+            requestNewWindow: { XCTFail("Command Center should not open a workspace") },
+            requestCommandCenter: { opener.commandCenter.show() },
+            commandCenterEnabled: { true }
+        )
+        let item = try XCTUnwrap(controller.makeMenu().items.last)
+        let action = try XCTUnwrap(item.action)
+        XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: nil))
+        XCTAssertEqual(opens, 0)
+        installActions()
+        XCTAssertEqual(opens, 1)
+        installActions()
+        XCTAssertEqual(opens, 1)
+        XCTAssertTrue(NSApplication.shared.sendAction(action, to: item.target, from: nil))
+        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(workspaces, 0)
+    }
+
     func testDockRequestsQueueUntilOpenerIsInstalled() throws {
         var activationCount = 0
         var openCount = 0
@@ -336,9 +362,13 @@ final class DockMenuTests: XCTestCase {
         opener.install { values.append($0) }
 
         let abandoned = MainWindowOpenIntent.mcp(requestID: UUID())
-        let restore = MainWindowOpenIntent.restore(slotID: UUID())
+        XCTAssertFalse(opener.canRestoreWindows)
+        XCTAssertThrowsError(try opener.openMainWindow(intent: .restore(slotID: UUID())))
+        XCTAssertTrue(values.isEmpty, "Restore must never fall back to the foreground scene opener")
+
+        let live = MainWindowOpenIntent.mcp(requestID: UUID())
         try opener.openMainWindow(intent: abandoned)
-        try opener.openMainWindow(intent: restore)
+        try opener.openMainWindow(intent: live)
         opener.discardPendingIntent(abandoned)
 
         let lateValue = try XCTUnwrap(values.first)
@@ -346,7 +376,7 @@ final class DockMenuTests: XCTestCase {
         XCTAssertNotEqual(lateValue, liveValue)
         XCTAssertNil(opener.claimPendingIntent(for: nil))
         XCTAssertEqual(opener.claimPendingIntent(for: lateValue), .empty)
-        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), restore)
+        XCTAssertEqual(opener.claimPendingIntent(for: liveValue), live)
         XCTAssertEqual(opener.claimPendingIntent(for: liveValue), .empty)
     }
 

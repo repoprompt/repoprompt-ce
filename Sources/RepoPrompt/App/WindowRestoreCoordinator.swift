@@ -12,13 +12,38 @@ struct WindowRestorePlacementPlanner {
         var tabHostWindowID: Int?
         /// Snapshot-relative tab order so foreground-first restore still preserves saved tab order.
         var tabOrderIndex: Int?
+        var isMiniaturized = false
+
+        var isLaunchFallback = false
+
+        enum Presentation { case unchanged, background, initial, miniaturized }
+
+        func presentation(for intent: MainWindowOpenIntent?, canPresentInitialWindow: Bool = false) -> Presentation {
+            switch intent {
+            case .restore:
+                if isMiniaturized {
+                    .miniaturized
+                } else {
+                    isLaunchFallback && canPresentInitialWindow ? .initial : .background
+                }
+            case nil: isMiniaturized ? .miniaturized : .unchanged
+            case .empty, .mcp: .unchanged
+            }
+        }
     }
 
-    static let cascadeOffset: CGFloat = 24
-    private static let maximumCascadeSteps = 32
+    private(set) var tabHostByGroup: [Int: Int] = [:]
+    private var groupByWindow: [Int: Int] = [:]
 
-    private var tabHostByGroup: [Int: Int] = [:]
-    private var claimedFrames: [NSRect] = []
+    /// A surviving native sibling or an unattached child can take over. Never
+    /// pull a tab the user detached back into the group just because it was saved there.
+    mutating func close(windowID: Int, survivingTabs: [Int]) -> Int? {
+        guard let group = groupByWindow.removeValue(forKey: windowID),
+              tabHostByGroup[group] == windowID else { return nil }
+        let replacement = survivingTabs.first { groupByWindow[$0] == group }
+        tabHostByGroup[group] = replacement
+        return replacement
+    }
 
     mutating func placement(
         for entry: WindowSessionEntry,
@@ -27,27 +52,19 @@ struct WindowRestorePlacementPlanner {
         isWindowOpen: (Int) -> Bool
     ) -> Placement {
         let savedFrame = entry.frame.map(NSRectFromString).flatMap { $0.width > 0 && $0.height > 0 ? $0 : nil }
+        // Equal frames are valid (for example, two maximized windows). Only explicit
+        // group membership is evidence that a window belongs in a tab stack.
+        var result = Placement(frame: savedFrame, isMiniaturized: entry.isMiniaturized == true)
         if let group = entry.tabGroup {
+            groupByWindow[windowID] = group
+            result.tabOrderIndex = tabOrderIndex
             if let host = tabHostByGroup[group], host != windowID, isWindowOpen(host) {
-                return Placement(
-                    frame: savedFrame?.offsetBy(dx: Self.cascadeOffset, dy: -Self.cascadeOffset),
-                    tabHostWindowID: host,
-                    tabOrderIndex: tabOrderIndex
-                )
+                result.tabHostWindowID = host
+            } else {
+                tabHostByGroup[group] = windowID
             }
-            tabHostByGroup[group] = windowID
         }
-        guard var frame = savedFrame else {
-            return Placement(tabOrderIndex: entry.tabGroup == nil ? nil : tabOrderIndex)
-        }
-        // Separate windows saved on one frame (snapshots without tab groups) cascade instead.
-        var steps = 0
-        while claimedFrames.contains(frame), steps < Self.maximumCascadeSteps {
-            frame = frame.offsetBy(dx: Self.cascadeOffset, dy: -Self.cascadeOffset)
-            steps += 1
-        }
-        claimedFrames.append(frame)
-        return Placement(frame: frame, tabOrderIndex: entry.tabGroup == nil ? nil : tabOrderIndex)
+        return result
     }
 }
 
@@ -142,7 +159,6 @@ final class WindowRestoreCoordinator {
     var openWindow: OpenWindow?
     var discardPendingSlotIntent: (@MainActor (UUID) -> Void)?
     var applyEntry: ApplyEntry?
-    var focusWindow: (@MainActor (Int) -> Void)?
     /// Whether the SwiftUI window-opening action is installed yet (it arrives with the first window).
     var isOpenerAvailable: (@MainActor () -> Bool)?
     var onPhaseChange: (@MainActor (Phase) -> Void)?
@@ -150,6 +166,7 @@ final class WindowRestoreCoordinator {
     var onRestoreProgress: (@MainActor () -> Void)?
 
     private let configuration: Configuration
+    private var firstTabByGroup: [Int: Int] = [:]
     private var launchWindowClaimed = false
     private var pendingLaunchWindowID: Int?
     private var openingTask: Task<Void, Never>?
@@ -191,6 +208,7 @@ final class WindowRestoreCoordinator {
                 entry.lastFocused = false
                 // Tab-group numbers are only meaningful within the snapshot that recorded them.
                 entry.tabGroup = nil
+                entry.isSelectedTab = nil
                 return entry
             case .applying, .applied, .closedByUser:
                 return nil
@@ -206,6 +224,7 @@ final class WindowRestoreCoordinator {
             entry.restoreFailureCount = (entry.restoreFailureCount ?? 0) + 1
             entry.lastFocused = false
             entry.tabGroup = nil
+            entry.isSelectedTab = nil
             return entry
         }
     }
@@ -221,13 +240,18 @@ final class WindowRestoreCoordinator {
 
     // MARK: - Selection Helpers
 
-    /// Picks the durably last-active entry index from `entries`.
-    /// Prefers the latest `lastFocusedAt` timestamp, then the first `lastFocused == true`, else index `0`.
-    static func preferredEntryIndex(in entries: [WindowSessionEntry]) -> Int? {
-        guard !entries.isEmpty else { return nil }
+    /// Prefer a visible launch window when reopening the whole session. The single-window
+    /// policy still selects the last active workspace even if it was minimized.
+    static func preferredEntryIndex(in entries: [WindowSessionEntry], preferVisible: Bool = true) -> Int? {
+        let hasVisibleWindow = preferVisible && entries.contains { $0.isMiniaturized != true }
+        var firstEligible: Int?
+        var focused: Int?
         var bestTimestampIndex: Int?
         var bestTimestamp: Date?
         for (index, entry) in entries.enumerated() {
+            if hasVisibleWindow, entry.isMiniaturized == true { continue }
+            if firstEligible == nil { firstEligible = index }
+            if focused == nil, entry.lastFocused { focused = index }
             guard let timestamp = entry.lastFocusedAt else { continue }
             if let currentBest = bestTimestamp {
                 if timestamp > currentBest {
@@ -244,13 +268,21 @@ final class WindowRestoreCoordinator {
                 bestTimestampIndex = index
             }
         }
-        if let bestTimestampIndex {
-            return bestTimestampIndex
+        return bestTimestampIndex ?? focused ?? firstEligible
+    }
+
+    /// Open a group's selected tab first so attaching its siblings never needs to
+    /// change selection. Older snapshots only have per-window focus history.
+    private static func firstTabs(in entries: [WindowSessionEntry]) -> [Int: Int] {
+        var groups: [Int: [Int]] = [:]
+        for (index, entry) in entries.enumerated() {
+            if let group = entry.tabGroup { groups[group, default: []].append(index) }
         }
-        if let focusedIndex = entries.firstIndex(where: \.lastFocused) {
-            return focusedIndex
+        return groups.compactMapValues { indices in
+            if let selected = indices.first(where: { entries[$0].isSelectedTab == true }) { return selected }
+            let members = indices.map { entries[$0] }
+            return preferredEntryIndex(in: members, preferVisible: false).map { indices[$0] }
         }
-        return 0
     }
 
     // MARK: - Lifecycle
@@ -283,7 +315,7 @@ final class WindowRestoreCoordinator {
         // Legacy system-workspace ("Default") entries from pre-refactor snapshots are skipped so
         // empty chooser windows do not allocate restore slots.
         let eligible = loaded.filter { !$0.isEphemeral && !$0.isSystemWorkspace }
-        guard let preferredIndex = Self.preferredEntryIndex(in: eligible) else {
+        guard let preferredIndex = Self.preferredEntryIndex(in: eligible, preferVisible: policy == .allSavedWindows) else {
             slots = []
             preferredSlotID = nil
             persistenceGate.finishRestoreSessionLoad(pendingEntryCount: 0)
@@ -297,7 +329,9 @@ final class WindowRestoreCoordinator {
             slots = eligible.enumerated().map { offset, entry in
                 Slot(id: UUID(), snapshotIndex: offset, entry: entry, state: .awaitingWindow)
             }
-            preferredSlotID = slots[preferredIndex].id
+            firstTabByGroup = Self.firstTabs(in: eligible)
+            let first = eligible[preferredIndex].tabGroup.flatMap { firstTabByGroup[$0] } ?? preferredIndex
+            preferredSlotID = slots[first].id
         case .lastActiveWindow:
             skippedEntryCount = eligible.count - 1
             let preferredEntry = eligible[preferredIndex]
@@ -431,6 +465,72 @@ final class WindowRestoreCoordinator {
 
     // MARK: - Persistence
 
+    /// Workspaces can finish restoring before the native tab host attaches. Keep
+    /// only unfinished groups in snapshot order. Respect the live placement of
+    /// windows the user has since moved out of an unfinished group.
+    func interruptedSnapshot(
+        candidates: [WindowSessionCaptureCandidate],
+        excluding closed: Set<Int>,
+        tabHosts: [Int: Int],
+        settledLeftovers: [WindowSessionEntry]? = nil
+    ) -> WindowSessionSnapshot {
+        let live = Dictionary(uniqueKeysWithValues: candidates.filter { !closed.contains($0.windowID) }.map { ($0.windowID, $0) })
+        var pendingGroups = Set<Int>()
+        for slot in slots {
+            guard let group = slot.entry.tabGroup else { continue }
+            switch slot.state {
+            case .awaitingWindow, .opening, .failed:
+                if settledLeftovers == nil { pendingGroups.insert(group) }
+            case let .applying(id), let .applied(id):
+                if live[id]?.awaitingTabPlacement == true { pendingGroups.insert(group) }
+            case .closedByUser: break
+            }
+        }
+        // Live group indices are compact and smaller than the number of candidates.
+        var destination: [Int: Int] = [:]
+        for group in pendingGroups.sorted() {
+            let host = tabHosts[group].flatMap { live[$0]?.entry }
+            destination[group] = host?.tabGroup ?? (candidates.count + destination.count)
+        }
+
+        var consumed = closed
+        var entries = slots.compactMap { slot -> WindowSessionEntry? in
+            var entry = slot.entry
+            let group = slot.entry.tabGroup
+            let hostID = group.flatMap { tabHosts[$0] }
+            let host = hostID.flatMap { live[$0]?.entry }
+            let pendingGroup = group.flatMap { destination[$0] }
+            switch slot.state {
+            case .closedByUser: return nil
+            case .awaitingWindow, .opening, .failed:
+                guard settledLeftovers == nil else { return nil }
+            case let .applying(id), let .applied(id):
+                guard let candidate = live[id] else { return nil }
+                if let current = candidate.entry {
+                    guard pendingGroup != nil,
+                          candidate.awaitingTabPlacement || id == hostID ||
+                          (host?.tabGroup != nil && current.tabGroup == host?.tabGroup)
+                    else { return nil } // Append detached windows below in live order.
+                    entry = current
+                    // AppKit has no selected-tab marker until the second tab joins.
+                    if current.isSelectedTab == nil {
+                        entry.isSelectedTab = id == hostID || slot.entry.isSelectedTab == true
+                    }
+                } else if slot.state == .applied(windowID: id) { return nil }
+                consumed.insert(id)
+            }
+            entry.tabGroup = pendingGroup
+            if let host, pendingGroup != nil {
+                entry.frame = host.frame ?? entry.frame
+                entry.isMiniaturized = host.isMiniaturized ?? entry.isMiniaturized
+            }
+            return entry
+        }
+        entries.append(contentsOf: candidates.compactMap { consumed.contains($0.windowID) ? nil : $0.entry })
+        entries.append(contentsOf: settledLeftovers ?? [])
+        return WindowSessionSnapshot(version: WindowSessionSnapshotBuilder.currentVersion, windows: entries)
+    }
+
     func shouldPersistNow(reason: String) -> Bool {
         persistenceGate.shouldPersistNow(reason: reason)
     }
@@ -539,8 +639,14 @@ final class WindowRestoreCoordinator {
         {
             ids.append(preferred.id)
         }
-        for slot in slots where slot.state == .awaitingWindow && slot.id != preferredSlotID {
-            ids.append(slot.id)
+        var scheduled = Set(ids)
+        for slot in slots where slot.state == .awaitingWindow {
+            if let group = slot.entry.tabGroup, let index = firstTabByGroup[group],
+               slots[index].state == .awaitingWindow, scheduled.insert(slots[index].id).inserted
+            {
+                ids.append(slots[index].id)
+            }
+            if scheduled.insert(slot.id).inserted { ids.append(slot.id) }
         }
         return ids
     }
@@ -623,16 +729,7 @@ final class WindowRestoreCoordinator {
         deadlineTask?.cancel()
         deadlineTask = nil
         let failed = failedSlotCount
-        if let preferredSlotID,
-           let preferred = slots.first(where: { $0.id == preferredSlotID }),
-           case let .applied(windowID) = preferred.state
-        {
-            focusWindow?(windowID)
-        } else if let focused = slots.first(where: { $0.entry.lastFocused }),
-                  case let .applied(windowID) = focused.state
-        {
-            focusWindow?(windowID)
-        }
+        // The launch window already claimed the preferred slot. Focus now belongs to the user.
         transition(to: .settled(failed == 0 ? .complete : .incomplete(unopened: failed)))
     }
 

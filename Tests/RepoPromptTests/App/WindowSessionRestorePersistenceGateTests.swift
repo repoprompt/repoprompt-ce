@@ -375,11 +375,10 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
     // MARK: - Multi-window opening & foreground-first
 
-    func testPersistedThreeWindowsWithOneInitialRegistrationOpensMissingTwoAndFocusesLastActive() async throws {
+    func testLaunchWindowClaimsLastActiveBeforeOpeningRemainingWindows() async throws {
         let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
         var openedSlotIDs: [UUID] = []
         var appliedByWindow: [Int: UUID] = [:]
-        var focusedWindowIDs: [Int] = []
         var nextWindowID = 100
 
         coordinator.isOpenerAvailable = { true }
@@ -394,9 +393,6 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
                 appliedByWindow[windowID] = wsID
             }
             completion()
-        }
-        coordinator.focusWindow = { windowID in
-            focusedWindowIDs.append(windowID)
         }
 
         let wsA = UUID()
@@ -421,7 +417,6 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(appliedByWindow[1], wsC)
         XCTAssertEqual(openedSlotIDs.count, 2)
         XCTAssertEqual(Set(appliedByWindow.values), [wsA, wsB, wsC])
-        XCTAssertEqual(focusedWindowIDs, [1])
         XCTAssertEqual(
             coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0),
             .completeAllEntriesConsumed
@@ -792,7 +787,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.unclaimedEntries.map(\.workspaceID), [entries[3].workspaceID])
     }
 
-    func testTerminationFencesProgressAndFocusOfLastWindow() async throws {
+    func testTerminationFencesProgressOfLastWindow() async throws {
         let deadlines = Deadlines()
         let coordinator = WindowRestoreCoordinator(configuration: .init(sleepForDeadline: deadlines.sleep))
         defer {
@@ -800,9 +795,7 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             deadlines.drain()
         }
         var finish: (@MainActor () -> Void)?
-        var focused: [Int] = []
         var updates = 0
-        coordinator.focusWindow = { focused.append($0) }
         coordinator.onRestoreProgress = { updates += 1 }
         coordinator.applyEntry = { _, _, _, completion in finish = completion }
         coordinator.beginLoading()
@@ -816,7 +809,6 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         deadlines.drain()
         try await waitUntil("cancelled timer") { deadlines.delivered == 1 }
         XCTAssertEqual(updates, before)
-        XCTAssertTrue(focused.isEmpty)
         XCTAssertEqual(coordinator.phase, .opening)
         XCTAssertFalse(coordinator.windowRegistered(windowID: 2, intent: nil))
     }
@@ -899,7 +891,285 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
 
     // MARK: - Placement & Tab Group Ordering
 
-    func testPlacementPlannerAssignsTabHostAndCascadesOverlappingFrames() {
+    func testBackgroundPresentationIsExclusiveToRestoreRequests() {
+        var placement = WindowRestorePlacementPlanner.Placement()
+        XCTAssertEqual(placement.presentation(for: nil), .unchanged)
+        XCTAssertEqual(placement.presentation(for: .restore(slotID: UUID())), .background)
+        placement.isMiniaturized = true
+        XCTAssertEqual(placement.presentation(for: .restore(slotID: UUID())), .miniaturized)
+        XCTAssertEqual(placement.presentation(for: nil), .miniaturized)
+        XCTAssertEqual(placement.presentation(for: .mcp(requestID: UUID())), .unchanged)
+        XCTAssertEqual(placement.presentation(for: .empty), .unchanged)
+    }
+
+    func testMiniaturizationRoundTripsAndVisibleLaunchWindowWins() throws {
+        var minimized = makeEntry(name: "Dock", lastFocused: true, lastFocusedAt: Date())
+        minimized.isMiniaturized = true
+        let legacy = makeEntry(name: "Legacy")
+        let data = try JSONEncoder().encode([minimized, legacy])
+        let entries = try JSONDecoder().decode([WindowSessionEntry].self, from: data)
+        XCTAssertEqual(entries[0].isMiniaturized, true)
+        XCTAssertNil(entries[1].isMiniaturized)
+        XCTAssertEqual(WindowRestoreCoordinator.preferredEntryIndex(in: entries), 1)
+        XCTAssertEqual(WindowRestoreCoordinator.preferredEntryIndex(in: [minimized]), 0)
+        XCTAssertEqual(WindowRestoreCoordinator.preferredEntryIndex(in: entries, preferVisible: false), 0)
+        var planner = WindowRestorePlacementPlanner()
+        XCTAssertTrue(planner.placement(for: entries[0], windowID: 1, isWindowOpen: { _ in false }).isMiniaturized)
+    }
+
+    func testInterruptedQuitPreservesUnopenedAndApplyingSlotsButHonorsCloseAndNewWindows() {
+        let coordinator = WindowRestoreCoordinator()
+        coordinator.applyEntry = { _, _, _, _ in }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        let applying = makeEntry(name: "Applying", tabGroup: 0)
+        let pending = makeEntry(name: "Pending", tabGroup: 0)
+        let added = makeEntry(name: "New", tabGroup: 0)
+        coordinator.finishLoading(entries: [applying, pending])
+        coordinator.cancelForTermination()
+        let candidates = [
+            WindowSessionCaptureCandidate(windowID: 1, entry: nil),
+            WindowSessionCaptureCandidate(windowID: 2, entry: added)
+        ]
+        let before = coordinator.interruptedSnapshot(candidates: candidates, excluding: [], tabHosts: [0: 1])
+        XCTAssertEqual(before.windows.prefix(2).map(\.workspaceID), [applying.workspaceID, pending.workspaceID])
+        XCTAssertEqual(before.windows.first?.tabGroup, before.windows.dropFirst().first?.tabGroup)
+        var host = applying
+        host.isMiniaturized = true
+        host.frame = NSStringFromRect(NSRect(x: 11, y: 22, width: 1050, height: 660))
+        let moved = coordinator.interruptedSnapshot(candidates: [.init(windowID: 1, entry: host)], excluding: [], tabHosts: [0: 1])
+        XCTAssertEqual(moved.windows.last?.frame, host.frame)
+        XCTAssertEqual(moved.windows.last?.isMiniaturized, true)
+        let after = coordinator.interruptedSnapshot(candidates: candidates, excluding: [1], tabHosts: [:])
+        XCTAssertEqual(after.windows.map(\.workspaceID), [pending.workspaceID, added.workspaceID])
+        XCTAssertNotEqual(after.windows.first?.tabGroup, after.windows.last?.tabGroup)
+    }
+
+    func testRestoreUsesLastActiveTabOfEachBackgroundGroupWithoutChangingSavedIndices() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        let foreground = makeEntry(name: "Foreground", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 80))
+        let left = makeEntry(name: "Left", lastFocusedAt: Date(timeIntervalSince1970: 10), tabGroup: 4)
+        let right = makeEntry(name: "Right", lastFocusedAt: Date(timeIntervalSince1970: 20), tabGroup: 4)
+        var minimizedLeft = makeEntry(name: "Other left", tabGroup: 9)
+        var minimizedRight = makeEntry(name: "Other right", lastFocusedAt: Date(timeIntervalSince1970: 30), tabGroup: 9)
+        minimizedLeft.isMiniaturized = true
+        minimizedRight.isMiniaturized = true
+        var indices: [Int] = []
+        coordinator.openWindow = { [weak coordinator] slot in
+            coordinator?.windowRegistered(windowID: indices.count + 1, intent: .restore(slotID: slot))
+        }
+        coordinator.applyEntry = { _, _, index, complete in
+            indices.append(index)
+            complete()
+        }
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [foreground, left, right, minimizedLeft, minimizedRight])
+        try await waitUntil("both background tab groups settle") { coordinator.phase == .settled(.complete) }
+        XCTAssertEqual(indices, [0, 2, 1, 4, 3])
+        XCTAssertEqual(coordinator.slots.map(\.snapshotIndex), [0, 1, 2, 3, 4])
+    }
+
+    func testInterruptedQuitDoesNotRegroupOrMoveADetachedTab() throws {
+        let coordinator = WindowRestoreCoordinator()
+        let first = makeEntry(name: "Host", tabGroup: 7)
+        let second = makeEntry(name: "Detached", tabGroup: 7)
+        let third = makeEntry(name: "Pending", tabGroup: 7)
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [first, second, third])
+        coordinator.windowRegistered(windowID: 2, intent: .restore(slotID: coordinator.slots[1].id))
+        coordinator.cancelForTermination()
+
+        var host = first
+        host.tabGroup = nil
+        host.frame = NSStringFromRect(NSRect(x: 8, y: 16, width: 1200, height: 720))
+        host.isMiniaturized = false
+        var detached = second
+        detached.tabGroup = nil
+        detached.frame = NSStringFromRect(NSRect(x: 400, y: 220, width: 1100, height: 800))
+        detached.isMiniaturized = true
+        let snapshot = coordinator.interruptedSnapshot(candidates: [
+            .init(windowID: 1, entry: host), .init(windowID: 2, entry: detached)
+        ], excluding: [], tabHosts: [7: 1])
+        let restoredHost = try XCTUnwrap(snapshot.windows.first { $0.workspaceID == host.workspaceID })
+        let pending = try XCTUnwrap(snapshot.windows.first { $0.workspaceID == third.workspaceID })
+        XCTAssertEqual(snapshot.windows.count, 3)
+        XCTAssertNotNil(restoredHost.tabGroup)
+        XCTAssertEqual(pending.tabGroup, restoredHost.tabGroup)
+        XCTAssertEqual(restoredHost.frame, host.frame)
+        XCTAssertEqual(pending.frame, host.frame)
+        XCTAssertEqual(pending.isMiniaturized, false)
+        XCTAssertEqual(snapshot.windows.first { $0.workspaceID == detached.workspaceID }, detached)
+    }
+
+    func testExplicitlySelectedTabLeadsItsGroupEvenWhenAnotherMemberHasANewerTimestamp() throws {
+        var left = makeEntry(name: "Left", lastFocused: true, lastFocusedAt: Date(), tabGroup: 4)
+        left.isSelectedTab = false
+        var right = makeEntry(name: "Right", tabGroup: 4)
+        right.isSelectedTab = true
+        let data = try JSONEncoder().encode([left, right])
+        let entries = try JSONDecoder().decode([WindowSessionEntry].self, from: data)
+        XCTAssertEqual(entries, [left, right])
+        let coordinator = WindowRestoreCoordinator()
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: entries)
+        defer { coordinator.cancelForTermination() }
+        XCTAssertEqual(coordinator.preferredSlotID, coordinator.slots[1].id)
+        XCTAssertEqual(coordinator.slots[1].state, .applied(windowID: 1))
+    }
+
+    func testInterruptedQuitKeepsTheSelectedHostBeforeTheSecondTabArrives() {
+        let left = makeEntry(name: "Left", lastFocusedAt: Date(timeIntervalSince1970: 30), tabGroup: 4)
+        var right = makeEntry(name: "Right", tabGroup: 4)
+        right.isSelectedTab = true
+        let coordinator = WindowRestoreCoordinator()
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [left, right])
+        coordinator.cancelForTermination()
+        right.tabGroup = nil
+        right.isSelectedTab = nil
+        let saved = coordinator.interruptedSnapshot(
+            candidates: [.init(windowID: 1, entry: right)], excluding: [], tabHosts: [4: 1]
+        )
+        XCTAssertEqual(saved.windows.map(\.workspaceName), ["Left", "Right"])
+        let next = WindowRestoreCoordinator()
+        next.beginLoading()
+        next.windowRegistered(windowID: 2, intent: nil)
+        next.finishLoading(entries: saved.windows)
+        defer { next.cancelForTermination() }
+        XCTAssertEqual(next.slots.first { $0.state == .applied(windowID: 2) }?.entry.workspaceID, right.workspaceID)
+    }
+
+    func testClosingATabHostKeepsPendingWindowsWithASurvivingSibling() throws {
+        let first = makeEntry(name: "Host", tabGroup: 4)
+        let detached = makeEntry(name: "Detached", tabGroup: 4)
+        let sibling = makeEntry(name: "Sibling", tabGroup: 4)
+        let pending = makeEntry(name: "Pending", tabGroup: 4)
+        let coordinator = WindowRestoreCoordinator()
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [first, detached, sibling, pending])
+        var planner = WindowRestorePlacementPlanner()
+        for index in 0 ... 2 {
+            let slot = coordinator.slots[index]
+            if index > 0 { coordinator.windowRegistered(windowID: index + 1, intent: .restore(slotID: slot.id)) }
+            _ = planner.placement(for: slot.entry, windowID: index + 1, tabOrderIndex: index, isWindowOpen: { _ in true })
+        }
+        XCTAssertEqual(planner.close(windowID: 1, survivingTabs: [99, 3]), 3)
+        let next = planner.placement(for: pending, windowID: 4, tabOrderIndex: 3, isWindowOpen: { $0 != 1 })
+        XCTAssertEqual(next.tabHostWindowID, 3)
+        coordinator.cancelForTermination()
+        var liveSibling = sibling
+        liveSibling.tabGroup = nil
+        liveSibling.frame = NSStringFromRect(NSRect(x: 120, y: 60, width: 1200, height: 720))
+        var liveDetached = detached
+        liveDetached.tabGroup = nil
+        let saved = coordinator.interruptedSnapshot(
+            candidates: [.init(windowID: 2, entry: liveDetached), .init(windowID: 3, entry: liveSibling)],
+            excluding: [1],
+            tabHosts: planner.tabHostByGroup
+        )
+        XCTAssertEqual(saved.windows.map(\.workspaceName), ["Sibling", "Pending", "Detached"])
+        let group = try XCTUnwrap(saved.windows.first?.tabGroup)
+        let restored = try XCTUnwrap(saved.windows.first { $0.workspaceID == pending.workspaceID })
+        XCTAssertEqual(restored.tabGroup, group)
+        XCTAssertEqual(restored.frame, liveSibling.frame)
+        XCTAssertEqual(saved.windows.last, liveDetached)
+        XCTAssertNil(planner.close(windowID: 3, survivingTabs: []))
+        XCTAssertNil(planner.tabHostByGroup[4])
+    }
+
+    func testUnattachedNativeTabsKeepMembershipDuringAndAfterWorkspaceRestore() throws {
+        let coordinator = WindowRestoreCoordinator()
+        var first = makeEntry(name: "First", tabGroup: 0)
+        var second = makeEntry(name: "Second", tabGroup: 0)
+        second.isSelectedTab = true
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        coordinator.finishLoading(entries: [first, second])
+        coordinator.windowRegistered(windowID: 2, intent: .restore(slotID: coordinator.slots[0].id))
+        coordinator.cancelForTermination()
+        first.tabGroup = nil
+        second.tabGroup = nil
+        second.isSelectedTab = nil
+        let unrelated = makeEntry(name: "Unrelated", tabGroup: 0)
+        let leftovers = makeEntry(name: "Retry")
+        for settled in [false, true] {
+            let snapshot = coordinator.interruptedSnapshot(
+                candidates: [
+                    .init(windowID: 1, entry: second, awaitingTabPlacement: true),
+                    .init(windowID: 2, entry: first, awaitingTabPlacement: true),
+                    .init(windowID: 3, entry: unrelated)
+                ],
+                excluding: [],
+                tabHosts: [0: 1],
+                settledLeftovers: settled ? [leftovers] : nil
+            )
+            let windows = snapshot.windows
+            XCTAssertEqual(windows.map(\.workspaceName), settled ? ["First", "Second", "Unrelated", "Retry"] : ["First", "Second", "Unrelated"])
+            let group = try XCTUnwrap(windows.first?.tabGroup)
+            XCTAssertEqual(windows[1].tabGroup, group)
+            XCTAssertEqual(windows[1].isSelectedTab, true)
+            XCTAssertNotEqual(windows[2].tabGroup, group)
+        }
+    }
+
+    func testOnlyThePreferredFallbackCanTakeFocusAndOnlyWhileUnclaimed() {
+        let request = MainWindowOpenIntent.restore(slotID: UUID())
+        var placement = WindowRestorePlacementPlanner.Placement()
+        XCTAssertEqual(placement.presentation(for: request, canPresentInitialWindow: true), .background)
+        placement.isLaunchFallback = true
+        XCTAssertEqual(placement.presentation(for: request, canPresentInitialWindow: false), .background)
+        XCTAssertEqual(placement.presentation(for: request, canPresentInitialWindow: true), .initial)
+        XCTAssertEqual(placement.presentation(for: .empty, canPresentInitialWindow: true), .unchanged)
+        placement.isMiniaturized = true
+        XCTAssertEqual(placement.presentation(for: request, canPresentInitialWindow: true), .miniaturized)
+    }
+
+    func testBackgroundPlacementTemporarilyBlocksFocusAndImplicitTabbing() {
+        let window = RestoredWorkspaceWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 980, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.tabbingMode = .automatic
+        // A hidden NSWindow may be eligible to become key without being eligible to become main.
+        let canBecomeMainBeforePlacement = window.canBecomeMain
+        XCTAssertTrue(window.canBecomeKey)
+        for joining in [false, true] {
+            RestoredWorkspaceWindow.placeInBackground(window, asTab: joining) {
+                XCTAssertFalse(window.canBecomeKey)
+                XCTAssertFalse(window.canBecomeMain)
+                XCTAssertEqual(window.tabbingMode, joining ? .automatic : .disallowed)
+            }
+            XCTAssertTrue(window.canBecomeKey)
+            XCTAssertEqual(window.canBecomeMain, canBecomeMainBeforePlacement)
+            XCTAssertEqual(window.tabbingMode, .automatic)
+            XCTAssertFalse(window.isVisible)
+        }
+    }
+
+    func testInterruptedQuitKeepsLiveOrderOfCompletedGroup() {
+        let coordinator = WindowRestoreCoordinator()
+        coordinator.beginLoading()
+        coordinator.windowRegistered(windowID: 1, intent: nil)
+        let first = makeEntry(name: "First", tabGroup: 0)
+        let second = makeEntry(name: "Second", tabGroup: 0)
+        let pending = makeEntry(name: "Pending")
+        coordinator.finishLoading(entries: [first, second, pending])
+        coordinator.windowRegistered(windowID: 2, intent: .restore(slotID: coordinator.slots[1].id))
+        coordinator.cancelForTermination()
+        let snapshot = coordinator.interruptedSnapshot(candidates: [
+            .init(windowID: 2, entry: second), .init(windowID: 1, entry: first)
+        ], excluding: [], tabHosts: [0: 1])
+        XCTAssertEqual(snapshot.windows.filter { $0.tabGroup != nil }, [second, first])
+    }
+
+    func testPlacementPlannerKeepsExactFramesAndExplicitTabMembership() {
         var planner = WindowRestorePlacementPlanner()
         let frame = NSStringFromRect(NSRect(x: 100, y: 200, width: 1000, height: 700))
 
@@ -916,39 +1186,14 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         let pTab2 = planner.placement(for: tab2, windowID: 2, tabOrderIndex: 1, isWindowOpen: { $0 == 1 })
         XCTAssertEqual(pTab2.tabHostWindowID, 1)
         XCTAssertEqual(pTab2.tabOrderIndex, 1)
-        XCTAssertEqual(
-            pTab2.frame,
-            NSRect(
-                x: 100 + WindowRestorePlacementPlanner.cascadeOffset,
-                y: 200 - WindowRestorePlacementPlanner.cascadeOffset,
-                width: 1000,
-                height: 700
-            )
-        )
+        XCTAssertEqual(pTab2.frame, pTab1.frame)
 
-        // Separate window on the same frame cascades past tab1's claimed frame.
         let pSep1 = planner.placement(for: sep1, windowID: 3, isWindowOpen: { _ in true })
         XCTAssertNil(pSep1.tabHostWindowID)
-        XCTAssertEqual(
-            pSep1.frame,
-            NSRect(
-                x: 100 + WindowRestorePlacementPlanner.cascadeOffset,
-                y: 200 - WindowRestorePlacementPlanner.cascadeOffset,
-                width: 1000,
-                height: 700
-            )
-        )
+        XCTAssertEqual(pSep1.frame, pTab1.frame)
 
         let pSep2 = planner.placement(for: sep2, windowID: 4, isWindowOpen: { _ in true })
-        XCTAssertEqual(
-            pSep2.frame,
-            NSRect(
-                x: 100 + WindowRestorePlacementPlanner.cascadeOffset * 2,
-                y: 200 - WindowRestorePlacementPlanner.cascadeOffset * 2,
-                width: 1000,
-                height: 700
-            )
-        )
+        XCTAssertEqual(pSep2.frame, pTab1.frame)
     }
 
     func testOrderedByTabGroupGroupsTabsInOnScreenTabOrder() {
