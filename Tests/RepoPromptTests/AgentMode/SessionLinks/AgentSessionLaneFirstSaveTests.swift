@@ -885,7 +885,10 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 XCTAssertEqual(lane.windowID, destinationWindow.windowID)
                 XCTAssertEqual(lane.workspaceID, workspace.id)
                 XCTAssertTrue(lane.restorationReadiness.isAuthoritative)
-                let payload = try await AgentSessionDataService.shared.loadAgentSession(id: laneID, for: workspace)
+                // Creation returns before the manager adopts the saved document.
+                let destination = try XCTUnwrap(destinationWindow.workspaceManager.activeWorkspace)
+                XCTAssertEqual(destination.id, workspace.id)
+                let payload = try await AgentSessionDataService.shared.loadAgentSession(id: laneID, for: destination)
                 XCTAssertEqual(payload?.createdByOverseerSessionID, creatorID)
                 let inventory = await authority.links(forObserver: creatorID)
                 XCTAssertEqual(inventory.items.map(\.targetSessionID), [laneID])

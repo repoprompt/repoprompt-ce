@@ -105,7 +105,7 @@ extension AgentSessionRuntimeHost {
         if let discovery = origin.discovery {
             rendered = try await discovery.render(selection: next, include: include, display: display)
         } else {
-            let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
+            let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
             let source = try await origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: route.workspaceStorageDirectory)
             let gitContext = source.reviewGitContext.capturingCompleteDiffRoot(source.reviewGitContext.completeDiffRootPath.map(GitRepoRootAuthorization.canonicalPath))
             rendered = try await origin.copyContext(workspace: workspace).render(

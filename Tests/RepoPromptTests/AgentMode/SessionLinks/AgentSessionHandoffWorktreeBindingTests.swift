@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
@@ -221,8 +222,17 @@ final class AgentSessionHandoffWorktreeBindingTests: XCTestCase {
                 let token = try XCTUnwrap(destination.currentRestorationBindingToken)
                 let childID = try XCTUnwrap(destination.activeAgentSessionID)
                 let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == manager.activeWorkspaceID })
-                manager.workspaces[workspaceIndex].customStoragePath = fixture.git.sandbox
-                    .appendingPathComponent("changed-attachment-storage", isDirectory: true)
+                // Move the registration as well as the preference. The existing document
+                // remains authoritative until the replacement location is registered.
+                var relocated = manager.workspaces[workspaceIndex]
+                let folder = AppProfileLocations.current.customWorkspaceDirectory(
+                    selectedDirectory: fixture.git.sandbox.appendingPathComponent("changed-attachment-storage", isDirectory: true)
+                )
+                relocated.customStoragePath = folder
+                let document = try CanonicalSavedWorkspaceFixture.documentURL(for: relocated)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try JSONEncoder().encode(relocated).write(to: document, options: .atomic)
+                manager.workspaces[workspaceIndex] = relocated.registered(at: document)
                 XCTAssertEqual(destination.currentRestorationBindingToken, token)
                 XCTAssertTrue(fixture.viewModel.sessions[destination.tabID] === destination)
                 XCTAssertNotEqual(fixture.viewModel.sessionAttachmentsRootURL(), store.rootURL)

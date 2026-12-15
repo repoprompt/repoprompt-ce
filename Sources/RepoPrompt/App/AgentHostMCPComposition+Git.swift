@@ -39,7 +39,7 @@ extension AgentSessionRuntimeHost {
         else {
             throw MCPFileToolAuthorityFailure.superseded
         }
-        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        let workspace = try WorkspaceModel.sessionWorkspace(from: snapshot.document)
         let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: route.workspaceStorageDirectory)
         let files = origin.lease.resources.files
         let requireCurrent = origin.requireCurrent
@@ -134,7 +134,7 @@ extension AgentSessionRuntimeHost {
         guard usesAlias || paths.contains(where: { $0.hasPrefix("/") && $0.contains("/_git_data/") }) else { return nil }
         let invocation = try MCPInvocationContextBridge.require(toolName: MCPWindowToolName.readFile, expectedWindowID: routeID)
         let origin = try await captureHostFileInvocation(invocation)
-        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
+        let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
         let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: route.workspaceStorageDirectory)
         let artifactRoot = directory.appendingPathComponent("_git_data", isDirectory: true).standardizedFileURL.path
         guard usesAlias || paths.contains(where: { StandardizedPath.isDescendant($0, of: artifactRoot) }) else { return nil }
@@ -165,7 +165,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func hostGitArtifactCapability(for origin: HostFileInvocation) async throws -> SelectedGitArtifactCapability? {
-        let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
+        let workspace = try WorkspaceModel.sessionWorkspace(from: origin.lease.snapshot.document)
         let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: route.workspaceStorageDirectory)
         return await Self.hostGitArtifactCapability(for: origin, directory: directory)
     }

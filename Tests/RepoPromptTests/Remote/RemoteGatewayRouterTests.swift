@@ -2232,7 +2232,8 @@ final class RemoteProducerParityTests: XCTestCase {
     func testWorkspaceHistoryInventoryFindsSavedFileMissingFromExistingIndex() async throws {
         let service = AgentSessionDataService.shared
         let workspace = makeTemporaryWorkspace()
-        let importWorkspace = makeTemporaryWorkspace()
+        // Import a file from another directory owned by this same workspace.
+        let importWorkspace = makeTemporaryWorkspace(id: workspace.id)
         let workspaceFolder = try XCTUnwrap(workspace.customStoragePath)
         let importFolder = try XCTUnwrap(importWorkspace.customStoragePath)
         defer {
@@ -2821,11 +2822,12 @@ final class RemoteProducerParityTests: XCTestCase {
         )
     }
 
-    private func makeTemporaryWorkspace() -> WorkspaceModel {
+    private func makeTemporaryWorkspace(id: UUID = UUID()) -> WorkspaceModel {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("RemoteProducerParityTests", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         return WorkspaceModel(
+            id: id,
             name: "Remote Producer Parity",
             repoPaths: ["/tmp/repo"],
             customStoragePath: directory

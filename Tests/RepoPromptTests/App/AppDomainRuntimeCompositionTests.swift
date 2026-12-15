@@ -646,16 +646,21 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         }
 
         @MainActor
-        private func exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: Bool) async throws {
+        func testHostGitArtifactsStayWithTheRegisteredDocumentAfterWorkspaceRename() async throws {
+            try await exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: false, renameTo: "Renamed")
+        }
+
+        @MainActor
+        private func exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: Bool, renameTo: String? = nil) async throws {
             let sessionID = UUID()
-            let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+            let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID, renameTo: renameTo)
             let repository = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
             try repository.initializeRepository(at: fixture.root)
             try repository.stage("note.txt", at: fixture.root)
             try repository.commit("Initial commit", at: fixture.root)
             try repository.write("retained Git artifact witness", to: "note.txt", at: fixture.root)
 
-            let gitDataPath = try XCTUnwrap(fixture.workspace.customStoragePath)
+            let gitDataPath = fixture.workspaceURL.deletingLastPathComponent()
                 .appendingPathComponent("_git_data", isDirectory: true)
             try FileManager.default.createDirectory(at: gitDataPath, withIntermediateDirectories: true)
 
@@ -798,6 +803,13 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                     await fixture.files.releaseRootRetention(incumbent.retention)
                     unclaimedRetention = nil
 
+                    if let renameTo {
+                        let derived = fixture.runtime.configuration.workspaceStorageDirectory
+                            .appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: renameTo, id: fixture.workspace.id))
+                            .appendingPathComponent("_git_data")
+                        XCTAssertNotEqual(derived.path, gitDataPath.path)
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: derived.path))
+                    }
                     let exactRoot = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
                     XCTAssertEqual(exactRoot, incumbent.root)
                     let visibleRoots = await fixture.files.rootRefs(scope: .visibleWorkspacePlusGitData)
