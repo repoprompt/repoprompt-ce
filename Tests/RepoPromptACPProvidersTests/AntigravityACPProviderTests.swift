@@ -59,8 +59,7 @@ final class AntigravityACPProviderTests: XCTestCase {
             prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) },
             toolNames: toolNames,
             installedCLI: { "/usr/bin/true" },
-            includeRepoPromptMCPServer: false,
-            requiresInstalledCLI: true
+            operation: .chat
         )
         let request = ACPRunRequest(agentKind: .antigravity, modelString: "fixture-low", workspacePath: "/tmp", resumeSessionID: nil, attachments: [], taskLabelKind: nil)
         let support = try await provider.support(for: request)
@@ -81,9 +80,10 @@ final class AntigravityACPProviderTests: XCTestCase {
             prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) },
             toolNames: toolNames,
             installedCLI: { "/usr/bin/true" },
-            includeRepoPromptMCPServer: false
+            operation: .modelDiscovery
         )
         XCTAssertEqual(try modelDiscovery.makeLaunchConfiguration(for: request).arguments, ["acp"])
+        XCTAssertTrue(try modelDiscovery.makeSessionConfiguration(for: request, mcpServer: .init(command: "/usr/bin/true")).mcpServers.isEmpty)
 
         // Requiring the installed CLI must fail closed instead of falling back to the legacy managed runtime.
         let missingCLI = AntigravityACPAgentProvider(
@@ -93,14 +93,30 @@ final class AntigravityACPProviderTests: XCTestCase {
             prepareSessionHome: { URL(fileURLWithPath: "/tmp") },
             toolNames: toolNames,
             installedCLI: { nil },
-            includeRepoPromptMCPServer: true,
-            requiresInstalledCLI: true
+            operation: .contextBuilder
         )
         do {
             _ = try await missingCLI.support(for: request)
             XCTFail("Expected support(for:) to throw when installed CLI is missing")
         } catch {}
         XCTAssertThrowsError(try missingCLI.makeLaunchConfiguration(for: request))
+    }
+
+    func testHeadlessAndModelDiscoveryRejectFullAccessBeforeLaunch() throws {
+        for operation in [AntigravityACPAgentProvider.Operation.chat, .contextBuilder, .modelDiscovery] {
+            let provider = AntigravityACPAgentProvider(
+                executablePath: "/usr/bin/true", harnessPath: nil, installedRuntime: { nil },
+                prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) }, toolNames: toolNames,
+                installedCLI: { "/usr/bin/true" }, operation: operation
+            )
+            let request = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+                attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+            )
+            XCTAssertThrowsError(try provider.makeLaunchConfiguration(for: request)) { error in
+                guard case AIProviderError.invalidConfiguration = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+        }
     }
 
     func testInstalledCLILaunchUsesPermissionFlagOnlyForYolo() throws {

@@ -4,7 +4,8 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-/// Runs Oracle and built-in chat in disposable ACP sessions with no workspace or MCP access.
+/// Requests a text answer in an empty directory without injecting RepoPrompt MCP.
+/// The installed CLI retains its own permissions, tools and global hooks.
 final class AntigravityChatProvider: AIProvider {
     private let runsLock = NSLock()
     private var runs: [UUID: Task<Void, Never>] = [:]
@@ -91,11 +92,12 @@ final class AntigravityChatProvider: AIProvider {
         try Task.checkCancellation()
         let workspace = AntigravityTemporaryWorkspace()
         try workspace.prepare()
+        defer { workspace.cleanUp() }
 
         let bridge = ACPHeadlessAgentProviderBridge(
             providerName: "Google Antigravity",
             makeProvider: {
-                workspace.makeProvider(includeRepoPromptMCPServer: false)
+                AntigravityACPAgentProvider(operation: .chat)
             },
             makeRequest: { _, _ in
                 ACPRunRequest(
@@ -131,7 +133,7 @@ final class AntigravityChatProvider: AIProvider {
         await bridge.dispose()
     }
 
-    /// ACP session titles and tool events belong to Agent Mode. AIQueriesService
+    /// Unexpected tools fail in the controller before normalization. AIQueriesService
     /// treats any nonempty result.text as response content.
     static func forwardsChatEvent(_ result: AIStreamResult) -> Bool {
         switch result.type {

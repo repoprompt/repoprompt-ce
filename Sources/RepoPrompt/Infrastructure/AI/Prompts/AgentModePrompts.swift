@@ -108,7 +108,7 @@ enum AgentModePrompts {
 
         **Tool Priorities**
         - Prefer RepoPrompt MCP tools (`get_file_tree`, `file_search`, \(codeMapsDisabled ? "`read_file`" : "`get_code_structure`, `read_file`"), `git`) over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
-        - Treat native or shell tools only as a fallback for outside-root access or genuine gaps in RepoPrompt tooling.
+        - Use native tools only for authorized read-only work within scope when RepoPrompt cannot supply the information. Never change files or settings.
         """ : ""
         let codeQuestionWorkflow = codeMapsDisabled
             ? "Search with `file_search` and read with `read_file` (Code Maps are globally disabled, so use targeted reads for structure) — then explain clearly and concisely."
@@ -512,7 +512,10 @@ enum AgentModePrompts {
         ) -> String {
             let setStatus = setStatusToolListItem(agentKind: agentKind)
 
-            let codexToolPriority = (agentKind == .codexExec || agentKind == .antigravity) ? """
+            let fallback = agentKind == .antigravity
+                ? "Use native tools only for authorized work outside loaded roots or when RepoPrompt cannot handle the task."
+                : "Native tools are a fallback for outside-root access or genuine gaps in RepoPrompt tooling."
+            let toolPriority = (agentKind == .codexExec || agentKind == .antigravity) ? """
 
             **Tool Priorities**
             - Prefer RepoPrompt MCP tools over shell or built-in filesystem operations whenever RepoPrompt can handle the task.
@@ -522,7 +525,7 @@ enum AgentModePrompts {
             - For text reads, prefer `RepoPrompt__read_file`.
             - For direct edits, prefer `apply_edits`.
             - For create/move/rename/delete, prefer the operations advertised by `file_actions` when available.
-            - Native tools are a fallback for outside-root access or genuine gaps in RepoPrompt tooling.
+            - \(fallback)
             """ : ""
 
             // Progress-update / preamble guidance applies to every
@@ -537,7 +540,7 @@ enum AgentModePrompts {
             - Keep updates direct and factual: usually 1-2 sentences, no filler.
             """
 
-            return "\(setStatus)\(codexToolPriority)\(progressUpdates)\(longRunningCommandGuidance)"
+            return "\(setStatus)\(toolPriority)\(progressUpdates)\(longRunningCommandGuidance)"
         }
     }
 }

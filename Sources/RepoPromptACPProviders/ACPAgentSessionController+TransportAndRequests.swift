@@ -269,6 +269,7 @@ extension ACPAgentSessionController {
     }
 
     func handleNotification(method: String, params: [String: Any], inboundSequence: UInt64) {
+        guard antigravityHeadlessTools?.violation == nil else { return }
         guard method == "session/update" else {
             emitQuietSemanticUncertaintyIfCurrent(params: params)
             return
@@ -310,6 +311,14 @@ extension ACPAgentSessionController {
 
         let antigravityToolUpdate = provider.providerID == .antigravity
             && (hasAntigravityToolFields(update) || ["tool_call", "tool_call_update"].contains((update["sessionUpdate"] as? String)?.lowercased() ?? ""))
+        if antigravityToolUpdate,
+           let violation = antigravityHeadlessTools?.check(
+               update, forCurrentSession: self.sessionID != nil && params["sessionId"] as? String == self.sessionID
+           )
+        {
+            handleProtocolViolation(violation)
+            return
+        }
         let neutralAntigravityUpdate = provider.providerID == .antigravity
             && !antigravityToolUpdate && isAntigravityNeutralRawUpdate(update, incomingSessionID: params["sessionId"] as? String)
         if provider.providerID == .antigravity, !antigravityToolUpdate, !neutralAntigravityUpdate {

@@ -9,8 +9,7 @@ extension AntigravityACPAgentProvider {
     init(
         executablePath: String = "agy_acp_server.par",
         harnessPath: String? = nil,
-        includeRepoPromptMCPServer: Bool = true,
-        requiresInstalledCLI: Bool = false
+        operation: Operation = .agentMode
     ) {
         self.init(
             executablePath: executablePath,
@@ -24,47 +23,87 @@ extension AntigravityACPAgentProvider {
             },
             toolNames: ACPAppToolNameResolution.current,
             installedCLI: { AntigravityCLILocator.installedCommand() },
-            includeRepoPromptMCPServer: includeRepoPromptMCPServer,
-            requiresInstalledCLI: requiresInstalledCLI
+            operation: operation
         )
     }
 }
 
-/// A disposable empty workspace shared by prompt-only chat and MCP-only discovery.
+/// A private working directory for noninteractive ACP. It keeps project hooks out of
+/// startup without changing the installed CLI's global settings.
 final class AntigravityTemporaryWorkspace {
-    let url = FileManager.default.temporaryDirectory
-        .appendingPathComponent("RepoPromptAntigravity-\(UUID().uuidString)", isDirectory: true)
+    let id: UUID
+    let url: URL
+    private let lock = NSLock()
+    private enum State { case unused, prepared, retiring, closed }
+    private var state = State.unused
 
-    func prepare() throws {
-        try FileManager.default.createDirectory(
-            at: url,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
+    init(id: UUID = UUID()) {
+        self.id = id
+        url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RepoPromptAntigravity-\(id.uuidString)", isDirectory: true)
     }
 
-    func makeProvider(includeRepoPromptMCPServer: Bool) -> AntigravityACPAgentProvider {
-        AntigravityACPAgentProvider(
-            includeRepoPromptMCPServer: includeRepoPromptMCPServer,
-            requiresInstalledCLI: true
-        )
+    func prepare() throws {
+        try lock.withLock {
+            guard state == .unused else {
+                throw AIProviderError.invalidConfiguration(detail: "Start a new Antigravity run to use a fresh directory.")
+            }
+            try FileManager.default.createDirectory(
+                at: url,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
+            state = .prepared
+        }
+    }
+
+    func closeAdmission() {
+        lock.withLock {
+            switch state {
+            case .unused: state = .closed
+            case .prepared: state = .retiring
+            case .retiring, .closed: break
+            }
+        }
+    }
+
+    func requirePrepared() throws {
+        guard lock.withLock({ state == .prepared }) else { throw CancellationError() }
+    }
+
+    func cleanUp() {
+        lock.withLock {
+            let owned = state == .prepared || state == .retiring
+            state = .closed
+            guard owned else { return }
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     deinit {
-        try? FileManager.default.removeItem(at: url)
+        cleanUp()
     }
 }
 
 final class AntigravityACPHeadlessAgentProvider: HeadlessAgentProvider {
+    // Context Builder allocates one provider per run. Never start a second process
+    // in a directory where an earlier CLI could have left files or hooks.
+    private let workspace: AntigravityTemporaryWorkspace
     private let bridge: ACPHeadlessAgentProviderBridge
 
-    init(modelString: String?) {
-        let workspace = AntigravityTemporaryWorkspace()
+    init(
+        modelString: String?,
+        workspace: AntigravityTemporaryWorkspace = AntigravityTemporaryWorkspace(),
+        makeProvider: @escaping () async throws -> AntigravityACPAgentProvider = {
+            AntigravityACPAgentProvider(operation: .contextBuilder)
+        }
+    ) {
+        self.workspace = workspace
         bridge = ACPHeadlessAgentProviderBridge(
             providerName: "Google Antigravity",
             makeProvider: {
                 try workspace.prepare()
-                return workspace.makeProvider(includeRepoPromptMCPServer: true)
+                return try await makeProvider()
             },
             makeRequest: { _, _ in
                 ACPRunRequest(
@@ -77,7 +116,10 @@ final class AntigravityACPHeadlessAgentProvider: HeadlessAgentProvider {
                 )
             },
             makeController: { provider, request, diagnosticSink in
-                try ACPAgentSessionController(
+                // The bridge registers its task after preparing the provider. Disposal
+                // may already have won during that gap.
+                try workspace.requirePrepared()
+                return try ACPAgentSessionController(
                     provider: provider,
                     runRequest: request,
                     host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
@@ -98,7 +140,9 @@ final class AntigravityACPHeadlessAgentProvider: HeadlessAgentProvider {
     }
 
     func dispose() async {
+        workspace.closeAdmission()
         await bridge.dispose()
+        workspace.cleanUp()
     }
 }
 

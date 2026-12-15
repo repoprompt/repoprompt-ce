@@ -459,6 +459,87 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+        private func replayAntigravity(_ updates: [[String: Any]], mcp: Bool, interactive: Bool = false) async throws -> [AIStreamResult] {
+            let names = ACPToolNameResolution(
+                isRepoPromptServerIdentifier: { RepoPromptToolNameResolver.isRepoPromptServerIdentifier($0) },
+                canonicalRepoPromptToolName: { RepoPromptToolNameResolver.canonicalRepoPromptToolName($0) },
+                isRepoPromptToolNameWithServerPrefix: { RepoPromptToolNameResolver.isRepoPromptToolNameWithServerPrefix($0) }
+            )
+            let provider = AntigravityACPAgentProvider(
+                executablePath: "/usr/bin/true", harnessPath: nil, installedRuntime: { nil },
+                prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) }, toolNames: names,
+                installedCLI: { "/usr/bin/true" }, includeRepoPromptMCPServer: mcp,
+                operation: interactive ? .agentMode : (mcp ? .contextBuilder : .chat)
+            )
+            let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+            let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost())
+            let packets: [(String, [String: Any])] = updates.map { ("session/update", ["sessionId": "current", "update": $0]) }
+            let events = await controller.test_replayQuietNotifications(packets, sessionID: "current", loadReplay: false)
+            await controller.shutdown()
+            let results: [AIStreamResult] = events.compactMap {
+                guard case let .stream(result) = $0 else { return nil }
+                return result
+            }
+            if results.contains(where: { $0.type == "error" }) {
+                do {
+                    try await controller.checkAntigravityHeadlessToolUsage()
+                    XCTFail("A late tool report must invalidate the session even after shutdown")
+                } catch AIProviderError.invalidConfiguration {}
+            } else {
+                try await controller.checkAntigravityHeadlessToolUsage()
+            }
+            return results
+        }
+
+        func testHeadlessAntigravityRejectsNativeCallsEvenWithoutApprovalOrVisibleResults() async throws {
+            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "run_command", "title": "read_file (RepoPromptCE)", "rawInput": "private-input"]
+            let answer = ["sessionUpdate": "agent_message_chunk", "content": "untrusted output"]
+            for mcp in [true, false] {
+                for update in [
+                    call,
+                    ["sessionUpdate": "tool_call_update", "toolCallId": "unknown", "status": "in_progress"],
+                    ["sessionUpdate": "usage_update", "rawOutput": "private-input", "toolCallId": "hidden"]
+                ] {
+                    let results = try await replayAntigravity([update, answer], mcp: mcp)
+                    XCTAssertEqual(results.map(\.type), ["error"])
+                    let text = try XCTUnwrap(results.first?.text)
+                    XCTAssertTrue(text.contains("unexpected tool call"))
+                    XCTAssertFalse(text.contains("private-input"))
+                }
+            }
+            for mcp in [true, false] {
+                let interactive = try await replayAntigravity([call, answer], mcp: mcp, interactive: true)
+                XCTAssertEqual(interactive.map(\.type), ["tool_call", "content"])
+            }
+        }
+
+        func testOnlyContextBuilderAcceptsQualifiedRepoPromptCallsAndTheirOwnUpdates() async throws {
+            let call = ["sessionUpdate": "tool_call", "toolCallId": "one", "name": "mcp_RepoPromptCE_read_file", "title": "Run mcp_RepoPromptCE_read_file", "kind": "other"]
+            let done = ["sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "COMPLETED", "rawOutput": "result"]
+            let answer = ["sessionUpdate": "agent_message_chunk", "content": "answer"]
+            let allowed = try await replayAntigravity([call, done, answer], mcp: true)
+            XCTAssertEqual(allowed.map(\.type), ["tool_call", "tool_result", "content"])
+            XCTAssertEqual(allowed.first?.toolName, "mcp__RepoPromptCE__read_file")
+            let chat = try await replayAntigravity([call, done, answer], mcp: false)
+            XCTAssertEqual(chat.map(\.type), ["error"])
+            let replayed = try await replayAntigravity([call, done, done, answer], mcp: true)
+            XCTAssertEqual(replayed.map(\.type), ["tool_call", "tool_result", "error"])
+            for title in ["read_file (RepoPromptCEGrokRuntime)", "file_search (RepoPromptCE)", "mcp__RepoPromptCEGrokRuntime__read_file", "Run mcp_RepoPromptCEGrokRuntime_read_file"] {
+                var mismatch = call
+                mismatch["title"] = title
+                let rejected = try await replayAntigravity([mismatch, answer], mcp: true)
+                XCTAssertEqual(rejected.map(\.type), ["error"], title)
+            }
+            for name in ["mcp_RepoPromptCE_other_read_file", "mcp__RepoPromptCEGrokRuntime__read_file", "read_file", "mcp_RepoPromptCE_file_search", "run_command"] {
+                var update = done
+                update["toolName"] = name
+                let rejected = try await replayAntigravity([call, update, answer], mcp: true)
+                XCTAssertEqual(rejected.map(\.type), ["tool_call", "error"], name)
+            }
+        }
+    #endif
+
     func testAntigravityVerifiesCompoundSelectionAndMapsTheAdvertisedEditMode() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravitySelection-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
