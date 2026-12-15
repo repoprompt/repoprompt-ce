@@ -1,9 +1,199 @@
 import Foundation
+import LocalAuthentication
 @testable import RepoPromptSecureStorage
 import Security
 import XCTest
 
 final class KeychainServiceTests: XCTestCase {
+    func testSuccessorProbeIgnoresUnrelatedAndSuccessorServicesAndReadsNoPasswords() throws {
+        let fake = FakeSecItemClient { query, result in
+            XCTAssertEqual(query.stringValue(for: kSecClass), kSecClassGenericPassword as String)
+            XCTAssertEqual(query.stringValue(for: kSecMatchLimit), kSecMatchLimitAll as String)
+            XCTAssertNil(query.stringValue(for: kSecUseAuthenticationUI))
+            XCTAssertTrue(query.disallowsInteraction)
+            XCTAssertNil(query.stringValue(for: kSecAttrService))
+            XCTAssertEqual(query.boolValue(for: kSecUseDataProtectionKeychain), false)
+            XCTAssertEqual(query.boolValue(for: kSecReturnAttributes), true)
+            XCTAssertNil(query.boolValue(for: kSecReturnData))
+            result?.pointee = [
+                [:],
+                [kSecAttrService as String: Data([0xFF])],
+                [kSecAttrService as String: "unrelated.service"],
+                [kSecAttrService as String: KeychainService.successorServiceName]
+            ] as NSArray
+            return errSecSuccess
+        }
+
+        XCTAssertEqual(try KeychainService.legacyMigrationFootprint(secItemClient: fake), .absent)
+        XCTAssertEqual(fake.copyQueries.count, 1)
+        XCTAssertTrue(fake.operationLog.isEmpty)
+    }
+
+    func testSuccessorProbeFindsLegacyJournalAndOrphanedBridgeEntries() throws {
+        let orphan = KeychainService.identityMigrationBridgeServiceNamePrefix + "00000000-0000-0000-0000-000000000001"
+        let legacy = KeychainService.officialV2ServiceName
+        let cases: [([String], KeychainService.LegacyMigrationFootprint)] = [
+            ([KeychainService.legacyCanonicalServiceName], .legacyCredentials),
+            ([legacy], .legacyCredentials),
+            ([KeychainService.identityMigrationLegacyStateServiceName], .unresolvedMigration),
+            ([legacy, orphan], .unresolvedMigration),
+            ([orphan, legacy], .unresolvedMigration)
+        ]
+        for (services, expected) in cases {
+            let fake = FakeSecItemClient { _, result in
+                result?.pointee = services.map { [kSecAttrService as String: Data($0.utf8)] } as NSArray
+                return errSecSuccess
+            }
+            XCTAssertEqual(try KeychainService.legacyMigrationFootprint(secItemClient: fake), expected)
+        }
+    }
+
+    func testSuccessorProbeSeparatesAbsenceFromUnavailableOrIncompleteResults() throws {
+        XCTAssertEqual(try KeychainService.legacyMigrationFootprint(
+            secItemClient: FakeSecItemClient { _, _ in errSecItemNotFound }
+        ), .absent)
+        XCTAssertThrowsError(try KeychainService.legacyMigrationFootprint(
+            secItemClient: FakeSecItemClient { _, _ in errSecInteractionNotAllowed }
+        )) { error in
+            XCTAssertEqual(error as? KeychainService.KeychainError, .interactionNotAllowed)
+        }
+        XCTAssertThrowsError(try KeychainService.legacyMigrationFootprint(
+            secItemClient: FakeSecItemClient { _, _ in errSecSuccess }
+        )) { error in
+            XCTAssertEqual(error as? KeychainService.KeychainError, .invalidData)
+        }
+    }
+
+    func testCommittedBridgeConflictProbeUsesOnlyTheSuccessorService() throws {
+        let fake = FakeSecItemClient { query, result in
+            XCTAssertEqual(query.stringValue(for: kSecAttrService), KeychainService.successorServiceName)
+            XCTAssertNil(query.boolValue(for: kSecReturnData))
+            result?.pointee = [[kSecAttrService as String: KeychainService.successorServiceName]] as NSArray
+            return errSecSuccess
+        }
+        XCTAssertTrue(try KeychainService.hasSuccessorCredentials(secItemClient: fake))
+        XCTAssertTrue(fake.operationLog.isEmpty)
+    }
+
+    func testSuccessorRejectsUnverifiedAccessBeforeReadingOrMutating() throws {
+        let fake = FakeSecItemClient { query, result in
+            XCTAssertEqual(query.boolValue(for: kSecReturnRef), true)
+            XCTAssertNil(query.boolValue(for: kSecReturnData))
+            result?.pointee = NSObject()
+            return errSecSuccess
+        }
+        let service = try KeychainService.standaloneSuccessor(
+            bundleURL: Bundle.main.bundleURL,
+            secItemClient: fake,
+            itemAccessProvider: FakeSecKeychainItemAccessProvider()
+        )
+        XCTAssertEqual(service.serviceName, KeychainService.successorServiceName)
+        XCTAssertThrowsError(try service.get(for: "permission")) { error in
+            XCTAssertEqual(error as? KeychainACLValidationError, .invalidAccess)
+        }
+        XCTAssertThrowsError(try service.save("value", for: "permission")) { error in
+            XCTAssertEqual(error as? KeychainACLValidationError, .invalidAccess)
+        }
+        XCTAssertThrowsError(try service.delete(for: "permission")) { error in
+            XCTAssertEqual(error as? KeychainACLValidationError, .invalidAccess)
+        }
+        XCTAssertEqual(fake.copyQueries.count, 3)
+        XCTAssertTrue(fake.operationLog.isEmpty)
+        XCTAssertTrue(fake.deleteQueries.isEmpty)
+        XCTAssertTrue(fake.classicDeleteItems.isEmpty)
+    }
+
+    func testSuccessorRejectsUntrustedBundleBeforeCreatingItem() throws {
+        let fake = FakeSecItemClient { _, _ in errSecItemNotFound }
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let service = try KeychainService.standaloneSuccessor(bundleURL: missing, secItemClient: fake)
+        XCTAssertThrowsError(try service.save("value", for: "permission")) { error in
+            XCTAssertEqual(
+                error as? KeychainItemCreationAttributeError,
+                .trustedApplicationValidationFailed(path: missing.path)
+            )
+        }
+        XCTAssertTrue(fake.operationLog.isEmpty)
+    }
+
+    func testValidatedSaveDoesNotUpdateItemThatAppearsAfterLookup() {
+        let fake = FakeSecItemClient(
+            copyHandler: { _, _ in errSecItemNotFound },
+            addHandler: { _, _ in errSecDuplicateItem },
+            updateHandler: { _, _ in errSecSuccess }
+        )
+        let service = KeychainService(
+            serviceName: KeychainService.successorServiceName,
+            secItemClient: fake,
+            itemCreationAttributeProvider: FakeItemCreationAttributeProvider(),
+            itemAccessValidator: FakeItemAccessValidator()
+        )
+        XCTAssertThrowsError(try service.save("value", for: "permission")) { error in
+            XCTAssertEqual(error as? KeychainService.KeychainError, .duplicateItem)
+        }
+        XCTAssertEqual(fake.operationLog, ["add"])
+    }
+
+    func testSuccessorRoundTripAcrossLaunchesUsesOnlyValidatedItem() throws {
+        let item = NSObject()
+        let mode = KeychainAccessMode.nonInteractive(reason: .test)
+        var stored: Data?
+        let fake = FakeSecItemClient(
+            copyHandler: { query, result in
+                guard let stored else { return errSecItemNotFound }
+                if query.boolValue(for: kSecReturnRef) == true {
+                    result?.pointee = item
+                } else {
+                    XCTAssertTrue(query.matchesOnly(item))
+                    result?.pointee = stored as NSData
+                }
+                return errSecSuccess
+            },
+            addHandler: { query, _ in
+                XCTAssertEqual(query.stringValue(for: kSecAttrAccess), "test-access-policy")
+                stored = query.dataValue(for: kSecValueData)
+                return errSecSuccess
+            },
+            updateHandler: { query, attributes in
+                XCTAssertTrue(query.matchesOnly(item))
+                stored = attributes.dataValue(for: kSecValueData)
+                return errSecSuccess
+            },
+            deleteHandler: { query in
+                XCTAssertTrue(query.matchesOnly(item))
+                stored = nil
+                return errSecSuccess
+            }
+        )
+        func launch() -> KeychainService {
+            KeychainService(
+                serviceName: KeychainService.successorServiceName,
+                secItemClient: fake,
+                itemCreationAttributeProvider: FakeItemCreationAttributeProvider(),
+                itemAccessValidator: FakeItemAccessValidator(),
+                itemAccessProvider: FakeSecKeychainItemAccessProvider()
+            )
+        }
+
+        try launch().save("initial", for: "permission", accessMode: mode)
+        let next = launch()
+        XCTAssertEqual(try next.get(for: "permission", accessMode: mode), "initial")
+        try next.save("changed", for: "permission", accessMode: mode)
+        XCTAssertEqual(try launch().get(for: "permission", accessMode: mode), "changed")
+        try next.delete(for: "permission", accessMode: mode)
+        XCTAssertNil(stored)
+        XCTAssertThrowsError(try launch().get(for: "permission", accessMode: mode)) { error in
+            XCTAssertEqual(error as? KeychainService.KeychainError, .itemNotFound)
+        }
+        XCTAssertEqual(fake.operationLog, ["add", "update"])
+        for query in fake.copyQueries + fake.updateQueries + fake.deleteQueries + fake.addQueries {
+            XCTAssertEqual(query.stringValue(for: kSecAttrService), KeychainService.successorServiceName)
+            XCTAssertEqual(query.stringValue(for: kSecAttrAccount), "permission")
+            XCTAssertEqual(query.boolValue(for: kSecUseDataProtectionKeychain), false)
+            XCTAssertTrue(query.disallowsInteraction)
+        }
+    }
+
     func testNoninteractiveReadAddsUISkip() throws {
         let fake = FakeSecItemClient { _, result in
             result?.pointee = Data("stored-value".utf8) as NSData
@@ -282,8 +472,11 @@ final class KeychainServiceTests: XCTestCase {
         }
     }
 
-    func testValidatedNormalDeleteDoesNotInvokeRecoveryOrPostcheck() throws {
+    func testValidatedNormalDeleteConfirmsAbsenceWithoutRecovery() throws {
+        var lookupCount = 0
         let fake = FakeSecItemClient(copyHandler: { _, result in
+            lookupCount += 1
+            guard lookupCount == 1 else { return errSecItemNotFound }
             result?.pointee = NSObject()
             return errSecSuccess
         })
@@ -297,10 +490,43 @@ final class KeychainServiceTests: XCTestCase {
 
         try service.delete(for: "ZAIAPI")
 
-        XCTAssertEqual(fake.copyQueries.count, 1)
+        XCTAssertEqual(fake.copyQueries.count, 2)
         XCTAssertEqual(fake.deleteQueries.count, 1)
         XCTAssertEqual(validator.validationCount, 1)
         XCTAssertTrue(fake.classicDeleteItems.isEmpty)
+    }
+
+    func testValidatedDeleteNeverFollowsOrHidesASecondMatchingItem() {
+        for status in [errSecSuccess, errSecItemNotFound] {
+            let original = NSObject()
+            var lookupCount = 0
+            let fake = FakeSecItemClient(
+                copyHandler: { query, result in
+                    lookupCount += 1
+                    XCTAssertEqual(query.boolValue(for: kSecReturnRef), true)
+                    XCTAssertNil(query.boolValue(for: kSecReturnData))
+                    XCTAssertFalse(query.matchesOnly(original))
+                    result?.pointee = lookupCount == 1 ? original : NSObject()
+                    return errSecSuccess
+                },
+                deleteHandler: { query in
+                    XCTAssertTrue(query.matchesOnly(original))
+                    return status
+                }
+            )
+            let service = KeychainService(
+                serviceName: KeychainService.successorServiceName,
+                secItemClient: fake,
+                itemAccessValidator: FakeItemAccessValidator(),
+                itemAccessProvider: FakeSecKeychainItemAccessProvider()
+            )
+            XCTAssertThrowsError(try service.delete(for: "permission")) { error in
+                XCTAssertEqual(error as? KeychainService.KeychainError, .deletionNotConfirmed)
+            }
+            XCTAssertEqual(lookupCount, 2)
+            XCTAssertEqual(fake.deleteQueries.count, 1)
+            XCTAssertTrue(fake.classicDeleteItems.isEmpty)
+        }
     }
 
     func testRecoveryPostcheckDenialOrMissingReferenceNeverReportsSuccess() {
@@ -626,6 +852,7 @@ final class KeychainServiceTests: XCTestCase {
         let names = Set([
             KeychainService.legacyCanonicalServiceName,
             KeychainService.officialV2ServiceName,
+            KeychainService.successorServiceName,
             KeychainService.identityMigrationBridgeServiceNamePrefix,
             KeychainService.identityMigrationLegacyStateServiceName,
             KeychainService.localSelfSignedServiceName(fingerprint: fingerprintA, generation: 1),
@@ -634,7 +861,7 @@ final class KeychainServiceTests: XCTestCase {
             KeychainService.debugServiceName,
             KeychainService.appleDevelopmentDebugServiceName(teamIdentifier: "9S455R5DTM")
         ])
-        XCTAssertEqual(names.count, 9)
+        XCTAssertEqual(names.count, 10)
 
         let fake = FakeSecItemClient { _, _ in errSecItemNotFound }
         let legacy = KeychainService.legacyRepairSource(secItemClient: fake)
@@ -787,6 +1014,15 @@ private struct CapturedQuery {
 
     init(_ query: CFDictionary) {
         dictionary = query as NSDictionary
+    }
+
+    var disallowsInteraction: Bool {
+        (dictionary[kSecUseAuthenticationContext as String] as? LAContext)?.interactionNotAllowed == true
+    }
+
+    func matchesOnly(_ item: AnyObject) -> Bool {
+        guard let items = dictionary[kSecMatchItemList as String] as? [AnyObject] else { return false }
+        return items.count == 1 && items.first === item
     }
 
     func stringValue(for key: CFString) -> String? {
