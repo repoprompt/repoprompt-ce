@@ -27,7 +27,9 @@ enum FileSystemAppIntegration {
         return IgnoreRulesManager(
             globalIgnoreProvider: {
                 #if DEBUG
-                    if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                    // SwiftPM's XCTest workers can omit XCTestConfigurationFilePath.
+                    // A background catalog read must not migrate settings observed by SwiftUI.
+                    if SettingsProcessEnvironment.isUnitTestProcess {
                         return IgnoreSettingsDefaults.canonicalGlobalIgnoreDefaults
                     }
                 #endif
