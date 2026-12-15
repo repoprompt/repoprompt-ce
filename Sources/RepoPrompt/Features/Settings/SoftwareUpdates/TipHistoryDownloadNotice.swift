@@ -7,20 +7,35 @@ import SwiftUI
 /// forget a committed result. It never launches the downloaded application.
 @MainActor
 final class TipHistoryDownloadNoticeController {
-    private let panel: NSPanel
+    private let store: TipHistoryStore
+    /// Built lazily on first presentation. Constructing the hosting view during
+    /// application launch performs cold SwiftUI graph setup on the main thread
+    /// and can hang launch, even though this panel is hidden while idle.
+    private var panel: NSPanel?
     private var subscription: AnyCancellable?
 
     init(store: TipHistoryStore) {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 510, height: 510), styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
+        self.store = store
+        subscription = store.$downloadState.combineLatest(store.$confirmationEntry).sink { [weak self] state, confirmation in
+            guard let self else { return }
+            if state == .idle, confirmation == nil {
+                panel?.orderOut(nil)
+            } else {
+                makePanelIfNeeded().orderFront(nil)
+            }
+        }
+    }
+
+    private func makePanelIfNeeded() -> NSPanel {
+        if let panel { return panel }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 510, height: 510), styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.title = "Tip Build Download"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.contentView = NSHostingView(rootView: TipHistoryDownloadNoticeRoot(store: store))
         panel.center()
-        subscription = store.$downloadState.combineLatest(store.$confirmationEntry).sink { [weak self] state, confirmation in
-            if state == .idle, confirmation == nil { self?.panel.orderOut(nil) }
-            else { self?.panel.orderFront(nil) }
-        }
+        self.panel = panel
+        return panel
     }
 }
 
