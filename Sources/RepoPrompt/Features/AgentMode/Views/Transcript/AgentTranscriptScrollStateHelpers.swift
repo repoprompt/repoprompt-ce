@@ -42,6 +42,16 @@ enum AgentTranscriptManualDetachOverridePolicy {
 }
 
 enum AgentTranscriptRehydrateRestoreLayoutPolicy {
+    /// A lazy stack can refine its size after the first move to the end.
+    /// Stop following that correction as soon as the reveal loses ownership.
+    static func holdsBottomDuringResize(
+        phase: AgentTranscriptRehydrateRestorePhase, requestToken: UInt64?,
+        layoutPassToken: UInt64, isUserScrolling: Bool
+    ) -> Bool {
+        guard case .driving(_, _, .liveBottom) = phase else { return false }
+        return requestToken == layoutPassToken && !isUserScrolling
+    }
+
     static func hasValidLayoutSample(_ metrics: AgentTranscriptScrollMetrics) -> Bool {
         metrics.viewportHeight > 0
     }
