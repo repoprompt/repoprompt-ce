@@ -1001,6 +1001,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// user-relevant terminal/waiting state in the background. Seeding on
     /// first observation prevents persisted restored sessions from showing
     /// spurious attention badges on launch. Ephemeral, per VM instance.
+    var sidebarForeignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
     var sidebarObservedRunStateByTabID: [UUID: AgentSessionRunState] = [:]
     var pendingTabIDForLoad: UUID?
     var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
@@ -1428,6 +1429,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        runtimeSessionStore.store.writerRunStateChanges
+            .sink { [weak self] in self?.refreshSidebarWriters($0) }
+            .store(in: &cancellables)
         observeRepromptModelCatalog()
         modelRouterRuntime?.objectWillChange
             .receive(on: RunLoop.main)

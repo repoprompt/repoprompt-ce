@@ -161,6 +161,7 @@ extension AgentModeViewModel {
 
     struct SidebarListProjection {
         let workspaceID: UUID?
+        var foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
         /// An actual switch/queued adoption is unresolved: no outgoing rows and no target headings (§5.3).
         let isOwnerPending: Bool
         let filteredSessions: [SidebarSession]
@@ -227,6 +228,7 @@ extension AgentModeViewModel {
     /// from `ComposeTabState` values passed by the sidebar view.
     struct AgentSessionSidebarTabMetadataSignature: Equatable {
         let tabID: UUID
+        var foreignWriter: AgentSessionRuntimeStore.WriterRunState?
         let order: Int
         let normalizedName: String
         let activeAgentSessionID: UUID?

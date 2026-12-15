@@ -13,6 +13,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     }
 
     let id = UUID()
+    let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
     let title: String
     @Published private(set) var isLoading = false
     @Published private(set) var isDetached = false
@@ -20,6 +21,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     private var observation: AnyCancellable?
 
     init(writer: AgentSessionRuntimeStore.Writer, title: String) {
+        writerIdentity = writer.identity
         self.title = title
         isDetached = writer.hasDetachedCanonicalHost
         isLoading = !writer.session.hasLoadedPersistedState || writer.session.terminalCommitInProgress

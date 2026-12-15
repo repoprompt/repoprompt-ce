@@ -146,6 +146,7 @@ final class AgentSessionDeletionRegistry {
         guard statesBySession[sessionID] != .committed else { return token }
         if statesBySession[sessionID] == nil { ServerNetworkManager.catalogAdvertisementDidChange() }
         statesBySession[sessionID] = .inProgress(attemptID: token.attemptID)
+        AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: sessionID)
         #if DEBUG
             logTransition("begin", sessionID: sessionID)
         #endif
@@ -169,6 +170,7 @@ final class AgentSessionDeletionRegistry {
         activeAttemptIDsBySession.removeValue(forKey: token.sessionID)
         ServerNetworkManager.catalogAdvertisementDidChange()
         statesBySession.removeValue(forKey: token.sessionID)
+        AgentSessionRuntimeStore.shared.invalidateWriterRunState(sessionID: token.sessionID)
         resumeSettlementWaiters(for: token.sessionID)
         #if DEBUG
             logTransition("failed", sessionID: token.sessionID)

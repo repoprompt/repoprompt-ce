@@ -276,6 +276,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
+    var writerRunStateDidChange: (() -> Void)?
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
@@ -297,6 +298,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 noteAcceptedTaskInput()
             }
             noteMonitorObservationInputsChanged()
+            writerRunStateDidChange?()
             onRunStateChanged?(self)
         }
     }

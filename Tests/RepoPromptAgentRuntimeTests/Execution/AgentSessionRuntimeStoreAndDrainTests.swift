@@ -40,6 +40,80 @@ private func waitUntil(
 
 @MainActor
 final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
+    func testWriterRunStateFollowsOnlyUniqueLiveCarrier() throws {
+        var deletion: AgentSessionDeletionStatus = .live
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in deletion }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let other = store.makeScope()
+        let tab = UUID(), id = UUID(), workspace = UUID()
+        let session = scope.makeSession(tabID: tab)
+        let binding = AgentPersistentSessionBindingIdentity(tabID: tab, sessionID: id, workspaceID: workspace)
+        session.installPersistentSessionBinding(binding)
+        session.runState = .running
+        scope.replaceSessions([tab: session])
+        func read() -> AgentSessionRuntimeStore.WriterRunState? {
+            store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)
+        }
+        #if DEBUG
+            var visits = 0
+            store.test_onWriterScopeVisit = { visits += 1 }
+        #endif
+        let initial = try XCTUnwrap(read())
+        #if DEBUG
+            XCTAssertEqual(visits, 1, "Unrelated scopes must not be visited for a sidebar row")
+            store.test_onWriterScopeVisit = nil
+        #endif
+        XCTAssertEqual(initial.state, .running)
+        XCTAssertFalse(scope.presentation.hasPresenter(for: session))
+        XCTAssertNil(store.writerRunState(workspaceID: UUID(), tabID: tab, sessionID: id))
+        XCTAssertNil(store.writerRunState(workspaceID: workspace, tabID: UUID(), sessionID: id))
+        XCTAssertNil(store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: UUID()))
+        let duplicate = other.makeSession(tabID: UUID())
+        duplicate.installPersistentSessionBinding(.init(tabID: duplicate.tabID, sessionID: id, workspaceID: UUID()))
+        other.replaceSessions([duplicate.tabID: duplicate])
+        XCTAssertNil(read(), "A conflicting claim in another workspace cannot be filtered out before checking uniqueness")
+        other.replaceSessions([:])
+        XCTAssertEqual(read(), initial)
+        deletion = .deleting
+        XCTAssertNil(read())
+        deletion = .deleted
+        XCTAssertNil(read())
+        deletion = .live
+        session.installPersistentSessionBinding(.init(tabID: tab, sessionID: UUID(), workspaceID: workspace))
+        XCTAssertNil(read())
+        session.installPersistentSessionBinding(binding)
+        XCTAssertNotEqual(try XCTUnwrap(read()).identity, initial.identity)
+        scope.beginRetirement()
+        XCTAssertNil(read())
+    }
+
+    func testWriterRunStateInvalidatesOnInstallTransitionAndRemoval() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let tab = UUID(), id = UUID(), workspace = UUID()
+        let session = scope.makeSession(tabID: tab)
+        session.installPersistentSessionBinding(.init(tabID: tab, sessionID: id, workspaceID: workspace))
+        var observed: [AgentSessionRunState?] = []
+        let token = store.writerRunStateChanges.sink { changed in
+            guard changed.contains(id) else { return }
+            observed.append(store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)?.state)
+        }
+        defer { token.cancel() }
+        scope.replaceSessions([tab: session])
+        try await waitUntil("writer registration") { observed == [.idle] }
+        for state: AgentSessionRunState in [.running, .waitingForApproval, .failed, .idle, .running, .completed] {
+            let expected = observed + [state]
+            session.runState = state
+            try await waitUntil("writer transition to \(state)") { observed == expected }
+        }
+        scope.replaceSessions([:])
+        try await waitUntil("writer release") { observed.last == .some(nil) }
+        scope.replaceSessions([tab: session])
+        try await waitUntil("writer reinstallation") { observed.last == .some(.completed) }
+        scope.beginRetirement()
+        try await waitUntil("writer retirement before removal") { observed.last == .some(nil) }
+    }
+
     func testMissingManagedOrSelfCompactJoinCapabilityRetainsWithoutProbeOrRelease() async {
         for missingSelfCompact in [false, true] {
             let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })

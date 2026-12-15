@@ -13,6 +13,10 @@ package struct AgentSessionIncarnationIndex {
 
     package init() {}
 
+    var sessionIDs: Dictionary<UUID, Set<UUID>>.Keys {
+        tabIDsBySessionID.keys
+    }
+
     package func claim(for tabID: UUID) -> Claim? {
         claimByTabID[tabID]
     }

@@ -26,6 +26,9 @@ extension AgentModeViewModel {
               )
         else { return false }
         ui.runningSessionTranscript.transcript = transcript
+        if sidebarForeignWriters[tabID]?.identity == transcript.writerIdentity {
+            acknowledgeSidebarRunAttention(tabID: tabID)
+        }
         return true
     }
 }

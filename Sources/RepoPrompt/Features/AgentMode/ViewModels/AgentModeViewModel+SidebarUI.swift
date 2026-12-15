@@ -87,6 +87,7 @@ extension AgentModeViewModel {
             #endif
             return
         }
+        reconcileSidebarWriters(nextFingerprint.tabMetadataSignatures)
         lastSidebarContentFingerprint = nextFingerprint
         #if DEBUG
             var publishFields = ["reason": reason.rawValue]
@@ -558,33 +559,73 @@ extension AgentModeViewModel {
 
         sidebarObservedRunStateByTabID[tabID] = newState
 
-        // A resumed/started run supersedes any stale terminal badge for the
-        // same tab — the old "completed in background" has been acknowledged
-        // by the user kicking off a new turn.
-        if newState == .running {
-            _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
-            syncSidebarUIState(refresh: true, reason: .runState)
-            return
-        }
-
-        // The user is already looking at this tab — no unseen badge needed.
-        if tabID == currentTabID {
-            _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
-            syncSidebarUIState(refresh: true, reason: .runState)
-            return
-        }
-
-        if AgentSessionSidebarUIStore.isAttentionEligible(newState) {
-            _ = ui.sessionSidebar.markRunStateAttention(tabID: tabID, state: newState)
-            syncSidebarUIState(refresh: true, reason: .runState)
-            return
-        }
-
-        // Non-attention state (e.g. idle, cancelled). Drop any stale badge and
-        // refresh through the fingerprint so cached search fields cannot retain
-        // the previous status if the ordinary run-state path skips this tab.
-        _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
+        updateSidebarAttention(tabID: tabID, state: newState)
         syncSidebarUIState(refresh: true, reason: .runState)
+    }
+
+    private func updateSidebarAttention(tabID: UUID, state: AgentSessionRunState) {
+        if tabID != currentTabID, AgentSessionSidebarUIStore.isAttentionEligible(state) {
+            _ = ui.sessionSidebar.markRunStateAttention(tabID: tabID, state: state)
+        } else {
+            _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
+        }
+    }
+
+    func sidebarForeignWriter(tabID: UUID, sessionID: UUID) -> AgentSessionRuntimeStore.WriterRunState? {
+        guard sessions[tabID] == nil, let workspaceID = sidebarRuntimeWorkspaceID, let workspaceManager,
+              workspaceManager.activeWorkspaceID == workspaceID,
+              let writer = runtimeSessionStore.store.writerRunState(workspaceID: workspaceID, tabID: tabID, sessionID: sessionID),
+              !isSidebarOwnerPending else { return nil }
+        let carriers = workspaceManager.sessionCarriers(sessionIDs: [sessionID], tabIDs: [tabID]).filter { $0.workspaceID == workspaceID }
+        guard carriers.count == 1, let carrier = carriers.first,
+              carrier.tab.id == tabID, carrier.tab.activeAgentSessionID == sessionID else { return nil }
+        return writer
+    }
+
+    /// Only an explicit carrier can follow another scope. Reconcile at the existing sidebar
+    /// publication boundary so opening a window mid-run seeds attention without raising it.
+    private func reconcileSidebarWriters(_ tabs: [AgentSessionSidebarTabMetadataSignature]) {
+        var removed = Set(sidebarForeignWriters.keys)
+        for tab in tabs where tab.foreignWriter != nil {
+            removed.remove(tab.tabID)
+            observeSidebarWriter(tabID: tab.tabID, writer: tab.foreignWriter)
+        }
+        for tabID in removed {
+            observeSidebarWriter(tabID: tabID, writer: nil)
+        }
+    }
+
+    private func observeSidebarWriter(tabID: UUID, writer: AgentSessionRuntimeStore.WriterRunState?) {
+        let old = sidebarForeignWriters[tabID]
+        guard old != writer else { return }
+        sidebarForeignWriters[tabID] = writer
+        guard let writer, old?.identity == writer.identity else {
+            acknowledgeSidebarRunAttention(tabID: tabID)
+            return
+        }
+        if ui.runningSessionTranscript.transcript?.writerIdentity != writer.identity {
+            updateSidebarAttention(tabID: tabID, state: writer.state)
+        }
+    }
+
+    func refreshSidebarWriters(_ changed: Set<UUID>) {
+        guard let workspaceManager, let workspaceID = sidebarRuntimeWorkspaceID,
+              workspaceManager.activeWorkspaceID == workspaceID else { return }
+        var refresh = false
+        for carrier in workspaceManager.sessionCarriers(sessionIDs: changed) where carrier.workspaceID == workspaceID {
+            let tabID = carrier.tab.id
+            guard sessions[tabID] == nil, let id = carrier.tab.activeAgentSessionID else { continue }
+            // Stashed rows have searchable status but no unseen badge.
+            if carrier.stashedTabID != nil {
+                refresh = true
+                continue
+            }
+            let writer = sidebarForeignWriter(tabID: tabID, sessionID: id)
+            guard writer != sidebarForeignWriters[tabID] else { continue }
+            observeSidebarWriter(tabID: tabID, writer: writer)
+            refresh = true
+        }
+        if refresh { ui.sessionSidebar.refresh() }
     }
 
     /// Clear unseen-run-state attention for the given tab, typically because
@@ -620,6 +661,7 @@ extension AgentModeViewModel {
     ) -> AgentSessionSidebarTabMetadataSignature {
         AgentSessionSidebarTabMetadataSignature(
             tabID: tab.id,
+            foreignWriter: tab.activeAgentSessionID.flatMap { sidebarForeignWriter(tabID: tab.id, sessionID: $0) },
             order: order,
             normalizedName: AgentSessionRestoreSupport.normalizedSessionTitle(tab.name),
             activeAgentSessionID: tab.activeAgentSessionID,

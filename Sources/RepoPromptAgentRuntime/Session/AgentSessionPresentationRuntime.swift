@@ -14,6 +14,31 @@ package enum AgentSessionHydrationProjection {
     case restored(AgentSessionIndexEntry)
 }
 
+package extension AgentSessionRuntimeStore {
+    /// Store-wide invalidation for readers that have no presentation attachment to the writer.
+    internal struct WriterChanges {
+        fileprivate let subject = PassthroughSubject<Set<UUID>, Never>()
+        fileprivate var pending: Set<UUID> = []
+    }
+
+    var writerRunStateChanges: AnyPublisher<Set<UUID>, Never> {
+        writerChanges.subject.eraseToAnyPublisher()
+    }
+
+    /// Deliver after synchronous replacement/rebinding has finished, including both sides of a conflict.
+    func invalidateWriterRunState(sessionID: UUID) {
+        let schedule = writerChanges.pending.isEmpty
+        writerChanges.pending.insert(sessionID)
+        guard schedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let changed = writerChanges.pending
+            writerChanges.pending = []
+            writerChanges.subject.send(changed)
+        }
+    }
+}
+
 /// Optional exact-object presentation attachment. This is not a writer registration or a run
 /// lifecycle owner: detach only stops projections. Runtime activity is updated even when no
 /// presenter exists, and a late detach token cannot disconnect a newer presenter.

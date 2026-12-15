@@ -1012,6 +1012,18 @@ import XCTest
                     try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
                     let viewModel = window.agentModeViewModel
                     let store = viewModel.ui.runningSessionTranscript
+                    let sidebarUI = viewModel.ui.sessionSidebar
+                    @MainActor func projection() -> AgentModeViewModel.SidebarListProjection {
+                        viewModel.sidebarListProjection(
+                            workspaceID: active.id, composeTabs: active.composeTabs, stashedTabs: active.stashedTabs,
+                            currentTabID: foreground.id, sidebarSnapshot: sidebarUI.snapshot,
+                            archivedSessionsExpanded: false, showComposeTabsWithoutAgentSessions: true
+                        )
+                    }
+                    viewModel.syncSidebarUIState(refresh: true)
+                    sidebarUI.setSidebarTab(.active)
+                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
+                    let beforeRun = sidebarUI.snapshot.revision
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
                     writer.session.isPreparingInitialWorktree = false
@@ -1024,6 +1036,14 @@ import XCTest
                         _ = writer.session.clearRunID(ifCurrent: runID)
                         writer.session.runState = .completed
                     }
+                    try await AsyncTestWait.waitUntil("the retained writer invalidates the sidebar") {
+                        sidebarUI.snapshot.revision > beforeRun
+                    }
+                    let running = projection()
+                    let row = try XCTUnwrap(running.filteredSessions.first { $0.tabID == lane.id })
+                    let state = viewModel.sidebarRunState(for: row, in: running)
+                    XCTAssertEqual(state, .running)
+                    XCTAssertEqual(row.searchFieldSource.runState, .running)
                     let route = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID)
                     let routed = await window.routeToAgentSession(route, validatedWorkspace: active, canReadRunningTranscript: true)
                     XCTAssertEqual(routed, .routed)
@@ -1033,9 +1053,8 @@ import XCTest
 
                     let sidebar = AgentSidebarActiveRowActions()
                     sidebar.bind(agentModeVM: viewModel, promptManager: window.promptManager)
-                    let row = try XCTUnwrap(viewModel.agentChatsSidebarSessions(for: active.composeTabs).first { $0.tabID == lane.id })
                     sidebar.select(.init(
-                        session: row, workspaceID: workspace.id, isActive: false, runState: .running,
+                        session: row, workspaceID: workspace.id, isActive: false, runState: state,
                         attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
                         isInteractionEnabled: true, commandProgressKind: nil
                     ))
@@ -1073,6 +1092,8 @@ import XCTest
                             $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .waitingForApproval
                         }
                     }
+                    XCTAssertEqual(viewModel.sidebarRunState(for: row, in: projection()), .waitingForApproval)
+                    XCTAssertNil(sidebarUI.snapshot.attentionRunStateByTabID[lane.id])
                     XCTAssertEqual(window.promptManager.activeComposeTabID, foreground.id)
                     XCTAssertNil(viewModel.sessions[lane.id])
                     XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
@@ -1096,6 +1117,12 @@ import XCTest
                         readers.allSatisfy {
                             $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .completed
                         }
+                    }
+                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
+                    store.transcript = nil
+                    writer.session.runState = .failed
+                    try await AsyncTestWait.waitUntil("a background failure raises sidebar attention") {
+                        sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == .failed
                     }
                 }
             }

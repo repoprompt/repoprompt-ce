@@ -354,7 +354,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
     private func rowModel(
         for session: AgentModeViewModel.SidebarSession,
-        workspaceID: UUID?,
+        projection: AgentModeViewModel.SidebarListProjection,
         selectionState: AgentSidebarSelectionState,
         oversight: AgentSidebarRowOversightFacts
     ) -> AgentSidebarActiveRowModel {
@@ -362,9 +362,9 @@ struct AgentModeSessionsListView: View, Equatable {
         let hasAgentSession = session.sessionID != nil
         return AgentSidebarActiveRowModel(
             session: session,
-            workspaceID: workspaceID,
+            workspaceID: projection.workspaceID,
             isActive: session.tabID == currentTabID,
-            runState: hasAgentSession ? agentModeVM.runState(for: session.tabID) : .idle,
+            runState: agentModeVM.sidebarRunState(for: session, in: projection),
             attentionRunState: hasAgentSession ? sidebarUI.snapshot.attentionRunStateByTabID[session.tabID] : nil,
             oversight: oversight,
             isSelected: selectionState.selectedIdentities.contains(identity),
@@ -372,7 +372,7 @@ struct AgentModeSessionsListView: View, Equatable {
             isInteractionEnabled: !selectionState.isMutationInFlight,
             commandProgressKind: selectionState.commandRowProgressOperation(
                 for: identity,
-                workspaceID: workspaceID
+                workspaceID: projection.workspaceID
             )?.kind
         )
     }
@@ -605,7 +605,7 @@ struct AgentModeSessionsListView: View, Equatable {
                         AgentSidebarActiveRow(
                             model: rowModel(
                                 for: item.session,
-                                workspaceID: snapshot.workspaceID,
+                                projection: snapshot,
                                 selectionState: selectionState,
                                 oversight: oversightFactsByTabID[item.session.tabID] ?? .none
                             ),
