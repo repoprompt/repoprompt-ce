@@ -59,6 +59,8 @@ struct WindowSessionEntry: Codable, Equatable {
     var isMiniaturized: Bool?
     /// Snapshot-local tab-group identifier for windows that were native tabs of one window.
     var tabGroup: Int?
+    /// The visible member of a native group, independent of which window last had focus.
+    var isSelectedTab: Bool?
     /// Durable timestamp of when the user last focused this window (survives app deactivation before quit).
     var lastFocusedAt: Date?
     /// Number of consecutive launches on which this entry failed to reopen.
@@ -100,6 +102,7 @@ struct WindowSessionEntry: Codable, Equatable {
 struct WindowSessionCaptureCandidate {
     let windowID: Int
     let entry: WindowSessionEntry?
+    var awaitingTabPlacement = false
 }
 
 enum WindowSessionSnapshotBuilder {
@@ -888,12 +891,15 @@ class WindowStatesManager: ObservableObject {
                     "restore.entry assign windowID=\(state.windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID)) workspaceName=\(entry.workspaceName ?? "nil") isSystem=\(entry.isSystemWorkspace) registeredWindows=\(allWindows.count)"
                 )
             #endif
-            let placement = placementPlanner.placement(
+            var placement = placementPlanner.placement(
                 for: entry,
                 windowID: windowID,
                 tabOrderIndex: snapshotIndex,
-                isWindowOpen: { [weak self] id in self?.hasWindow(id: id) ?? false }
+                isWindowOpen: { [weak self] id in self?.window(withID: id)?.isClosing == false }
             )
+            if case let .restore(slotID) = state.openIntent, slotID == restoreCoordinator.preferredSlotID {
+                placement.isLaunchFallback = allWindows.count == 1
+            }
             reserveRestoredInstanceNumber(for: state, entry: entry)
             state.applyRestorePlacement(placement)
             state.applyWindowRestoreEntry(entry, completion: completion)
@@ -1348,8 +1354,19 @@ class WindowStatesManager: ObservableObject {
 
     func markWindowAsExplicitlyClosing(windowID: Int) {
         guard !isTerminating else { return }
-        guard allWindows.contains(where: { $0.windowID == windowID }) else { return }
+        guard let closing = window(withID: windowID) else { return }
         guard explicitlyClosingWindowIDs.insert(windowID).inserted else { return }
+
+        // Capture native membership before AppKit removes the closing window.
+        let others = allWindows.filter { !$0.isClosing && $0.windowID != windowID }
+        let siblings = closing.tabGroupPosition.map { position in
+            others.filter { $0.tabGroupPosition?.group == position.group }
+        } ?? []
+        let waiting = others.filter { $0.pendingRestorePlacement?.tabHostWindowID == windowID }
+        let replacement = placementPlanner.close(windowID: windowID, survivingTabs: (siblings + waiting).map(\.windowID))
+        for child in waiting {
+            child.pendingRestorePlacement?.tabHostWindowID = replacement == child.windowID ? nil : replacement
+        }
 
         Task { @MainActor in
             await self.persistWindowSessionImmediately(reason: "explicitClose:\(windowID)")
@@ -1415,13 +1432,21 @@ class WindowStatesManager: ObservableObject {
             var candidate = window.sessionCaptureCandidate()
             if var entry = candidate.entry {
                 entry.tabGroup = tabGroupIndex(for: window)
+                entry.isSelectedTab = window.tabGroupPosition?.selected
                 candidate = WindowSessionCaptureCandidate(windowID: candidate.windowID, entry: entry)
             }
+            candidate.awaitingTabPlacement = window.pendingRestorePlacement?.tabOrderIndex != nil
             return candidate
         }
 
-        if interrupted {
-            return restoreCoordinator.interruptedSnapshot(candidates: candidates, excluding: explicitlyClosingWindowIDs)
+        // SwiftUI can attach the launch window after its workspace has finished loading.
+        if interrupted || candidates.contains(where: \.awaitingTabPlacement) {
+            return restoreCoordinator.interruptedSnapshot(
+                candidates: candidates,
+                excluding: explicitlyClosingWindowIDs,
+                tabHosts: placementPlanner.tabHostByGroup,
+                settledLeftovers: interrupted ? nil : effectiveUnclaimedRestoreEntries
+            )
         }
         return WindowSessionSnapshotBuilder.build(
             version: WindowSessionSnapshotBuilder.currentVersion,

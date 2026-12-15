@@ -11,6 +11,36 @@
 import RepoPromptDesignSystem
 import SwiftUI
 
+/// A restored host must not become key while AppKit inserts or orders it.
+/// Keep normal keyboard and native tab behavior for all later user actions.
+final class RestoredWorkspaceWindow: NSWindow {
+    private var placingInBackground = false
+    override var canBecomeKey: Bool {
+        !placingInBackground && super.canBecomeKey
+    }
+
+    override var canBecomeMain: Bool {
+        !placingInBackground && super.canBecomeMain
+    }
+
+    static func placeInBackground(_ window: NSWindow, asTab: Bool, perform: () -> Void) {
+        guard let restored = window as? RestoredWorkspaceWindow else {
+            perform()
+            return
+        }
+        let mode = restored.tabbingMode
+        let wasPlacing = restored.placingInBackground
+        restored.placingInBackground = true
+        // System Settings may prefer tabs even for a saved standalone window.
+        if !asTab { restored.tabbingMode = .disallowed }
+        defer {
+            if !asTab { restored.tabbingMode = mode }
+            restored.placingInBackground = wasPlacing
+        }
+        perform()
+    }
+}
+
 /// Enables programmatic opening of new windows from non-SwiftUI contexts.
 ///
 /// Each programmatic open passes a unique value to the new window. A window claims
@@ -57,7 +87,7 @@ final class AppWindowOpener: ObservableObject {
         let state = WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime, openRequestID: requestID)
         let controller = NSHostingController(rootView: content(state))
         controller.sceneBridgingOptions = .all
-        let window = NSWindow(contentViewController: controller)
+        let window = RestoredWorkspaceWindow(contentViewController: controller)
         window.isReleasedWhenClosed = false
         window.toolbarStyle = .unified
         window.setContentSize(NSSize(width: 1080, height: 720))

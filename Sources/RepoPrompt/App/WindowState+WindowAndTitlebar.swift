@@ -68,7 +68,7 @@ extension WindowState {
             pendingWindowTitleUpdateTask = nil
             pendingFocusUpdateTask?.cancel()
             pendingFocusUpdateTask = nil
-            scheduleFocusUpdate(false)
+            scheduleFocusUpdate(from: nil)
             schedulePresentationVisibilityUpdate(from: nil)
             return
         }
@@ -147,13 +147,13 @@ extension WindowState {
         pendingRestorePlacement?.isMiniaturized ?? sessionWindow?.isMiniaturized
     }
 
-    var tabGroupPosition: (group: ObjectIdentifier, index: Int)? {
+    var tabGroupPosition: (group: ObjectIdentifier, index: Int, selected: Bool)? {
         guard let window = nsWindow,
               let group = window.tabGroup,
               group.windows.count > 1,
               let index = group.windows.firstIndex(of: window)
         else { return nil }
-        return (ObjectIdentifier(group), index)
+        return (ObjectIdentifier(group), index, group.selectedWindow === window)
     }
 
     func applyRestorePlacement(_ placement: WindowRestorePlacementPlanner.Placement) {
@@ -180,9 +180,11 @@ extension WindowState {
                               let childOrder = restoredTabOrderIndex else { return false }
                         return order > childOrder
                     } ?? group.windows.count
-                    group.insertWindow(window, at: index)
-                    if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
-                        group.selectedWindow = selected
+                    RestoredWorkspaceWindow.placeInBackground(window, asTab: true) {
+                        group.insertWindow(window, at: index)
+                        if case .restore = openIntent, group.selectedWindow !== selected, group.windows.contains(selected) {
+                            group.selectedWindow = selected
+                        }
                     }
                     return
                 }
@@ -193,12 +195,17 @@ extension WindowState {
             window.setFrame(frame, display: window.isVisible)
         }
         pendingRestorePlacement = nil
-        switch placement.presentation(for: openIntent) {
+        let app = NSApplication.shared
+        let canPresent = app.isActive && app.keyWindow == nil && app.mainWindow == nil && manager.allWindows.count == 1
+        let presentation = placement.presentation(for: openIntent, canPresentInitialWindow: canPresent)
+        switch presentation {
         case .unchanged: break
-        case .background: window.orderBack(nil)
-        case .miniaturized:
-            if !window.isVisible { window.orderBack(nil) }
-            window.miniaturize(nil)
+        case .initial: window.makeKeyAndOrderFront(nil)
+        case .background, .miniaturized:
+            RestoredWorkspaceWindow.placeInBackground(window, asTab: false) {
+                if !window.isVisible { window.orderBack(nil) }
+                if presentation == .miniaturized { window.miniaturize(nil) }
+            }
         }
     }
 
@@ -236,38 +243,23 @@ extension WindowState {
             }
             .store(in: &focusCancellables)
 
-        nc.publisher(for: NSWindow.didBecomeKeyNotification, object: window)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                let appIsActive = NSApplication.shared.isActive
-                scheduleFocusUpdate(appIsActive)
-                if appIsActive { workspaceManager.refreshWorkspaceOpeningAvailability() }
+        Publishers.MergeMany(
+            nc.publisher(for: NSWindow.didBecomeKeyNotification, object: window),
+            nc.publisher(for: NSWindow.didResignKeyNotification, object: window),
+            nc.publisher(for: NSApplication.didBecomeActiveNotification),
+            nc.publisher(for: NSApplication.didResignActiveNotification)
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self, weak window] notification in
+            guard let self, let window, nsWindow === window, !isClosing else { return }
+            scheduleFocusUpdate(from: window)
+            if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSApplication.didBecomeActiveNotification,
+               NSApplication.shared.isActive, window.isKeyWindow
+            {
+                workspaceManager.refreshWorkspaceOpeningAvailability()
             }
-            .store(in: &focusCancellables)
-
-        nc.publisher(for: NSWindow.didResignKeyNotification, object: window)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.scheduleFocusUpdate(false)
-            }
-            .store(in: &focusCancellables)
-
-        nc.publisher(for: NSApplication.didBecomeActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self, weak window] _ in
-                guard let self, let window else { return }
-                scheduleFocusUpdate(window.isKeyWindow)
-                if window.isKeyWindow { workspaceManager.refreshWorkspaceOpeningAvailability() }
-            }
-            .store(in: &focusCancellables)
-
-        nc.publisher(for: NSApplication.didResignActiveNotification)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.scheduleFocusUpdate(false)
-            }
-            .store(in: &focusCancellables)
+        }
+        .store(in: &focusCancellables)
     }
 
     func removeFocusObservers() {
@@ -340,19 +332,14 @@ extension WindowState {
         scheduleFocusSideEffects(focused)
     }
 
-    func scheduleFocusUpdate(from window: NSWindow) {
-        let focused = NSApplication.shared.isActive && window.isKeyWindow
-        scheduleFocusUpdate(focused)
-    }
-
-    func scheduleFocusUpdate(_ focused: Bool) {
+    func scheduleFocusUpdate(from window: NSWindow?) {
         guard !shouldSuppressObservationSideEffects else { return }
         pendingFocusUpdateTask?.cancel()
-        pendingFocusUpdateTask = Task { [weak self] in
-            guard let self else { return }
+        pendingFocusUpdateTask = Task { [weak self, weak window] in
             await Task.yield()
-            guard !shouldSuppressObservationSideEffects else { return }
-            applyFocus(focused)
+            guard !Task.isCancelled, let self, nsWindow === window, !shouldSuppressObservationSideEffects else { return }
+            // A transient key event during tab insertion must not become durable focus.
+            applyFocus(window?.isKeyWindow == true && NSApplication.shared.isActive)
         }
     }
 
@@ -362,8 +349,8 @@ extension WindowState {
         pendingFocusSideEffectsTask = Task { [weak self] in
             guard let self else { return }
             await Task.yield()
-            guard !shouldSuppressObservationSideEffects else { return }
-            guard isCurrentlyFocused == focused else { return }
+            guard !Task.isCancelled, !shouldSuppressObservationSideEffects, isCurrentlyFocused == focused else { return }
+            if focused, nsWindow?.isKeyWindow != true || !NSApplication.shared.isActive { return }
             onFocusChanged?(focused)
         }
     }
