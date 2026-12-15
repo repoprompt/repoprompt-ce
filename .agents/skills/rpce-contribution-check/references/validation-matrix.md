@@ -8,7 +8,7 @@ Use this after mandatory `commit`/`push` safety preflight to pick the narrowest 
 | --- | --- | --- |
 | Commit safety (mandatory) | `.agents/skills/rpce-contribution-check/scripts/preflight.sh commit` | Whitespace, redacted staged-index secret scan, `make guardrails`. Rerun after any staging change. |
 | Push safety (mandatory) | `.agents/skills/rpce-contribution-check/scripts/preflight.sh push` | Commit safety + clean worktree + outgoing-range secret scan. No builds/lint/tests. |
-| PR-ready (optional / heavy) | `.agents/skills/rpce-contribution-check/scripts/preflight.sh pr-ready` | Push safety + outgoing-range path-selected heavyweight lanes (includes full `make dev-test` when root paths match). Use only for broad cross-cutting changes or when explicitly requested; routine PRs rely on focused tests + hosted CI. |
+| PR-ready (optional / heavy) | `.agents/skills/rpce-contribution-check/scripts/preflight.sh pr-ready` | Push safety + outgoing-range path-selected heavyweight lanes (includes full `make dev-test` when root paths match). Use only for changes to shared test infrastructure, `Package.swift` or other cross-cutting code, or when explicitly requested. Routine PRs rely on focused tests and hosted CI. |
 | Fast non-Swift iteration | `make check-fast` | Whitespace, guardrails, and CI harness selftests without Swift builds. Not a replacement for preflight or Swift lint/tests. |
 
 If a conductor-coordinated Swift/Xcode job reports `global-wait`, wait on its ticket instead of bypassing conductor.

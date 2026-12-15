@@ -41,7 +41,7 @@ make dev-test MODULE=<Target>Tests            # for app-free modularized targets
 make dev-test FILTER=<SuiteName>              # for focused app test suites
 ```
 
-Run `make xcode-validate` when changing the Xcode generator, workflow wrapper, or generated scheme contracts. Use `.agents/skills/rpce-contribution-check/scripts/preflight.sh pr-ready` only for broad cross-cutting changes or when explicitly requested.
+Run `make xcode-validate` when changing the Xcode generator, workflow wrapper, or generated scheme contracts. Use `.agents/skills/rpce-contribution-check/scripts/preflight.sh pr-ready` only for changes to shared test infrastructure, `Package.swift` or other cross-cutting code, or when explicitly requested.
 
 Do not change release metadata, signing identities, bundle IDs, Sparkle keys, or
 release channels unless a maintainer has explicitly requested it.
