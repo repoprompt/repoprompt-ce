@@ -85,8 +85,9 @@ struct WindowContentView: View {
             // Once the view appears, register it with WindowStatesManager
             .onAppear {
                 StartupPhaseLog.mark(.windowAppeared, window: windowState.windowID)
-                guard !hostedByAppKit else { return }
-                windowStatesManager.registerWindowState(windowState)
+                if !hostedByAppKit {
+                    windowStatesManager.registerWindowState(windowState)
+                }
                 MCPExternalEventsMonitor.shared.scheduleCleanupOnce()
                 GlobalKeyboardShortcutsCoordinator.shared.closeMenuShortcut.reconcile()
 
@@ -98,12 +99,10 @@ struct WindowContentView: View {
                     }
                 }
 
+                // An AppKit host uses the global actions above but has no scene opener of its own.
+                guard !hostedByAppKit else { return }
                 AppWindowOpener.shared.mainWindowRegistered()
-                AppWindowOpener.shared.installRestoreContent(versionManager: versionManager, sparkleManager: sparkleManager)
-                AppWindowOpener.shared.install {
-                    openWindow(id: "main", value: $0)
-                }
-                AppWindowOpener.shared.commandCenter.install { openWindow(id: "command-center") }
+                AppWindowOpener.shared.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
             }
             // Cleanup if the window goes away
             .onDisappear {

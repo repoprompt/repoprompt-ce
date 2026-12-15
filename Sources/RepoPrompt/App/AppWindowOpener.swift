@@ -70,7 +70,9 @@ final class AppWindowOpener: ObservableObject {
         restoreContent != nil
     }
 
-    func installRestoreContent(versionManager: VersionManager, sparkleManager: SparkleUpdaterManager) {
+    /// Commands can provide the only scene action when every workspace is restored
+    /// by AppKit. Install both destinations without waiting for a SwiftUI window.
+    func installSceneActions(_ openWindow: OpenWindowAction, versionManager: VersionManager, sparkleManager: SparkleUpdaterManager) {
         restoreContent = { state in
             MainWindowRoot(
                 content: WindowContentView(restoredState: state),
@@ -79,6 +81,8 @@ final class AppWindowOpener: ObservableObject {
                 fontScale: .shared
             )
         }
+        install { openWindow(id: "main", value: $0) }
+        commandCenter.install { openWindow(id: "command-center") }
     }
 
     /// SwiftUI's scene opener has no background ordering option. Attach and place the
@@ -244,8 +248,7 @@ struct MainWindowCommands: Commands {
                 opener.requestMainWindowFromDock()
             }
             .onChange(of: opener.pendingURLWindowRequest, initial: true) { _, _ in
-                opener.installRestoreContent(versionManager: versionManager, sparkleManager: sparkleManager)
-                opener.install { openWindow(id: "main", value: $0) }
+                opener.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
             }
             .onChange(of: opener.pendingDockWindowRequestCount, initial: true) { _, _ in
                 opener.install { openWindow(id: "main", value: $0) }
