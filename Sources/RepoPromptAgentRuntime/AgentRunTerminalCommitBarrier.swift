@@ -537,6 +537,7 @@ package final class AgentRunTerminalCommitBarrier {
             binding.setFollowUpPending(false)
             return nil
         }
+        if binding.hooks.deferQueuedFollowUp(revision) { return nil }
         return binding.removeFirstQueuedFollowUp()
     }
 

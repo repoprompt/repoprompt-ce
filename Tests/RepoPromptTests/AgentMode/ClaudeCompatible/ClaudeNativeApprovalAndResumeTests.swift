@@ -4104,6 +4104,83 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testQueuedFollowUpIsRetainedWhenHandedBackProviderWorkWinsAdmission() async throws {
+        try await assertQueuedFollowUpSurvivesHandback(duringPublication: false)
+    }
+
+    func testQueuedFollowUpSurvivesProviderArrivalDuringTerminalPublication() async throws {
+        try await assertQueuedFollowUpSurvivesHandback(duringPublication: true)
+    }
+
+    func testHandedBackProviderTurnKeepsQueuedComposerAndFollowUpInOrder() async throws {
+        try await assertQueuedFollowUpSurvivesHandback(duringPublication: true, withComposerTurn: true)
+    }
+
+    func testDeferredComposerAndFollowUpAreSentOnceInOrderAfterProviderFinishes() async throws {
+        let (h, session, controller, listener) = try await spyFixture()
+        h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        let first = UUID(), next = UUID()
+        await controller.setTurnInFlight(true)
+        await controller.emit(.providerTurnStarted(turnID: first))
+        await until("first provider turn is active") { session.claudeExpectedTurnIDs == [first] && listener.adoptionTask == nil }
+
+        let turn = AgentQueuedComposerTurn(displayText: "local composer", tags: [], workflow: nil, workflowGeneration: 0)
+        let fence = AgentRunStartStopFence(session: session)
+        let composer = AgentTabSession.PendingInstruction(providerText: "first queued input", localDraftText: turn.displayText, stopFence: fence, queuedTurn: turn)
+        let followUp = AgentTabSession.PendingInstruction(providerText: "second queued input", localDraftText: "another draft", stopFence: fence)
+        session.pendingInstructions = [composer, followUp]
+        let publication = Gate()
+        h.host.test_setTerminalPublicationOverride { revision, successor, session in
+            await publication.wait()
+            h.host.test_setTerminalPublicationOverride(nil)
+            return await h.host.test_publishTerminalCommit(revision, successorKind: successor, for: session)
+        }
+        await controller.emit(.turnCompleted(turnID: first, status: .completed))
+        await until("previous terminal result is held") { publication.isWaiting }
+        await controller.emit(.providerTurnStarted(turnID: next))
+        await until("provider has started its own second turn") { listener.pendingProviderTurnID == next }
+        publication.open()
+        await until("second provider turn takes over") { session.claudeExpectedTurnIDs == [next] && listener.adoptionTask == nil }
+        let before = await controller.sentMessages
+        XCTAssertTrue(before.isEmpty)
+        XCTAssertEqual(session.pendingInstructions, [composer, followUp])
+
+        await controller.setTurnInFlight(false)
+        await controller.emit(.turnCompleted(turnID: next, status: .completed))
+        let ordered = [composer, followUp]
+        var previous = next
+        for (index, input) in ordered.enumerated() {
+            let remaining = Array(ordered.dropFirst(index + 1))
+            await until("the next queued input has its own turn") {
+                session.pendingInstructions == remaining && session.claudeExpectedTurnIDs.count == 1
+                    && !session.claudeExpectedTurnIDs.contains(previous)
+            }
+            previous = try XCTUnwrap(session.claudeExpectedTurnIDs.first)
+            let sent = await controller.sentMessages
+            XCTAssertEqual(sent.count, index + 1)
+            XCTAssertTrue(sent.last?.contains(input.providerText) == true)
+            XCTAssertEqual(session.items.count(where: { $0.id == turn.id }), 1)
+            await controller.completeLastTurn()
+        }
+        await until("queue settles") { session.runState == .completed && session.agentTask == nil && !session.runLifecycle.terminalCommitInProgress }
+        let settled = await controller.sentMessages
+        XCTAssertEqual(settled.count, ordered.count)
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
+    func testFreshProviderTurnCannotTakePriorityOverUnrelatedQueuedWork() async throws {
+        let f = try await fixture(mcp: true)
+        let queued = AgentTabSession.PendingInstruction.providerOnly("unrelated queued work")
+        f.session.pendingInstructions = [queued]
+        try await feed(assistant("unrelated provider turn"), f.controller)
+        await until("unrelated provider work is refused") { f.session.claudeController == nil }
+        XCTAssertNil(f.session.activeRunOwnership)
+        XCTAssertEqual(f.session.pendingInstructions, [queued])
+        XCTAssertNil(f.session.mcpControlContext?.currentEpoch)
+        await cleanup(f)
+    }
+
+    private func assertQueuedFollowUpSurvivesHandback(duringPublication: Bool, withComposerTurn: Bool = false) async throws {
         let f = try await fixture(mcp: true)
         let publication = Gate()
         f.harness.host.test_setTerminalPublicationOverride { revision, successor, session in
@@ -4115,15 +4192,35 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await until("first provider attempt starts") { f.session.runState == .running }
         let first = try XCTUnwrap(f.session.activeRunOwnership)
         let queued = AgentTabSession.PendingInstruction(providerText: "queued follow-up M", localDraftText: "local draft M", stopFence: .init(session: f.session), skipsSlashExpansion: true)
-        f.session.pendingInstructions.append(queued)
-        let bytes = try [result("first-final"), assistant("second")].map { try JSONSerialization.data(withJSONObject: $0) + Data([10]) }.reduce(Data(), +)
-        await f.controller.test_handleConfigurationStdoutChunk(bytes)
-        await until("prior publication and provider handback are held") { publication.isWaiting && f.listener.pendingProviderTurnID != nil }
-        publication.open()
-        await until("provider adoption wins and the refused follow-up remains owed") {
-            f.session.runState == .running && f.session.activeRunOwnership?.attemptID != first.attemptID && f.session.pendingInstructions == [queued]
+        var expected = [queued]
+        if withComposerTurn {
+            let turn = AgentQueuedComposerTurn(displayText: "next draft", tags: [], workflow: nil, workflowGeneration: 0)
+            expected.insert(.init(providerText: "expanded draft", localDraftText: turn.displayText, stopFence: .init(session: f.session), queuedTurn: turn), at: 0)
         }
-        XCTAssertEqual(f.session.pendingInstructions, [queued], "Provider text, local draft, original Stop fence and expansion policy must survive together")
+        f.session.pendingInstructions = expected
+        if duringPublication {
+            // Deliver the next turn only after the barrier owns the queued follow-up.
+            try await feed(result("first-final"), f.controller)
+            await until("prior attempt released its owner during publication") {
+                publication.isWaiting && f.session.activeRunOwnership == nil
+            }
+            XCTAssertTrue(f.session.mcpFollowUpRunPending)
+            try await feed(assistant("second"), f.controller)
+        } else {
+            let bytes = try [result("first-final"), assistant("second")].map { try JSONSerialization.data(withJSONObject: $0) + Data([10]) }.reduce(Data(), +)
+            await f.controller.test_handleConfigurationStdoutChunk(bytes)
+        }
+        await until("prior publication and provider handback are held") { publication.isWaiting && f.listener.pendingProviderTurnID != nil }
+        let pendingTurn = f.listener.pendingProviderTurnID
+        publication.open()
+        let nextTurn = try XCTUnwrap(pendingTurn)
+        await until("provider adoption wins and the follow-ups remain owed") {
+            guard let current = f.session.activeRunOwnership else { return false }
+            return f.session.runState == .running && current.attemptID != first.attemptID && f.session.pendingInstructions == expected
+        }
+        XCTAssertEqual(f.session.claudeExpectedTurnIDs, [nextTurn])
+        XCTAssertFalse(f.session.items.contains { $0.kind == .user }, "No queued input has been sent")
+        XCTAssertEqual(f.session.pendingInstructions, expected, "Order, drafts, original Stop fences and expansion policy must survive together")
         await f.harness.host.cancelAgentRun(tabID: f.session.tabID)
         XCTAssertTrue(f.session.pendingInstructions.isEmpty, "Only explicit Stop withdraws the retained follow-up")
         await cleanup(f)

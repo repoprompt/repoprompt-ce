@@ -5,6 +5,13 @@ import RepoPromptInstrumentation
 
 @MainActor
 package extension AgentTabSession {
+    /// Claude can signal the next turn while the previous one is still publishing.
+    /// The barrier already marks the session busy. Writing true again would revoke its dequeue.
+    func markClaudeProviderTurnPending() {
+        guard runLifecycle.queuedFollowUpReservation == nil else { return }
+        mcpFollowUpRunPending = true
+    }
+
     func installRunAttemptTerminalResources(
         ownership: AgentRunOwnership,
         prepare: @escaping AgentRunAttemptTerminalResources.Prepare

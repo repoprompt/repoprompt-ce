@@ -1102,7 +1102,7 @@ final class ClaudeIntegratedAgentModeRunner {
             )
         }
         return await terminalCommitBarrier.commit(.init(
-            binding: claudeCoordinator.bindingQuietDeclarationObservations(
+            binding: claudeCoordinator.bindingTerminalObservations(
                 hooks.bindTerminalSession(session), session: session, owner: ownership, runID: runID
             ),
             ownership: ownership,
