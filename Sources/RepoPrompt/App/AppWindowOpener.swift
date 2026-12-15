@@ -134,8 +134,14 @@ final class AppWindowOpener: ObservableObject {
     /// Opens a new main window tagged with `intent`.
     /// - Throws: `WindowOpenError.openerUnavailable` if no action has been installed.
     func openMainWindow(intent: MainWindowOpenIntent = .empty) throws {
-        guard let impl = openMainWindowImpl else {
-            throw WindowOpenError.openerUnavailable
+        let open: (UUID) -> Void
+        switch intent {
+        case .restore:
+            guard let restoreContent else { throw WindowOpenError.openerUnavailable }
+            open = { self.openRestoredWindow(requestID: $0, content: restoreContent) }
+        case .empty, .mcp:
+            guard let openMainWindowImpl else { throw WindowOpenError.openerUnavailable }
+            open = openMainWindowImpl
         }
         let requestID = UUID()
         if intent != .empty {
@@ -145,11 +151,7 @@ final class AppWindowOpener: ObservableObject {
                 intent: intent, expiresAt: now.advanced(by: Self.pendingIntentLifetime)
             )
         }
-        if case .restore = intent, let restoreContent {
-            openRestoredWindow(requestID: requestID, content: restoreContent)
-        } else {
-            impl(requestID)
-        }
+        open(requestID)
     }
 
     /// Nil is SwiftUI's own launch/reopen window. A stale or cancelled scene value still
