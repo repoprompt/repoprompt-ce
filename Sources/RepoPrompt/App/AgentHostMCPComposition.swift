@@ -379,8 +379,44 @@ extension AgentSessionRuntimeHost {
             requireTargetWindow: { throw SessionAdminMCPToolService.unavailableError },
             resolveObserverEndpoint: { _, _ in nil }, scopes: { bridge.delegationScopes },
             administration: { bridge.sessionAdministrationFrontDoor },
+            openWorkspace: { [self] selector, endpoint, _, metadata in
+                guard let opener = workspaceOpener(invocation) else { return OverseerWorkspaceOpen.ineligible }
+                return try await opener.execute(selector: selector, endpoint: endpoint, metadata: metadata)
+            },
             resolveCanonicalObserverEndpoint: { [weak self] in await self?.hostObserverEndpoint($0) }
         ).execute(args: args)
+    }
+
+    private func workspaceOpener(_ invocation: ToolInvocationContext) -> OverseerWorkspaceOpen? {
+        guard let ownsOrigin = route.captureWorkspaceOpenOrigin(invocation),
+              let origin = route.canonicalHostInvocation(invocation.metadata), origin.host === self,
+              let activation = workspaceActivation, let attempt = origin.command.writer.session.activeRunAttemptID
+        else { return nil }
+        let session = origin.command.writer.session
+        let stopGeneration = session.stopState.cancellationGeneration
+        let attachment = scope.presentation.admissionAttachment(for: session)
+        let window = attachment.flatMap { attachment in
+            WindowStatesManager.shared.allWindows.first {
+                !$0.isClosing && $0.nsWindow != nil && $0.agentModeViewModel.presentsRuntimeScope(scope)
+                    && $0.agentModeViewModel.runPresentationAttachments[ObjectIdentifier(session)] == attachment
+            }
+        }
+        return OverseerWorkspaceOpen(
+            route: route, window: window, client: activation.authority,
+            callerIsCurrent: { [self] endpoint in
+                !scope.isRetiring && route.hasCurrentModelCatalogRoute && ownsOrigin(endpoint)
+                    && scope.sessions[endpoint.tabID] === session && scope.executableHost === self
+                    && session.activeRunAttemptID == attempt && session.runState.isActive
+                    && session.stopState.cancellationGeneration == stopGeneration
+                    && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
+            },
+            presentationIsCurrent: { [self] in
+                guard let window, let attachment else { return false }
+                return window.agentModeViewModel.presentsRuntimeScope(scope)
+                    && window.agentModeViewModel.runPresentationAttachments[ObjectIdentifier(session)] == attachment
+                    && scope.presentation.admissionAttachment(for: session) == attachment
+            }
+        )
     }
 
     private func hostObserverEndpoint(_ metadata: MCPRequestMetadata) async -> DomainAgentSessionLinkEndpointIdentity? {

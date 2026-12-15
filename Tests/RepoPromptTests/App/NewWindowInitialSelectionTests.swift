@@ -30,9 +30,13 @@ import XCTest
         func testJoinedWorkspaceOpenRechecksTheExactDestinationAfterFolderValidation() async throws {
             typealias Result = WindowRoutingService.AgentWorkspaceOpenResult
             for result in [Result.opened(17), .alreadyOpen(17)] {
+                let changed = try await result.confirmingDestination(
+                    joining: true, destinationIsCurrent: { _ in false }, canDispatch: { true }, readyWindowID: { $0 }
+                )
+                XCTAssertEqual(changed, .unconfirmed(17))
                 for remaining in [nil, 18, 17] as [Int?] {
                     var ready: Int? = 17
-                    let confirmed = try await result.confirmingDestination(joining: true, folderIsCurrent: {
+                    let confirmed = try await result.confirmingDestination(joining: true, destinationIsCurrent: { _ in
                         // The original window closes or switches while the folder check is outstanding.
                         await Task.yield()
                         ready = remaining
@@ -71,7 +75,9 @@ import XCTest
                 XCTAssertEqual(denied, .ineligible)
                 let before = await client.store.catalogSummarySnapshot()
                 XCTAssertEqual(before.entries.count, Fixture.standardSeeds.count)
-                let first = try await client.resolveAgentFolder(path, fileURL: f.workspaceURL(for:), canDispatch: { true })
+                let first = try await client.resolveAgentFolder(path, fileURL: {
+                    WorkspaceManagerViewModel.documentURL(for: $0, baseRoot: f.runtime.configuration.workspaceStorageDirectory)
+                }, canDispatch: { true })
                 guard case let .resolved(id) = first else { return XCTFail("Expected a new saved workspace") }
                 let record = await client.canonicalWorkspaceSnapshot(id)
                 XCTAssertEqual(record?.document.metadata.isSavedWorkspace, true)
@@ -79,6 +85,10 @@ import XCTest
                 let manager = f.makeManager()
                 let destination = await manager.savedAgentOpenDestination(id: id, client: client)
                 XCTAssertEqual(destination?.id, id)
+                let detached = await WorkspaceManagerViewModel.savedAgentOpenDestination(id: id, client: client, presenter: nil)
+                XCTAssertEqual(detached?.agentOpenDestination, destination?.agentOpenDestination)
+                let saved = try XCTUnwrap(detached)
+                XCTAssertEqual(record?.document.fileURL, f.workspaceURL(for: saved))
                 XCTAssertNotEqual(manager.activeWorkspaceID, id)
                 let second = try await client.resolveAgentFolder(alias.path, fileURL: f.workspaceURL(for:), canDispatch: { true })
                 XCTAssertEqual(second, .resolved(id))

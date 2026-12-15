@@ -57,7 +57,8 @@ struct SessionAdminMCPToolService {
         }
     }
 
-    var openWorkspace: ((WorkspaceSelector, Endpoint, WindowState, MCPRequestMetadata) async throws -> Value)?
+    typealias WorkspaceOpener = @MainActor (WorkspaceSelector, Endpoint, WindowState?, MCPRequestMetadata) async throws -> Value
+    var openWorkspace: WorkspaceOpener?
 
     var resolveCanonicalObserverEndpoint: ((MCPRequestMetadata) async -> Endpoint?)?
     var now: () -> Date = Date.init
@@ -99,14 +100,12 @@ struct SessionAdminMCPToolService {
             }
         }
 
+        let metadata = await captureRequestMetadata()
+        let (endpoint, window) = try await resolveCaller(metadata: metadata)
         if op == "open_workspace" {
             guard let openWorkspace else { throw Self.unavailableError }
-            let metadata = await captureRequestMetadata()
-            let window = try requireTargetWindow()
-            let endpoint = try await resolveCaller(metadata: metadata, window: window)
             return try await openWorkspace(WorkspaceSelector(args: args), endpoint, window, metadata)
         }
-        let endpoint = try await resolveCaller()
         let caller = DomainAgentSessionCallerIdentity.agentSession(endpoint.sessionID)
         let value: Value = switch op {
         case "request_scope":
@@ -128,18 +127,14 @@ struct SessionAdminMCPToolService {
 
     // MARK: - Caller
 
-    private func resolveCaller() async throws -> Endpoint {
-        let metadata = await captureRequestMetadata()
+    private func resolveCaller(metadata: MCPRequestMetadata) async throws -> (Endpoint, WindowState?) {
         if let resolveCanonicalObserverEndpoint {
             guard let endpoint = await resolveCanonicalObserverEndpoint(metadata), endpoint.hasResolvedPersistentBinding else {
                 throw Self.unavailableError
             }
-            return endpoint
+            return (endpoint, nil)
         }
-        return try await resolveCaller(metadata: metadata, window: requireTargetWindow())
-    }
-
-    private func resolveCaller(metadata: MCPRequestMetadata, window: WindowState) async throws -> Endpoint {
+        let window = try requireTargetWindow()
         guard !window.isClosing,
               let endpoint = await AgentSessionTargetOperationGuard.resolveObserverEndpoint(
                   metadata: metadata,
@@ -148,7 +143,7 @@ struct SessionAdminMCPToolService {
               ),
               endpoint.hasResolvedPersistentBinding
         else { throw Self.unavailableError }
-        return endpoint
+        return (endpoint, window)
     }
 
     // MARK: - request_scope
