@@ -591,6 +591,12 @@ extension MCPServerViewModel {
         )
     }
 
+    static func wakeRoutingWindow(withID windowID: Int, route: MCPHostRouteResources) -> WindowState? {
+        guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: windowID),
+              window.mcpServer.routeResources === route else { return nil }
+        return window
+    }
+
     func agentSelfToolService(route routeResources: MCPHostRouteResources) -> AgentSelfMCPToolService {
         AgentSelfMCPToolService(
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
@@ -622,8 +628,7 @@ extension MCPServerViewModel {
                           runID: origin.runID, windowID: endpoint.windowID, tabID: endpoint.tabID
                       ), token.connectionID == connectionID, token.observerEndpoint == endpoint
                 else { return nil }
-                guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
-                      window.mcpServer.routeResources === routeResources else { return nil }
+                guard let window = Self.wakeRoutingWindow(withID: endpoint.windowID, route: routeResources) else { return nil }
                 let links = window.agentModeViewModel.linkExecutionRuntime
                 return .init { patch, settings, outbound in
                     await links.agentSelfConfigureWakeMCPAdmission(
