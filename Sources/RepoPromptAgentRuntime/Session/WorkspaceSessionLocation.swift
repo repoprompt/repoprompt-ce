@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import os
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 /// A registration is a location witness, never a second source of workspace identity.
 /// A sibling left by a rename can veto access but can never supply a save destination.
@@ -67,17 +68,33 @@ package struct WorkspaceSessionLocation: Equatable {
 
     private static let recentOwner = OSAllocatedUnfairLock<VerifiedOwner?>(initialState: nil)
 
+    #if DEBUG
+        static let afterOwnerReadForTesting = BoxedTaskLocal<(@Sendable (URL, Data) -> Void)?>(nil)
+    #endif
+
     private func matchesDocumentOwner(_ url: URL) -> Bool {
-        guard let stamp = try? AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false) else { return false }
+        guard var stamp = try? AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false) else { return false }
         if let cached = Self.recentOwner.withLock({ $0 }), cached.url == url, cached.stamp == stamp {
             return cached.id == workspaceID
         }
-        guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe),
-              let owner = try? JSONDecoder().decode(DocumentOwner.self, from: bytes),
-              (try? AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false)) == stamp
-        else { return false }
-        Self.recentOwner.withLock { $0 = VerifiedOwner(url: url, stamp: stamp, id: owner.id) }
-        return owner.id == workspaceID
+        // A second window can atomically save the same workspace during validation.
+        // Read its replacement once. Never accept an unstable or different owner.
+        for _ in 0 ..< 2 {
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe),
+                  let owner = try? JSONDecoder().decode(DocumentOwner.self, from: bytes),
+                  owner.id == workspaceID
+            else { return false }
+            #if DEBUG
+                Self.afterOwnerReadForTesting.get()?(url, bytes)
+            #endif
+            guard let observed = try? AgentSessionDiskWriter.FileStamp.read(url, allowDirectory: false) else { return false }
+            if observed == stamp {
+                Self.recentOwner.withLock { $0 = VerifiedOwner(url: url, stamp: observed, id: owner.id) }
+                return true
+            }
+            stamp = observed
+        }
+        return false
     }
 
     package func validateAgent(_ id: UUID) throws {
