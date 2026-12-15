@@ -172,6 +172,20 @@ struct RehydrateRestoreState {
         phase != .idle
     }
 
+    /// A lazy stack can refine its height after the reveal deadline. An idle
+    /// restore gets one correction for this layout pass. Streaming can need
+    /// several as chunks arrive, still bounded across presentation revisions.
+    mutating func claimSettledBottomRetry(for key: AgentTranscriptRehydrateRetryKey, isStreaming: Bool) -> Bool {
+        if isStreaming {
+            guard settledLiveBottomRetryCount < 4 else { return false }
+            settledLiveBottomRetryCount += 1
+        } else {
+            guard lastSettledRetryKey != key else { return false }
+        }
+        lastSettledRetryKey = key
+        return true
+    }
+
     mutating func reset() {
         phase = .idle
         layoutPassToken = 0

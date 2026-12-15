@@ -8,19 +8,67 @@ import SwiftUI
 /// different rows, which changes the average again. SwiftUI can repeat this forever inside a single
 /// run-loop turn, which hangs the app (issue #2105). Making the rows cheaper does not prevent it.
 ///
-/// A plain `VStack` measures every row, so its height does not depend on the scroll position. The
-/// compacted transcript window stays well under `exactLayoutRowLimit`. Longer windows, such as
-/// history the user has fully expanded, stay lazy because building all of them would stall the reveal.
-struct TranscriptRowStack<Content: View>: View {
-    let rowCount: Int
-    let spacing: CGFloat
-    @ViewBuilder let content: Content
+/// A plain stack measures a short transcript exactly. Choose once per mounted window:
+/// replacing the stack while a reply streams would discard selection and row-local state.
+/// If a short window grows, keep its existing rows in place and only defer the overflow.
+/// A long history starts fully lazy so first reveal does not build an offscreen prefix.
+struct TranscriptRowStack<Row: Identifiable, Content: View>: View {
+    private let rows: [Row]
+    private let spacing: CGFloat
+    private let content: (Row) -> Content
+    @State private var exactWindow: ExactWindow?
+
+    /// Keep a reference to a row away from both the changing tail and the
+    /// collapsed-history header. Loading older turns can prepend rows; it
+    /// should not replace the already mounted controls or selected text.
+    private struct ExactWindow {
+        let middle: Row.ID?
+        let offset: Int
+
+        init?(_ rows: [Row]) {
+            guard TranscriptRowStackPolicy.usesExactLayout(rowCount: rows.count) else { return nil }
+            offset = rows.count / 2
+            middle = rows.isEmpty ? nil : rows[offset].id
+        }
+
+        func range(in rows: [Row]) -> Range<Int> {
+            let limit = TranscriptRowStackPolicy.exactLayoutRowLimit
+            guard rows.count > limit else { return rows.indices }
+            // Ordinary appends keep the same prefix and require no search.
+            guard let middle, rows[offset].id != middle,
+                  let moved = rows.lastIndex(where: { $0.id == middle }) else { return 0 ..< limit }
+            let lower = min(rows.count - limit, max(0, moved - offset))
+            return lower ..< lower + limit
+        }
+    }
+
+    init(rows: [Row], spacing: CGFloat, @ViewBuilder content: @escaping (Row) -> Content) {
+        self.rows = rows
+        self.spacing = spacing
+        self.content = content
+        _exactWindow = State(initialValue: ExactWindow(rows))
+    }
 
     var body: some View {
-        if TranscriptRowStackPolicy.usesExactLayout(rowCount: rowCount) {
-            VStack(alignment: .leading, spacing: spacing) { content }
+        if let exactWindow {
+            let range = exactWindow.range(in: rows)
+            VStack(alignment: .leading, spacing: spacing) {
+                if range.lowerBound > 0 {
+                    LazyVStack(alignment: .leading, spacing: spacing) {
+                        ForEach(rows[..<range.lowerBound], content: content)
+                    }
+                }
+                ForEach(rows[range], content: content)
+                if range.upperBound < rows.endIndex {
+                    LazyVStack(alignment: .leading, spacing: spacing) {
+                        ForEach(rows[range.upperBound...], content: content)
+                    }
+                }
+            }
         } else {
-            LazyVStack(alignment: .leading, spacing: spacing) { content }
+            LazyVStack(alignment: .leading, spacing: spacing) {
+                ForEach(rows, content: content)
+            }
         }
     }
 }
