@@ -2,6 +2,7 @@ import AppKit
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 extension AgentWorktreeMergeAttention.Kind {
@@ -52,6 +53,12 @@ struct AgentSessionRow: View {
     /// The label itself comes from the shared menu model.
     var onOpenCreator: (() -> Void)?
     let isPinned: Bool
+    /// The chat's own colour. Its row background is always tinted with it, stronger when the chat is
+    /// open or selected; no separate marker is drawn.
+    var color: WorkspaceColor?
+    /// Applies a colour chosen from the row's `Color` context submenu; nil clears it. When nil the
+    /// submenu is not offered.
+    var onSetColor: ((WorkspaceColor?) -> Void)?
     let isMCPControlled: Bool
     let runState: AgentSessionRunState
     /// When non-nil, the session raised a completed/failed/waiting transition
@@ -441,6 +448,9 @@ struct AgentSessionRow: View {
                 items.append(.separator)
                 items.append(.action(pinActionLabel) { onTogglePin() })
                 items.append(.action(renameActionLabel) { beginRename() })
+                if onSetColor != nil {
+                    items.append(colorSubmenuItem)
+                }
             }
 
             if onCopySessionID != nil {
@@ -841,6 +851,29 @@ struct AgentSessionRow: View {
         isInteractionEnabled && !showsSelectionPresentation
     }
 
+    /// `Color ▸`: None, then the Apple palette with swatches and a checkmark on the current choice.
+    private var colorSubmenuItem: StableMenuItem {
+        let current = color
+        var items: [StableMenuItem] = [
+            .action("None", isSelected: current == nil, imageSystemName: "circle") { setColor(nil) },
+            .separator
+        ]
+        items += WorkspaceColor.pickerColors(including: current).map { option -> StableMenuItem in
+            .action(
+                option.displayName,
+                isSelected: option == current,
+                imageSystemName: "circle.fill",
+                imageColor: option.nsColor
+            ) { setColor(option) }
+        }
+        return .submenu("Color", accessibilityValue: current?.displayName ?? "None", items: items)
+    }
+
+    private func setColor(_ newColor: WorkspaceColor?) {
+        guard allowsDirectMutations else { return }
+        onSetColor?(newColor)
+    }
+
     private var rowAccessibilityValue: String {
         var parts = [isSelected ? "Selected" : "Not selected"]
         if let worktree {
@@ -1176,10 +1209,14 @@ struct AgentSessionRow: View {
         Group {
             if isSelected {
                 RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                    .fill(Color.accentColor.opacity(isActive ? 0.28 : 0.18))
+                    .fill(highlightColor.opacity(isActive ? 0.45 : 0.3))
             } else if isActive {
                 RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.15))
+                    .fill(highlightColor.opacity(0.32))
+            } else if let color {
+                // A coloured chat always keeps a soft background in its colour.
+                RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
+                    .fill(color.color.opacity(isHovered ? 0.2 : 0.14))
             } else if isHovered {
                 RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
                     .stroke(Color(NSColor.systemGray).opacity(0.5), lineWidth: 1)
@@ -1288,6 +1325,10 @@ struct AgentSessionRow: View {
     /// plate. Orange is the same hue used elsewhere for MCP affordances
     /// (file drawer chips, in-progress streaming badge, etc).
     private static let mcpAccentColor = Color.orange
+
+    private var highlightColor: Color {
+        color?.color ?? .accentColor
+    }
 
     // MARK: - Unified status plate
 

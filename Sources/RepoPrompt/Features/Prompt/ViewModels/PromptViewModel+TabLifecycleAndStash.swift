@@ -878,6 +878,24 @@ extension PromptViewModel {
         setComposeTabPinned(!tab.isPinned, for: tabID)
     }
 
+    /// Sets (or clears, with nil) the sidebar colour of one active-workspace tab. Presentation-only:
+    /// it does not touch `lastModified`, so colouring a chat never reorders the sidebar.
+    @discardableResult
+    @MainActor
+    func setComposeTabColor(_ color: WorkspaceColor?, for tabID: UUID) -> Bool {
+        guard let manager = workspaceManager, let workspace = manager.activeWorkspace,
+              manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID) != nil
+        else { return false }
+        let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [tabID]) { _, tab in
+            tab.color = color?.rawValue
+        }
+        guard !changed.isEmpty else { return true }
+        if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
+        manager.markWorkspaceDirty()
+        manager.pollAndSaveState()
+        return true
+    }
+
     @MainActor
     func focusAdjacentComposeTab(forward: Bool) async {
         guard

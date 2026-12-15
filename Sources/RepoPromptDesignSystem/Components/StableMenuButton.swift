@@ -87,6 +87,9 @@ package struct StableMenuItem {
     package let isEnabled: Bool
     package let isSelected: Bool
     package let imageSystemName: String?
+    /// Colours only the item's symbol (a colour swatch), leaving the title in the menu's normal
+    /// text colour. Takes precedence over `style` for the image.
+    package let imageColor: NSColor?
     package let style: StableMenuItemStyle
     /// Optional VoiceOver overrides forwarded to the produced `NSMenuItem`: the label
     /// replaces the spoken title, the value carries counts/state, and the hint is help.
@@ -100,6 +103,7 @@ package struct StableMenuItem {
         isEnabled: Bool = true,
         isSelected: Bool = false,
         imageSystemName: String? = nil,
+        imageColor: NSColor? = nil,
         style: StableMenuItemStyle = .normal,
         accessibilityLabel: String? = nil,
         accessibilityValue: String? = nil,
@@ -110,6 +114,7 @@ package struct StableMenuItem {
         self.isEnabled = isEnabled
         self.isSelected = isSelected
         self.imageSystemName = imageSystemName
+        self.imageColor = imageColor
         self.style = style
         self.accessibilityLabel = accessibilityLabel
         self.accessibilityValue = accessibilityValue
@@ -121,6 +126,7 @@ package struct StableMenuItem {
         isEnabled: Bool = true,
         isSelected: Bool = false,
         imageSystemName: String? = nil,
+        imageColor: NSColor? = nil,
         style: StableMenuItemStyle = .normal,
         accessibilityLabel: String? = nil,
         accessibilityValue: String? = nil,
@@ -133,6 +139,7 @@ package struct StableMenuItem {
             isEnabled: isEnabled,
             isSelected: isSelected,
             imageSystemName: imageSystemName,
+            imageColor: imageColor,
             style: style,
             accessibilityLabel: accessibilityLabel,
             accessibilityValue: accessibilityValue,
@@ -247,7 +254,7 @@ package struct StableMenuItem {
         else {
             return
         }
-        if let color = style.foregroundColor,
+        if let color = imageColor ?? style.foregroundColor,
            let warningImage = image.withSymbolConfiguration(.init(paletteColors: [color]))
         {
             warningImage.isTemplate = false

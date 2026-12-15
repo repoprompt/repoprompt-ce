@@ -1454,9 +1454,9 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(foreignTitle, renamed)
     }
 
-    /// A same-ID colour edit on the active workspace repaints the line with no explicit title
-    /// request; System has no line.
-    func testActiveWorkspaceColorChangeRepaintsLineWithoutExplicitRequest() async throws {
+    /// A same-ID colour edit on the active workspace repaints the title dot with no explicit title
+    /// request; System has no dot.
+    func testActiveWorkspaceColorChangeRepaintsTitleDotWithoutExplicitRequest() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
         let target = window.workspaceManager.createWorkspace(
@@ -1486,7 +1486,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(window.workspaceManager.workspace(withID: target.id)?.color, "teal")
     }
 
-    /// Colour changes repaint the line without invalidating the window or title cluster.
+    /// Colour changes repaint the title dot without invalidating the window or title cluster.
     /// Other observers of the workspace list may still re-render; this test does not cover them.
     func testWorkspaceColorChangePublishesNothingOnWindowState() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
@@ -1561,14 +1561,19 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
     }
 
-    func testWorkspaceLineFillsProposedWidthOnlyWhenColored() {
+    /// The workspace colour is a dot before the title, never a full-width line: it takes no space
+    /// while None, so an uncoloured title keeps its exact position.
+    func testWorkspaceTitleDotOccupiesSpaceOnlyWhenColored() {
         let model = WorkspaceAccentModel()
         let id = UUID()
-        for width: CGFloat in [260, 1024] {
-            for color: WorkspaceColor? in [nil, .red, nil] {
-                model.update(workspaceID: id, color: color, activation: 1, menuAction: nil)
-                let host = NSHostingView(rootView: WorkspaceAccentLine(model: model).frame(width: width))
-                XCTAssertEqual(host.fittingSize, NSSize(width: width, height: color == nil ? 0 : 2))
+        for color: WorkspaceColor? in [nil, .red, nil, .magenta] {
+            model.update(workspaceID: id, color: color, activation: 1, menuAction: nil)
+            let host = NSHostingView(rootView: WorkspaceTitleColorDot(model: model))
+            if color == nil {
+                XCTAssertEqual(host.fittingSize, .zero)
+            } else {
+                XCTAssertEqual(host.fittingSize.height, 8)
+                XCTAssertLessThanOrEqual(host.fittingSize.width, 12, "a dot, not a line")
             }
         }
     }

@@ -627,6 +627,7 @@ extension AgentModeViewModel {
             pinnedOrder: tab.pinnedOrder,
             sidebarGroup: tab.sidebarGroup,
             sidebarGroupOrder: tab.sidebarGroupOrder,
+            color: tab.color,
             lastModified: tab.lastModified
         )
     }
@@ -810,6 +811,9 @@ extension AgentModeViewModel {
                     || previousTab.sidebarGroupOrder != currentTab.sidebarGroupOrder
                 {
                     categories.insert("tabMetadata.sidebarGroup")
+                    changed = true
+                }
+                if previousTab.color != currentTab.color { categories.insert("tabMetadata.color")
                     changed = true
                 }
                 if previousTab.lastModified != currentTab.lastModified {

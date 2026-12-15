@@ -3,12 +3,24 @@ import RepoPromptWorkspaceCore
 import SwiftUI
 
 extension WorkspaceColor {
-    /// Appearance-aware colour: the dark value for dark appearances, else the light value.
+    /// The live Apple system colour, so it adapts to light/dark, vibrancy and Increase Contrast the
+    /// same way it does in Apple's apps. Only the legacy `magenta` uses its fixed reference values.
     var nsColor: NSColor {
-        let light = Self.srgb(lightHex)
-        let dark = Self.srgb(darkHex)
-        return NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        switch self {
+        case .red: .systemRed
+        case .orange: .systemOrange
+        case .yellow: .systemYellow
+        case .green: .systemGreen
+        case .lime: .systemMint
+        case .teal: .systemTeal
+        case .aqua: .systemCyan
+        case .blue: .systemBlue
+        case .indigo: .systemIndigo
+        case .violet: .systemPurple
+        case .pink: .systemPink
+        case .brown: .systemBrown
+        case .grey: .systemGray
+        case .magenta: Self.appearanceColor(light: lightHex, dark: darkHex)
         }
     }
 
@@ -32,6 +44,14 @@ extension WorkspaceColor {
         image.isTemplate = false
         image.accessibilityDescription = displayName
         return image
+    }
+
+    private static func appearanceColor(light: UInt32, dark: UInt32) -> NSColor {
+        let light = srgb(light)
+        let dark = srgb(dark)
+        return NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        }
     }
 
     private static func srgb(_ hex: UInt32) -> NSColor {

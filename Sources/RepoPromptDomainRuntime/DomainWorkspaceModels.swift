@@ -603,6 +603,7 @@ private enum DomainWorkspaceDocumentDecoder {
         "pinnedOrder",
         "sidebarGroup",
         "sidebarGroupOrder",
+        "color",
         "activeChatSessionID", // Selection in the separate Chat mode.
         "expandedFolders"
     ]
