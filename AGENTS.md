@@ -8,13 +8,13 @@ RepoPrompt CE is modularized into app-free SwiftPM targets beneath a thin app/co
 
 | Layer | Targets / Paths | Owns |
 | --- | --- | --- |
-| Thin executables | `Sources/RepoPromptExecutable`, `Sources/RepoPromptMCP` | One-file `@main` entry shells only; no logic |
+| Thin executables | `Sources/RepoPromptExecutable`, `Sources/RepoPromptMCP` | App `@main` delegates to `RepoPromptApp`. CLI `main.swift` wires the process and dispatches to `RepoPromptMCPCore`. |
 | App composition & product flow | `RepoPromptApp` (`Sources/RepoPrompt/{App,Features,Infrastructure}`) | App lifecycle, UI, product flows, platform wiring, composition — **never** a dumping ground for reusable non-UI logic |
 | App-free UI | `RepoPromptDesignSystem`, `RepoPromptSettingsUI` | Reusable SwiftUI/AppKit primitives and decoupled Settings panes (zero `RepoPromptApp` dependency) |
 | Headless runtime & domain | `RepoPromptDomainRuntime`, `RepoPromptAgentRuntime`, `RepoPromptWorkspaceContext`, `RepoPromptWorkspaceCore` | MCP domain runtime, canonical tool catalog, session/run lifecycle, context/indexing, workspace path policies |
 | Core & platform substrate | `RepoPromptFoundation`, `RepoPromptFileSystem`, `RepoPromptVCS`, `RepoPromptPersistence`, `RepoPromptSettingsCore`, `RepoPromptCodeMapCore`, `RepoPromptRegexCore`, `RepoPromptProcess`, `RepoPromptInstrumentation`, `RepoPromptSecureStorage` | Reusable non-UI mechanics; never depend on `RepoPromptApp` |
 | MCP & shared wire | `RepoPromptShared` (`MCP/`, `Workflows/`), `RepoPromptMCPCore`, `RepoPromptMCPServer`, `RepoPromptMCPToolOutput` | Shared app/CLI protocol (`MCPControlMessages.swift` stays single-sourced here), CLI implementation, server transport, output DTOs |
-| AI providers | `RepoPromptAIContracts`, `RepoPromptAgentProviderContracts`, `RepoPromptProviderQuota`, `RepoPrompt{Claude,Codex,ACP,HTTP}Providers`, `Packages/RepoPromptAgentProviders` | Provider contracts, codecs, launch/polling, quota models |
+| AI providers | `RepoPromptAIContracts`, `RepoPromptAgentProviderContracts`, `RepoPromptProviderQuota`, `RepoPromptClaudeProvider`, `RepoPromptCodexProvider`, `RepoPromptACPProviders`, `RepoPromptHTTPProviders`, `Packages/RepoPromptAgentProviders` | Provider contracts, codecs, launch/polling, quota models |
 | C / binary support | `RepoPromptC`, `CSwiftPCRE2`, `TreeSitterScannerSupport`, `Sparkle` | Leaf C/binary support; **no Objective-C bridging headers** anywhere |
 
 Key layout invariants:
@@ -41,7 +41,7 @@ Use the coordinated developer daemon (`make dev-*`, backed by `./conductor`) for
 | What changed | Fast coordinated command |
 | --- | --- |
 | Non-Swift, scripts, layout, or docs | `make check-fast` (or `make guardrails`) |
-| App-free module (`Sources/RepoPrompt<Mod>/`) | `make dev-test MODULE=RepoPrompt<Mod>Tests` (add `FILTER=<Suite>` for one suite) |
+| Module with `app_free_tests: true` | `make dev-test MODULE=<test_target>` from `modules.json` (add `FILTER=<Suite>` for one suite) |
 | App code (`Sources/RepoPrompt/`) | `make dev-test FILTER=<Suite>` (or `Suite/testMethod`) |
 | Nested provider package (`Packages/RepoPromptAgentProviders/`) | `make dev-provider-test FILTER=<Suite>` |
 | Compile check without a targeted suite | `make dev-swift-build PRODUCT=RepoPrompt` or `PRODUCT=repoprompt-mcp` |
@@ -53,7 +53,7 @@ Validation notes:
 - `FILTER` matches Swift suite/method names, **never** filenames. Always check that executed test count is `> 0` (zero matches exits `0`).
 - Broaden to full `make dev-test` or `.agents/skills/rpce-contribution-check/scripts/preflight.sh pr-ready` only when changing shared test infrastructure, `Package.swift`, or cross-cutting boundaries — or when explicitly asked.
 - Conductor output is concise by default; inspect the printed log path or pass `--full-log` on failure. Use `./conductor build --async --request-key <key>` and `./conductor job wait --request-key <key>` for detached jobs.
-- **Debug app & CLI:** Use `make dev-run` / `./conductor app relaunch` / `make dev-smoke-launch` freely when your task requires live app testing or the user asks to run the debug app. Prefer non-disruptive `make dev-smoke` if an up-to-date debug app is already running, and avoid needlessly disrupting a running app during headless or unit-only work. Always use the CE debug CLI `rpce-cli-debug` (never non-CE `rp-cli`); run `make install-debug-cli` or `make doctor` if missing. For ad-hoc debug signing without an Apple Development identity, set `ALLOW_ADHOC_SIGNING=1` (ephemeral in-memory secure storage).
+- **Debug app & CLI:** Use `make dev-run` / `./conductor app relaunch` / `make dev-smoke-launch` freely when your task requires live app testing or the user asks to run the debug app. Prefer non-disruptive `make dev-smoke` if an up-to-date debug app is already running, and avoid needlessly disrupting a running app during headless or unit-only work. Always use the CE debug CLI `rpce-cli-debug` (never non-CE `rp-cli`); check `make debug-cli-status` before using `make install-debug-cli` (which builds the app). For ad-hoc debug signing without an Apple Development identity, set `ALLOW_ADHOC_SIGNING=1` (ephemeral in-memory secure storage).
 
 ## Git, Preflight & Safety Gates
 
@@ -65,7 +65,7 @@ Run the fast repository preflight before committing and pushing (whitespace, red
 ```
 
 - Local `docs/investigations/*.md` reports are unignored so RepoPrompt can read them; do not stage or commit them unless explicitly requested.
-- **Require explicit user confirmation before destructive or external-impact actions:** force-push, history rewrite, deleting branches or forks, credential rotation, public releases/tags, or replacing the installed production app (`/Applications/RepoPrompt CE.app`).
+- **Get explicit user confirmation immediately before each** force-push, history rewrite, branch or fork deletion, credential rotation, public release or tag change, or other destructive GitHub action. For production apps at any path, confirm before stopping or replacing the app and again before launching or relaunching it.
 
 ## Deeper References (Read Only When Relevant)
 

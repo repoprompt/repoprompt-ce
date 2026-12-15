@@ -45,8 +45,8 @@ Do **not** run `pr-ready` for routine changes — focused module/suite tests plu
 
 ## Confirmation gates
 
-Obtain explicit user confirmation before destructive or external-impact actions:
-- force-push, history rewrite, branch/fork deletion, credential rotation, public release/tag mutations, or other destructive GitHub changes;
-- replacing the user's installed production app (`/Applications/RepoPrompt CE.app`).
+Obtain explicit user confirmation immediately before each of these actions.
+- Force-push, rewrite history, delete a branch or fork, rotate credentials, publish a release, change tags or make another destructive GitHub change.
+- Stop or replace a production app at any path. Confirm separately before launch or relaunch.
 
 Launching or relaunching the local **debug** app (`make dev-run`, `make dev-smoke-launch`, `./conductor app relaunch`) does not require a separate approval gate when live testing calls for it; prefer non-disruptive `make dev-smoke` when an up-to-date debug app is already running.

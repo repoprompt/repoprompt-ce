@@ -28,6 +28,6 @@ make guardrails
 # make dev-swift-build PRODUCT=<RepoPrompt|repoprompt-mcp>
 ```
 
-3. Add `make dev-build` or `make dev-smoke` only when packaging, MCP, or assembled-app behavior changed.
+3. Run `make dev-build` for packaging or assembled-app changes. For MCP, CLI or Agent Mode changes, use `make dev-smoke` with a current running CE debug app or `make dev-smoke-launch` when a fresh debug build is needed.
 4. Review public API/`Sendable` changes and verify every new escape hatch has a documented invariant and removal condition.
 5. Run `.agents/skills/rpce-contribution-check/scripts/preflight.sh commit` before committing and `push` before pushing.
