@@ -39,6 +39,8 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolWorkCountDiagnostics.swift#currentGitCapture": "final class",
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolWorkCountDiagnostics.swift#currentReadFileCapture": "final class",
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolObserverDiagnostics.swift#recorder": "final class",
+        "Sources/RepoPrompt/Infrastructure/MCP/Tool.swift#beforeFirstUseForTesting":
+            "closure (optional @Sendable async function, DEBUG-only first-use hook)",
         "Sources/RepoPromptWorkspaceContext/Search/WorkspaceFileSearchDebugTiming.swift#collector": "final class",
         "Sources/RepoPromptWorkspaceContext/Search/WorkspaceFileSearchDebugTiming.swift#catalogBuildObserver":
             "final class",
@@ -50,6 +52,8 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "struct of closures and an existential only; no Foundation or resilient fields",
         "Sources/RepoPromptFileSystem/FileSystemService+DirectoryListing.swift#readdirFaultForTesting":
             "closure (optional @Sendable function; DEBUG-only readdir fault hook)",
+        "Sources/RepoPromptDomainRuntime/DomainWorkspaceContextAuthority.swift#isHeldForTesting":
+            "Bool (DEBUG-only publication fence marker)",
         "Sources/RepoPromptDomainRuntime/MCPDomainProtectedMutationToolProvider.swift#observer": "closure",
         "Sources/RepoPromptDomainRuntime/MCPDomainMutationCall.swift#current": "optional final-class reference",
         "Sources/RepoPromptProcess/ProcessTermination.swift#reaperPollObserverForTesting":

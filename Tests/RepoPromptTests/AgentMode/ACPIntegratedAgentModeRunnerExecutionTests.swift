@@ -734,7 +734,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             await barrier.awaitTerminalTeardown(for: finishedOwner, lifecycle: session.runLifecycle)
             let refused = cancelDuringProof || refuseRelease
             XCTAssertEqual(releases, refuseRelease ? 1 : 0)
-            XCTAssertEqual(harness.physicalNotAttemptedCount, cancelDuringProof ? 1 : 0)
+            XCTAssertEqual(harness.physicalNotAttemptedCount, refused ? 1 : 0)
             XCTAssertEqual(consumers, refused ? 0 : 1)
             XCTAssertEqual(session.runState, refused ? .cancelled : .completed)
             if refused {

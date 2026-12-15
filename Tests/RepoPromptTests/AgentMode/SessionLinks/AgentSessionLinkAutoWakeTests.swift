@@ -6611,7 +6611,11 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                     if noteID != nil { XCTAssertEqual(session.selfCompactState.active?.phase, .dispatchingNote, drift) }
                 }
             } else {
-                if drift.hasPrefix("retire") {
+                if drift == "retireExisting" {
+                    // The admitted file submission stopped before delivery. The composer
+                    // needs that distinction to recover the attachments safely.
+                    guard case .preDispatchRejected = outcome else { return XCTFail("Expected rejection before file dispatch") }
+                } else if drift == "retire" {
                     guard case .cancelled = outcome else { return XCTFail("Expected suspended cancellation") }
                 } else {
                     guard case .failed = outcome else { return XCTFail("Expected original MCP failure") }
