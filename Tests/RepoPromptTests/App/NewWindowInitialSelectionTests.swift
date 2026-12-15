@@ -1222,6 +1222,9 @@ import XCTest
                         XCTAssertTrue(reader.isLoading)
                         XCTAssertNil(reader.snapshot)
                         _ = try await child.commitConfiguredCreation()
+                        let committedRow = try XCTUnwrap(vm.agentChatsSidebarSessions(for: tabs).first { $0.sessionID == id })
+                        XCTAssertEqual(committedRow.parentSessionID, parentID)
+                        XCTAssertEqual(committedRow.depth, 1)
                         try await AsyncTestWait.waitUntil("configured child leaves loading") { reader.snapshot != nil }
                         XCTAssertEqual(vm.ownerValidatedSessionIndex[id]?.parentSessionID, parentID)
                         XCTAssertNil(peer.workspaceManager.composeTab(with: session.tabID))
@@ -1288,12 +1291,12 @@ import XCTest
             return try await AgentRunHostAdmission(host: host, invocation: .trustedLocal(toolName: "agent_run", metadata: metadata))
         }
 
-        func testManagedLaneKeepsLocalAndSharedInteractivePresentation() async throws {
+        func testUnopenedManagedLaneKeepsPeerIndexIsolatedAndOpensInteractively() async throws {
             let workspace = Fixture.model(id: Fixture.requestedID, name: "Managed lanes")
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
                 try await fixture.withScopedRuntime {
-                    let local = fixture.makeWindow(), peer = fixture.makeWindow()
-                    for window in [local, peer] {
+                    let peer = fixture.makeWindow(), local = fixture.makeWindow()
+                    for window in [peer, local] {
                         await window.workspaceManager.awaitInitialized()
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                         let opened = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
@@ -1304,6 +1307,11 @@ import XCTest
                         vm.setAgentModeActive(true)
                         fixture.ownAgentHostForCleanup(vm.runtimeHost)
                     }
+                    let peerVM = peer.agentModeViewModel
+                    try await AsyncTestWait.waitUntil("earlier workspace replica has settled") {
+                        peerVM.sessionListCacheReady && peerVM.sessionIndexStore.sidebarRestoreBaseline == nil
+                    }
+                    let peerIndex = peerVM.ownerValidatedSessionIndex
                     local.apiSettingsViewModel.isOpenCodeConnected = true
                     let host = local.agentModeViewModel.runtimeHost
                     let models = try XCTUnwrap(host.workspaceActivation?.modelAvailability)
@@ -1316,14 +1324,19 @@ import XCTest
                         ), authorizesPublication: { true }
                     )
                     guard case let .created(id, tabID, _) = result else { return XCTFail("Lane creation did not commit") }
+                    let lane = try XCTUnwrap(host.scope.sessions[tabID])
+                    XCTAssertEqual(lane.createdByOverseerSessionID, creator)
+                    XCTAssertNil(lane.parentSessionID)
+                    try await fixture.awaitCaughtUpWithCatalogBaseline(peer)
+                    XCTAssertEqual(peer.workspaceManager.composeTab(with: tabID)?.activeAgentSessionID, id)
+                    XCTAssertNil(peerVM.sessions[tabID])
+                    XCTAssertEqual(peerVM.ownerValidatedSessionIndex, peerIndex)
                     for window in [local, peer] {
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                         await window.promptManager.switchComposeTab(tabID)
                         XCTAssertNil(window.agentModeViewModel.ui.sharedSession.readOnly)
                     }
                     XCTAssertEqual(local.agentModeViewModel.sessions[tabID]?.activeAgentSessionID, id)
-                    XCTAssertEqual(peer.agentModeViewModel.ownerValidatedSessionIndex[id]?.createdByOverseerSessionID, creator)
-                    XCTAssertNil(peer.agentModeViewModel.ownerValidatedSessionIndex[id]?.parentSessionID)
                     XCTAssertEqual(peer.agentModeViewModel.ui.sharedSession.current?.tabID, tabID)
                     XCTAssertNil(peer.agentModeViewModel.sessions[tabID])
                 }

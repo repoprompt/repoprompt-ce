@@ -77,6 +77,9 @@ extension AgentSessionRuntimeStore.Scope {
             resolved = created
         }
         appHooks = AgentSessionRuntimeStore.ScopeAppHooks()
+        appHooks.retainedCarrierSessionID = { [weak self] in
+            self?.executableHost?.workspaceActivation?.retainedCarrierSessionID
+        }
         appHooks.applyPermissionProfileChange = { [weak self] session in
             self?.executableHost?.applyPermissionProfileChange(to: session)
         }

@@ -452,10 +452,11 @@ package extension AgentSessionRuntimeStore {
 
     internal func publishIndexCommit(_ receipt: AgentSessionSaveRuntime.Receipt, writer: Writer, count: Int) {
         let payload = receipt.payload
-        guard receipt.writerIdentity == writer.identity, receipt.binding == writer.restoration,
+        guard let parent = payload.parentSessionID, parent == writer.session.parentSessionID,
+              receipt.writerIdentity == writer.identity, receipt.binding == writer.restoration,
               payload.id == writer.identity.sessionID, payload.workspaceID == writer.identity.workspaceID,
               payload.composeTabID == writer.binding.tabID,
-              indexedWriter(workspaceID: writer.identity.workspaceID, sessionID: payload.id)?.identity == writer.identity else { return }
+              indexedRetainedChild(workspaceID: writer.identity.workspaceID, sessionID: payload.id)?.identity == writer.identity else { return }
         indexCommits.send((writer.identity, AgentSessionRestoreSupport.buildSidebarIndexEntry(
             from: payload, tabID: writer.binding.tabID, name: payload.name, itemCount: count
         )))
@@ -464,7 +465,7 @@ package extension AgentSessionRuntimeStore {
     func observeIndexCommits(_ receive: @escaping (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AnyCancellable {
         indexCommits.sink { [weak self] identity, entry in
             // A previous subscriber can synchronously replace the binding.
-            guard self?.indexedWriter(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
+            guard self?.indexedRetainedChild(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
             receive(identity, entry)
         }
     }

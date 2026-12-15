@@ -217,6 +217,7 @@ package final class AgentSessionRuntimeStore {
     /// save, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
     @MainActor
     package struct ScopeAppHooks {
+        package var retainedCarrierSessionID: () -> UUID? = { nil }
         package var applyPermissionProfileChange: (AgentTabSession) -> Void = { _ in }
         package var installSessionStateObservation: (AgentTabSession) -> Void = { _ in }
         package var adoptReadyApprovalPayload: (AgentTabSession) -> Void = { _ in }
@@ -269,20 +270,24 @@ package final class AgentSessionRuntimeStore {
     /// Retain the executable owner, not merely the weak writer census, through recovery.
     private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
 
-    func indexedWriter(workspaceID: UUID, sessionID: UUID) -> Writer? {
+    /// A window-owned lane can also carry parent metadata. Only an exact retained
+    /// child needs its lineage and saves projected across presentation scopes.
+    func indexedRetainedChild(workspaceID: UUID, sessionID: UUID) -> Writer? {
         guard let ids = scopeIDsBySessionID[sessionID],
               case let .unique(writer) = resolveWriter(
                   sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: ids.compactMap { scopes[$0] }
-              ), deletionStatus(sessionID) == .live else { return nil }
+              ), writer.scope.appHooks.retainedCarrierSessionID() == sessionID,
+              let parent = writer.session.parentSessionID, parent != sessionID,
+              deletionStatus(sessionID) == .live else { return nil }
         return writer
     }
 
     package func foreignParent(workspaceID: UUID, tabID: UUID, sessionID: UUID, excluding scopeID: UUID) -> UUID? {
-        guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+        guard let writer = indexedRetainedChild(workspaceID: workspaceID, sessionID: sessionID),
               writer.scope.id != scopeID, writer.binding.tabID == tabID, writer.session.tabID == tabID,
               !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
               writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
-              laneArchiveTargets[sessionID] == nil, writer.session.parentSessionID != sessionID else { return nil }
+              laneArchiveTargets[sessionID] == nil else { return nil }
         return writer.session.parentSessionID
     }
 
