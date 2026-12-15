@@ -742,6 +742,7 @@ import XCTest
             workspace.composeTabs = [selected]
             workspace.activeComposeTabID = selected.id
             workspace.stashedTabs = [StashedTab(tab: tab)]
+            var restoredHost: AgentSessionRuntimeHost?
             try await Fixture.run(seeds: [original, workspace]) { f in
                 let window = f.makeWindow()
                 await window.workspaceManager.awaitInitialized()
@@ -784,7 +785,11 @@ import XCTest
                 XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, 0)
                 XCTAssertEqual(window.agentModeViewModel.sessions[tab.id]?.activeAgentSessionID, sessionID)
                 XCTAssertEqual(window.agentModeViewModel.sessions[tab.id]?.hasLoadedPersistedState, true)
+                restoredHost = window.agentModeViewModel.runtimeHost
             }
+            let host = try XCTUnwrap(restoredHost)
+            XCTAssertTrue(host.scope.hasReleasedWriterClaims)
+            XCTAssertNil(host.scope.retainedDrain)
         }
 
         func testTablessSessionRefusesAmbiguousStashesAcrossWindows() async throws {
@@ -7572,6 +7577,8 @@ import XCTest
         private var managers: [WorkspaceManagerViewModel] = []
         private var gates: [Gate] = []
         private var ownedJoins: [() async -> Void] = []
+        private var cleanupHostIDs: Set<ObjectIdentifier> = []
+        private var canRemoveStorage = true
         private var bootstrapGate: BootstrapGate?
         private var runtimeStartTask: Task<Void, Error>?
         private var previousStoragePreference: Any?
@@ -7915,20 +7922,24 @@ import XCTest
         }
 
         func ownSavedHostForCleanup(_ host: AgentSessionRuntimeHost, sessionID: UUID) {
-            ownedJoins.append {
-                guard !host.scope.hasReleasedWriterClaims else { return }
-                // Ending a preparation schedules cleanup but does not await the writer.
-                let drain = WindowStatesManager.shared.startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
-                let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
-                XCTAssertEqual(result, .released)
+            // Ending a preparation schedules cleanup but does not await the writer.
+            joinHostForCleanup(host) {
+                WindowStatesManager.shared.startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
             }
         }
 
         func ownAgentHostForCleanup(_ host: AgentSessionRuntimeHost) {
-            ownedJoins.append {
-                guard !host.scope.hasReleasedWriterClaims else { return }
-                let drain = host.beginAuthorizedRetirement()
+            joinHostForCleanup(host) { host.beginAuthorizedRetirement() }
+        }
+
+        private func joinHostForCleanup(_ host: AgentSessionRuntimeHost, start: @escaping @MainActor () -> AgentSessionHostDrainRuntime) {
+            guard cleanupHostIDs.insert(ObjectIdentifier(host)).inserted else { return }
+            ownedJoins.append { [weak self] in
+                // Resource cleanup can outlive the writer claim. Join an existing drain first.
+                guard host.scope.retainedDrain != nil || !host.scope.hasReleasedWriterClaims else { return }
+                let drain = host.scope.retainedDrain ?? start()
                 let result = await drain.wait(until: .now.advanced(by: .seconds(5)))
+                if result != .released { self?.canRemoveStorage = false }
                 XCTAssertEqual(result, .released)
             }
         }
@@ -8225,6 +8236,13 @@ import XCTest
             }
             runtimeStartTask = nil
             bootstrapGate = nil
+            // Closing a presenter deliberately leaves independent Agent writers alive.
+            // Include windows that the test already closed, even when they had no roots.
+            for window in windows {
+                if let host = window.detachedAgentExecutionAtClose?.host {
+                    ownAgentHostForCleanup(host)
+                }
+            }
             for join in ownedJoins {
                 await join()
             }
@@ -8286,13 +8304,20 @@ import XCTest
             }
             runtime = nil
             for seed in seeds {
-                await WorkspaceDiskWriterComposition.processWriter.flush(url: workspaceURL(for: seed))
+                let document = workspaceURL(for: seed)
+                await WorkspaceDiskWriterComposition.processWriter.flush(url: document)
+                if canRemoveStorage {
+                    await AgentSessionDataService.shared.test_drainWorkspaceSidecarIO(
+                        forAgentSessionsFolder: document.deletingLastPathComponent().appendingPathComponent("AgentSessions", isDirectory: true)
+                    )
+                }
             }
             await WorkspaceDiskWriterComposition.processWriter.flush(url: indexURL)
             if changedDefaults {
                 restore(previousStoragePreference, forKey: "GlobalCustomStorageURL")
                 restore(previousOnboardingPreference, forKey: "agentOnboardingHasSeen")
             }
+            guard canRemoveStorage else { return }
             do {
                 if FileManager.default.fileExists(atPath: base.path) {
                     try FileManager.default.removeItem(at: base)

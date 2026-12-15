@@ -63,10 +63,7 @@ extension WorkspaceFileContextStore {
             throw WorkspaceFileContextStoreError.catalogMaterializationFailed("Invalid configured workspace root path.")
         }
         let standardizedPath = (canonicalPath as NSString).standardizingPath
-        try Task.checkCancellation()
-        try await waitForRootUnloadIfNeeded(standardizedPath: standardizedPath)
-        try Task.checkCancellation()
-        try await waitForPendingSeededRootVisibilityIfNeeded(
+        try await waitForRootLoadAdmission(
             standardizedPath: standardizedPath,
             bypassToken: nil
         )
@@ -262,10 +259,7 @@ extension WorkspaceFileContextStore {
             let rootLoadRouteStartMS = restorePerfRecorder.timestampMSIfEnabled()
             let rootLoadName = URL(fileURLWithPath: standardizedPath).lastPathComponent
         #endif
-        try Task.checkCancellation()
-        try await waitForRootUnloadIfNeeded(standardizedPath: standardizedPath)
-        try Task.checkCancellation()
-        try await waitForPendingSeededRootVisibilityIfNeeded(
+        try await waitForRootLoadAdmission(
             standardizedPath: standardizedPath,
             bypassToken: sessionWorktreeReservationToken
         )
@@ -531,6 +525,11 @@ extension WorkspaceFileContextStore {
                 // can clean up its exact receipt. The presentation is attached only for live callers.
             } else {
                 try Task.checkCancellation()
+            }
+            // Cleanup can remove a completed flight before its callers resume. The
+            // committed lifetime must still be live even when the flight is gone.
+            guard finalizedRootLoad(flight.completion)?.rootID == root.id else {
+                throw WorkspaceFileContextStoreError.rootNotLoaded(root.id)
             }
             let result = try onLoaded(root)
             if !cancelUnderlyingLoadOnCallerCancellation {
@@ -958,13 +957,15 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    func waitForPendingSeededRootVisibilityIfNeeded(
+    func waitForRootLoadAdmission(
         standardizedPath: String,
         bypassToken: WorkspaceSessionWorktreeOwnershipToken?
     ) async throws {
-        while let pendingID = pendingSeededRootIDsByStandardizedPath[standardizedPath],
-              let pending = pendingSeededRootsByID[pendingID]
-        {
+        while true {
+            // Either wait can resume after another unload has started.
+            try await waitForRootUnloadIfNeeded(standardizedPath: standardizedPath)
+            guard let pendingID = pendingSeededRootIDsByStandardizedPath[standardizedPath],
+                  let pending = pendingSeededRootsByID[pendingID] else { return }
             if pending.token == bypassToken {
                 throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
             }
@@ -1225,6 +1226,16 @@ extension WorkspaceFileContextStore {
                 sessionRootLifetimeClock.advance()
             }
             guard let state = rootStatesByID.removeValue(forKey: rootID) else { continue }
+            // Close admission before teardown suspends. The load task can have
+            // delivered its result while its independent cleanup is still pending.
+            let path = state.root.standardizedFullPath
+            unloadingRootPaths.insert(path)
+            if let flight = rootLoadFlightsByPath[path],
+               let identity = flight.completion.identity(),
+               identity.rootID == rootID, identity.lifetimeID == state.lifetimeID
+            {
+                removeRootLoadFlight(standardizedPath: path, expectedFlightID: flight.id)
+            }
             rootLifetimeTokensByID.removeValue(forKey: rootID)?.revoke()
             #if DEBUG
                 automaticReusableSnapshotAdmissionResultsByRootIDForTesting.removeValue(forKey: rootID)
@@ -1319,9 +1330,6 @@ extension WorkspaceFileContextStore {
         #endif
 
         let unloadingPaths = statesToUnload.map(\.state.root.standardizedFullPath)
-        for path in unloadingPaths {
-            unloadingRootPaths.insert(path)
-        }
         #if DEBUG
             if let rootUnloadDidDetachHandler {
                 await rootUnloadDidDetachHandler(unloadingPaths)
@@ -1331,8 +1339,12 @@ extension WorkspaceFileContextStore {
         let removedRootIDSet = Set(statesToUnload.map(\.rootID))
         rootLoadOrder.removeAll { removedRootIDSet.contains($0) }
         for entry in statesToUnload {
-            rootIDsByStandardizedPath.removeValue(forKey: entry.state.root.standardizedFullPath)
-            rootLoadConfigurationsByPath.removeValue(forKey: entry.state.root.standardizedFullPath)
+            let path = entry.state.root.standardizedFullPath
+            guard rootIDsByStandardizedPath[path] == entry.rootID else { continue }
+            rootIDsByStandardizedPath.removeValue(forKey: path)
+            if rootLoadFlightsByPath[path] == nil {
+                rootLoadConfigurationsByPath.removeValue(forKey: path)
+            }
         }
         for entry in statesToUnload {
             publishSearchCatalogChangeEvent(WorkspaceSearchCatalogChangeEvent(
