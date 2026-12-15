@@ -125,14 +125,20 @@ extension WorkspaceManagerViewModel {
 
     /// Read a single destination without replacing the presenting window's catalog or restore classification.
     func savedAgentOpenDestination(id: UUID, client: DomainWorkspaceAuthorityClient) async -> WorkspaceModel? {
-        guard let record = await client.canonicalWorkspaceSnapshot(id),
-              let model = try? decodeDomainWorkspaceCatalogRecord(record),
-              Self.qualifiesAsAgentOpenDestination(model) else { return nil }
+        await Self.savedAgentOpenDestination(id: id, client: client, presenter: self)
+    }
+
+    static func savedAgentOpenDestination(
+        id: UUID, client: DomainWorkspaceAuthorityClient, presenter: WorkspaceManagerViewModel?
+    ) async -> WorkspaceModel? {
+        guard let record = await client.canonicalWorkspaceSnapshot(id) else { return nil }
+        guard let model = try? (presenter?.decodeDomainWorkspaceCatalogRecord(record) ?? decodeDomainWorkspaceCatalogRecordBytes(record)),
+              qualifiesAsAgentOpenDestination(model) else { return nil }
         if record.revisions.dirtyRevision != nil {
             guard await Self.savedWorkspaceIsUnmarked(id: id, fileURL: record.document.fileURL),
                   await client.canonicalWorkspaceSnapshot(id) == record else { return nil }
         }
-        return pendingConsolidatedRestoreIDs.contains(id) ? nil : model
+        return presenter?.pendingConsolidatedRestoreIDs.contains(id) == true ? nil : model
     }
 
     enum PersistentFolderOpenSelection {
@@ -1042,9 +1048,13 @@ extension WorkspaceManagerViewModel {
     }
 
     nonisolated func workspaceFileURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
+        Self.documentURL(for: workspace, baseRoot: baseRoot)
+    }
+
+    nonisolated static func documentURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
         // Keep document identity separate from transient sidecars, including read-only lookup
         // of legacy ephemeral documents. Save admission still rejects ephemeral workspaces.
-        let directory = workspace.customStoragePath ?? baseRoot.appendingPathComponent(directoryName(for: workspace))
+        let directory = workspace.customStoragePath ?? baseRoot.appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id))
         return directory.appendingPathComponent("workspace.json")
     }
 

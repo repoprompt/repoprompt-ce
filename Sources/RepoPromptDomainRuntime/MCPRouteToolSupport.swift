@@ -71,10 +71,6 @@ package enum MCPRouteToolSupport: Hashable, Sendable {
         guard let projection = projectionKey(for: name),
               case var .object(schema) = definition.inputSchema,
               case var .object(properties)? = schema["properties"] else { return definition }
-        if name == MCPWindowToolName.sessionAdmin, projection.allowedParameters == nil,
-           projection.operations == MCPDomainSessionAdminToolDefinition.independentOperations {
-            return MCPDomainSessionAdminToolDefinition.withoutWorkspaceOpen(definition)
-        }
         let canonicalParameters = properties.keys
         if let parameters = projection.allowedParameters {
             properties = properties.filter { parameters.contains($0.key) }
