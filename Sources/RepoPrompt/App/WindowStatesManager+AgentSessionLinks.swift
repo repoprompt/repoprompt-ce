@@ -1204,6 +1204,25 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
     }
 
+    func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        guard !isTerminating else { return true }
+        if let runtime = independentLinkRuntime(for: endpoint),
+           runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+           let session = runtime.sessions[endpoint.tabID]
+        {
+            return session.isExcludedFromOverseerMessages
+        }
+        #if DEBUG
+            if let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing,
+               window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+               let session = window.agentModeViewModel.sessions[endpoint.tabID]
+            {
+                return session.isExcludedFromOverseerMessages
+            }
+        #endif
+        return true
+    }
+
     func agentSessionLinkModelCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkEndpointCandidate? {

@@ -8,7 +8,7 @@ import RepoPromptCodexProvider
 import RepoPromptSecureStorage
 import RepoPromptShared
 @_spi(TestSupport) @testable import RepoPromptApp
-import RepoPromptDomainRuntime
+@testable import RepoPromptDomainRuntime
 import XCTest
 
 // MARK: - Shared support
@@ -1448,6 +1448,62 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
     }
 
+    func testExpectedTurnRetryRechecksOverseerMessageBeforeSecondSteer() async throws {
+        for withdraw in [false, true] {
+            let fixture = try makeFixture()
+            let session = fixture.session
+            let runtime = fixture.viewModel.linkExecutionRuntime
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let owner = session.beginRunAttempt(source: "test.message.mismatch")
+            let prime = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "prime", attachments: [])
+            XCTAssertEqual(prime, .sent)
+            fixture.controller.markActiveTurn(id: "turn-1")
+            await fixture.coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-1"), session: session, sourceController: fixture.controller)
+
+            let observer = try XCTUnwrap(runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+            let source = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID())
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let fence = DomainAgentSessionLinkRevocationFence()
+            let grant = DomainAgentSessionLinkGrant(id: ref.linkID, generation: ref.generation, observer: observer, target: source, createdAt: .distantPast, capabilities: [.poll])
+            runtime.test_agentSessionLinkOverseerMessageProof = { _ in
+                .init(grant: grant, fence: fence, consent: nil, now: { .distantPast })
+            }
+            runtime.agentSessionLinkPublishPromptInventory(.init(
+                observerSessionID: observer.sessionID, linkSetRevision: 2,
+                items: [.init(targetSessionID: source.sessionID, displayName: "Worker", capabilityNames: ["poll"], reference: ref)]
+            ), to: observer)
+            var queue = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            queue.enable(samples: [.init(reference: ref, targetEndpoint: source, targetSessionID: source.sessionID, displayName: "Worker", status: .idle)], linkSetRevision: 2)
+            XCTAssertEqual(queue.enqueueOverseerMessage(reference: ref, sourceEndpoint: source, linkSetRevision: 2, body: "private update"), .accepted)
+            let occurrence = try XCTUnwrap(queue.snapshot.overseerMessages.first?.occurrence)
+            runtime.agentSessionLinkPublishPassiveStatusNotices(queue.snapshot, to: observer)
+
+            var writes: [String] = []
+            fixture.controller.steerHandler = { @MainActor text, expected in
+                writes.append(text)
+                if writes.count == 1 {
+                    if withdraw { fence.revoke() } // Keep the route and published inventory unchanged.
+                    throw CodexTurnSteerError.expectedTurnMismatch(
+                        expectedTurnID: expected, actualTurnID: "turn-2",
+                        failure: .init(method: "turn/steer", code: nil, message: "expected turn mismatch", data: nil)
+                    )
+                }
+                XCTAssertEqual(expected, "turn-2")
+                return CodexTurnSteerReceipt(acceptedTurnID: expected)
+            }
+            defer { fixture.controller.steerHandler = nil }
+            let outcome = await fixture.coordinator.test_sendCodexNativeMessage(session: session, ownership: owner, text: "local steer", attachments: [])
+            XCTAssertEqual(outcome, .sent)
+            XCTAssertEqual(writes.count, 2)
+            XCTAssertEqual(writes.first?.contains("private update"), true)
+            let accepted = try XCTUnwrap(writes.last)
+            XCTAssertEqual(accepted.components(separatedBy: "local steer").count, 2)
+            XCTAssertEqual(accepted.contains("private update"), !withdraw)
+            let receipt = session.codexPendingAuthRetryTurn?.monitoringClaim?.passive?.receipt
+            XCTAssertEqual(receipt?.deliveredOverseerMessageOccurrences ?? [], withdraw ? [] : [occurrence])
+        }
+    }
+
     func testLocalInputCodexExpectedTurnRetryUsesBaselineWithoutHarvestingNewCorrection() async throws {
         let fixture = try makeFixture()
         await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
@@ -2345,6 +2401,213 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         let refreshed = await fixture.authRecovery.didRefresh
         XCTAssertTrue(refreshed)
         XCTAssertEqual(fixture.startedTurns.count, 1, "accepted managed bytes still need live Manage at auth replay")
+    }
+
+    func testProviderSwitchAdmissionAndPhysicalDispatchPreserveRequiredOverseerMessageOccurrence() async throws {
+        let fixture = try makeFixture()
+        let session = fixture.session
+        session.selectedModelRaw = fixture.viewModel.defaultModelRaw(for: .codexExec)
+        let observer = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        let t1 = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let t2 = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 3, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let r1 = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let r2 = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        let inventory = AgentSessionLinkPromptInventory(
+            observerSessionID: observer.sessionID,
+            linkSetRevision: 1,
+            items: [
+                .init(targetSessionID: t1.sessionID, displayName: "T1", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: r1),
+                .init(targetSessionID: t2.sessionID, displayName: "T2", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: r2)
+            ]
+        )
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+        reducer.setAutoWakeLanes([
+            .init(reference: r1, targetEndpoint: t1, targetSessionID: t1.sessionID, isEffectivelySelected: false),
+            .init(reference: r2, targetEndpoint: t2, targetSessionID: t2.sessionID, isEffectivelySelected: false)
+        ])
+        reducer.enable(
+            samples: [
+                .init(reference: r1, targetEndpoint: t1, targetSessionID: t1.sessionID, displayName: "T1", status: .idle, idleForSend: true),
+                .init(reference: r2, targetEndpoint: t2, targetSessionID: t2.sessionID, displayName: "T2", status: .idle, idleForSend: true)
+            ],
+            linkSetRevision: 1
+        )
+        XCTAssertEqual(reducer.enqueueOverseerMessage(reference: r1, sourceEndpoint: t1, linkSetRevision: 1, body: String(repeating: "a", count: 50)), .accepted)
+        XCTAssertEqual(reducer.enqueueOverseerMessage(reference: r2, sourceEndpoint: t2, linkSetRevision: 1, body: String(repeating: "B", count: 2000)), .accepted)
+        let snap = reducer.snapshot
+        let requiredMessage = try XCTUnwrap(snap.overseerMessages.last)
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(snap, to: observer)
+
+        // Stage a ready provider-switch handover.
+        let request = AgentChatItem.user("retained source history", sequenceIndex: 0)
+        let turn = AgentTranscriptTurn(request: .init(from: request), responseSpans: [], conclusionActivityID: nil, terminalState: .completed, startedAt: request.timestamp, completedAt: request.timestamp)
+        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
+        let source = try AgentProviderHandover.Source(provider: "source", model: "source-model")
+        let payload = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        session.pendingHandoff = .init(payload: payload, createdAt: Date(), providerSwitchDelivery: .ready)
+        let saveURL = FileManager.default.temporaryDirectory.appendingPathComponent("provider-switch-msg-\(UUID().uuidString).json")
+        fixture.viewModel.test_setAgentSessionSaver { _, _, _ in saveURL }
+
+        // Reserve a message-required wake specifically targeting the second message occurrence.
+        let wakeID = UUID()
+        let attempt = AgentSessionLinkAutoWakeAttempt(
+            wakeID: wakeID,
+            observerEndpoint: observer,
+            queueEpoch: snap.queueEpoch,
+            queueRevision: snap.queueRevision,
+            wakeFingerprint: snap.wakeEligibilityFingerprint,
+            admissionBasis: .purposefulOverseerMessage(requiredMessage.occurrence),
+            attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted,
+            phase: .preparingDispatch,
+            task: nil
+        )
+        session.oversight.pendingAutoWake = attempt
+
+        let admission = await fixture.viewModel.linkExecutionRuntime.providerSwitchSendAdmission(
+            session: session,
+            input: "",
+            autoWakeID: wakeID
+        )
+        guard case let .success(.some(preparation)) = admission else {
+            return XCTFail("Expected required-occurrence provider-switch admission to succeed, got \(admission)")
+        }
+        let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
+            preparation,
+            session: session,
+            stopFence: .init(session: session)
+        )
+        XCTAssertNotNil(messages, "Expected handover preparation to stay current for required occurrence")
+
+        // Physical dispatch admission must also compute the instructions digest with the exact required occurrence.
+        session.installRunID(UUID())
+        session.beginRunAttempt(source: "test.providerSwitch.requiredMessage")
+        let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
+            for: session,
+            dispatchID: .autoWake(wakeID: wakeID)
+        ))
+        XCTAssertEqual(claim.overseerMessage?.occurrence, requiredMessage.occurrence)
+        XCTAssertTrue(
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(
+                for: session,
+                dispatchID: .autoWake(wakeID: wakeID)
+            ),
+            "physical dispatch admission must match instructions digest for the required overseer message occurrence"
+        )
+        XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .dispatching)
+    }
+
+    func testAuthRecoveryReplayAllowsMessageOnlyAcceptedClaimWithLiveProofAndRefusesWhenRevoked() async throws {
+        // 1. Legitimate message-only accepted claim (no managedMetadataRequirements) obtains proof and replays intact.
+        do {
+            let fixture = try makeFixture()
+            let observer = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
+            let target = DomainAgentSessionLinkEndpointIdentity(
+                windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let inventory = AgentSessionLinkPromptInventory(
+                observerSessionID: observer.sessionID,
+                linkSetRevision: 1,
+                items: [.init(targetSessionID: target.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: ref)]
+            )
+            fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+            await fixture.inventory.republishCurrentCodexCatalog()
+            var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            reducer.enable(
+                samples: [.init(reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+                linkSetRevision: 1
+            )
+            XCTAssertEqual(
+                reducer.enqueueOverseerMessage(reference: ref, sourceEndpoint: target, linkSetRevision: 1, body: "Substantive message for replay"),
+                .accepted
+            )
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: observer)
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+
+            fixture.session.beginRunAttempt(source: "test.codex.auth.message-only-replay")
+            _ = await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session,
+                ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
+                text: "ordinary prompt",
+                attachments: []
+            )
+            let original = try XCTUnwrap(fixture.startedTurns.last)
+            XCTAssertTrue(original.contains("Substantive message for replay"))
+            let acceptedClaim = try XCTUnwrap(fixture.session.codexPendingAuthRetryTurn?.monitoringClaim)
+            XCTAssertNotNil(acceptedClaim.overseerMessage)
+            XCTAssertTrue(acceptedClaim.managedMetadataRequirements.isEmpty, "test must cover message-only claim without managed metadata")
+
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .errorNotification(.init(message: "external auth is active", willRetry: false, threadID: nil, turnID: nil, itemID: nil)),
+                session: fixture.session,
+                sourceController: fixture.controller
+            )
+            XCTAssertEqual(fixture.startedTurns.count, 2)
+            let replay = try XCTUnwrap(fixture.startedTurns.last)
+            XCTAssertEqual(replay, original, "authorized message-only accepted claim must obtain proof and replay intact")
+            XCTAssertTrue(replay.contains("Substantive message for replay"))
+        }
+
+        // 2. Same message-only accepted claim when live proof fails strips the message cleanly on ordinary replay.
+        do {
+            let fixture = try makeFixture()
+            let observer = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
+            let target = DomainAgentSessionLinkEndpointIdentity(
+                windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let inventory = AgentSessionLinkPromptInventory(
+                observerSessionID: observer.sessionID,
+                linkSetRevision: 1,
+                items: [.init(targetSessionID: target.sessionID, displayName: "Worker", capabilityNames: ["poll", "wait", "read", "send_when_idle", "manage"], reference: ref)]
+            )
+            fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(inventory, to: observer)
+            await fixture.inventory.republishCurrentCodexCatalog()
+            var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observer)
+            reducer.enable(
+                samples: [.init(reference: ref, targetEndpoint: target, targetSessionID: target.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+                linkSetRevision: 1
+            )
+            XCTAssertEqual(
+                reducer.enqueueOverseerMessage(reference: ref, sourceEndpoint: target, linkSetRevision: 1, body: "Revoked message for replay"),
+                .accepted
+            )
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(reducer.snapshot, to: observer)
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { $0.fixtureWithdrawal }
+
+            fixture.session.beginRunAttempt(source: "test.codex.auth.message-revoked-replay")
+            _ = await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session,
+                ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
+                text: "ordinary prompt",
+                attachments: []
+            )
+            XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.last).contains("Revoked message for replay"))
+
+            // Revoke live proof before auth recovery replay.
+            fixture.viewModel.linkExecutionRuntime.test_agentSessionLinkOverseerMessageProof = { _ in nil }
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .errorNotification(.init(message: "external auth is active", willRetry: false, threadID: nil, turnID: nil, itemID: nil)),
+                session: fixture.session,
+                sourceController: fixture.controller
+            )
+            XCTAssertEqual(fixture.startedTurns.count, 2)
+            let replay = try XCTUnwrap(fixture.startedTurns.last)
+            XCTAssertFalse(replay.contains("Revoked message for replay"), "unauthorized message must be stripped on ordinary replay")
+            XCTAssertTrue(replay.contains("ordinary prompt"))
+        }
     }
 
     func testAuthRecoveryReplayOfSettledAutoWakeRefusesWhenPromptContextIsWithheld() async throws {

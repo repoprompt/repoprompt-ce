@@ -472,7 +472,11 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
         return url
     }
 
-    private func makeFixture(failPromptsContaining: String? = nil) throws -> Fixture {
+    private func makeFixture(
+        agentKind: AgentProviderKind = .openCode,
+        providerID: ACPProviderID = .openCode,
+        failPromptsContaining: String? = nil
+    ) throws -> Fixture {
         let workspace = try makeTemporaryDirectory()
         let scriptURL = try AgentSessionLinkACPServerScript.write(to: workspace)
         var environment: [String: String] = [:]
@@ -480,7 +484,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             environment["ACP_FAIL_PROMPTS_CONTAINING"] = failPromptsContaining
         }
         let provider = AgentSessionLinkCapturingACPProvider(
-            providerID: .openCode,
+            providerID: providerID,
             commandPath: scriptURL.path,
             environment: environment
         )
@@ -490,9 +494,9 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             workspacePath: workspace.path
         )
         harnesses.append(harness)
-        let session = try harness.makeBoundSession(agent: .openCode)
+        let session = try harness.makeBoundSession(agent: agentKind)
         let request = ACPRunRequest(
-            agentKind: .openCode,
+            agentKind: agentKind,
             modelString: nil,
             workspacePath: workspace.path,
             resumeSessionID: nil,
@@ -506,6 +510,62 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             request: request,
             workspacePath: workspace.path
         )
+    }
+
+    func testAntigravityOrdinarySendOverBudgetWithOverseerMessageFailsWithoutHandoverRecoveryOrReceipt() async throws {
+        let fixture = try makeFixture(agentKind: .antigravity, providerID: .antigravity)
+        let observerEndpoint = fixture.harness.promptEpoch.endpoint
+        let targetEndpoint = DomainAgentSessionLinkEndpointIdentity(
+            windowID: 2, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+            persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+        )
+        let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+        fixture.harness.publishInventory(AgentSessionLinkPromptInventory(
+            observerSessionID: observerEndpoint.sessionID,
+            linkSetRevision: 1,
+            items: [.init(
+                targetSessionID: targetEndpoint.sessionID,
+                displayName: "Worker",
+                capabilityNames: ["poll", "read", "send_when_idle", "wait"],
+                reference: ref
+            )]
+        ))
+        var reducer = AgentSessionLinkPassiveStatusNotices(observerEndpoint: observerEndpoint)
+        reducer.enable(
+            samples: [.init(reference: ref, targetEndpoint: targetEndpoint, targetSessionID: targetEndpoint.sessionID, displayName: "Worker", status: .idle, idleForSend: true)],
+            linkSetRevision: 1
+        )
+        XCTAssertEqual(
+            reducer.enqueueOverseerMessage(
+                reference: ref, sourceEndpoint: targetEndpoint, linkSetRevision: 1,
+                body: String(repeating: "m", count: 16000)
+            ),
+            .accepted
+        )
+        fixture.harness.passiveNotices = reducer.snapshot
+        fixture.harness.allowsOverseerMessages = true
+
+        // Exceeds Antigravity's 192,000-byte ceiling on an ordinary send (no provider switch staged).
+        let hugeUserMessage = String(repeating: "u", count: AgentProviderHandover.antigravityMaximumPromptBytes)
+        await startRun(fixture, message: hugeUserMessage)
+
+        XCTAssertEqual(fixture.session.runState, .failed)
+        let errorText = try XCTUnwrap(fixture.session.items.last(where: { $0.kind == .error })?.text)
+        XCTAssertFalse(errorText.lowercased().contains("handover"), "ordinary over-budget prompt must not report handover failure: \(errorText)")
+        XCTAssertTrue(errorText.contains("\(AgentProviderHandover.antigravityMaximumPromptBytes)"), errorText)
+        XCTAssertEqual(fixture.harness.recoverUnwrittenProviderSwitchCount, 0, "ordinary send without provider switch must not enter provider-switch recovery")
+        XCTAssertNil(fixture.session.providerSessionID, "over-budget fresh Antigravity prompt must clear newly installed provider session identity")
+        XCTAssertTrue(fixture.harness.acceptedClaims.isEmpty, "pending overseer message must stay unreceipted on definite-not-written failure")
+        XCTAssertEqual(fixture.harness.physicalNotAttemptedCount, 1)
+
+        // A subsequent within-budget send still receives the unreceipted overseer message.
+        fixture.session.runState = .idle
+        await startRun(fixture, message: "short retry")
+        let delivered = try XCTUnwrap(fixture.provider.promptedMessages.last)
+        XCTAssertTrue(delivered.userMessage.contains("<message>"))
+        XCTAssertTrue(delivered.userMessage.contains(String(repeating: "m", count: 16000)))
+        XCTAssertEqual(fixture.harness.acceptedClaims.count, 1)
+        XCTAssertNotNil(fixture.harness.acceptedClaims.first?.overseerMessage)
     }
 
     private func startRun(_ fixture: Fixture, message: String, localComposerCandidate: UUID? = nil) async {

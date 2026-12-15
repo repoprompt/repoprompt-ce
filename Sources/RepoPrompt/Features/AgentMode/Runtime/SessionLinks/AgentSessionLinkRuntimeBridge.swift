@@ -531,6 +531,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// Reconciliation clock for status-edge timestamps. Injected so a test can assert that the
     /// stamped time is the status edge rather than render time.
     let now: @Sendable () -> Date
+    let monotonicNow: @Sendable () -> ContinuousClock.Instant
     private var changeFeedTask: Task<Void, Never>?
     private var inboundAdvertisementCountByTargetSession: [UUID: Int] = [:]
     var refreshTask: Task<Void, Never>?
@@ -683,6 +684,7 @@ final class AgentSessionLinkRuntimeBridge {
             await ServerNetworkManager.shared.notifyToolListChangedForAgentSession(sessionID)
         },
         now: @escaping @Sendable () -> Date = { Date() },
+        monotonicNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
         delegationScopes: DelegationScopeRuntime? = nil
     ) {
@@ -694,6 +696,7 @@ final class AgentSessionLinkRuntimeBridge {
         self.host = host
         self.toolAdvertisementInvalidator = toolAdvertisementInvalidator
         self.now = now
+        self.monotonicNow = monotonicNow
         continuityChangeCancellable = NotificationCenter.default.publisher(for: .agentOverseerContinuityDidChange)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refreshContinuityDiagnostics() }
@@ -968,7 +971,12 @@ final class AgentSessionLinkRuntimeBridge {
                 observer: claim.observerSessionID, target: $0.targetSessionID
             )
         }
-        activityRecorder.record(.wake, links: links, at: acceptedAt)
+        activityRecorder.record(.wake, links: links + passive.deliveredOverseerMessageLinks.map {
+            AgentSessionLinkActivityRecorder.Link(
+                id: $0.reference.linkID, generation: $0.reference.generation,
+                observer: claim.observerSessionID, target: $0.targetSessionID
+            )
+        }, at: acceptedAt)
     }
 
     func recordInstruction(_ lease: DomainAgentSessionLinkLease, at acceptedAt: Date) {

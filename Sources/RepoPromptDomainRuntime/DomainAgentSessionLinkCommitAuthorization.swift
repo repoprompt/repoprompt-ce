@@ -21,6 +21,46 @@ package final class DomainAgentSessionLinkRevocationFence: @unchecked Sendable {
     }
 }
 
+private extension DomainAgentSessionLinkGrant {
+    func checkSourceConsent(_ consent: DomainDelegationScopeLinkConsent?, now: @Sendable () -> Date) throws {
+        guard let sourceScopeID else { return }
+        guard consent?.permits(scopeID: sourceScopeID, observer: observer.sessionID, target: target.sessionID, at: now()) == true else {
+            throw DomainAgentSessionLinkError.linkRevoked
+        }
+    }
+}
+
+/// Veto only for an already selected inverse message. Does not authorize a monitor operation.
+package struct DomainOverseerMessageWithdrawal {
+    private let grant: DomainAgentSessionLinkGrant
+    private let fence: DomainAgentSessionLinkRevocationFence
+    private let consent: DomainDelegationScopeLinkConsent?
+    private let now: @Sendable () -> Date
+
+    init(
+        grant: DomainAgentSessionLinkGrant, fence: DomainAgentSessionLinkRevocationFence,
+        consent: DomainDelegationScopeLinkConsent?, now: @escaping @Sendable () -> Date
+    ) {
+        self.grant = grant
+        self.fence = fence
+        self.consent = consent
+        self.now = now
+    }
+
+    package func messageStillLive(
+        reference: DomainAgentSessionLinkReference,
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        source: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        guard grant.id == reference.linkID, grant.generation == reference.generation,
+              grant.observer == observer, grant.target == source else { return false }
+        return (try? fence.withLiveLink {
+            try grant.checkSourceConsent(consent, now: now)
+            return true
+        }) == true
+    }
+}
+
 /// Authority-issued proof for synchronous publication after asynchronous preparation. The owning
 /// actor alone issues it after validating the exact lease; its link-record fence is never reused
 /// for a successor grant. Consent and capability elevation remain live inputs, not cached Bools.
@@ -51,11 +91,7 @@ package struct DomainAgentSessionLinkCommitAuthorization {
     /// The body must be bounded, synchronous, and must not call back into link authority.
     package func withAuthorization<T>(_ body: () throws -> T) throws -> T {
         try fence.withLiveLink {
-            if let scopeID = grant.sourceScopeID {
-                guard consent?.permits(scopeID: scopeID, observer: grant.observer.sessionID, target: grant.target.sessionID, at: now()) == true else {
-                    throw DomainAgentSessionLinkError.linkRevoked
-                }
-            }
+            try grant.checkSourceConsent(consent, now: now)
             guard grant.capabilities.contains(lease.capability)
                 || elevation?.isElevated(observer: grant.observer.sessionID) == true
             else {

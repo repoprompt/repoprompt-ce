@@ -98,6 +98,70 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         return activated.grant
     }
 
+    func testOverseerMessageWithdrawalTracksOnlyTheIssuingRecord() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let source = makeEndpoint(windowID: 2)
+        let grant = try await activateLink(authority, observer: observer, target: source, capabilities: [])
+        let ref = DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation)
+        let issued = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
+        let check = try XCTUnwrap(issued)
+        let rebound = makeEndpoint(windowID: 2, sessionID: source.sessionID)
+        let otherObserver = makeEndpoint(sessionID: observer.sessionID)
+        let stale = DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation + 1)
+        for (owner, reference, target) in [(observer, ref, rebound), (otherObserver, ref, source), (observer, stale, source)] {
+            let mismatch = await authority.overseerMessageWithdrawal(observer: owner, reference: reference, source: target)
+            XCTAssertNil(mismatch)
+            XCTAssertFalse(check.messageStillLive(reference: reference, observer: owner, source: target))
+        }
+        let sibling = try await activateLink(authority, observer: observer, target: makeEndpoint(windowID: 3))
+        _ = await authority.revoke(linkID: sibling.id, generation: sibling.generation, reason: .userRequested)
+        XCTAssertTrue(check.messageStillLive(reference: ref, observer: observer, source: source))
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        let next = try await activateLink(authority, observer: observer, target: source, capabilities: [.poll])
+        let newRef = DomainAgentSessionLinkReference(linkID: next.id, generation: next.generation)
+        let reissued = await authority.overseerMessageWithdrawal(observer: observer, reference: newRef, source: source)
+        let fresh = try XCTUnwrap(reissued)
+        XCTAssertFalse(check.messageStillLive(reference: ref, observer: observer, source: source))
+        XCTAssertFalse(fresh.messageStillLive(reference: ref, observer: observer, source: source))
+        await authority.beginDrain()
+        let draining = await authority.overseerMessageWithdrawal(observer: observer, reference: newRef, source: source)
+        XCTAssertNil(draining)
+        XCTAssertTrue(fresh.messageStillLive(reference: newRef, observer: observer, source: source))
+        await authority.finishShutdown()
+        XCTAssertFalse(fresh.messageStillLive(reference: newRef, observer: observer, source: source))
+    }
+
+    func testOverseerMessageWithdrawalChecksLiveConsentBeforeLinkCleanup() async throws {
+        for expires in [false, true] {
+            let clock = LinkTestClock(Date(timeIntervalSince1970: 1000))
+            let authority = makeAuthority(now: { clock.now })
+            let observer = makeEndpoint()
+            let source = makeEndpoint(windowID: 2)
+            let deadline = Date(timeIntervalSince1970: 1100)
+            var scopes = DomainDelegationScopeAuthority()
+            let scope = try scopes.grant(.init(
+                granteeSessionID: observer.sessionID, kind: .session(targetSessionID: source.sessionID),
+                capabilities: [.observe, .control, .restructure], guardrails: .init(expiresAt: deadline)
+            ), scopeID: UUID(), now: clock.now).get()
+            let consent = DomainDelegationScopeLinkConsent()
+            consent.replace([scope.grant])
+            let installed = await authority.installScopeConsent(consent)
+            XCTAssertTrue(installed)
+            let grant = try await activateLink(authority, observer: observer, target: source, sourceScopeID: scope.id)
+            let ref = DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation)
+            let issued = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
+            let check = try XCTUnwrap(issued)
+            XCTAssertTrue(check.messageStillLive(reference: ref, observer: observer, source: source))
+            if expires { clock.now = deadline } else { consent.replace([]) }
+            XCTAssertFalse(check.messageStillLive(reference: ref, observer: observer, source: source))
+            let denied = await authority.overseerMessageWithdrawal(observer: observer, reference: ref, source: source)
+            XCTAssertNil(denied)
+            let count = await authority.snapshot().activeLinkCount
+            XCTAssertEqual(count, 1)
+        }
+    }
+
     func testCommitAuthorizationRejectsRevocationAfterAsyncValidationAndRelink() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()

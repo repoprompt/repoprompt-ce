@@ -143,6 +143,17 @@ package struct AgentSessionOversightState {
         let producerWakeID: UUID
     }
 
+    /// Exact message debt may outlive several failed wakes. Retain only still-pending occurrences.
+    package private(set) var suppressedOverseerMessageOccurrences: Set<AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity> = []
+
+    package mutating func reconcileOverseerMessageSuppression(
+        pending: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity],
+        suppressing attempted: [AgentSessionLinkPassiveStatusNotices.OverseerMessageOccurrenceIdentity] = []
+    ) {
+        suppressedOverseerMessageOccurrences.formUnion(attempted)
+        suppressedOverseerMessageOccurrences.formIntersection(pending)
+    }
+
     private var wakeSuppression: WakeSuppression?
     package var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
         wakeSuppression?.fingerprint
