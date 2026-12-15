@@ -604,11 +604,17 @@ extension AgentModeChatDetailView {
 
     @available(macOS 15.0, *)
     func modernScrollableContent(proxy: ScrollViewProxy, viewportHeight: CGFloat) -> some View {
+        let holdBottom = pendingBottomReveal?.scope == bottomRevealScope
+            && AgentTranscriptRehydrateRestoreLayoutPolicy.holdsBottomDuringResize(
+                phase: rehydrateRestorePhase, requestToken: pendingBottomReveal?.restoreToken,
+                layoutPassToken: rehydrateLayoutPassToken, isUserScrolling: isUserInteractingWithScroll
+            )
         // Keep the ScrollView identity stable across pinned/detached transitions.
-        ScrollView {
+        return ScrollView {
             messageListContent(viewportHeight: viewportHeight, proxy: proxy)
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(holdBottom ? .bottom : nil, for: .sizeChanges)
         .id(TranscriptScrollMountID(
             tabID: currentTabID,
             revision: transcriptScrollResetRevision,
@@ -759,9 +765,7 @@ extension AgentModeChatDetailView {
 
     func messagesStack() -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            TranscriptRowStack(rowCount: transcriptSnapshot.renderEntries?.entries.count ?? 0, spacing: 12) {
-                messageRowsContent
-            }
+            messageRowsContent
             liveTranscriptTail
         }
     }
@@ -1046,7 +1050,7 @@ extension AgentModeChatDetailView {
             recentAssistantItemIDs: renderMetadata.recentAssistantItemIDs,
             interactionBlockerVisible: isInteractionBlockerVisible
         )
-        ForEach(transcriptSnapshot.renderEntries?.entries ?? []) { entry in
+        TranscriptRowStack(rows: transcriptSnapshot.renderEntries?.entries ?? [], spacing: 12) { entry in
             #if DEBUG
                 let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
             #endif
@@ -1104,6 +1108,7 @@ extension AgentModeChatDetailView {
                 ))
             #endif
         }
+        .id(currentTabID)
         .messageTimestampEnvironment()
     }
 
@@ -1481,17 +1486,15 @@ extension AgentModeChatDetailView {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return TranscriptRowStack(rowCount: block.rows.count, spacing: 6) {
-            ForEach(block.rows) { item in
-                transcriptRowView(
-                    item: item,
-                    block: block,
-                    renderContext: renderContext,
-                    autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
-                    transcript: transcript,
-                    runInteraction: runInteraction
-                )
-            }
+        return TranscriptRowStack(rows: block.rows, spacing: 6) { item in
+            transcriptRowView(
+                item: item,
+                block: block,
+                renderContext: renderContext,
+                autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
+                transcript: transcript,
+                runInteraction: runInteraction
+            )
         }
     }
 
@@ -1501,22 +1504,20 @@ extension AgentModeChatDetailView {
         let transcript = transcriptSnapshot
         let runInteraction = runInteractionSnapshot
         let lockTargetID = transcript.presentation.metadata.dynamicSummaryLockTargetTurnID
-        return TranscriptRowStack(rowCount: entries.count, spacing: 0) {
-            ForEach(entries) { entry in
-                VStack(alignment: .leading, spacing: 0) {
-                    switch entry.content {
-                    case let .header(section):
-                        groupedHistorySectionHeader(section)
-                    case let .row(block, item):
-                        transcriptRowView(
-                            item: item, block: block, renderContext: renderContext,
-                            autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
-                            transcript: transcript, runInteraction: runInteraction
-                        )
-                    }
+        return TranscriptRowStack(rows: entries, spacing: 0) { entry in
+            VStack(alignment: .leading, spacing: 0) {
+                switch entry.content {
+                case let .header(section):
+                    groupedHistorySectionHeader(section)
+                case let .row(block, item):
+                    transcriptRowView(
+                        item: item, block: block, renderContext: renderContext,
+                        autoExpandEnabled: toolCardAutoExpandEnabled(for: item, in: block, lockTargetID: lockTargetID),
+                        transcript: transcript, runInteraction: runInteraction
+                    )
                 }
-                .padding(.top, entry.spacingBefore)
             }
+            .padding(.top, entry.spacingBefore)
         }
         .padding(.bottom, 2)
     }

@@ -65,12 +65,16 @@ private struct AgentSessionTranscriptRows: View {
                 ContentUnavailableView("No messages yet", systemImage: "text.bubble")
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(snapshot.archivedRows) { row in
-                            AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !snapshot.archivedRows.isEmpty {
+                            TranscriptRowStack(rows: snapshot.archivedRows, spacing: 12) { row in
+                                AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
+                            }
                         }
-                        ForEach(snapshot.workingRows) { row in
-                            AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
+                        if !snapshot.workingRows.isEmpty {
+                            TranscriptRowStack(rows: snapshot.workingRows, spacing: 12) { row in
+                                AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
+                            }
                         }
                     }
                     .padding()
