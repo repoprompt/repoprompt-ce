@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 
 extension AgentSessionDataService {
     /// An absent history is empty. An existing but unreadable or unindexed history is unknown.
@@ -16,11 +17,40 @@ extension AgentSessionDataService {
 }
 
 extension AgentSessionLinkSubagentCensus {
+    /// Prefer explicit carrier bindings. Older stashes may have only the compose tab ID.
+    struct TabMembership: Equatable {
+        private var activeSessions = Set<UUID>()
+        private var activeTabs = Set<UUID>()
+        private var stashedSessions = Set<UUID>()
+        private var unboundStashes = Set<UUID>()
+
+        init(_ claims: [DomainProtectedAgentIdentity]) {
+            for claim in claims {
+                if claim.location == .composed {
+                    activeTabs.insert(claim.tabID)
+                    if let id = claim.activeAgentSessionID { activeSessions.insert(id) }
+                } else if let id = claim.activeAgentSessionID {
+                    stashedSessions.insert(id)
+                } else {
+                    unboundStashes.insert(claim.tabID)
+                }
+            }
+        }
+
+        func isStashed(_ id: UUID, tabID: UUID?) -> Bool {
+            if activeSessions.contains(id) { return false }
+            if stashedSessions.contains(id) { return true }
+            guard let tabID, !activeTabs.contains(tabID) else { return false }
+            return unboundStashes.contains(tabID)
+        }
+    }
+
     @MainActor
     init(
         metadata: [AgentSessionMeta],
         entries: [UUID: AgentSessionIndexEntry],
         sessions: [AgentTabSession],
+        tabs: TabMembership,
         titles: [UUID: String] = [:],
         deletion: AgentSessionDeletionRegistry = .shared
     ) {
@@ -28,18 +58,33 @@ extension AgentSessionLinkSubagentCensus {
         let persisted = metadata.compactMap { row -> Record? in
             guard !deletion.isPermanentlyDeleted(sessionID: row.id) else { return nil }
             parents[row.id] = row.parentSessionID
-            return Record(sessionID: row.id, parentSessionID: row.parentSessionID, isLiveInFlight: false, name: row.name, lastActivityAt: row.lastModified)
+            return Record(
+                sessionID: row.id,
+                parentSessionID: row.parentSessionID,
+                isLiveInFlight: false,
+                isStashed: tabs.isStashed(row.id, tabID: row.composeTabID),
+                name: row.name,
+                lastActivityAt: row.lastModified
+            )
         }
         let index = entries.values.compactMap { row -> Record? in
             guard !deletion.isPermanentlyDeleted(sessionID: row.id) else { return nil }
             parents[row.id] = row.parentSessionID
-            return Record(sessionID: row.id, parentSessionID: row.parentSessionID, isLiveInFlight: false, name: row.name, lastActivityAt: row.savedAt)
+            return Record(
+                sessionID: row.id,
+                parentSessionID: row.parentSessionID,
+                isLiveInFlight: false,
+                isStashed: tabs.isStashed(row.id, tabID: row.tabID),
+                name: row.name,
+                lastActivityAt: row.savedAt
+            )
         }
         let live = sessions.compactMap { session -> Record? in
             guard let id = session.activeAgentSessionID, !deletion.isPermanentlyDeleted(sessionID: id) else { return nil }
             return Record(
                 sessionID: id, parentSessionID: session.parentSessionID ?? (session.hasLoadedPersistedState ? nil : parents[id]),
-                isLiveInFlight: session.runState.isActive, name: titles[id], lastActivityAt: session.lastActivityAt
+                isLiveInFlight: session.runState.isActive, isStashed: tabs.isStashed(id, tabID: session.tabID),
+                name: titles[id], lastActivityAt: session.lastActivityAt
             )
         }
         self.init(persisted: persisted, index: index, live: live)
@@ -53,6 +98,8 @@ final class AgentSessionLinkCensusStore {
     private weak var runtime: AgentSessionRuntimeStore?
     private var descriptor: AgentSessionWorkspaceDescriptor?
     private var generation = 0
+    private var tabRevision: UInt64?
+    private var tabs: AgentSessionLinkSubagentCensus.TabMembership?
     private var metadata: [AgentSessionMeta]?
     private(set) var available = false
     private var bindings: Task<Void, Never>?
@@ -75,6 +122,15 @@ final class AgentSessionLinkCensusStore {
 
     deinit {
         bindings?.cancel()
+    }
+
+    func acceptTabs(_ claims: [DomainProtectedAgentIdentity], revision: UInt64) {
+        guard tabRevision.map({ $0 < revision }) ?? true else { return }
+        tabRevision = revision
+        let next = AgentSessionLinkSubagentCensus.TabMembership(claims)
+        guard next != tabs else { return }
+        tabs = next
+        rebuild()
     }
 
     func prime(from activation: AgentSessionHostWorkspaceActivation) {
@@ -139,7 +195,9 @@ final class AgentSessionLinkCensusStore {
                     }.store(in: &subscriptions)
             }
         }
-        let next = AgentSessionLinkSubagentCensus(metadata: metadata ?? [], entries: entries, sessions: sessions, titles: titles)
+        guard let tabs else { return }
+        let next = AgentSessionLinkSubagentCensus(metadata: metadata ?? [], entries: entries, sessions: sessions, tabs: tabs, titles: titles)
+        // Poll reads the replacement even when a swap leaves aggregate counts unchanged.
         let parents = next.changedParents(comparedTo: census)
         census = next
         let availabilityChanged = ready != available

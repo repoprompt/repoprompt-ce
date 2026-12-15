@@ -196,8 +196,9 @@ workspace-mismatched or unbuilt census is unavailable. These are the accepted ob
 facts, not fresh telemetry, interaction details, a context-change wake, or a compaction/liveness
 notification guarantee. For nonempty censuses, the board reports running, finished and total counts.
 Managed polls include up to 50 direct children, idle first by ascending last activity, then running,
-with a count of omitted rows when truncated. Independent hosts share a workspace census across
-presenter changes. Child names, IDs and activity timestamps are cached detail and never advance
+with a count of omitted rows when truncated. Counts and rows exclude idle stashed children before
+truncation. A composed session or a running writer stays visible. Until committed tab membership is
+available, the census is unknown. Independent hosts share a workspace census across presenter changes. Child names, IDs and activity timestamps are cached detail and never advance
 the change cursor. A census-availability-only publication refreshes
 private cached state and its source high-water mark, but does not advance public change sequences,
 notify change waiters, or signal send readiness. Full internal value equality still distinguishes it.

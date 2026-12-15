@@ -5,6 +5,27 @@ import XCTest
 
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
+    func testDroppingPopulatedScopeInvalidatesWriterCensus() async {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()
+        let child = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let workspaceID = UUID()
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: UUID(), workspaceID: workspaceID))
+        scope?.installSession(child)
+        XCTAssertEqual(store.censusSessions(workspaceID: workspaceID).count, 1)
+        let changes = store.observeWriterBindings()
+        let released = expectation(description: "writer no longer present")
+        let observer = Task {
+            for await _ in changes where store.censusSessions(workspaceID: workspaceID).isEmpty {
+                released.fulfill()
+                return
+            }
+        }
+        defer { observer.cancel() }
+        scope = nil
+        await fulfillment(of: [released], timeout: 5)
+    }
+
     func testDetachLeavesWriterAndActivityOwnedWithoutPresentation() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()

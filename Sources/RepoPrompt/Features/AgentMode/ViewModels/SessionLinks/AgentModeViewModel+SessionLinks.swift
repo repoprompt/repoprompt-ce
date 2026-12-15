@@ -431,8 +431,13 @@ extension AgentModeViewModel {
     func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
         // Independent production hosts share the workspace partition installed by WindowStatesManager.
         guard runtimeHost.route.identity.kind != .independent else { return }
-        let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
-        let live = activeWorkspaceID.map { runtimeSessionStore.store.censusSessions(workspaceID: $0) } ?? Array(sessions.values)
+        guard let workspace = workspaceManager?.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
+            agentSessionLinkCensusWorkspaceID = nil
+            agentSessionLinkChildRunSubscriptions.removeAll()
+            return
+        }
+        let activeWorkspaceID = workspace.id
+        let live = runtimeSessionStore.store.censusSessions(workspaceID: activeWorkspaceID)
         if reconcileLiveObservers {
             agentSessionLinkChildRunSubscriptions.removeAll()
             for session in live {
@@ -450,7 +455,12 @@ extension AgentModeViewModel {
         let updated = AgentSessionLinkSubagentCensus(
             metadata: agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID ? agentSessionLinkPersistedSubagentMeta : [],
             entries: ownerValidatedSessionIndex,
-            sessions: live
+            sessions: live,
+            tabs: .init(workspace.composeTabs.map {
+                .init(tabID: $0.id, location: .composed, activeAgentSessionID: $0.activeAgentSessionID, isPinned: $0.isPinned)
+            } + workspace.stashedTabs.map {
+                .init(tabID: $0.tab.id, location: .stashed, activeAgentSessionID: $0.tab.activeAgentSessionID, isPinned: $0.tab.isPinned)
+            })
         )
         let changedParents = updated.changedParents(comparedTo: agentSessionLinkSubagentCensus)
         agentSessionLinkSubagentCensus = updated

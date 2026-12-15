@@ -604,6 +604,10 @@ package final class AgentSessionRuntimeStore {
 
         deinit {
             detachedNotificationCleanup?()
+            // Weak scopes can disappear without an explicit removal. Reread after the last release.
+            if !sessions.isEmpty {
+                Task { [store] in await store.noteWriterBindingsChanged() }
+            }
         }
 
         package lazy var turnTiming = AgentSessionTurnTimingRuntime(presentation: presentation)

@@ -10,6 +10,7 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
         package let parentSessionID: UUID?
         /// Only a live child with in-flight run state contributes to `running`.
         package var isLiveInFlight: Bool
+        package let isStashed: Bool
         package var name: String?
         package var lastActivityAt: Date
 
@@ -17,12 +18,14 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
             sessionID: UUID,
             parentSessionID: UUID?,
             isLiveInFlight: Bool,
+            isStashed: Bool = false,
             name: String? = nil,
             lastActivityAt: Date = .distantPast
         ) {
             self.sessionID = sessionID
             self.parentSessionID = parentSessionID
             self.isLiveInFlight = isLiveInFlight
+            self.isStashed = isStashed
             self.name = name
             self.lastActivityAt = lastActivityAt
         }
@@ -57,7 +60,9 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
         recordsByParent[parent]?[offset].isLiveInFlight = running
         recordsByParent[parent]?[offset].lastActivityAt = activity
         countsByParent[parent]?.running += running ? 1 : -1
-        countsByParent[parent]?.finished += running ? -1 : 1
+        if recordsByParent[parent]?[offset].isStashed == false {
+            countsByParent[parent]?.finished += running ? -1 : 1
+        }
         childrenByParent[parent] = Self.summaries(recordsByParent[parent] ?? [])
         return parent
     }
@@ -82,14 +87,17 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
         let liveIDs = Set(live.map(\.sessionID))
         for record in childrenByID.values {
             guard let parentID = record.parentSessionID else { continue }
+            // Keep stashed live slots so a detached writer can enter and leave the active set.
             if liveIDs.contains(record.sessionID) {
                 liveSlots[record.sessionID] = (parentID, recordsByParent[parentID]?.count ?? 0)
+            } else if record.isStashed {
+                continue
             }
             recordsByParent[parentID, default: []].append(record)
             var counts = countsByParent[parentID, default: Counts()]
             if record.isLiveInFlight {
                 counts.running += 1
-            } else {
+            } else if !record.isStashed {
                 counts.finished += 1
             }
             countsByParent[parentID] = counts
@@ -98,7 +106,7 @@ package struct AgentSessionLinkSubagentCensus: Equatable {
     }
 
     private static func summaries(_ records: [Record]) -> [Child] {
-        records.sorted {
+        records.filter { !$0.isStashed || $0.isLiveInFlight }.sorted {
             if $0.isLiveInFlight != $1.isLiveInFlight { return !$0.isLiveInFlight }
             if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt < $1.lastActivityAt }
             return $0.sessionID.uuidString < $1.sessionID.uuidString

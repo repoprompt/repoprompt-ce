@@ -564,7 +564,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             isMCPOriginated: true, worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
         )
         func census() -> AgentSessionLinkSubagentCensus {
-            .init(metadata: [stale], entries: [childID: entry], sessions: runtime.censusSessions(workspaceID: workspace), deletion: registry)
+            .init(metadata: [stale], entries: [childID: entry], sessions: runtime.censusSessions(workspaceID: workspace), tabs: .init([]), deletion: registry)
         }
         XCTAssertEqual(census().counts(for: parent).finished, 1)
         for (scope, id) in [(local, UUID()), (detached, childID)] {
@@ -580,6 +580,32 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertEqual(census().counts(for: parent).running, 2)
         await registry.didCommitDurableDeletion(attempt)
         XCTAssertEqual(census().counts(for: parent), .init(running: 1))
+    }
+
+    func testStashedChildrenDoNotConsumeActiveSummaryBudget() throws {
+        let parent = UUID()
+        let children = (0 ..< 65).map { index in
+            AgentSessionMeta(
+                id: UUID(), composeTabID: UUID(), name: "Child \(index)", lastModified: Date(timeIntervalSince1970: Double(index)),
+                itemCount: 0, agentKind: nil, agentModel: nil, lastRunState: nil, acpModelParameterSelections: [],
+                parentSessionID: parent, createdByOverseerSessionID: nil, isMCPOriginated: true,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+        }
+        var claims = try children.map { child in
+            try DomainProtectedAgentIdentity(
+                tabID: XCTUnwrap(child.composeTabID), location: .stashed, activeAgentSessionID: child.id, isPinned: false
+            )
+        }
+        let active = children[64]
+        // A reused historical tab does not restore its previous session's explicit stash.
+        claims[1] = .init(tabID: UUID(), location: .stashed, activeAgentSessionID: children[1].id, isPinned: false)
+        try claims.append(.init(tabID: XCTUnwrap(children[1].composeTabID), location: .composed, activeAgentSessionID: active.id, isPinned: false))
+        // A legacy stash with only a compose tab ID still hides the associated idle child.
+        claims[0] = try .init(tabID: XCTUnwrap(children[0].composeTabID), location: .stashed, activeAgentSessionID: nil, isPinned: false)
+        let census = AgentSessionLinkSubagentCensus(metadata: children, entries: [:], sessions: [], tabs: .init(claims))
+        XCTAssertEqual(census.counts(for: parent), .init(finished: 1))
+        XCTAssertEqual(census.childrenByParent[parent]?.map(\.sessionID), [active.id])
     }
 
     func testManagedChildDetailsAreBoundedIdleFirstAndDoNotAdvancePublishedState() throws {
