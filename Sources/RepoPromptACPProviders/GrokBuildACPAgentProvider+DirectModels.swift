@@ -291,4 +291,96 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
             expectedConfirmationModelRaw: expectedConfirmationModelRaw
         )
     }
+
+    /// Grok has shipped two `session/set_model` acknowledgement shapes:
+    /// - grok 1.0.x: `_meta.model` = `{"Ok": id}` | `{"Err": …}`, confirming only the base.
+    /// - unified grok agent-host 2.0.x (verified against 2.0.13 and 2.0.21):
+    ///   `_meta.modelState` = `{currentModelId, availableModels: [{modelId, _meta:
+    ///   {reasoningEffort?}}], _meta}`, where the current model's entry echoes the applied
+    ///   effort wire value. Rejections arrive as JSON-RPC errors instead of an `Err` variant.
+    /// Anything else, including both shapes at once (even when one is malformed), is ambiguous.
+    /// grok 2.0.21 sends the acknowledgement before its `model_changed` and
+    /// `config_option_update` notifications, so the echo is the only pre-postcheck confirmation.
+    package func parseDirectModelSelectionAcknowledgement(
+        _ result: [String: Any],
+        for request: ACPDirectModelSelectionRequest
+    ) -> ACPDirectModelSelectionAcknowledgement {
+        func trimmed(_ value: Any?) -> String? {
+            (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func isExpectedModel(_ value: Any?) -> Bool {
+            trimmed(value)?.caseInsensitiveCompare(request.expectedConfirmationModelRaw) == .orderedSame
+        }
+
+        let meta = result["_meta"] as? [String: Any]
+        let unexpected = ACPDirectModelSelectionAcknowledgement.ambiguous(
+            description: "missing or ambiguous session/set_model acknowledgement"
+        )
+        // Decide mixed shapes by key presence: a malformed (e.g. null) sibling must not be
+        // mistaken for an absent one and let the other shape confirm authority.
+        if meta?.keys.contains("model") == true, meta?.keys.contains("modelState") == true {
+            return unexpected
+        }
+        let legacyOutcome = meta?["model"] as? [String: Any]
+        let modelState = meta?["modelState"] as? [String: Any]
+
+        switch (legacyOutcome, modelState) {
+        case let (legacyOutcome?, nil):
+            let hasOk = legacyOutcome.keys.contains("Ok")
+            let hasErr = legacyOutcome.keys.contains("Err")
+            if hasErr, !hasOk {
+                guard let reason = trimmed(legacyOutcome["Err"]), !reason.isEmpty else { return unexpected }
+                return .rejected(reason: reason)
+            }
+            guard !hasErr, hasOk, isExpectedModel(legacyOutcome["Ok"]) else {
+                return unexpected
+            }
+            return .confirmed(effortConfirmed: false)
+        case let (nil, modelState?):
+            guard isExpectedModel(modelState["currentModelId"]),
+                  let models = modelState["availableModels"] as? [[String: Any]]
+            else { return unexpected }
+            // Check all matches. A duplicate must never let the order of the list
+            // decide which effort was applied.
+            let current = models.filter { isExpectedModel($0["modelId"]) }
+            guard current.count <= 1 else { return unexpected }
+            guard let requestedEffort = (request.params["_meta"] as? [String: Any])?["reasoningEffort"] as? String else {
+                return .confirmed(effortConfirmed: false)
+            }
+            guard let entry = current.first else { return unexpected }
+            // An omitted effort confirms the base alone. A malformed echo is
+            // evidence of an unclear selection, even when the base matches.
+            guard let rawMetadata = entry["_meta"] else { return .confirmed(effortConfirmed: false) }
+            guard let metadata = rawMetadata as? [String: Any] else { return unexpected }
+            guard let echo = metadata["reasoningEffort"] else { return .confirmed(effortConfirmed: false) }
+            guard let reportedEffort = echo as? String, !reportedEffort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return unexpected
+            }
+            guard reportedEffort == requestedEffort else {
+                // Grok has silently kept a previous effort for unknown values before; a
+                // different echoed effort means the request was not applied as sent.
+                return .ambiguous(
+                    description: "session/set_model reported reasoning effort '\(reportedEffort)' instead of '\(requestedEffort)'"
+                )
+            }
+            return .confirmed(effortConfirmed: true)
+        default:
+            return unexpected
+        }
+    }
+
+    /// Unified grok agent-host 2.0.x answers an unknown model with JSON-RPC
+    /// `-32602 Invalid params` (data "Cannot use this model: …") before applying anything.
+    /// Other `-32602` responses (e.g. "unknown session id") are not proven to leave the model
+    /// untouched, so only the verified refusal marker preserves authority.
+    package func directModelSelectionRejection(forResponseError error: [String: Any]) -> ACPDirectModelSelectionRejection? {
+        let prefix = "Cannot use this model:"
+        guard let code = error["code"] as? Int, code == -32602,
+              error["message"] as? String == "Invalid params",
+              let detail = error["data"] as? String,
+              detail.hasPrefix(prefix),
+              !detail.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return ACPDirectModelSelectionRejection(reason: detail, code: code)
+    }
 }

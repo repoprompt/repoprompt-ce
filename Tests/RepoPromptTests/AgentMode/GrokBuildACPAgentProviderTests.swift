@@ -416,7 +416,7 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
             (request.params["_meta"] as? [String: Any])?["reasoningEffort"] as? String,
             "low"
         )
-        // The wire confirms the base model id, never the effort.
+        // The expected model ID stays separate from any effort echo.
         XCTAssertEqual(request.expectedConfirmationModelRaw, "grok-4.5")
     }
 }
