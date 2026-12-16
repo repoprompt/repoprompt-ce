@@ -541,6 +541,45 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         try await AsyncTestWait.waitUntil("parent board observed child cleanup") { observedEmpty }
     }
 
+    func testWindowCensusAdmitsOnlyLocalCarrierlessChildrenAlongsideWorkspaceWriters() throws {
+        let viewModel = AgentModeViewModel(testWorkspacePath: FileManager.default.currentDirectoryPath, codexControllerFactory: { _, _, _, _, _, _ in
+            preconditionFailure("Census tests must not start a provider")
+        })
+        let tabID = UUID()
+        let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: viewModel, tabID: tabID, name: "Local census")
+        defer { withExtendedLifetime(manager) {} }
+        let workspace = try XCTUnwrap(manager.activeWorkspace)
+        let parent = try XCTUnwrap(viewModel.test_ensureSessionBoundToTab(viewModel.session(for: tabID)))
+        let target = candidate(tabID: tabID, sessionID: parent, workspaceID: workspace.id)
+        let sharedTab = UUID()
+        manager.workspaces += ["A", "B"].map {
+            WorkspaceModel(name: $0, repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: sharedTab, name: $0)])
+        }
+        XCTAssertEqual(manager.sessionCarriers(sessionIDs: [], tabIDs: [sharedTab]).count, 2)
+        let store = viewModel.runtimeSessionStore.store
+        let detached = store.makeScope()
+        defer { detached.removeAllSessions() }
+        let local = AgentTabSession(tabID: UUID())
+        for child in [local, AgentTabSession(tabID: sharedTab)] {
+            child.parentSessionID = parent
+            let binding = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: child))
+            XCTAssertNil(binding.workspaceID)
+            viewModel.test_installLiveSession(child)
+        }
+        let writerID = UUID()
+        for id in [writerID, UUID()] {
+            let child = AgentTabSession(tabID: UUID())
+            child.parentSessionID = parent
+            child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: id, workspaceID: id == writerID ? workspace.id : nil))
+            detached.installSession(child)
+        }
+        viewModel.rebuildAgentSessionLinkSubagentCensus()
+        let board = viewModel.agentSessionLinkObservationSnapshot(for: target).board
+        let localID = try XCTUnwrap(local.activeAgentSessionID)
+        XCTAssertEqual(Set(board.children.map(\.sessionID)), [localID, writerID])
+        XCTAssertFalse(store.censusSessions(workspaceID: workspace.id).contains { $0 === local })
+    }
+
     func testCrossScopeWritersOverrideIndexAndRespectCommittedDeletion() async throws {
         let runtime = AgentSessionRuntimeStore()
         let local = runtime.makeScope()

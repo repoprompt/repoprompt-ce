@@ -431,13 +431,16 @@ extension AgentModeViewModel {
     func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
         // Independent production hosts share the workspace partition installed by WindowStatesManager.
         guard runtimeHost.route.identity.kind != .independent else { return }
-        guard let workspace = workspaceManager?.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
+        guard let workspaceManager, let workspace = workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
             agentSessionLinkCensusWorkspaceID = nil
             agentSessionLinkChildRunSubscriptions.removeAll()
             return
         }
         let activeWorkspaceID = workspace.id
-        let live = runtimeSessionStore.store.censusSessions(workspaceID: activeWorkspaceID)
+        let live = runtimeSessionStore.store.censusSessions(workspaceID: activeWorkspaceID) { session in
+            // Runtime-only bindings can lack a carrier or have conflicting claims. Only the former are local.
+            sessions[session.tabID] === session && workspaceManager.sessionCarriers(sessionIDs: [], tabIDs: [session.tabID]).isEmpty
+        }
         if reconcileLiveObservers {
             agentSessionLinkChildRunSubscriptions.removeAll()
             for session in live {

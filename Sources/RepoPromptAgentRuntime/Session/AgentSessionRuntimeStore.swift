@@ -280,7 +280,9 @@ package final class AgentSessionRuntimeStore {
     }
 
     /// Batch projection only. Conflicting claims cannot supply live state.
-    package func censusSessions(workspaceID: UUID) -> [AgentTabSession] {
+    /// A window can also observe its own runtime-only sessions before they have tab carriers.
+    /// Independent hosts and other scopes always require an explicit workspace match.
+    package func censusSessions(workspaceID: UUID, includingUnscoped: (AgentTabSession) -> Bool = { _ in false }) -> [AgentTabSession] {
         var seen = Set<UUID>()
         var result: [UUID: AgentTabSession] = [:]
         for scope in scopes.values.compactMap(\.value) {
@@ -290,8 +292,8 @@ package final class AgentSessionRuntimeStore {
                     result[id] = nil
                     continue
                 }
-                guard session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
-                      !session.bindingTransitionInProgress else { continue }
+                guard let binding = session.persistentSessionBindingIdentity, !session.bindingTransitionInProgress else { continue }
+                guard binding.workspaceID == workspaceID || (binding.workspaceID == nil && includingUnscoped(session)) else { continue }
                 result[id] = session
             }
         }
