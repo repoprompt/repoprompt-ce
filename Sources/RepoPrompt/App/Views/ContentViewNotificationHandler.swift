@@ -140,8 +140,9 @@ final class WindowNotificationRouter: ObservableObject {
         tokens.reserveCapacity(Self.settingsTabRoutes.count + 7)
 
         func addObserver(_ name: Notification.Name, handler: @escaping @MainActor (Notification) -> Void) {
-            let token = center.addObserver(forName: name, object: nil, queue: .main) { note in
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak windowState] note in
                 MainActor.assumeIsolated {
+                    guard let self, let windowState, installedWindowState === windowState else { return }
                     handler(note)
                 }
             }
@@ -214,6 +215,7 @@ final class WindowNotificationRouter: ObservableObject {
 
     func uninstall() {
         installedWindowState = nil
+        handlers = nil
         tokenBox.clear()
     }
 }

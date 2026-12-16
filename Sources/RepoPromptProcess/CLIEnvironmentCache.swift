@@ -89,7 +89,7 @@ package actor CLIEnvironmentCache {
         attributes: .concurrent
     )
 
-    private final class CancellableDispatchTimer: @unchecked Sendable {
+    fileprivate final class CancellableDispatchTimer: @unchecked Sendable {
         private let timer: DispatchSourceTimer
         private let isCancelled = OSAllocatedUnfairLock(initialState: false)
 
@@ -104,7 +104,7 @@ package actor CLIEnvironmentCache {
                     cancelled = true
                     return true
                 }
-                timer.cancel()
+                self.timer.cancel()
                 if shouldRun {
                     handler()
                 }
@@ -213,6 +213,7 @@ package actor CLIEnvironmentCache {
         beforeStdoutRead: (@Sendable () -> Void)? = nil,
         beforeStderrRead: (@Sendable () -> Void)? = nil,
         beforeDrain: (@Sendable () -> Void)? = nil,
+        onProcessStarted: (@Sendable () -> Void)? = nil,
         onPipeClosed: (@Sendable () -> Void)? = nil
     ) async -> [String: String]? {
         guard !Task.isCancelled else { return nil }
@@ -331,6 +332,7 @@ package actor CLIEnvironmentCache {
         do {
             log("Running: \(shell) \(arguments.joined(separator: " "))", enabled: enableLogging)
             try process.run()
+            onProcessStarted?()
         } catch {
             process.terminationHandler = nil
             log("Failed to run login shell: \(error)", enabled: enableLogging)
@@ -551,6 +553,7 @@ package actor CLIEnvironmentCache {
             beforeStdoutRead: (@Sendable () -> Void)? = nil,
             beforeStderrRead: (@Sendable () -> Void)? = nil,
             beforeDrain: (@Sendable () -> Void)? = nil,
+            onProcessStarted: (@Sendable () -> Void)? = nil,
             onPipeClosed: (@Sendable () -> Void)? = nil
         ) async -> [String: String]? {
             await captureEnvironment(
@@ -562,6 +565,7 @@ package actor CLIEnvironmentCache {
                 beforeStdoutRead: beforeStdoutRead,
                 beforeStderrRead: beforeStderrRead,
                 beforeDrain: beforeDrain,
+                onProcessStarted: onProcessStarted,
                 onPipeClosed: onPipeClosed
             )
         }
@@ -644,7 +648,7 @@ final class ShellOutputCapture: @unchecked Sendable {
     private struct AsyncDrainState: Sendable {
         var resumed = false
         var continuation: CheckedContinuation<Data?, Never>?
-        var cancelTimeout: (@Sendable () -> Void)?
+        var timeout: CLIEnvironmentCache.CancellableDispatchTimer?
     }
 
     /// Awaits pipe drain completion without blocking a Swift cooperative thread.
@@ -652,41 +656,33 @@ final class ShellOutputCapture: @unchecked Sendable {
         guard !Task.isCancelled else { return nil }
         let state = OSAllocatedUnfairLock(initialState: AsyncDrainState())
         let finish: @Sendable (Data?) -> Void = { result in
-            let (continuation, cancelTimeout) = state.withLock { s -> (CheckedContinuation<Data?, Never>?, (@Sendable () -> Void)?) in
-                guard !s.resumed else { return (nil, nil) }
-                s.resumed = true
-                let cont = s.continuation
-                let cancel = s.cancelTimeout
-                s.continuation = nil
-                s.cancelTimeout = nil
-                return (cont, cancel)
+            let continuation = state.withLock { state -> CheckedContinuation<Data?, Never>? in
+                guard !state.resumed else { return nil }
+                state.resumed = true
+                state.timeout?.cancel()
+                state.timeout = nil
+                defer { state.continuation = nil }
+                return state.continuation
             }
-            cancelTimeout?()
             continuation?.resume(returning: result)
         }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-                timer.schedule(deadline: deadline, leeway: .milliseconds(10))
-                timer.setEventHandler {
-                    timer.cancel()
+                // The source must already be active if cancellation wins before installation.
+                let timer = CLIEnvironmentCache.CancellableDispatchTimer(queue: .global(qos: .utility), deadline: deadline) {
                     finish(nil)
                 }
-                let cancelTimer: @Sendable () -> Void = {
-                    timer.cancel()
+                let installed = state.withLock { state in
+                    guard !state.resumed else { return false }
+                    state.continuation = continuation
+                    state.timeout = timer
+                    return true
                 }
-                let alreadyCancelled = state.withLock { s -> Bool in
-                    if s.resumed { return true }
-                    s.continuation = continuation
-                    s.cancelTimeout = cancelTimer
-                    return false
-                }
-                if alreadyCancelled {
+                guard installed else {
                     timer.cancel()
                     continuation.resume(returning: nil)
                     return
                 }
-                timer.resume()
                 completion.notify(queue: queue) { [self] in
                     let result: Data? = readError == 0 ? data : nil
                     finish(result)

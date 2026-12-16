@@ -97,7 +97,9 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
     }
 }
 
-final class LazyWorkspaceContextsIndex: @unchecked Sendable {
+/// The admission pass validates the entire immutable document with the same parser
+/// used for payloads. Keep only the original bytes until a context is requested.
+fileprivate final class LazyWorkspaceContextsIndex: @unchecked Sendable {
     private enum State {
         case unparsed(Data)
         case parsed([UUID: (bytes: Data, digest: String)])
@@ -105,26 +107,30 @@ final class LazyWorkspaceContextsIndex: @unchecked Sendable {
 
     private let lock: OSAllocatedUnfairLock<State>
 
-    init(workspaceBytes: Data) {
+    let workspaceDigest: String
+
+    init(workspaceBytes: Data, workspaceDigest: String) {
+        self.workspaceDigest = workspaceDigest
         lock = OSAllocatedUnfairLock(initialState: .unparsed(workspaceBytes))
     }
 
-    func payload(for contextID: UUID) -> (bytes: Data, digest: String) {
-        let current = lock.withLock { $0 }
-        switch current {
-        case let .parsed(table):
-            return table[contextID] ?? (Data(), DomainContentDigest.sha256(Data()))
+    func payload(for contextID: UUID) throws -> (bytes: Data, digest: String) {
+        let table: [UUID: (bytes: Data, digest: String)]
+        switch lock.withLock({ $0 }) {
+        case let .parsed(existing):
+            table = existing
         case let .unparsed(workspaceBytes):
-            let extracted = DomainWorkspaceDocumentDecoder.extractAllContextPayloads(from: workspaceBytes)
-            let table = lock.withLock { state -> [UUID: (bytes: Data, digest: String)] in
-                if case let .parsed(existing) = state {
-                    return existing
-                }
+            let extracted = try DomainWorkspaceDocumentDecoder.extractAllContextPayloads(from: workspaceBytes)
+            table = lock.withLock { state in
+                if case let .parsed(existing) = state { return existing }
                 state = .parsed(extracted)
                 return extracted
             }
-            return table[contextID] ?? (Data(), DomainContentDigest.sha256(Data()))
         }
+        guard let payload = table[contextID] else {
+            throw DomainWorkspaceDocumentError.invalidContext(contextID)
+        }
+        return payload
     }
 }
 
@@ -185,12 +191,12 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
         case materialized(bytes: Data, digest: String)
         case deferred(index: LazyWorkspaceContextsIndex, contextID: UUID)
 
-        func resolve() -> (bytes: Data, digest: String) {
+        func resolve() throws -> (bytes: Data, digest: String) {
             switch self {
             case let .materialized(bytes, digest):
                 (bytes, digest)
             case let .deferred(index, contextID):
-                index.payload(for: contextID)
+                try index.payload(for: contextID)
             }
         }
     }
@@ -211,11 +217,18 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
     private let payload: ContextPayload
 
     package var documentBytes: Data {
-        payload.resolve().bytes
+        get throws { try payload.resolve().bytes }
     }
 
     package var contentDigest: String {
-        payload.resolve().digest
+        switch payload {
+        case let .materialized(_, digest):
+            return digest
+        case let .deferred(index, contextID):
+            // If canonical serialization ever fails, invalidate on any document change.
+            // Reading or exporting that context still throws rather than returning empty bytes.
+            return (try? index.payload(for: contextID).digest) ?? index.workspaceDigest
+        }
     }
 
     package init(
@@ -233,7 +246,7 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
         payload = .materialized(bytes: documentBytes, digest: contentDigest)
     }
 
-    init(
+    fileprivate init(
         identity: DomainContextIdentity,
         name: String,
         activeAgentSessionID: UUID?,
@@ -264,7 +277,7 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
         try container.encode(name, forKey: .name)
         try container.encodeIfPresent(activeAgentSessionID, forKey: .activeAgentSessionID)
         try container.encodeIfPresent(activeChatSessionID, forKey: .activeChatSessionID)
-        let resolved = payload.resolve()
+        let resolved = try payload.resolve()
         try container.encode(resolved.bytes, forKey: .documentBytes)
         try container.encode(resolved.digest, forKey: .contentDigest)
     }
@@ -282,8 +295,9 @@ package struct DomainContextMetadata: Codable, Equatable, Sendable {
         {
             return true
         }
-        let lhsResolved = lhs.payload.resolve()
-        let rhsResolved = rhs.payload.resolve()
+        guard let lhsResolved = try? lhs.payload.resolve(),
+              let rhsResolved = try? rhs.payload.resolve()
+        else { return false }
         return lhsResolved.digest == rhsResolved.digest && lhsResolved.bytes == rhsResolved.bytes
     }
 }
@@ -453,7 +467,7 @@ package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
         precomputedContentDigest: String? = nil
     ) throws -> DomainWorkspaceDocument {
         let rawDigest = precomputedContentDigest ?? DomainContentDigest.sha256(documentBytes)
-        let metadata = try DomainWorkspaceDocumentDecoder.decodeMetadata(from: documentBytes)
+        let metadata = try DomainWorkspaceDocumentDecoder.decodeMetadata(from: documentBytes, workspaceDigest: rawDigest)
         return DomainWorkspaceDocument(
             workspaceID: metadata.workspaceID,
             fileURL: fileURL,
@@ -794,6 +808,7 @@ package struct DomainWorkspaceSnapshotSubscription {
 package enum DomainWorkspaceDocumentError: Error, Equatable {
     case invalidTopLevel
     case missingWorkspaceID
+    case invalidSchemaVersion
     case futureSchema(Int)
     case invalidContext(UUID?)
 }
@@ -876,204 +891,61 @@ private enum DomainWorkspaceDocumentDecoder {
         return DomainContentDigest.sha256(normalizedBytes)
     }
 
-    static func extractAllContextPayloads(from data: Data) -> [UUID: (bytes: Data, digest: String)] {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+    static func extractAllContextPayloads(from data: Data) throws -> [UUID: (bytes: Data, digest: String)] {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawTabs = object["composeTabs"] as? [Any]
-        else { return [:] }
+        else { throw DomainWorkspaceDocumentError.invalidTopLevel }
         var result: [UUID: (bytes: Data, digest: String)] = [:]
         result.reserveCapacity(rawTabs.count)
         for raw in rawTabs {
             guard let context = raw as? [String: Any],
                   let idString = context["id"] as? String,
-                  let contextID = UUID(uuidString: idString),
-                  let bytes = try? JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
-            else { continue }
+                  let contextID = UUID(uuidString: idString)
+            else { throw DomainWorkspaceDocumentError.invalidContext(nil) }
+            guard result[contextID] == nil else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+            let bytes = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
             result[contextID] = (bytes, DomainContentDigest.sha256(bytes))
         }
         return result
     }
 
-    private struct LossyString: Decodable {
-        let value: String?
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            value = try? container.decode(String.self)
+    private static func persistedDate(forKey key: String, in object: [String: Any]) -> Date? {
+        guard let value = object[key] as? NSNumber,
+              CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.doubleValue.isFinite
+        else {
+            return nil
         }
+        let interval = value.doubleValue
+        return Date(timeIntervalSinceReferenceDate: interval)
     }
 
-    private struct LossyBool: Decodable {
-        let value: Bool?
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            value = try? container.decode(Bool.self)
-        }
-    }
-
-    private struct LossyInt: Decodable {
-        let value: Int?
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            if (try? container.decode(Bool.self)) != nil {
-                value = nil
-            } else if let intVal = try? container.decode(Int.self) {
-                value = intVal
-            } else if let doubleVal = try? container.decode(Double.self), doubleVal.isFinite {
-                value = Int(doubleVal)
-            } else {
-                value = nil
-            }
-        }
-    }
-
-    private struct LossyDate: Decodable {
-        let value: Date?
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            if (try? container.decode(Bool.self)) != nil {
-                value = nil
-            } else if let interval = try? container.decode(Double.self), interval.isFinite {
-                value = Date(timeIntervalSinceReferenceDate: interval)
-            } else {
-                value = nil
-            }
-        }
-    }
-
-    private struct LossyStringArray: Decodable {
-        let value: [String]?
-        init(from decoder: Decoder) throws {
-            let container = try decoder.singleValueContainer()
-            value = try? container.decode([String].self)
-        }
-    }
-
-    private struct ComposeTabMetadataWire: Decodable {
-        let id: String?
-        let name: String?
-        let activeAgentSessionID: String?
-        let activeChatSessionID: String?
-        let isPinned: Bool?
-
-        private enum CodingKeys: String, CodingKey {
-            case id
-            case name
-            case activeAgentSessionID
-            case activeChatSessionID
-            case isPinned
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            id = (try? container.decodeIfPresent(LossyString.self, forKey: .id))?.value
-            name = (try? container.decodeIfPresent(LossyString.self, forKey: .name))?.value
-            activeAgentSessionID = (try? container.decodeIfPresent(LossyString.self, forKey: .activeAgentSessionID))?.value
-            activeChatSessionID = (try? container.decodeIfPresent(LossyString.self, forKey: .activeChatSessionID))?.value
-            isPinned = (try? container.decodeIfPresent(LossyBool.self, forKey: .isPinned))?.value
-        }
-    }
-
-    private struct FailableComposeTabElement: Decodable {
-        let tab: ComposeTabMetadataWire?
-        init(from decoder: Decoder) throws {
-            tab = try? ComposeTabMetadataWire(from: decoder)
-        }
-    }
-
-    private struct FailableStashedTabElement: Decodable {
-        let tab: ComposeTabMetadataWire?
-        private enum CodingKeys: String, CodingKey {
-            case tab
-        }
-
-        init(from decoder: Decoder) throws {
-            if let container = try? decoder.container(keyedBy: CodingKeys.self) {
-                tab = try? container.decodeIfPresent(ComposeTabMetadataWire.self, forKey: .tab)
-            } else {
-                tab = nil
-            }
-        }
-    }
-
-    private struct WorkspaceMetadataWire: Decodable {
-        let id: String?
-        let schemaVersion: Int?
-        let dateModified: Date?
-        let lastUsed: Date?
-        let name: String?
-        let repoPaths: [String]?
-        let color: String?
-        let customStoragePath: String?
-        let isSystemWorkspace: Bool?
-        let isHiddenInMenus: Bool?
-        let consolidatedIntoWorkspaceID: String?
-        let ephemeralFlag: Bool?
-        let isSavedWorkspace: Bool?
-        let activeComposeTabID: String?
-        let composeTabs: [FailableComposeTabElement]?
-        let stashedTabs: [FailableStashedTabElement]?
-
-        private enum CodingKeys: String, CodingKey {
-            case id
-            case schemaVersion
-            case dateModified
-            case lastUsed
-            case name
-            case repoPaths
-            case color
-            case customStoragePath
-            case isSystemWorkspace
-            case isHiddenInMenus
-            case consolidatedIntoWorkspaceID
-            case ephemeralFlag
-            case isSavedWorkspace
-            case activeComposeTabID
-            case composeTabs
-            case stashedTabs
-        }
-
-        init(from decoder: Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            id = (try? container.decodeIfPresent(LossyString.self, forKey: .id))?.value
-            schemaVersion = (try? container.decodeIfPresent(LossyInt.self, forKey: .schemaVersion))?.value
-            dateModified = (try? container.decodeIfPresent(LossyDate.self, forKey: .dateModified))?.value
-            lastUsed = (try? container.decodeIfPresent(LossyDate.self, forKey: .lastUsed))?.value
-            name = (try? container.decodeIfPresent(LossyString.self, forKey: .name))?.value
-            repoPaths = (try? container.decodeIfPresent(LossyStringArray.self, forKey: .repoPaths))?.value
-            color = (try? container.decodeIfPresent(LossyString.self, forKey: .color))?.value
-            customStoragePath = (try? container.decodeIfPresent(LossyString.self, forKey: .customStoragePath))?.value
-            isSystemWorkspace = (try? container.decodeIfPresent(LossyBool.self, forKey: .isSystemWorkspace))?.value
-            isHiddenInMenus = (try? container.decodeIfPresent(LossyBool.self, forKey: .isHiddenInMenus))?.value
-            consolidatedIntoWorkspaceID = (try? container.decodeIfPresent(LossyString.self, forKey: .consolidatedIntoWorkspaceID))?.value
-            ephemeralFlag = (try? container.decodeIfPresent(LossyBool.self, forKey: .ephemeralFlag))?.value
-            isSavedWorkspace = (try? container.decodeIfPresent(LossyBool.self, forKey: .isSavedWorkspace))?.value
-            activeComposeTabID = (try? container.decodeIfPresent(LossyString.self, forKey: .activeComposeTabID))?.value
-            composeTabs = try? container.decodeIfPresent([FailableComposeTabElement].self, forKey: .composeTabs)
-            stashedTabs = try? container.decodeIfPresent([FailableStashedTabElement].self, forKey: .stashedTabs)
-        }
-    }
-
-    static func decodeMetadata(from data: Data) throws -> DomainWorkspaceMetadata {
-        let wire: WorkspaceMetadataWire
-        do {
-            wire = try JSONDecoder().decode(WorkspaceMetadataWire.self, from: data)
-        } catch DecodingError.typeMismatch {
+    static func decodeMetadata(from data: Data, workspaceDigest: String) throws -> DomainWorkspaceMetadata {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DomainWorkspaceDocumentError.invalidTopLevel
-        } catch {
-            throw error
         }
-        guard let idString = wire.id, let workspaceID = UUID(uuidString: idString) else {
+        guard let idString = object["id"] as? String, let workspaceID = UUID(uuidString: idString) else {
             throw DomainWorkspaceDocumentError.missingWorkspaceID
         }
-        let schemaVersion = wire.schemaVersion ?? 1
+        let schemaVersion: Int
+        if let raw = object["schemaVersion"], !(raw is NSNull) {
+            guard let number = raw as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let version = Int(exactly: number), version >= 0
+            else { throw DomainWorkspaceDocumentError.invalidSchemaVersion }
+            schemaVersion = version
+        } else {
+            schemaVersion = 1
+        }
         guard schemaVersion <= maximumSupportedSchemaVersion else {
             throw DomainWorkspaceDocumentError.futureSchema(schemaVersion)
         }
-        let deferredContextsIndex = LazyWorkspaceContextsIndex(workspaceBytes: data)
+        let deferredIndex = LazyWorkspaceContextsIndex(workspaceBytes: data, workspaceDigest: workspaceDigest)
         var contextIDs = Set<UUID>()
         var agentIdentityClaims: [DomainProtectedAgentIdentity] = []
-        let contexts = try (wire.composeTabs ?? []).map { element -> DomainContextMetadata in
-            guard let tab = element.tab,
-                  let contextIDString = tab.id,
+        let contexts = try ((object["composeTabs"] as? [Any]) ?? []).map { raw -> DomainContextMetadata in
+            guard let context = raw as? [String: Any],
+                  let contextIDString = context["id"] as? String,
                   let contextID = UUID(uuidString: contextIDString)
             else {
                 throw DomainWorkspaceDocumentError.invalidContext(nil)
@@ -1081,60 +953,61 @@ private enum DomainWorkspaceDocumentDecoder {
             guard contextIDs.insert(contextID).inserted else {
                 throw DomainWorkspaceDocumentError.invalidContext(contextID)
             }
-            let activeAgentSessionID = tab.activeAgentSessionID.flatMap(UUID.init(uuidString:))
             agentIdentityClaims.append(DomainProtectedAgentIdentity(
                 tabID: contextID,
                 location: .composed,
-                activeAgentSessionID: activeAgentSessionID,
-                isPinned: tab.isPinned ?? false
+                activeAgentSessionID: (context["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)),
+                isPinned: context["isPinned"] as? Bool ?? false
             ))
             return DomainContextMetadata(
                 identity: DomainContextIdentity(workspaceID: workspaceID, contextID: contextID),
-                name: tab.name ?? "Untitled",
-                activeAgentSessionID: activeAgentSessionID,
-                activeChatSessionID: tab.activeChatSessionID.flatMap(UUID.init(uuidString:)),
-                deferredIndex: deferredContextsIndex
+                name: context["name"] as? String ?? "Untitled",
+                activeAgentSessionID: (context["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)),
+                activeChatSessionID: (context["activeChatSessionID"] as? String).flatMap(UUID.init(uuidString:)),
+                deferredIndex: deferredIndex
             )
         }
         // WorkspaceModel treats stashed tabs as recoverable compatibility data: malformed arrays
         // decode as empty and composed/stashed ID collisions are removed during normalization.
         // Mirror that behavior for identity claims instead of making the whole workspace unreadable.
-        for element in wire.stashedTabs ?? [] {
-            guard let tab = element.tab,
-                  let tabIDString = tab.id,
+        for raw in (object["stashedTabs"] as? [Any]) ?? [] {
+            guard let stashed = raw as? [String: Any],
+                  let tab = stashed["tab"] as? [String: Any],
+                  let tabIDString = tab["id"] as? String,
                   let tabID = UUID(uuidString: tabIDString),
                   contextIDs.insert(tabID).inserted
             else { continue }
             agentIdentityClaims.append(DomainProtectedAgentIdentity(
                 tabID: tabID,
                 location: .stashed,
-                activeAgentSessionID: tab.activeAgentSessionID.flatMap(UUID.init(uuidString:)),
-                isPinned: tab.isPinned ?? false
+                activeAgentSessionID: (tab["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)),
+                isPinned: tab["isPinned"] as? Bool ?? false
             ))
         }
-        let customStoragePath: URL? = if let raw = wire.customStoragePath {
+        let customStoragePath: URL? = if let raw = object["customStoragePath"] as? String {
             URL(string: raw) ?? URL(fileURLWithPath: raw)
         } else {
             nil
         }
-        let persistedDateModified = wire.dateModified
+        let persistedDateModified = persistedDate(forKey: "dateModified", in: object)
         return DomainWorkspaceMetadata(
             workspaceID: workspaceID,
             schemaVersion: schemaVersion,
             dateModified: persistedDateModified ?? .distantPast,
-            lastUsed: wire.lastUsed
+            lastUsed: persistedDate(forKey: "lastUsed", in: object)
                 ?? persistedDateModified
                 ?? .distantPast,
-            name: wire.name ?? "Untitled Workspace",
-            repoPaths: wire.repoPaths ?? [],
-            color: wire.color,
+            name: object["name"] as? String ?? "Untitled Workspace",
+            repoPaths: object["repoPaths"] as? [String] ?? [],
+            color: object["color"] as? String,
             customStoragePath: customStoragePath,
-            isSystemWorkspace: wire.isSystemWorkspace ?? false,
-            isHiddenInMenus: wire.isHiddenInMenus ?? false,
-            consolidatedIntoWorkspaceID: wire.consolidatedIntoWorkspaceID.flatMap(UUID.init(uuidString:)),
-            isEphemeral: wire.ephemeralFlag ?? false,
-            isSavedWorkspace: wire.isSavedWorkspace,
-            activeContextID: wire.activeComposeTabID.flatMap(UUID.init(uuidString:)),
+            isSystemWorkspace: object["isSystemWorkspace"] as? Bool ?? false,
+            isHiddenInMenus: object["isHiddenInMenus"] as? Bool ?? false,
+            consolidatedIntoWorkspaceID: (object["consolidatedIntoWorkspaceID"] as? String)
+                .flatMap(UUID.init(uuidString:)),
+            isEphemeral: object["ephemeralFlag"] as? Bool ?? false,
+            isSavedWorkspace: object["isSavedWorkspace"] as? Bool,
+            activeContextID: (object["activeComposeTabID"] as? String).flatMap(UUID.init(uuidString:)),
             contexts: contexts,
             agentIdentityClaims: agentIdentityClaims
         )

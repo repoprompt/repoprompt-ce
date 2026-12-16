@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 
 private enum DomainWorkspaceModelEncoder {
     static func encode(_ workspace: WorkspaceModel) throws -> Data {
@@ -42,7 +43,21 @@ actor WorkspaceDocumentPreparation {
         Thread.isMainThread
     }
 
+    private let decodeMutex: AsyncMutex
+
+    init(decodeMutex: AsyncMutex = AsyncMutex()) {
+        self.decodeMutex = decodeMutex
+    }
+
     func decode(_ records: [DomainWorkspaceSnapshot]) async throws -> Catalog {
+        // The actor can admit another window while awaiting child tasks. Share one
+        // batch slot across the subscriptions that use this process-wide cache.
+        try await decodeMutex.withLock {
+            try await self.decodeBatch(records)
+        }
+    }
+
+    private func decodeBatch(_ records: [DomainWorkspaceSnapshot]) async throws -> Catalog {
         #if DEBUG
             let start = AgentModePerfDiagnostics.timestampMSIfEnabled()
         #endif
@@ -66,11 +81,11 @@ actor WorkspaceDocumentPreparation {
             )
             models.reserveCapacity(records.count)
             try await withThrowingTaskGroup(
-                of: (models: [(UUID, WorkspaceModel)], failedIDs: [UUID]).self
+                of: (models: [(Int, WorkspaceModel)], failedIDs: [UUID]).self
             ) { group in
                 for workerIndex in 0 ..< workerCount {
                     group.addTask {
-                        var localModels: [(UUID, WorkspaceModel)] = []
+                        var localModels: [(Int, WorkspaceModel)] = []
                         var localFailed: [UUID] = []
                         var index = workerIndex
                         while index < records.count {
@@ -78,7 +93,7 @@ actor WorkspaceDocumentPreparation {
                             let record = records[index]
                             do {
                                 let decoded = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
-                                localModels.append((record.document.workspaceID, decoded))
+                                localModels.append((index, decoded))
                             } catch {
                                 localFailed.append(record.document.workspaceID)
                             }
@@ -87,8 +102,14 @@ actor WorkspaceDocumentPreparation {
                         return (localModels, localFailed)
                     }
                 }
+                // Preserve the serial path's last successful record for a repeated ID,
+                // independent of which worker finishes first.
+                var selectedIndices: [UUID: Int] = [:]
                 for try await partial in group {
-                    for (id, model) in partial.models {
+                    for (index, model) in partial.models {
+                        let id = records[index].document.workspaceID
+                        guard index > (selectedIndices[id] ?? -1) else { continue }
+                        selectedIndices[id] = index
                         models[id] = model
                     }
                     failedIDs.formUnion(partial.failedIDs)

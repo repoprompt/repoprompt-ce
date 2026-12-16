@@ -227,7 +227,7 @@ package final class DomainBlockingCancellation: Sendable {
 
 package enum DomainBlockingIO {
     static func run<T: Sendable>(
-        qos: DispatchQoS.QoSClass = .userInitiated,
+        qos: DispatchQoS.QoSClass = .utility,
         _ operation: @escaping @Sendable (DomainBlockingCancellation) throws -> T
     ) async throws -> T {
         let cancellation = DomainBlockingCancellation()
@@ -561,7 +561,7 @@ package struct DomainPersistenceCoordinator {
 
     func bootstrap() async -> DomainPersistenceBootstrap {
         do {
-            return try await DomainBlockingIO.run { cancellation in
+            return try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
                 try cancellation.check()
                 return blockingWorker(cancellation).bootstrapBlocking()
             }
@@ -582,7 +582,8 @@ package struct DomainPersistenceCoordinator {
     /// workspace decode only for missing/stale entries and self-healing the sidecar cache.
     func loadFastCatalogSummary() async -> DomainPersistenceFastCatalogSummary {
         do {
-            return try await DomainBlockingIO.run { cancellation in
+            // The first chooser waits for this summary before full bootstrap completes.
+            return try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
                 try cancellation.check()
                 return blockingWorker(cancellation).loadFastCatalogSummaryBlocking()
             }

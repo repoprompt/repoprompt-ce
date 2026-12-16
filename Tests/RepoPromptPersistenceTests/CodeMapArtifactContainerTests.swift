@@ -785,15 +785,50 @@ private extension NSLock {
             let fixture = try await makeFixture(recordCount: 1)
             let sharedParent = fixture.root.deletingLastPathComponent()
             let parentFD = Darwin.open(sharedParent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            XCTAssertGreaterThanOrEqual(parentFD, 0)
+            guard parentFD >= 0 else { return XCTFail("Could not open the shared parent") }
             defer { Darwin.close(parentFD) }
-            XCTAssertEqual(flock(parentFD, LOCK_EX | LOCK_NB), 0)
-            defer { _ = flock(parentFD, LOCK_UN) }
-
-            let isolatedStore = try CodeMapRootManifestStore(rootURL: fixture.root)
+            // Probe from inside the critical section. Taking the parent first would hang
+            // this test indefinitely if publication ever started locking it again.
+            let probed = expectation(description: "Checked shared parent during publication")
+            let hooks = CodeMapRootManifestStoreHooks(beforePublish: {
+                XCTAssertEqual(flock(parentFD, LOCK_EX | LOCK_NB), 0)
+                _ = flock(parentFD, LOCK_UN)
+                probed.fulfill()
+            })
+            let isolatedStore = try CodeMapRootManifestStore(rootURL: fixture.root, hooks: hooks)
             _ = try await fixture.publish(using: isolatedStore)
+            await fulfillment(of: [probed], timeout: 2)
             let accounting = try await isolatedStore.accounting()
             XCTAssertEqual(accounting.manifestCount, 1)
+        }
+
+        func testReplacedRootCannotBeModifiedUnderTheRetiredDirectoryLock() async throws {
+            let fixture = try await makeFixture(recordCount: 1)
+            let retired = fixture.root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            let manager = FileManager.default
+            try manager.moveItem(at: fixture.root, to: retired)
+            defer { try? manager.removeItem(at: retired) }
+            try manager.createDirectory(
+                at: fixture.root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+            )
+            let replacement = try CodeMapRootManifestStore(rootURL: fixture.root)
+            do {
+                _ = try await fixture.publish()
+                XCTFail("A stale store must not publish into the replacement")
+            } catch let error as CodeMapRootManifestStoreError {
+                XCTAssertEqual(error, .insecureDirectory)
+            }
+            let before = try await replacement.accounting()
+            XCTAssertEqual(before.manifestCount, 0)
+            _ = try await fixture.publish(using: replacement)
+            let after = try await replacement.accounting()
+            XCTAssertEqual(after.manifestCount, 1)
+            do {
+                _ = try await fixture.store.accounting()
+                XCTFail("A stale store must not read the replacement under the original lock")
+            } catch let error as CodeMapRootManifestStoreError {
+                XCTAssertEqual(error, .insecureDirectory)
+            }
         }
 
         private func policy(records: Int = 100_000, cacheBytes: UInt64 = 64 * 1024 * 1024) -> CodeMapRootManifestStorePolicy {

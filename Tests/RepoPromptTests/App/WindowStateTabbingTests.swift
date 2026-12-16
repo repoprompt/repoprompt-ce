@@ -69,7 +69,7 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
         XCTAssertEqual(observingManagerWrapperLabels(in: commands), [])
     }
 
-    func testWindowNotificationRouterDeliversTargetedNotificationsAndCleansUpOnUninstall() {
+    func testWindowNotificationRouterDeliversTargetedNotificationsAndCleansUpOnUninstall() async {
         let tempSessionURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("startup-router-\(UUID().uuidString).json")
         let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
@@ -79,7 +79,7 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
             loadStoredAPISettingsDataOnInit: false,
             automaticProviderModelDiscoveryEnabled: false
         )
-        defer { windowState.beginClose() }
+        defer { try? FileManager.default.removeItem(at: tempSessionURL) }
 
         var createPresetHits = 0
         var restartHits = 0
@@ -119,6 +119,8 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
         NotificationCenter.default.post(name: .appWillRestartForUpdate, object: nil)
         XCTAssertEqual(createPresetHits, 1)
         XCTAssertEqual(restartHits, 1)
+        windowState.beginClose()
+        await windowState.tearDown()
     }
 
     func testRegisteringWindowPublishesManagerChangeOnce() async throws {

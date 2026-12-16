@@ -145,20 +145,20 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
     func testSlowCapturesDoNotStarveCooperativePool() async {
         // Launch more slow subprocess captures than cooperative worker threads;
         // independent async tasks must still make immediate forward progress.
-        let captureCount = max(8, ProcessInfo.processInfo.activeProcessorCount * 2)
+        let captureCount = max(8, ProcessInfo.processInfo.activeProcessorCount + 2)
+        let running = expectation(description: "Every capture launched its own child")
+        running.expectedFulfillmentCount = captureCount
         let captures: [Task<[String: String]?, Never>] = (0 ..< captureCount).map { _ in
             Task.detached(priority: .userInitiated) {
                 await CLIEnvironmentCache.test_captureEnvironment(
-                    arguments: ["-c", "sleep 10"],
-                    timeout: 10
+                    shell: "/bin/sleep",
+                    arguments: ["30"],
+                    timeout: 30,
+                    onProcessStarted: { running.fulfill() }
                 )
             }
         }
-        defer {
-            for task in captures {
-                task.cancel()
-            }
-        }
+        await fulfillment(of: [running], timeout: 10)
 
         let start = ContinuousClock.now
         let completedProbeCount = await withTaskGroup(of: Int.self) { group in
@@ -176,6 +176,13 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         }
         let elapsed = start.duration(to: ContinuousClock.now)
 
+        for task in captures {
+            task.cancel()
+        }
+        for task in captures {
+            let result = await task.value
+            XCTAssertNil(result)
+        }
         XCTAssertEqual(completedProbeCount, captureCount)
         XCTAssertLessThan(
             elapsed,
@@ -185,14 +192,17 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
     }
 
     func testCancellationWhileProcessIsRunningTerminatesPromptly() async {
-        let start = ContinuousClock.now
+        let running = expectation(description: "Capture launched its child")
         let capture = Task.detached(priority: .userInitiated) {
             await CLIEnvironmentCache.test_captureEnvironment(
-                arguments: ["-c", "sleep 30"],
-                timeout: 30
+                shell: "/bin/sleep",
+                arguments: ["30"],
+                timeout: 30,
+                onProcessStarted: { running.fulfill() }
             )
         }
-        try? await Task.sleep(for: .milliseconds(100))
+        await fulfillment(of: [running], timeout: 5)
+        let start = ContinuousClock.now
         capture.cancel()
         let captured = await capture.value
         let elapsed = start.duration(to: ContinuousClock.now)

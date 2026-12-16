@@ -247,7 +247,7 @@ struct WorkspaceRecoveryBackupBlockBanner: View {
                     }
                 } else {
                     Button(isRetrying ? "Retrying…" : "Retry") {
-                        retry(block.workspaceID)
+                        retry(block)
                     }
                     .disabled(isRetrying)
                 }
@@ -290,11 +290,13 @@ struct WorkspaceRecoveryBackupBlockBanner: View {
             + "until a save succeeds. \(reason.guidance)"
     }
 
-    private func retry(_ workspaceID: UUID) {
+    private func retry(_ block: WorkspaceRecoveryBackupBlock) {
         isRetrying = true
         Task { @MainActor in
-            let saved = await workspaceManager.retryRecoveryBackupBlockedSave(workspaceID: workspaceID)
-            isRetrying = false
+            defer { isRetrying = false }
+            guard observer.block?.id == block.id else { return }
+            let saved = await workspaceManager.retryRecoveryBackupBlockedSave(workspaceID: block.workspaceID)
+            guard observer.block?.id == block.id else { return }
             retryFailed = !saved
         }
     }

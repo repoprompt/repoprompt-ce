@@ -31,7 +31,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             RunLoop.main.perform(inModes: [.common, .modalPanel]) { NSApp.terminate(nil) }
         }
     )
-    private var remoteGatewayController: RemoteGatewayController?
     private var launchActivityToken: NSObjectProtocol?
     private var launchActivityReleaseTask: Task<Void, Never>?
     private let dockMenuController = DockMenuController()
@@ -161,8 +160,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         #endif
         // Keep macOS App Nap / RunningBoard from throttling cold-launch window attachment,
         // session restoration, and initial workspace catalog projection when launched
-        // unfocused or in the background. Bounded by a safety ceiling and released early on
-        // termination or once launch readiness settles.
+        // unfocused or in the background. Release on termination or after 15 seconds.
         beginColdLaunchActivity()
 
         // The notification delegate must be installed before launch finishes so a click that launched
@@ -178,7 +176,11 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         )
         launchActivityReleaseTask?.cancel()
         launchActivityReleaseTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(15))
+            do {
+                try await Task.sleep(for: .seconds(15))
+            } catch {
+                return
+            }
             self?.endColdLaunchActivity()
         }
     }
@@ -225,11 +227,9 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // and defer it off the synchronous launch critical path so Keychain and
         // ServiceManagement XPC never stall initial window readiness.
         if RemoteGatewayController.isEnabledInDefaults() {
-            Task { @MainActor [weak self] in
-                guard let self, !WindowStatesManager.shared.isTerminating else { return }
-                let remoteGateway = WindowStatesManager.shared.remoteGatewayController
-                remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
-                remoteGatewayController = remoteGateway
+            Task { @MainActor in
+                guard RemoteGatewayController.isEnabledInDefaults() else { return }
+                WindowStatesManager.shared.configureRemoteGateway()
             }
         }
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
@@ -316,7 +316,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // exactly the saved oversight the next launch is supposed to restore.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
         endColdLaunchActivity()
-        (remoteGatewayController ?? WindowStatesManager.shared.initializedRemoteGatewayController)?.stop()
+        WindowStatesManager.shared.initializedRemoteGatewayController?.stop()
     }
 
     private func prepareForTermination() async {
@@ -367,7 +367,7 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
         endColdLaunchActivity()
-        (remoteGatewayController ?? WindowStatesManager.shared.initializedRemoteGatewayController)?.stop()
+        WindowStatesManager.shared.initializedRemoteGatewayController?.stop()
     }
 
     // MARK: - App Teardown

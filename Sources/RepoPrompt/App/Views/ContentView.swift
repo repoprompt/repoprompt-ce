@@ -51,7 +51,7 @@ struct ContentView: View {
             // provider status evaluation does not compete with first-window presentation.
             if recommendationWizardViewModel == nil {
                 Task { @MainActor in
-                    guard recommendationWizardViewModel == nil else { return }
+                    guard !viewModel.state.isClosing, recommendationWizardViewModel == nil else { return }
                     let engine = AutoRecommendationEngine(
                         settingsStore: GlobalSettingsStore.shared,
                         profileSettingsManager: GlobalSettingsStore.shared,

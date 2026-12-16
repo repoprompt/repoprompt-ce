@@ -263,7 +263,6 @@ class WindowStatesManager: ObservableObject {
         }
         let controller = RemoteGatewayController()
         _remoteGatewayController = controller
-        controller.configure(windowStatesManager: self)
         return controller
     }
 
@@ -1871,6 +1870,7 @@ extension WindowStatesManager: SettingsProviderRuntimeHost {
     }
 
     func configureRemoteGateway() {
+        guard !isTerminating else { return }
         remoteGatewayController.configure(windowStatesManager: self)
     }
 }

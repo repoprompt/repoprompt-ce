@@ -546,9 +546,18 @@ final actor ServerController: ObservableObject {
     }
 
     private func performStart(generation: UInt64) async throws {
-        // Hold the App Nap power assertion across bootstrap registration so background/unfocused
-        // launches are not throttled to PRI 4 while hydrating workspace catalogs.
-        beginPowerActivity()
+        // A bootstrap can be superseded while suspended. Keep its bounded activity
+        // independent of the running listener's assertion, and allow idle sleep.
+        let bootstrap = Task {
+            guard !Task.isCancelled else { return }
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Register MCP services"
+            )
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            try? await Task.sleep(for: .seconds(15))
+        }
+        defer { bootstrap.cancel() }
         do {
             try await globalRegistrationOperation()
             try requireCurrentStart(generation)
@@ -575,18 +584,11 @@ final actor ServerController: ObservableObject {
             guard let runningStatus = Self.runningStatus(for: startOutcome) else {
                 throw LifecycleError.startSuperseded
             }
+            beginPowerActivity()
             updateServerStatus(runningStatus)
         } catch LifecycleError.startSuperseded {
-            if desiredTransportState != .running {
-                endPowerActivity()
-            }
             await reconcileSupersededStart()
             throw LifecycleError.startSuperseded
-        } catch {
-            if desiredTransportState != .running || generation == lifecycleGeneration {
-                endPowerActivity()
-            }
-            throw error
         }
     }
 
