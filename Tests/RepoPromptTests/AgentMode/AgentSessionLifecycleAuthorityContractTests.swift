@@ -445,14 +445,24 @@ final class AgentSessionLifecycleAuthorityContractTests: XCTestCase {
             // A delayed full-document save must not overwrite presentation edits.
             // The running session still owns unrelated canonical content.
             prompt.renameComposeTab(draftTab.id, to: "Pinned draft")
+
+            // The sidebar withholds draft rows until this workspace owns the session index.
+            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+            agentVM.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: preservedWorkspace)
             let before = agentVM.sidebarSessions(for: prompt.currentComposeTabs)
+            let original = try XCTUnwrap(before.first { $0.tabID == draftTab.id })
+            XCTAssertTrue(original.isPinned)
+            XCTAssertNil(original.color)
+            XCTAssertTrue(before.contains { $0.tabID == runningTab.id })
             let modified = manager.composeTab(with: draftTab.id)?.lastModified
             XCTAssertTrue(agentVM.setSidebarSessionColor(
                 .blue, workspaceID: workspace.id, tabID: draftTab.id, expectedSessionID: nil
             ))
             let after = agentVM.sidebarSessions(for: prompt.currentComposeTabs)
             XCTAssertEqual(after.map(\.tabID), before.map(\.tabID))
-            XCTAssertEqual(after.first { $0.tabID == draftTab.id }?.color, .blue)
+            XCTAssertEqual(prompt.currentComposeTabs.first { $0.id == draftTab.id }?.color, "blue")
+            let colored = try XCTUnwrap(after.first { $0.tabID == draftTab.id })
+            XCTAssertEqual(colored.color, .blue)
             XCTAssertEqual(manager.composeTab(with: draftTab.id)?.lastModified, modified)
             var oldTab = draftTab
             oldTab.promptText = "canonical prompt"
