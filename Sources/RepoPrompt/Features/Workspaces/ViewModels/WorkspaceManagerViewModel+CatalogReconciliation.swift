@@ -213,16 +213,24 @@ extension WorkspaceManagerViewModel {
     }
 
     /// Revalidate on entry and focus. Metadata-only catalog updates reuse matching path evidence.
-    func refreshWorkspaceOpeningAvailability(recheck: Bool = true) {
+    func refreshWorkspaceOpeningAvailability(recheck: Bool = true, minRecheckInterval: Duration? = nil) {
         guard !isPreparingForWindowClose,
               case let .ready(catalog, _) = workspaceChooserPresentation else { return }
         let targets = Set(catalog.openingTargets.values)
         if chooserOpeningCheck?.targets == targets { return }
+        let hasUncheckedTarget = targets.contains { catalog.openingEvidence[$0] == nil }
+        if !hasUncheckedTarget,
+           let minRecheckInterval,
+           let lastCheck = lastChooserOpeningCheckAt,
+           lastCheck.duration(to: ContinuousClock.now) < minRecheckInterval
+        {
+            return
+        }
         if let previous = chooserOpeningCheck {
             chooserOpeningCheck = nil
             previous.task.cancel()
         }
-        guard !targets.isEmpty, recheck || targets.contains(where: { catalog.openingEvidence[$0] == nil }) else { return }
+        guard !targets.isEmpty, recheck || hasUncheckedTarget else { return }
         let id = UUID()
         let task = Task { [weak self] in
             let evidence = try? await WorkspaceOpeningAvailability.inspect(targets)
@@ -231,6 +239,7 @@ extension WorkspaceManagerViewModel {
             guard !isPreparingForWindowClose, let evidence,
                   case .ready(var current, let refresh) = workspaceChooserPresentation
             else { return }
+            lastChooserOpeningCheckAt = ContinuousClock.now
             current.openingEvidence.merge(evidence) { _, latest in latest }
             setWorkspaceChooserPresentation(.ready(current, refresh: refresh))
         }
@@ -319,8 +328,7 @@ extension WorkspaceManagerViewModel {
 
     nonisolated static func decodeDomainWorkspaceCatalogRecordBytes(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
         let model = try Self.decodeDomainWorkspaceProjection(
-            documentBytes: record.document.documentBytes,
-            fileURL: record.document.fileURL
+            documentBytes: record.document.documentBytes, fileURL: record.document.fileURL, knownDigest: record.document.contentDigest
         )
         guard model.id == record.document.workspaceID else {
             throw NSError(domain: "WorkspaceChooserCatalog", code: 2, userInfo: [

@@ -15,20 +15,35 @@ final class RemoteAvailabilityController: ObservableObject {
     @Published private(set) var lastError: String?
 
     private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
+    private let defaults: UserDefaults
+    private let statusProvider: @Sendable () -> SMAppService.Status
+    private var statusRefreshGeneration: UInt64 = 0
+    private var statusRefreshTask: Task<Void, Never>?
 
-    init() {
-        launchAtLoginEnabled = UserDefaults.standard.bool(forKey: Self.launchAtLoginKey)
-        refreshLaunchAtLoginStatus()
+    init(
+        defaults: UserDefaults = .standard,
+        statusProvider: @escaping @Sendable () -> SMAppService.Status = { SMAppService.mainApp.status }
+    ) {
+        self.defaults = defaults
+        self.statusProvider = statusProvider
+        launchAtLoginEnabled = defaults.bool(forKey: Self.launchAtLoginKey)
+    }
+
+    deinit {
+        statusRefreshTask?.cancel()
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
+        statusRefreshGeneration &+= 1
+        statusRefreshTask?.cancel()
+        statusRefreshTask = nil
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            UserDefaults.standard.set(enabled, forKey: Self.launchAtLoginKey)
+            defaults.set(enabled, forKey: Self.launchAtLoginKey)
             launchAtLoginEnabled = enabled
             lastError = nil
         } catch {
@@ -37,11 +52,35 @@ final class RemoteAvailabilityController: ObservableObject {
         }
     }
 
+    /// Probes `SMAppService.mainApp.status` off the main actor so ServiceManagement XPC
+    /// never blocks app launch or Settings presentation.
     func refreshLaunchAtLoginStatus() {
-        let status = SMAppService.mainApp.status
+        statusRefreshGeneration &+= 1
+        let generation = statusRefreshGeneration
+        statusRefreshTask?.cancel()
+        let statusProvider = statusProvider
+        statusRefreshTask = Task.detached(priority: .utility) { [weak self] in
+            let status = statusProvider()
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, statusRefreshGeneration == generation else { return }
+                applyLaunchAtLoginStatus(status)
+            }
+        }
+    }
+
+    #if DEBUG
+        func awaitPendingLaunchAtLoginRefreshForTesting() async {
+            await statusRefreshTask?.value
+        }
+    #endif
+
+    private func applyLaunchAtLoginStatus(_ status: SMAppService.Status) {
         launchAtLoginEnabled = status == .enabled || status == .requiresApproval
         if status == .notFound {
             lastError = "The installed app bundle does not expose a launch-at-login registration."
+        } else {
+            lastError = nil
         }
     }
 

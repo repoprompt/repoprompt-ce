@@ -32,6 +32,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         }
     )
     private var remoteGatewayController: RemoteGatewayController?
+    private var launchActivityToken: NSObjectProtocol?
+    private var launchActivityReleaseTask: Task<Void, Never>?
     private let dockMenuController = DockMenuController()
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
@@ -157,9 +159,37 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             FontScalePerfDiagnostics.installDesignSystemHook()
             AgentTextDerivationPerfDiagnostics.installDesignSystemHook()
         #endif
+        // Keep macOS App Nap / RunningBoard from throttling cold-launch window attachment,
+        // session restoration, and initial workspace catalog projection when launched
+        // unfocused or in the background. Bounded by a safety ceiling and released early on
+        // termination or once launch readiness settles.
+        beginColdLaunchActivity()
+
         // The notification delegate must be installed before launch finishes so a click that launched
         // the app is delivered. This does not prompt for authorization (that stays in didFinishLaunching).
         NotificationService.shared.installDelegate()
+    }
+
+    private func beginColdLaunchActivity() {
+        guard launchActivityToken == nil else { return }
+        launchActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "RepoPrompt cold-launch readiness"
+        )
+        launchActivityReleaseTask?.cancel()
+        launchActivityReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            self?.endColdLaunchActivity()
+        }
+    }
+
+    private func endColdLaunchActivity() {
+        launchActivityReleaseTask?.cancel()
+        launchActivityReleaseTask = nil
+        if let token = launchActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            launchActivityToken = nil
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -191,9 +221,17 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Start the runtime and publish both application-scoped MCP services before
         // any connection can report a complete catalog. Readiness is observation-only.
         startGlobalMCPServiceRegistration()
-        let remoteGateway = WindowStatesManager.shared.remoteGatewayController
-        remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
-        remoteGatewayController = remoteGateway
+        // Only initialize Remote Gateway on launch when the user has explicitly opted in,
+        // and defer it off the synchronous launch critical path so Keychain and
+        // ServiceManagement XPC never stall initial window readiness.
+        if RemoteGatewayController.isEnabledInDefaults() {
+            Task { @MainActor [weak self] in
+                guard let self, !WindowStatesManager.shared.isTerminating else { return }
+                let remoteGateway = WindowStatesManager.shared.remoteGatewayController
+                remoteGateway.configure(windowStatesManager: WindowStatesManager.shared)
+                remoteGatewayController = remoteGateway
+            }
+        }
         if !launchConfiguration.suppressesNonessentialLaunchSideEffects {
             // Request notification authorization
             Task {
@@ -277,7 +315,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // window, and an unfrozen bridge would treat that cascade as ordinary lifecycle and delete
         // exactly the saved oversight the next launch is supposed to restore.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
-        remoteGatewayController?.stop()
+        endColdLaunchActivity()
+        (remoteGatewayController ?? WindowStatesManager.shared.initializedRemoteGatewayController)?.stop()
     }
 
     private func prepareForTermination() async {
@@ -327,7 +366,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // Idempotent and synchronous only. Correctness comes from the write-through store and the
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
-        remoteGatewayController?.stop()
+        endColdLaunchActivity()
+        (remoteGatewayController ?? WindowStatesManager.shared.initializedRemoteGatewayController)?.stop()
     }
 
     // MARK: - App Teardown

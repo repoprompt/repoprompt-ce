@@ -69,6 +69,58 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
         XCTAssertEqual(observingManagerWrapperLabels(in: commands), [])
     }
 
+    func testWindowNotificationRouterDeliversTargetedNotificationsAndCleansUpOnUninstall() {
+        let tempSessionURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("startup-router-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
+        let router = WindowNotificationRouter()
+        let windowState = WindowState(
+            windowStatesManager: manager,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        defer { windowState.beginClose() }
+
+        var createPresetHits = 0
+        var restartHits = 0
+        router.install(
+            windowState: windowState,
+            onShowWizard: {},
+            onShowMCPPopover: {},
+            onShowCreatePresetSheet: { createPresetHits += 1 },
+            onShowMCPStatusSheet: {},
+            onShowRecommendationWizard: {},
+            onAppWillRestartForUpdate: { restartHits += 1 }
+        )
+
+        NotificationCenter.default.post(
+            name: .showCreatePresetSheet,
+            object: nil,
+            userInfo: ["windowID": windowState.windowID + 999]
+        )
+        XCTAssertEqual(createPresetHits, 0)
+
+        NotificationCenter.default.post(
+            name: .showCreatePresetSheet,
+            object: nil,
+            userInfo: ["windowID": windowState.windowID]
+        )
+        XCTAssertEqual(createPresetHits, 1)
+
+        NotificationCenter.default.post(name: .appWillRestartForUpdate, object: nil)
+        XCTAssertEqual(restartHits, 1)
+
+        router.uninstall()
+        NotificationCenter.default.post(
+            name: .showCreatePresetSheet,
+            object: nil,
+            userInfo: ["windowID": windowState.windowID]
+        )
+        NotificationCenter.default.post(name: .appWillRestartForUpdate, object: nil)
+        XCTAssertEqual(createPresetHits, 1)
+        XCTAssertEqual(restartHits, 1)
+    }
+
     func testRegisteringWindowPublishesManagerChangeOnce() async throws {
         // Registration and unregistration persist the window session to Application Support. Only run
         // where the coordinated test runner has redirected HOME to a disposable sandbox, so a direct

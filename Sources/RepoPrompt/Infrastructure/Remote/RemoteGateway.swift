@@ -64,6 +64,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private static let enabledKey = "RepoPrompt.remote.gatewayEnabled"
     private static let defaultAuthorityKey = "RepoPrompt.remote.defaultAuthority"
 
+    /// Lightweight opt-in check that avoids instantiating Keychain or ServiceManagement
+    /// state on cold launch when Remote is disabled.
+    static func isEnabledInDefaults(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: enabledKey)
+    }
+
     private weak var windowStatesManager: WindowStatesManager?
     // Each service owns its device's staged uploads, including quota and expiry.
     private var controlServices: [String: WindowRemoteAgentControlService] = [:]

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -8,6 +9,7 @@ import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptVCS
+import ServiceManagement
 import XCTest
 
 @MainActor
@@ -3419,6 +3421,52 @@ final class RemoteSnapshotProjectionTests: XCTestCase {
             failureSummary: state == .failed ? "failed" : nil,
             lastUpdatedAt: date,
             isLive: false
+        )
+    }
+
+    func testRemoteAvailabilityControllerInitDoesNotSynchronouslyProbeSMAppService() async throws {
+        let suiteName = "RemoteGatewayRouterTests.availability.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let probeRecord = OSAllocatedUnfairLock(initialState: (count: 0, onMainThread: false))
+        let controller = RemoteAvailabilityController(defaults: defaults) {
+            let onMain = Thread.isMainThread
+            probeRecord.withLock { state in
+                state.count += 1
+                state.onMainThread = onMain
+            }
+            return .enabled
+        }
+
+        XCTAssertEqual(probeRecord.withLock(\.count), 0)
+        XCTAssertFalse(controller.launchAtLoginEnabled)
+
+        controller.refreshLaunchAtLoginStatus()
+        await controller.awaitPendingLaunchAtLoginRefreshForTesting()
+
+        let observed = probeRecord.withLock { $0 }
+        XCTAssertEqual(observed.count, 1)
+        XCTAssertFalse(observed.onMainThread, "SMAppService status probe must execute off the main thread")
+        XCTAssertTrue(controller.launchAtLoginEnabled)
+        XCTAssertNil(controller.lastError)
+    }
+
+    func testRemoteGatewayOptInCheckAndLazyManagerBacking() throws {
+        let suiteName = "RemoteGatewayRouterTests.remote.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertFalse(RemoteGatewayController.isEnabledInDefaults(defaults))
+        defaults.set(true, forKey: "RepoPrompt.remote.gatewayEnabled")
+        XCTAssertTrue(RemoteGatewayController.isEnabledInDefaults(defaults))
+
+        let tempSessionURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("startup-critical-path-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
+        XCTAssertNil(
+            manager.initializedRemoteGatewayController,
+            "Creating WindowStatesManager must not eagerly instantiate RemoteGatewayController"
         )
     }
 }

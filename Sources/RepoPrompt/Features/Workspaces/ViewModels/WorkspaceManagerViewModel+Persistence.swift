@@ -1259,16 +1259,14 @@ extension WorkspaceManagerViewModel {
     }
 
     nonisolated static func decodeDomainWorkspaceProjection(
-        documentBytes: Data,
-        fileURL: URL,
-        preserveUnreadableDocument: Bool = true
+        documentBytes: Data, fileURL: URL, knownDigest: String? = nil, preserveUnreadableDocument: Bool = true
     ) throws -> WorkspaceModel {
         #if DEBUG
             let workspace = try WorkspaceProjectionDecodeDiagnostics.measure(inputBytes: documentBytes.count) {
-                try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: documentBytes).workspace
+                try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: documentBytes, knownDigest: knownDigest).workspace
             }
         #else
-            let workspace = try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: documentBytes).workspace
+            let workspace = try WorkspaceFileDecodeCache.decodeWorkspace(documentBytes: documentBytes, knownDigest: knownDigest).workspace
         #endif
         // The domain authority re-writes this document from the projected value, so the original
         // bytes must be preserved here, before any projection consumer can commit a lossy copy.

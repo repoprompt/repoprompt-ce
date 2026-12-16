@@ -509,6 +509,10 @@ package actor CodeMapRootManifestStore {
     private let hooks: CodeMapRootManifestStoreHooks
     private let globalCodeMapsDisabled: @Sendable () async -> Bool
     private let lockAnchor: ManifestDirectoryDescriptor
+    /// Per-root lock target (`rootURL` itself) so distinct flavor runtimes sharing the same
+    /// parent directory (e.g. production vs debug under `Application Support/RepoPrompt CE`)
+    /// never cross-lock each other on `flock(LOCK_EX)`.
+    private let rootLockAnchor: ManifestDirectoryDescriptor
     private let accessEpochSeconds: @Sendable () -> UInt64
     private let writerAuthorityStoreID = UUID()
     private var nextWriterSessionSequence: UInt64? = 1
@@ -566,13 +570,15 @@ package actor CodeMapRootManifestStore {
         self.globalCodeMapsDisabled = globalCodeMapsDisabled
         self.accessEpochSeconds = accessEpochSeconds
         let lockAnchor = try Self.openRootParent(rootURL)
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        let rootLockAnchor = try Self.openVerifiedRoot(rootURL)
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL) else {
             throw CodeMapRootManifestStoreError.insecureDirectory
         }
         _ = try Self.openLayout(rootURL: rootURL, create: true)
         self.lockAnchor = lockAnchor
+        self.rootLockAnchor = rootLockAnchor
     }
 
     package func registerManifestWriterSession() throws -> CodeMapRootManifestWriterSessionToken {
@@ -1180,8 +1186,8 @@ package actor CodeMapRootManifestStore {
         // This is the last suspension before synchronous persistence/reconciliation. Once
         // entered, its scan cannot be preempted; no subsequent publication is admitted on ON.
         guard await !globalCodeMapsDisabled(), !Task.isCancelled else { throw CancellationError() }
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL),
               Self.layoutIsCurrent(layout, rootURL: rootURL)
         else {
@@ -1548,8 +1554,8 @@ package actor CodeMapRootManifestStore {
     package func removeNamespace(_ namespace: CodeMapRootManifestNamespace) async throws -> Bool {
         let layout = try Self.openLayout(rootURL: rootURL, create: false)
         await hooks.beforeMaintenanceLock()
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL),
               Self.layoutIsCurrent(layout, rootURL: rootURL),
               let shard = try Self.openOwnedDirectory(
@@ -1618,8 +1624,8 @@ package actor CodeMapRootManifestStore {
     package func accounting(maximumEntries: Int? = nil) async throws -> CodeMapRootManifestAccounting {
         let layout = try Self.openLayout(rootURL: rootURL, create: false)
         await hooks.beforeMaintenanceLock()
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL),
               Self.layoutIsCurrent(layout, rootURL: rootURL)
         else {
@@ -1650,8 +1656,8 @@ package actor CodeMapRootManifestStore {
     private func performMaintenance(maximumEntries: Int?) async throws -> CodeMapRootManifestMaintenanceResult {
         let layout = try Self.openLayout(rootURL: rootURL, create: false)
         await hooks.beforeMaintenanceLock()
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL),
               Self.layoutIsCurrent(layout, rootURL: rootURL)
         else {
@@ -1746,8 +1752,8 @@ package actor CodeMapRootManifestStore {
         descriptor: Int32
     ) async throws {
         await hooks.beforeMaintenanceLock()
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL),
               Self.layoutIsCurrent(layout, rootURL: rootURL),
               Self.directoryIsCurrent(shard, parent: layout.manifests, name: String(name.prefix(2))),
@@ -2041,8 +2047,8 @@ package actor CodeMapRootManifestStore {
     ) async throws -> Bool {
         let layout = try Self.openLayout(rootURL: rootURL, create: false)
         await hooks.beforeMaintenanceLock()
-        try Self.lock(lockAnchor.rawValue, operation: "manifest-anchor-lock")
-        defer { Self.unlock(lockAnchor.rawValue) }
+        try Self.lock(rootLockAnchor.rawValue, operation: "manifest-anchor-lock")
+        defer { Self.unlock(rootLockAnchor.rawValue) }
         guard Self.rootParentIsCurrent(lockAnchor, rootURL: rootURL),
               Self.layoutIsCurrent(layout, rootURL: rootURL)
         else {

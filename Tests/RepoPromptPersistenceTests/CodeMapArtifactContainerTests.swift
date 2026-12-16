@@ -781,6 +781,21 @@ private extension NSLock {
             XCTAssertEqual(accounting.manifestCount, 0)
         }
 
+        func testManifestStoreDoesNotContendOnSharedParentDirectoryLock() async throws {
+            let fixture = try await makeFixture(recordCount: 1)
+            let sharedParent = fixture.root.deletingLastPathComponent()
+            let parentFD = Darwin.open(sharedParent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            XCTAssertGreaterThanOrEqual(parentFD, 0)
+            defer { Darwin.close(parentFD) }
+            XCTAssertEqual(flock(parentFD, LOCK_EX | LOCK_NB), 0)
+            defer { _ = flock(parentFD, LOCK_UN) }
+
+            let isolatedStore = try CodeMapRootManifestStore(rootURL: fixture.root)
+            _ = try await fixture.publish(using: isolatedStore)
+            let accounting = try await isolatedStore.accounting()
+            XCTAssertEqual(accounting.manifestCount, 1)
+        }
+
         private func policy(records: Int = 100_000, cacheBytes: UInt64 = 64 * 1024 * 1024) -> CodeMapRootManifestStorePolicy {
             let defaults = CodeMapRootManifestStorePolicy.default
             return CodeMapRootManifestStorePolicy(

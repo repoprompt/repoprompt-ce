@@ -546,6 +546,9 @@ final actor ServerController: ObservableObject {
     }
 
     private func performStart(generation: UInt64) async throws {
+        // Hold the App Nap power assertion across bootstrap registration so background/unfocused
+        // launches are not throttled to PRI 4 while hydrating workspace catalogs.
+        beginPowerActivity()
         do {
             try await globalRegistrationOperation()
             try requireCurrentStart(generation)
@@ -572,11 +575,18 @@ final actor ServerController: ObservableObject {
             guard let runningStatus = Self.runningStatus(for: startOutcome) else {
                 throw LifecycleError.startSuperseded
             }
-            beginPowerActivity()
             updateServerStatus(runningStatus)
         } catch LifecycleError.startSuperseded {
+            if desiredTransportState != .running {
+                endPowerActivity()
+            }
             await reconcileSupersededStart()
             throw LifecycleError.startSuperseded
+        } catch {
+            if desiredTransportState != .running || generation == lifecycleGeneration {
+                endPowerActivity()
+            }
+            throw error
         }
     }
 
