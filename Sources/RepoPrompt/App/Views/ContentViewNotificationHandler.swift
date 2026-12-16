@@ -142,7 +142,7 @@ final class WindowNotificationRouter: ObservableObject {
         func addObserver(_ name: Notification.Name, handler: @escaping @MainActor (Notification) -> Void) {
             let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak windowState] note in
                 MainActor.assumeIsolated {
-                    guard let self, let windowState, installedWindowState === windowState else { return }
+                    guard let router = self, let windowState, router.installedWindowState === windowState else { return }
                     handler(note)
                 }
             }
