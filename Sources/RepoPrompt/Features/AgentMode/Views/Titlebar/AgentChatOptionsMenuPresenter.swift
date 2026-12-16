@@ -1,6 +1,7 @@
 import AppKit
 import KeyboardShortcuts
 import RepoPromptAgentRuntime
+import RepoPromptWorkspaceCore
 
 struct AgentChatOptionsMenuTarget: Equatable {
     let windowID: Int
@@ -128,6 +129,38 @@ struct AgentChatOptionsMenuActions {
     let copyHandoffPrompt: (AgentChatOptionsMenuTarget) -> Void
     let copySessionID: (AgentSessionCopyIDTarget) -> Void
     let delete: (AgentChatOptionsMenuTarget) -> Void
+    /// Toolbar actions outlive a workspace activation. Capture the checked colour and
+    /// its activation-bound setter together when building each menu.
+    var windowColorMenu: ((UUID) -> WindowColorMenu?)?
+
+    struct WindowColorMenu {
+        let current: WorkspaceColor?
+        let select: (WorkspaceColor?) -> Void
+    }
+}
+
+/// A plain closure-backed menu item for the `Color` submenu (no keyboard shortcut).
+private final class AgentChatColorMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    @MainActor
+    init(title: String, image: NSImage?, isSelected: Bool, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(performHandler(_:)), keyEquivalent: "")
+        target = self
+        self.image = image
+        state = isSelected ? .on : .off
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func performHandler(_ sender: NSMenuItem) {
+        _ = sender
+        handler()
+    }
 }
 
 private final class AgentChatOptionsMenuItem: NSMenuItem {
@@ -179,6 +212,9 @@ enum AgentChatOptionsMenuPresenter {
             shortcutName: .renameAgentSession,
             handler: { actions.rename(target) }
         ))
+        if let colors = actions.windowColorMenu?(target.workspaceID) {
+            menu.addItem(colorMenuItem(title: "Window Color", current: colors.current, select: colors.select))
+        }
         if target.agentSessionID != nil {
             menu.addItem(AgentChatOptionsMenuItem(
                 title: "Stash",
@@ -209,6 +245,36 @@ enum AgentChatOptionsMenuPresenter {
             handler: { actions.delete(target) }
         ))
         return menu
+    }
+
+    /// `Color ▸` with None and the Apple palette, a checkmark on the current choice.
+    private static func colorMenuItem(
+        title: String,
+        current: WorkspaceColor?,
+        select: @escaping (WorkspaceColor?) -> Void
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.image = current?.menuSwatchImage
+            ?? NSImage(systemSymbolName: "circle", accessibilityDescription: title)
+        let submenu = NSMenu(title: title)
+        submenu.autoenablesItems = false
+        submenu.addItem(AgentChatColorMenuItem(
+            title: "None",
+            image: NSImage(systemSymbolName: "circle", accessibilityDescription: "None"),
+            isSelected: current == nil,
+            handler: { select(nil) }
+        ))
+        submenu.addItem(.separator())
+        for color in WorkspaceColor.pickerColors(including: current) {
+            submenu.addItem(AgentChatColorMenuItem(
+                title: color.displayName,
+                image: color.menuSwatchImage,
+                isSelected: color == current,
+                handler: { select(color) }
+            ))
+        }
+        item.submenu = submenu
+        return item
     }
 
     static func popUp(

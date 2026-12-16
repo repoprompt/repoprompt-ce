@@ -109,11 +109,6 @@ struct AgentModeView: View {
                         navigationController.requestNewSession(agentModeVM: agentModeVM)
                     }
                 )
-                .overlay(alignment: .top) {
-                    if navigationController.columnVisibility != .detailOnly {
-                        WorkspaceAccentLine(model: windowState.workspaceAccent)
-                    }
-                }
                 .navigationSplitViewColumnWidth(
                     min: sidebarMinWidth,
                     ideal: sidebarIdealWidth,
@@ -163,11 +158,6 @@ struct AgentModeView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .top) {
-                if navigationController.columnVisibility == .detailOnly {
-                    WorkspaceAccentLine(model: windowState.workspaceAccent)
-                }
-            }
         }
         .onAppear {
             navigationController.onAppear(

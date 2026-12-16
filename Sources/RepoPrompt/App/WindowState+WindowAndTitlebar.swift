@@ -643,6 +643,12 @@ extension WindowState {
             },
             delete: { [weak self] target in
                 self?.confirmDeleteAgentChatFromTitlebar(target: target)
+            },
+            windowColorMenu: { [weak self] workspaceID in
+                guard let self, workspaceAccent.state.workspaceID == workspaceID,
+                      let select = workspaceAccent.menuAction
+                else { return nil }
+                return .init(current: workspaceAccent.state.color, select: select)
             }
         )
     }

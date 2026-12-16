@@ -1,6 +1,7 @@
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 @MainActor
@@ -159,6 +160,20 @@ extension AgentModeViewModel {
         return workspaceManager?.activeWorkspaceID == workspaceID
             && !selectionState.isMutationInFlight
             && !selectionState.showsSelectionPresentation
+    }
+
+    /// A context menu can outlive the conversation displayed in its row.
+    @discardableResult
+    func setSidebarSessionColor(
+        _ color: WorkspaceColor?, workspaceID: UUID, tabID: UUID, expectedSessionID: UUID?
+    ) -> Bool {
+        guard canPerformDirectSidebarCommand(workspaceID: workspaceID),
+              let workspaceManager, let promptManager, promptManager.workspaceManager === workspaceManager,
+              let tab = workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+              tab.activeAgentSessionID == nil || tab.activeAgentSessionID == expectedSessionID,
+              boundSessionID(for: tabID) == expectedSessionID
+        else { return false }
+        return promptManager.setComposeTabColor(color, for: tabID)
     }
 
     func performSidebarBulkAction(
@@ -627,6 +642,7 @@ extension AgentModeViewModel {
             pinnedOrder: tab.pinnedOrder,
             sidebarGroup: tab.sidebarGroup,
             sidebarGroupOrder: tab.sidebarGroupOrder,
+            color: tab.color,
             lastModified: tab.lastModified
         )
     }
@@ -810,6 +826,10 @@ extension AgentModeViewModel {
                     || previousTab.sidebarGroupOrder != currentTab.sidebarGroupOrder
                 {
                     categories.insert("tabMetadata.sidebarGroup")
+                    changed = true
+                }
+                if previousTab.color != currentTab.color {
+                    categories.insert("tabMetadata.color")
                     changed = true
                 }
                 if previousTab.lastModified != currentTab.lastModified {

@@ -603,6 +603,7 @@ private enum DomainWorkspaceDocumentDecoder {
         "pinnedOrder",
         "sidebarGroup",
         "sidebarGroupOrder",
+        "color",
         "activeChatSessionID", // Selection in the separate Chat mode.
         "expandedFolders"
     ]
@@ -633,6 +634,17 @@ private enum DomainWorkspaceDocumentDecoder {
                 normalizedTabs.append(tab)
             }
             object["composeTabs"] = normalizedTabs
+        }
+        // Stashing moves the same tab under a wrapper. Keep the archive identity
+        // and content in the digest, excluding only the tab's presentation colour.
+        if var stashes = object["stashedTabs"] as? [[String: Any]] {
+            for index in stashes.indices {
+                guard var tab = stashes[index]["tab"] as? [String: Any],
+                      tab.removeValue(forKey: "color") != nil
+                else { continue }
+                stashes[index]["tab"] = tab
+            }
+            object["stashedTabs"] = stashes
         }
         guard let normalizedBytes = try? JSONSerialization.data(
             withJSONObject: object,
