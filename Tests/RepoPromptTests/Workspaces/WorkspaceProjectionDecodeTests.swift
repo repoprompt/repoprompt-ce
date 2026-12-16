@@ -1,9 +1,10 @@
 import AppKit
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
-import RepoPromptFoundation
+@testable import RepoPromptFoundation
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -292,6 +293,184 @@ final class WorkspaceComposeTabSelectionTests: XCTestCase {
             let stats = WorkspaceFileDecodeCache.shared.digestDecodeStatsForTesting()
             XCTAssertEqual(stats.misses, afterFirst.misses + 1)
             XCTAssertEqual(stats.entries, 2)
+        }
+
+        func testWaitingWindowCanCancelBeforeTheActiveDecodeBatchFinishes() async throws {
+            let mutex = AsyncMutex()
+            let preparation = WorkspaceDocumentPreparation(decodeMutex: mutex)
+            let active = expectation(description: "another window holds the batch slot")
+            let queued = expectation(description: "second window awaits the same slot")
+            let cancelled = expectation(description: "second window leaves before the active batch finishes")
+            let (hold, release) = AsyncStream<Void>.makeStream()
+            defer { release.finish() }
+            let owner = Task {
+                try await mutex.withLock {
+                    active.fulfill()
+                    for await _ in hold {}
+                }
+            }
+            await fulfillment(of: [active], timeout: 5)
+            await mutex.setDidEnqueueWaiterForTesting { queued.fulfill() }
+            let waiter = Task {
+                do {
+                    _ = try await preparation.decode([])
+                    XCTFail("A waiting window must not bypass the active batch")
+                } catch is CancellationError {
+                    cancelled.fulfill()
+                }
+            }
+            await fulfillment(of: [queued], timeout: 5)
+            waiter.cancel()
+            await fulfillment(of: [cancelled], timeout: 5)
+            await mutex.setDidEnqueueWaiterForTesting(nil)
+            release.finish()
+            try await owner.value
+            try await waiter.value
+            let remaining = await mutex.queuedWaiterCountForTesting
+            XCTAssertEqual(remaining, 0)
+        }
+
+        func testWorkspaceDocumentPreparationDecodesBatchOffMainThreadWithKnownDigest() async throws {
+            let cache = WorkspaceFileDecodeCache.shared
+            cache.removeAllForTesting()
+
+            let baseURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("startup-decode-\(UUID().uuidString)", isDirectory: true)
+            var records: [DomainWorkspaceSnapshot] = []
+            var expectedValidIDs: Set<UUID> = []
+
+            for index in 0 ..< 11 {
+                let model = WorkspaceModel(
+                    id: UUID(),
+                    name: "Workspace \(index)",
+                    repoPaths: ["/synthetic/repo-\(index)"]
+                )
+                let fileURL = baseURL.appendingPathComponent("\(model.id.uuidString).json")
+                let document = try DomainWorkspaceAuthorityClient.document(for: model, fileURL: fileURL)
+                expectedValidIDs.insert(model.id)
+                records.append(DomainWorkspaceSnapshot(
+                    document: document,
+                    revisions: .init(workingRevision: 1, savedRevision: 1, dirtyRevision: nil),
+                    health: .writable,
+                    contexts: []
+                ))
+            }
+
+            let corruptID = UUID()
+            let corruptFileURL = baseURL.appendingPathComponent("\(corruptID.uuidString).json")
+            let corruptDocument = DomainWorkspaceDocument(
+                workspaceID: corruptID,
+                fileURL: corruptFileURL,
+                documentBytes: Data("{corrupt".utf8),
+                metadata: DomainWorkspaceMetadata(
+                    workspaceID: corruptID,
+                    schemaVersion: 1,
+                    dateModified: Date(timeIntervalSince1970: 1),
+                    lastUsed: Date(timeIntervalSince1970: 1),
+                    name: "Corrupt",
+                    repoPaths: [],
+                    color: nil,
+                    customStoragePath: nil,
+                    isSystemWorkspace: false,
+                    isHiddenInMenus: false,
+                    consolidatedIntoWorkspaceID: nil,
+                    isEphemeral: false,
+                    isSavedWorkspace: false,
+                    activeContextID: nil,
+                    contexts: []
+                )
+            )
+            records.append(DomainWorkspaceSnapshot(
+                document: corruptDocument,
+                revisions: .init(workingRevision: 1, savedRevision: 1, dirtyRevision: nil),
+                health: .writable,
+                contexts: []
+            ))
+
+            let firstCatalog = try await cache.documentPreparation.decode(records)
+            XCTAssertFalse(firstCatalog.wasOnMainThread)
+            XCTAssertEqual(Set(firstCatalog.models.keys), expectedValidIDs)
+            XCTAssertEqual(firstCatalog.failedIDs, [corruptID])
+
+            let statsBeforeSecond = cache.digestDecodeStatsForTesting()
+            let secondCatalog = try await cache.documentPreparation.decode(records)
+            let statsAfterSecond = cache.digestDecodeStatsForTesting()
+
+            XCTAssertEqual(Set(secondCatalog.models.keys), expectedValidIDs)
+            XCTAssertEqual(secondCatalog.failedIDs, [corruptID])
+            XCTAssertEqual(
+                statsAfterSecond.hits - statsBeforeSecond.hits,
+                expectedValidIDs.count,
+                "Second decode should hit the process-wide digest cache using DomainWorkspaceDocument.contentDigest"
+            )
+
+            // Even when two revisions appear together, keep the last successful
+            // record in input order, just like the serial path.
+            // Indices 1 and 12 belong to different workers at every supported width.
+            let repeatedID = records[1].document.workspaceID
+            let updated = WorkspaceModel(id: repeatedID, name: "Updated", repoPaths: [])
+            let last = try DomainWorkspaceSnapshot(
+                document: DomainWorkspaceAuthorityClient.document(for: updated, fileURL: records[1].document.fileURL),
+                revisions: .init(workingRevision: 2, savedRevision: 2, dirtyRevision: nil),
+                health: .writable,
+                contexts: []
+            )
+            let refreshed = try await cache.documentPreparation.decode(records + [last])
+            XCTAssertEqual(refreshed.models[repeatedID]?.name, "Updated")
+            XCTAssertEqual(refreshed.failedIDs, [corruptID])
+        }
+
+        func testRecoveryBackupBlockObserverSuppressesNoOpEmissionsWhenUnblocked() {
+            let blocks = CurrentValueSubject<[UUID: WorkspaceRecoveryBackupBlock], Never>([:])
+            let activeID = CurrentValueSubject<UUID?, Never>(nil)
+            let observer = WorkspaceRecoveryBackupBlockObserver(
+                initialBlock: nil,
+                blocksPublisher: blocks,
+                activeWorkspaceIDPublisher: activeID
+            )
+            var emissions = 0
+            let cancellable = observer.objectWillChange.sink { _ in
+                emissions += 1
+            }
+            defer { cancellable.cancel() }
+
+            XCTAssertNil(observer.block)
+            XCTAssertEqual(emissions, 0)
+
+            // Active workspace changes while no recovery block exists must never republish nil.
+            let firstID = UUID()
+            let secondID = UUID()
+            activeID.send(firstID)
+            activeID.send(secondID)
+            activeID.send(nil)
+            blocks.send([:])
+            XCTAssertNil(observer.block)
+            XCTAssertEqual(
+                emissions,
+                0,
+                "Recovery backup observer must not emit spurious updates when the active block stays nil"
+            )
+
+            // Setting a real block for the active workspace must emit exactly once; repeating it must not re-emit.
+            let draft = WorkspaceModel(id: firstID, name: "Blocked", repoPaths: [])
+            let block = WorkspaceRecoveryBackupBlock(
+                workspaceID: firstID,
+                reason: "writeFailed",
+                phase: .working,
+                draft: draft,
+                draftStateVersion: 1,
+                baseDigest: nil
+            )
+            activeID.send(firstID)
+            blocks.send([firstID: block])
+            blocks.send([firstID: block])
+            XCTAssertEqual(observer.block, block)
+            XCTAssertEqual(emissions, 1)
+
+            // Switching to an unblocked workspace clears the banner once.
+            activeID.send(secondID)
+            XCTAssertNil(observer.block)
+            XCTAssertEqual(emissions, 2)
         }
 
         /// Decode failures must not be cached: a later decode of the same bad

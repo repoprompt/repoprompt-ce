@@ -227,12 +227,13 @@ package final class DomainBlockingCancellation: Sendable {
 
 package enum DomainBlockingIO {
     static func run<T: Sendable>(
+        qos: DispatchQoS.QoSClass = .utility,
         _ operation: @escaping @Sendable (DomainBlockingCancellation) throws -> T
     ) async throws -> T {
         let cancellation = DomainBlockingCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: qos).async {
                     do {
                         try cancellation.check()
                         try continuation.resume(returning: operation(cancellation))
@@ -560,7 +561,7 @@ package struct DomainPersistenceCoordinator {
 
     func bootstrap() async -> DomainPersistenceBootstrap {
         do {
-            return try await DomainBlockingIO.run { cancellation in
+            return try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
                 try cancellation.check()
                 return blockingWorker(cancellation).bootstrapBlocking()
             }
@@ -581,7 +582,8 @@ package struct DomainPersistenceCoordinator {
     /// workspace decode only for missing/stale entries and self-healing the sidecar cache.
     func loadFastCatalogSummary() async -> DomainPersistenceFastCatalogSummary {
         do {
-            return try await DomainBlockingIO.run { cancellation in
+            // The first chooser waits for this summary before full bootstrap completes.
+            return try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
                 try cancellation.check()
                 return blockingWorker(cancellation).loadFastCatalogSummaryBlocking()
             }
@@ -1155,24 +1157,64 @@ package struct DomainPersistenceCoordinator {
         if !duplicateWorkspaceIDs.isEmpty {
             globalHealth = .degradedReadOnly(reason: "duplicate_workspace_catalog_id")
         }
-        for entry in entries {
-            guard loadedIDs.insert(entry.workspaceID).inserted else { continue }
+        let uniqueEntries = entries.filter { loadedIDs.insert($0.workspaceID).inserted }
+        enum BootstrapEntryOutcome: Sendable {
+            case loaded(DomainPersistenceBootstrap.Workspace)
+            case unavailable(DomainPersistenceBootstrap.UnavailableWorkspace)
+        }
+        let outcomes = OSAllocatedUnfairLock(
+            initialState: [BootstrapEntryOutcome?](repeating: nil, count: uniqueEntries.count)
+        )
+        let loadEntry: @Sendable (Int) -> Void = { index in
+            let entry = uniqueEntries[index]
+            let outcome: BootstrapEntryOutcome
             if duplicateWorkspaceIDs.contains(entry.workspaceID) {
-                unavailable.append(.init(
+                outcome = .unavailable(.init(
                     workspaceID: entry.workspaceID,
                     fileURL: entry.fileURL,
                     reason: "duplicate_workspace_catalog_id",
-                    fileMetadata: fileMetadata(at: entry.fileURL)
+                    fileMetadata: self.fileMetadata(at: entry.fileURL)
                 ))
-            } else if let result = loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
-                loaded.append(result.workspace)
+            } else if let result = self.loadWorkspace(workspaceID: entry.workspaceID, fileURL: entry.fileURL) {
+                outcome = .loaded(result.workspace)
             } else {
-                unavailable.append(.init(
+                outcome = .unavailable(.init(
                     workspaceID: entry.workspaceID,
                     fileURL: entry.fileURL,
                     reason: "workspace_document_unavailable",
-                    fileMetadata: fileMetadata(at: entry.fileURL)
+                    fileMetadata: self.fileMetadata(at: entry.fileURL)
                 ))
+            }
+            outcomes.withLock { $0[index] = outcome }
+        }
+        if uniqueEntries.count <= 1 {
+            for index in uniqueEntries.indices {
+                loadEntry(index)
+            }
+        } else {
+            // Bound startup decode concurrency so bootstrapping large workspace corpora uses
+            // multiple cores without starving the main thread during initial window layout.
+            let workerCount = min(
+                uniqueEntries.count,
+                min(max(2, ProcessInfo.processInfo.activeProcessorCount / 2), 6)
+            )
+            DispatchQueue.concurrentPerform(iterations: workerCount) { workerIndex in
+                var index = workerIndex
+                while index < uniqueEntries.count {
+                    loadEntry(index)
+                    index += workerCount
+                }
+            }
+        }
+        loaded.reserveCapacity(uniqueEntries.count)
+        for outcome in outcomes.withLock({ $0 }) {
+            switch outcome {
+            case let .loaded(workspace):
+                loaded.append(workspace)
+            case let .unavailable(item):
+                unavailable.append(item)
+            case nil:
+                break
             }
         }
 
@@ -1499,7 +1541,12 @@ package struct DomainPersistenceCoordinator {
         let savedBytes = try? Data(contentsOf: fileURL)
         let savedBytesDigest = savedBytes.map(DomainContentDigest.sha256)
         let savedDocument = savedBytes.flatMap {
-            decodeWorkspaceDocument($0, fileURL: fileURL, expectedWorkspaceID: workspaceID)
+            decodeWorkspaceDocument(
+                $0,
+                fileURL: fileURL,
+                expectedWorkspaceID: workspaceID,
+                precomputedContentDigest: savedBytesDigest
+            )
         }
         /// Metadata is only a trusted "no external change" fast-path baseline when the
         /// on-disk bytes still match the journal's saved digest. Otherwise the first
@@ -1611,10 +1658,15 @@ package struct DomainPersistenceCoordinator {
     private func decodeWorkspaceDocument(
         _ bytes: Data,
         fileURL: URL,
-        expectedWorkspaceID: UUID
+        expectedWorkspaceID: UUID,
+        precomputedContentDigest: String? = nil
     ) -> DomainWorkspaceDocument? {
-        guard let document = try? DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL),
-              document.workspaceID == expectedWorkspaceID
+        guard let document = try? DomainWorkspaceDocument.decode(
+            documentBytes: bytes,
+            fileURL: fileURL,
+            precomputedContentDigest: precomputedContentDigest
+        ),
+            document.workspaceID == expectedWorkspaceID
         else { return nil }
         return document
     }
