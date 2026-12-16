@@ -298,7 +298,9 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
     ///   `_meta.modelState` = `{currentModelId, availableModels: [{modelId, _meta:
     ///   {reasoningEffort?}}], _meta}`, where the current model's entry echoes the applied
     ///   effort wire value. Rejections arrive as JSON-RPC errors instead of an `Err` variant.
-    /// Anything else, including both shapes at once, is ambiguous.
+    /// Anything else, including both shapes at once (even when one is malformed), is ambiguous.
+    /// grok 2.0.21 sends the acknowledgement before its `model_changed` and
+    /// `config_option_update` notifications, so the echo is the only pre-postcheck confirmation.
     package func parseDirectModelSelectionAcknowledgement(
         _ result: [String: Any],
         for request: ACPDirectModelSelectionRequest
@@ -311,11 +313,16 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
         }
 
         let meta = result["_meta"] as? [String: Any]
-        let legacyOutcome = meta?["model"] as? [String: Any]
-        let modelState = meta?["modelState"] as? [String: Any]
         let unexpected = ACPDirectModelSelectionAcknowledgement.ambiguous(
             description: "unexpected session/set_model acknowledgement \(String(describing: meta))"
         )
+        // Decide mixed shapes by key presence: a malformed (e.g. null) sibling must not be
+        // mistaken for an absent one and let the other shape confirm authority.
+        if meta?.keys.contains("model") == true, meta?.keys.contains("modelState") == true {
+            return unexpected
+        }
+        let legacyOutcome = meta?["model"] as? [String: Any]
+        let modelState = meta?["modelState"] as? [String: Any]
 
         switch (legacyOutcome, modelState) {
         case let (legacyOutcome?, nil):
@@ -357,11 +364,18 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
     }
 
     /// Unified grok agent-host 2.0.x answers an unknown model with JSON-RPC
-    /// `-32602 Invalid params` ("Cannot use this model: …") before applying anything.
+    /// `-32602 Invalid params` (data "Cannot use this model: …") before applying anything.
+    /// Other `-32602` responses (e.g. "unknown session id") are not proven to leave the model
+    /// untouched, so only the verified refusal marker preserves authority.
     package func directModelSelectionRejectionReason(
         responseErrorCode: Int?,
         message: String
     ) -> String? {
-        responseErrorCode == -32602 ? message : nil
+        guard responseErrorCode == -32602,
+              message.range(of: "Cannot use this model", options: .caseInsensitive) != nil
+        else {
+            return nil
+        }
+        return message
     }
 }

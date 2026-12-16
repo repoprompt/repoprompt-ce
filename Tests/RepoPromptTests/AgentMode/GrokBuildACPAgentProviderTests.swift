@@ -503,6 +503,27 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
         guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(mixed, for: request) else {
             return XCTFail("expected both acknowledgement shapes at once to be ambiguous")
         }
+        // A malformed sibling still makes the reply mixed; it must not fall through to the
+        // other shape's confirmation.
+        let malformedLegacyValues: [Any] = [NSNull(), "grok-4.7", ["Ok"]]
+        for malformed in malformedLegacyValues {
+            var mixedMalformed = modelStateAcknowledgement(current: "grok-4.7", effort: "low")
+            var meta = try XCTUnwrap(mixedMalformed["_meta"] as? [String: Any])
+            meta["model"] = malformed
+            mixedMalformed["_meta"] = meta
+            guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(mixedMalformed, for: request) else {
+                return XCTFail("expected modelState with malformed model \(malformed) to be ambiguous")
+            }
+        }
+        let legacyWithMalformedState: [String: Any] = ["_meta": ["model": ["Ok": "grok-4.7"], "modelState": NSNull()]]
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(legacyWithMalformedState, for: request) else {
+            return XCTFail("expected Ok with malformed modelState to be ambiguous")
+        }
+        guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement(
+            ["_meta": ["modelState": "grok-4.7"]], for: request
+        ) else {
+            return XCTFail("expected a malformed lone modelState to be ambiguous")
+        }
         guard case .ambiguous = provider.parseDirectModelSelectionAcknowledgement([:], for: request) else {
             return XCTFail("expected a missing acknowledgement to be ambiguous")
         }
@@ -514,6 +535,13 @@ final class GrokBuildACPAgentProviderTests: XCTestCase {
             provider.directModelSelectionRejectionReason(responseErrorCode: -32602, message: "Invalid params: Cannot use this model: x"),
             "Invalid params: Cannot use this model: x"
         )
+        // Verified live on grok 2.0.21: an unknown session is also -32602, but it does not
+        // prove the model is untouched, so it stays ambiguous.
+        XCTAssertNil(provider.directModelSelectionRejectionReason(
+            responseErrorCode: -32602,
+            message: "Invalid params: unknown session id: session s1 is not loaded in this process"
+        ))
+        XCTAssertNil(provider.directModelSelectionRejectionReason(responseErrorCode: -32603, message: "Cannot use this model: x"))
         XCTAssertNil(provider.directModelSelectionRejectionReason(responseErrorCode: -32603, message: "Internal error"))
         XCTAssertNil(provider.directModelSelectionRejectionReason(responseErrorCode: nil, message: "Internal error"))
     }
