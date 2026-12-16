@@ -36,16 +36,40 @@ final class CommandCenterWindowOpener {
     }
 }
 
-struct CommandCenterCommands: Commands {
+/// Keep unrelated settings and shortcut edits out of the Window command group.
+@MainActor
+final class CommandCenterMenuItem: ObservableObject {
+    static let shared = CommandCenterMenuItem(settings: .shared, display: GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay)
+    @Published private(set) var title: String?
+    private var observation: AnyCancellable?
+
+    init(settings: GlobalSettingsStore, display: KeyboardShortcutBindingDisplay) {
+        func currentTitle() -> String? {
+            settings.experimentalCommandCenter() ? display.title("Command Center", for: .showCommandCenter) : nil
+        }
+        title = currentTitle()
+        observation = settings.objectWillChange
+            .merge(with: display.objectWillChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                let updated = currentTitle()
+                if self?.title != updated { self?.title = updated }
+            }
+    }
+}
+
+struct WindowMenuCommands: Commands {
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject private var display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
-    @ObservedObject private var settings = GlobalSettingsStore.shared
+    @ObservedObject private var commandCenter = CommandCenterMenuItem.shared
 
     var body: some Commands {
         CommandGroup(before: .windowList) {
-            if settings.experimentalCommandCenter() {
-                Button(display.title("Command Center", for: .showCommandCenter)) {
-                    guard settings.experimentalCommandCenter() else { return }
+            Button("MCP Connections…") {
+                MCPBackgroundModeCoordinator.shared.showConnectionsDashboard()
+            }
+            if let title = commandCenter.title {
+                Button(title) {
+                    guard GlobalSettingsStore.shared.experimentalCommandCenter() else { return }
                     openWindow(id: "command-center")
                 }
             }

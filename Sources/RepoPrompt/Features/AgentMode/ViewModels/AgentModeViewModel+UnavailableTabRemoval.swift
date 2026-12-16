@@ -3,7 +3,13 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
+struct AgentUnavailableTabClose {
+    let target: AgentUnavailableTabRemovalTarget
+    let chatProof: ChatDataService.SavedChatAbsenceProof
+}
+
 struct AgentUnavailableTabRemovalTarget: Equatable {
+    let archiving: Bool
     let carrier: ComposeTabState
     let attempt: AgentPersistedLoadAttempt
     let origin: AgentMissingPayloadOrigin
@@ -74,7 +80,29 @@ extension AgentModeViewModel {
         return .refused(loaded.operationAdmissionFailureMessage ?? unavailable)
     }
 
-    func captureUnavailableTabRemoval(for session: TabSession) -> AgentUnavailableTabRemovalTarget? {
+    /// Only the interactive recovery action may offer an archive instead of removal.
+    /// Sidebar deletion and bulk operations still require absence of all Chat history.
+    func prepareUnavailableTabClose(for session: TabSession, retry: AgentTranscriptRetryTarget? = nil) async -> AgentUnavailableTabClose? {
+        guard let workspace = workspaceManager?.activeWorkspace,
+              currentTabID == session.tabID,
+              let candidate = captureUnavailableTabRemoval(for: session, archiving: true)
+        else { return nil }
+        if let retry {
+            guard retry.attemptID == candidate.attempt.attemptID,
+                  retry.target == transcriptPaneInput(tabID: session.tabID, session: session).target
+            else { return nil }
+        }
+        guard let proof = await ChatDataService.savedChatAbsenceProof(workspace: workspace),
+              !Task.isCancelled, currentTabID == session.tabID,
+              captureUnavailableTabRemoval(for: session, archiving: true) == candidate,
+              ChatDataService.isSavedChatAbsenceProofCurrent(proof, workspace: workspace)
+        else { return nil }
+        guard let target = proof.containsChat(for: candidate.carrier) ? candidate : captureUnavailableTabRemoval(for: session)
+        else { return nil }
+        return .init(target: target, chatProof: proof)
+    }
+
+    func captureUnavailableTabRemoval(for session: TabSession, archiving: Bool = false) -> AgentUnavailableTabRemovalTarget? {
         let tabID = session.tabID
         guard let manager = workspaceManager, let promptManager,
               let workspace = manager.activeWorkspace,
@@ -87,7 +115,7 @@ extension AgentModeViewModel {
               currentTabID != tabID || promptManager.promptText.isEmpty,
               carrier.promptText.isEmpty,
               let oracleViewModel,
-              oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id),
+              oracleViewModel.canDetachChatTab(carrier, workspaceID: workspace.id, archiving: archiving),
               let record = transcriptRestoration.record(for: tabID),
               case let .settled(attempt, .missingPayload) = record.phase,
               attempt.scope == transcriptPresentationScope(for: session),
@@ -98,7 +126,7 @@ extension AgentModeViewModel {
         guard !OpenWindowsAgentSessionOrganizer.hasOtherWindowClaim(
             carrier: carrier, workspace: workspace, excludingWindowID: windowID
         ) else { return nil }
-        return .init(carrier: carrier, attempt: attempt, origin: origin, activationGeneration: sessionActivationGeneration)
+        return .init(archiving: archiving, carrier: carrier, attempt: attempt, origin: origin, activationGeneration: sessionActivationGeneration)
     }
 
     private func unavailableTabRuntimeIsCurrent(
@@ -156,17 +184,18 @@ extension AgentModeViewModel {
         }
         guard let proof, isMutationContextCurrent() else { return .refused }
         return await promptManager.removeUnavailableComposeTab(
-            target.carrier, workspaceID: workspaceID,
+            target.carrier, workspaceID: workspaceID, archiving: target.archiving,
             isMutationContextCurrent: isMutationContextCurrent,
             onProjectionRemovalCommitted: onProjectionRemovalCommitted,
             validate: {
                 // Deliver will-change before the final admission check, not after carrier commit.
                 self.objectWillChange.send()
-                guard self.captureUnavailableTabRemoval(for: session) == target,
+                guard self.captureUnavailableTabRemoval(for: session, archiving: target.archiving) == target,
                       let workspace = self.workspaceManager?.activeWorkspace
                 else { return false }
                 let location = WorkspaceSessionLocation(workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
-                return ChatDataService.confirmsNoSavedChat(proof, for: target.carrier, workspace: workspace)
+                return proof.containsChat(for: target.carrier) == target.archiving
+                    && ChatDataService.isSavedChatAbsenceProofCurrent(proof, workspace: workspace)
                     && AgentSessionDataService.shared.confirmsMissingSavedConversation(
                         id: target.origin.writer.sessionID, location: location
                     )
@@ -179,7 +208,7 @@ extension AgentModeViewModel {
                 let workspace = self.workspaceManager?.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
                 if let workspace {
                     guard !workspace.composeTabs.contains(where: { $0.id == tabID }),
-                          !workspace.stashedTabs.contains(where: { $0.tab.id == tabID })
+                          workspace.stashedTabs.filter({ $0.tab.id == tabID }).map(\.tab) == (target.archiving ? [target.carrier] : [])
                     else { return false }
                 }
                 // The carrier is gone. Finish detaching this object rather than leaving it

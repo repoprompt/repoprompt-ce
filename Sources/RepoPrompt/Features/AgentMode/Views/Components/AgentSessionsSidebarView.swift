@@ -1493,7 +1493,7 @@ extension AgentSidebarMetrics {
         trackHeight = preset.scaledClamped(26, min: 26, max: 34)
         trackInset = preset.scaledClamped(2, min: 2, max: 3)
         controlSpacing = preset.scaledClamped(8, max: 11)
-        titlebarToTabsGap = preset.scaledClamped(8, max: 11)
+        topInset = preset.scaledClamped(8, max: 11)
         searchToFirstHeaderGap = preset.scaledClamped(16, max: 22)
         searchIconSize = preset.scaledClamped(12, max: 16)
         searchFont = preset.swiftUIFont(sizeAtNormal: 13)

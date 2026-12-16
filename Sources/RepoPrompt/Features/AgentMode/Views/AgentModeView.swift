@@ -723,25 +723,29 @@ struct AgentModeChatDetailView: View {
         }
     #endif
 
-    @State private var unavailableRemovalTarget: AgentUnavailableTabRemovalTarget?
+    @State private var unavailableRemovalTarget: AgentUnavailableTabClose?
     @State private var showsUnavailableRemovalConfirmation = false
     @State private var unavailableRemovalNotice = ""
     @State private var showsUnavailableRemovalNotice = false
 
-    private func requestUnavailableTabRemoval(_ session: AgentTabSession) {
-        guard let target = agentModeVM.captureUnavailableTabRemoval(for: session) else {
-            unavailableRemovalNotice = "The tab changed or has work that would be lost. Review it before removing it."
-            showsUnavailableRemovalNotice = true
-            return
+    func requestUnavailableTabRemoval(_ session: AgentTabSession, retry: AgentTranscriptRetryTarget? = nil) {
+        Task {
+            let target = await agentModeVM.prepareUnavailableTabClose(for: session, retry: retry)
+            guard agentModeVM.currentTabID == session.tabID, agentModeVM.sessions[session.tabID] === session else { return }
+            guard let target else {
+                unavailableRemovalNotice = "Couldn’t verify that this tab can close safely. Check for drafts or active work in Chat and Context Builder, then try again."
+                showsUnavailableRemovalNotice = true
+                return
+            }
+            unavailableRemovalTarget = target
+            showsUnavailableRemovalConfirmation = true
         }
-        unavailableRemovalTarget = target
-        showsUnavailableRemovalConfirmation = true
     }
 
-    private func confirmUnavailableTabRemoval(_ target: AgentUnavailableTabRemovalTarget) {
+    private func confirmUnavailableTabRemoval(_ close: AgentUnavailableTabClose) {
         unavailableRemovalTarget = nil
         Task {
-            switch await agentModeVM.removeUnavailableTab(target) {
+            switch await agentModeVM.removeUnavailableTab(close.target, savedChatProof: close.chatProof) {
             case .removed:
                 return
             case .refused:
@@ -755,7 +759,10 @@ struct AgentModeChatDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let currentTabID, let session = agentModeVM.sessions[currentTabID] {
+            if case .unavailable(_, .some) = transcriptSnapshot.panePresentation {
+                // The empty pane owns recovery actions when it has a qualified retry.
+                EmptyView()
+            } else if let currentTabID, let session = agentModeVM.sessions[currentTabID] {
                 AgentSessionRestorationRecoveryView(
                     session: session, viewModel: agentModeVM, onRemove: { requestUnavailableTabRemoval(session) }
                 )
@@ -806,16 +813,20 @@ struct AgentModeChatDetailView: View {
             .environment(\.agentAttachmentDropHandler, attachmentPaneDropDelegate.performDrop(pasteboard:))
         }
         .alert(
-            "Remove this tab from the workspace?",
+            unavailableRemovalTarget?.target.archiving == true ? "Archive this tab?" : "Remove this tab from the workspace?",
             isPresented: $showsUnavailableRemovalConfirmation,
             presenting: unavailableRemovalTarget
-        ) { target in
+        ) { close in
             Button("Cancel", role: .cancel) { unavailableRemovalTarget = nil }
-            Button("Remove Tab") { confirmUnavailableTabRemoval(target) }
-        } message: { _ in
-            Text("This won't delete any saved conversation files or revoke oversight links.")
+            Button(close.target.archiving ? "Archive Tab" : "Remove Tab") { confirmUnavailableTabRemoval(close) }
+        } message: { close in
+            if close.target.archiving {
+                Text("This tab has saved chats. Archiving removes it from the active list and keeps those chats with the tab in Archived.")
+            } else {
+                Text("This won't delete any saved conversation files or revoke oversight links.")
+            }
         }
-        .alert("Remove Unavailable Tab", isPresented: $showsUnavailableRemovalNotice) {
+        .alert("Close Unavailable Tab", isPresented: $showsUnavailableRemovalNotice) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(unavailableRemovalNotice)
@@ -862,19 +873,22 @@ private struct AgentSessionRestorationRecoveryView: View {
                 Text(recoveryMessage)
                     .font(.callout)
                 Spacer(minLength: 8)
-                Button("Retry Loading") {
-                    let expectedSession = session
-                    Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                Menu("Recovery") {
+                    Button("Retry Loading") {
+                        let expectedSession = session
+                        Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                    }
+                    if terminalFailure == .missingPayload {
+                        Button("Close Tab…", action: onRemove)
+                    }
+                    Button("New Session") {
+                        Task { await viewModel.openNewAgentComposer() }
+                    }
                 }
-                if terminalFailure == .missingPayload {
-                    Button("Remove Unavailable Tab…", action: onRemove)
-                }
-                Button("New Session") {
-                    Task { await viewModel.openNewAgentComposer() }
-                }
+                .fixedSize()
             }
             .padding(12)
-            .background(Color.orange.opacity(0.1))
+            .background(Color.orange.opacity(0.1), ignoresSafeAreaEdges: [])
         } else if let creation = session.creationState, !session.isSavingInitialConfiguration,
                   session.composerStartCancellation == nil
         {
@@ -901,7 +915,7 @@ private struct AgentSessionRestorationRecoveryView: View {
             Button(actionTitle, action: action)
         }
         .padding(12)
-        .background(Color.orange.opacity(0.1))
+        .background(Color.orange.opacity(0.1), ignoresSafeAreaEdges: [])
     }
 }
 
