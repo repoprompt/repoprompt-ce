@@ -1086,7 +1086,7 @@ private struct FixtureProvider: ACPAgentProvider, ACPDirectSessionModelProvider 
             : .ambiguous(description: "fixture expected Ok \(request.expectedConfirmationModelRaw)")
     }
 
-    func directModelSelectionRejectionReason(responseErrorCode _: Int?, message _: String) -> String? {
+    func directModelSelectionRejection(forResponseError _: [String: Any]) -> ACPDirectModelSelectionRejection? {
         nil
     }
 }

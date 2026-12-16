@@ -283,6 +283,13 @@ package enum ACPDirectModelSelectionAcknowledgement: Equatable {
     case ambiguous(description: String)
 }
 
+/// A provider-verified refusal. Keep it distinct from a generic transport failure
+/// so a diagnostic that quotes the refusal cannot preserve stale model state.
+package struct ACPDirectModelSelectionRejection: Error {
+    package let reason: String
+    package let code: Int
+}
+
 /// A report applies to the advertised base named in the same update. A nil effort means
 /// the report was applicable but unresolvable; a nil report means no applicable update.
 package struct ACPDirectSessionEffortReport {
@@ -330,13 +337,9 @@ package protocol ACPDirectSessionModelProvider: Sendable {
         for request: ACPDirectModelSelectionRequest
     ) -> ACPDirectModelSelectionAcknowledgement
 
-    /// Returns a rejection reason when a JSON-RPC error response to the selection RPC is a
-    /// definitive refusal (the session's model is unchanged), or nil when the error leaves
-    /// the outcome ambiguous.
-    func directModelSelectionRejectionReason(
-        responseErrorCode: Int?,
-        message: String
-    ) -> String?
+    /// Inspect the original JSON-RPC error before formatting loses the distinction
+    /// between a provider refusal and unrelated diagnostic text.
+    func directModelSelectionRejection(forResponseError error: [String: Any]) -> ACPDirectModelSelectionRejection?
 }
 
 package enum ACPStderrLineDisposition {

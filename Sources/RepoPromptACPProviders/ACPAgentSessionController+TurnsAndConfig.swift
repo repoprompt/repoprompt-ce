@@ -319,21 +319,13 @@ extension ACPAgentSessionController {
                         method: selectionRequest.method,
                         params: selectionRequest.params
                     )
+                } catch let rejection as ACPDirectModelSelectionRejection {
+                    throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(rejection.reason)", code: rejection.code)
                 } catch {
-                    if case let ControllerError.requestFailed(message, code) = error,
-                       let reason = directProvider.directModelSelectionRejectionReason(
-                           responseErrorCode: code,
-                           message: message
-                       )
-                    {
-                        // A definitive provider refusal: the session's current model is
-                        // untouched, so local authority stays valid.
-                        throw ControllerError.requestFailed("Grok Build rejected model '\(canonicalModel)': \(reason)", code: code)
-                    }
                     // Any other throw (timeout, EOF, cancellation, decode failure, other error
                     // response) is an ambiguous post-dispatch outcome: the request may have
                     // been applied.
-                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: snapshotOptions)
+                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: sessionID, snapshotOptions: snapshotOptions)
                     throw error
                 }
                 let effortConfirmedByAcknowledgement: Bool
@@ -353,7 +345,7 @@ extension ACPAgentSessionController {
                     // Invalidate current model/effort authority so stale state can never
                     // short-circuit a corrective selection; the advertised options remain
                     // live and valid.
-                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: snapshotOptions)
+                    invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: sessionID, snapshotOptions: snapshotOptions)
                     throw ControllerError.protocolViolation(
                         "Grok Build did not confirm model '\(canonicalModel)': \(description)"
                     )
@@ -361,6 +353,7 @@ extension ACPAgentSessionController {
                 #if DEBUG
                     await debugSuspendConfigurationMutationPostcheckIfNeeded()
                 #endif
+                guard hasLiveProviderSession, self.sessionID == sessionID else { throw ControllerError.transportClosed }
                 // Never overwrite a different-base report that arrived after this acknowledgement.
                 if let reported = discoveredSessionModels,
                    reported.currentModelRaw != baseModel,
@@ -461,7 +454,10 @@ extension ACPAgentSessionController {
     /// still the valid advertisement — but nothing about the session's current model or
     /// effort is confirmed anymore. Works for warmed-only sessions too (discoveredSessionModels
     /// may be nil there), and never promotes warmed data to live authority.
-    func invalidateDirectModelAuthorityAfterAmbiguousOutcome(snapshotOptions: [AgentModelOption]) {
+    func invalidateDirectModelAuthorityAfterAmbiguousOutcome(sessionID: String, snapshotOptions: [AgentModelOption]) {
+        // Shutdown fails pending RPCs. Their catch blocks must not republish a
+        // cleared selection over a newer session's catalog.
+        guard self.sessionID == sessionID, state != .closing, state != .closed else { return }
         let options = discoveredSessionModels?.options ?? snapshotOptions
         guard !options.isEmpty else { return }
         let cleared = ACPDiscoveredSessionModels(

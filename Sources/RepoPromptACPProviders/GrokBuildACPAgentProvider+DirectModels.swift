@@ -314,7 +314,7 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
 
         let meta = result["_meta"] as? [String: Any]
         let unexpected = ACPDirectModelSelectionAcknowledgement.ambiguous(
-            description: "unexpected session/set_model acknowledgement \(String(describing: meta))"
+            description: "missing or ambiguous session/set_model acknowledgement"
         )
         // Decide mixed shapes by key presence: a malformed (e.g. null) sibling must not be
         // mistaken for an absent one and let the other shape confirm authority.
@@ -329,28 +329,34 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
             let hasOk = legacyOutcome.keys.contains("Ok")
             let hasErr = legacyOutcome.keys.contains("Err")
             if hasErr, !hasOk {
-                return .rejected(reason: String(describing: legacyOutcome["Err"] ?? "unknown"))
+                guard let reason = trimmed(legacyOutcome["Err"]), !reason.isEmpty else { return unexpected }
+                return .rejected(reason: reason)
             }
             guard !hasErr, hasOk, isExpectedModel(legacyOutcome["Ok"]) else {
-                return .ambiguous(description: "unexpected session/set_model acknowledgement \(String(describing: legacyOutcome))")
+                return unexpected
             }
             return .confirmed(effortConfirmed: false)
         case let (nil, modelState?):
-            guard isExpectedModel(modelState["currentModelId"]) else { return unexpected }
-            guard let requestedEffort = trimmed((request.params["_meta"] as? [String: Any])?["reasoningEffort"]),
-                  !requestedEffort.isEmpty
-            else {
+            guard isExpectedModel(modelState["currentModelId"]),
+                  let models = modelState["availableModels"] as? [[String: Any]]
+            else { return unexpected }
+            // Check all matches. A duplicate must never let the order of the list
+            // decide which effort was applied.
+            let current = models.filter { isExpectedModel($0["modelId"]) }
+            guard current.count <= 1 else { return unexpected }
+            guard let requestedEffort = (request.params["_meta"] as? [String: Any])?["reasoningEffort"] as? String else {
                 return .confirmed(effortConfirmed: false)
             }
-            let currentEntry = (modelState["availableModels"] as? [[String: Any]])?
-                .first { isExpectedModel($0["modelId"]) }
-            guard let reportedEffort = trimmed((currentEntry?["_meta"] as? [String: Any])?["reasoningEffort"]),
-                  !reportedEffort.isEmpty
-            else {
-                // Base-only echo: same confirmation strength as the 1.0.x `Ok`.
-                return .confirmed(effortConfirmed: false)
+            guard let entry = current.first else { return unexpected }
+            // An omitted effort confirms the base alone. A malformed echo is
+            // evidence of an unclear selection, even when the base matches.
+            guard let rawMetadata = entry["_meta"] else { return .confirmed(effortConfirmed: false) }
+            guard let metadata = rawMetadata as? [String: Any] else { return unexpected }
+            guard let echo = metadata["reasoningEffort"] else { return .confirmed(effortConfirmed: false) }
+            guard let reportedEffort = echo as? String, !reportedEffort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return unexpected
             }
-            guard reportedEffort.caseInsensitiveCompare(requestedEffort) == .orderedSame else {
+            guard reportedEffort == requestedEffort else {
                 // Grok has silently kept a previous effort for unknown values before; a
                 // different echoed effort means the request was not applied as sent.
                 return .ambiguous(
@@ -367,15 +373,14 @@ extension GrokBuildACPAgentProvider: ACPDirectSessionModelProvider {
     /// `-32602 Invalid params` (data "Cannot use this model: …") before applying anything.
     /// Other `-32602` responses (e.g. "unknown session id") are not proven to leave the model
     /// untouched, so only the verified refusal marker preserves authority.
-    package func directModelSelectionRejectionReason(
-        responseErrorCode: Int?,
-        message: String
-    ) -> String? {
-        guard responseErrorCode == -32602,
-              message.range(of: "Cannot use this model", options: .caseInsensitive) != nil
-        else {
-            return nil
-        }
-        return message
+    package func directModelSelectionRejection(forResponseError error: [String: Any]) -> ACPDirectModelSelectionRejection? {
+        let prefix = "Cannot use this model:"
+        guard let code = error["code"] as? Int, code == -32602,
+              error["message"] as? String == "Invalid params",
+              let detail = error["data"] as? String,
+              detail.hasPrefix(prefix),
+              !detail.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return ACPDirectModelSelectionRejection(reason: detail, code: code)
     }
 }

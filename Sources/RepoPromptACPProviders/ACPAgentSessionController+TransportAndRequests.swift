@@ -185,6 +185,13 @@ extension ACPAgentSessionController {
                 if supersededPromptRequestKey == storageKey { supersededPromptRequestKey = nil }
                 if activePromptRequestKey == storageKey { activePromptRequestKey = nil }
                 pendingRequest.timeoutTask?.cancel()
+                let directSelection = pendingRequest.method == "session/set_model" ? provider as? ACPDirectSessionModelProvider : nil
+                if directSelection != nil, json["result"] != nil, json["error"] != nil {
+                    pendingRequest.continuation.resume(throwing: ControllerError.protocolViolation(
+                        "session/set_model returned both result and error"
+                    ))
+                    return
+                }
                 if let result = json["result"] as? [String: Any] {
                     pendingRequest.continuation.resume(returning: RequestResponse(
                         result: result,
@@ -205,8 +212,10 @@ extension ACPAgentSessionController {
                     } else {
                         diagnose(.info("ACP request \(pendingRequest.method) failed\(codeText): \(message)"))
                     }
-                    if pendingRequest.method == "session/prompt",
-                       let preserved = provider.sessionPreservingPromptFailure(forResponseError: error)
+                    if let rejection = directSelection?.directModelSelectionRejection(forResponseError: error) {
+                        pendingRequest.continuation.resume(throwing: rejection)
+                    } else if pendingRequest.method == "session/prompt",
+                              let preserved = provider.sessionPreservingPromptFailure(forResponseError: error)
                     {
                         // Latched before the prompt's catch runs, so a steer arriving in between
                         // cannot send session/cancel for a turn the provider already ended.
