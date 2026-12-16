@@ -1165,8 +1165,9 @@ import XCTest
         func testDetachedChildProjectsLineageBeforeAndAfterItsFirstSave() async throws {
             let parentID = UUID()
             let parent = ComposeTabState(name: "Parent", activeAgentSessionID: parentID)
+            let peerForeground = ComposeTabState(name: "Peer foreground")
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Detached children")
-            workspace.composeTabs = [parent]
+            workspace.composeTabs = [parent, peerForeground]
             workspace.activeComposeTabID = parent.id
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
                 try await fixture.withScopedRuntime {
@@ -1175,8 +1176,9 @@ import XCTest
                     let vm = window.agentModeViewModel
                     await manager.awaitInitialized()
                     try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                    let registered = try XCTUnwrap(manager.workspace(withID: workspace.id))
                     _ = try await AgentSessionDataService.shared.saveAgentSession(
-                        AgentSession(id: parentID, workspaceID: workspace.id, composeTabID: parent.id, name: parent.name), for: workspace
+                        AgentSession(id: parentID, workspaceID: workspace.id, composeTabID: parent.id, name: parent.name), for: registered
                     )
                     let opened = await manager.requestWorkspaceSwitch(to: workspace, silent: true)
                     XCTAssertTrue(opened.didSwitch)
@@ -1186,6 +1188,8 @@ import XCTest
                     let host = vm.runtimeHost
                     fixture.ownAgentHostForCleanup(host)
                     let source = await vm.ensureSessionReady(tabID: parent.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                    XCTAssertEqual(source.activeAgentSessionID, parentID)
+                    XCTAssertTrue(source.qualifiedRestorationReadiness.isAuthoritative)
                     try await AsyncTestWait.waitUntil("parent index and initial selection settled") {
                         vm.sessionListCacheReady && vm.sessionIndexStore.sidebarRestoreBaseline == nil
                     }
@@ -1201,8 +1205,17 @@ import XCTest
                     let peerVM = peer.agentModeViewModel
                     let ready = await peerVM.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
                     XCTAssertTrue(ready)
+                    fixture.ownAgentHostForCleanup(peerVM.runtimeHost)
                     peerVM.setAgentModeActive(true)
-                    try await AsyncTestWait.waitUntil("peer index settled") { peerVM.sessionListCacheReady && peerVM.sessionIndexStore.sidebarRestoreBaseline == nil }
+                    // The shared parent has no local hydration attempt in this window. Selecting a
+                    // different tab settles the initial selection while the index finishes normally.
+                    await peer.promptManager.switchComposeTab(peerForeground.id)
+                    XCTAssertEqual(peer.promptManager.activeComposeTabID, peerForeground.id)
+                    XCTAssertNil(peerVM.sessions[parent.id])
+                    try await AsyncTestWait.waitUntil("peer index settled") {
+                        peerVM.sessionListCacheReady && peerVM.sessionIndexStore.sidebarRestoreBaseline == nil
+                    }
+                    XCTAssertEqual(peerVM.ownerValidatedSessionIndex[parentID]?.tabID, parent.id)
                     let bridge = try XCTUnwrap(peer.domainWorkspacePresentationBridgeForTesting)
                     await bridge.stopAndJoinForTesting()
                     let admission = try await childAdmission(host: host, source: source, tab: parent, workspaceID: workspace.id, runID: runID)
@@ -1362,11 +1375,13 @@ import XCTest
                     let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
                     XCTAssertTrue(adopted)
                     vm.setAgentModeActive(true)
+                    let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                    XCTAssertEqual(active.id, workspace.id)
                     let message = AgentChatItem(kind: .user, text: "Retained child message", sequenceIndex: 0)
                     _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
                         id: id, workspaceID: workspace.id, composeTabID: child.id, name: child.name,
                         items: [AgentChatItemPersist(from: message)], parentSessionID: UUID()
-                    ), for: workspace)
+                    ), for: active)
                     manager.beginPreparedOversightPreparation(id)
                     defer { manager.endPreparedOversightPreparation(id) }
                     let writer = try await manager.prepareSavedOversightTarget(id, isStillAuthorized: { true }).get()
