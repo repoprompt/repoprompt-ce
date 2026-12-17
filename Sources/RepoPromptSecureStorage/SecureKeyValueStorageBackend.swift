@@ -158,8 +158,8 @@ package enum SecureKeyValueStorageFactory {
         case .officialDeveloperID:
             KeychainService.officialV2Shared
         case .successorOfficialDeveloperID:
-            // The successor identity has no legacy fallback service. It stays ephemeral
-            // until bootstrap installs an authenticated committed-bridge override.
+            // Bootstrap selects the authenticated bridge, the standalone successor
+            // service, or unavailable storage before app services capture the backend.
             EphemeralSecureKeyValueStore.shared
         case .localSelfSigned:
             // Defense in depth for manually constructed or legacy decisions:

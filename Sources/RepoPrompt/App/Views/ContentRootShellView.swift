@@ -179,24 +179,30 @@ struct ContentRootShellView: View {
         return true
     }
 
-    @ViewBuilder
-    private var routedContent: some View {
+    /// Type-erased at the single top-level route boundary so AttributeGraph does not
+    /// eagerly walk `AgentModeView`'s full generic layout metadata while showing the
+    /// workspace entry chooser on cold launch.
+    private var routedContent: AnyView {
         if viewModel.rootRoute == .workspaceEntry {
-            WorkspaceEntryRootView(
-                workspaceManager: viewModel.workspaceManager,
-                windowID: viewModel.state.windowID,
-                tab: $viewModel.workspaceEntryTab,
-                onboardingViewModel: viewModel.onboardingViewModel,
-                onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },
-                onContinueToMain: {
-                    viewModel.continueFromOnboarding()
-                }
+            AnyView(
+                WorkspaceEntryRootView(
+                    workspaceManager: viewModel.workspaceManager,
+                    windowID: viewModel.state.windowID,
+                    tab: $viewModel.workspaceEntryTab,
+                    onboardingViewModel: viewModel.onboardingViewModel,
+                    onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },
+                    onContinueToMain: {
+                        viewModel.continueFromOnboarding()
+                    }
+                )
             )
         } else {
-            AgentModeView(
-                windowState: viewModel.state,
-                agentModeVM: viewModel.state.agentModeViewModel,
-                promptManager: viewModel.promptManager
+            AnyView(
+                AgentModeView(
+                    windowState: viewModel.state,
+                    agentModeVM: viewModel.state.agentModeViewModel,
+                    promptManager: viewModel.promptManager
+                )
             )
         }
     }

@@ -3,6 +3,45 @@ import Foundation
 import XCTest
 
 final class DomainWorkspaceMetadataPatchAndCatalogTests: XCTestCase {
+    func testMetadataRejectsUnrepresentableVersionsAndMalformedOpaqueNumbers() throws {
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+        func decode(_ fields: String) throws -> DomainWorkspaceDocument {
+            let bytes = Data(#"{"id":"\#(workspaceID)",\#(fields)}"#.utf8)
+            return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: url)
+        }
+        XCTAssertEqual(try decode(#""composeTabs":[]"#).metadata.schemaVersion, 1)
+        XCTAssertThrowsError(try decode(#""schemaVersion":2"#)) { error in
+            XCTAssertEqual(error as? DomainWorkspaceDocumentError, .futureSchema(2))
+        }
+        for value in ["1e40", "1.5", "9223372036854775808", "true"] {
+            XCTAssertThrowsError(try decode(#""schemaVersion":\#(value)"#), value)
+        }
+        // A metadata-only decoder can skip unknown numbers the context serializer rejects.
+        XCTAssertThrowsError(try decode(#""composeTabs":[{"id":"\#(tabID)","future":1e999}]"#))
+    }
+
+    func testLazyContextsRetainUnknownFieldsAndUseTheirOwnCanonicalDigests() throws {
+        let workspaceID = UUID()
+        let tabIDs = [UUID(), UUID()]
+        let tabs: [[String: Any]] = tabIDs.enumerated().map { index, id in
+            ["id": id.uuidString, "name": "Tab \(index)", "opaque": ["flag": true, "items": [index, 4]] as [String: Any]]
+        }
+        let input = try JSONSerialization.data(withJSONObject: ["id": workspaceID.uuidString, "composeTabs": tabs])
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(workspaceID).json")
+        let document = try DomainWorkspaceDocument.decode(documentBytes: input, fileURL: file)
+        XCTAssertEqual(document.metadata.contexts.map(\.identity.contextID), tabIDs)
+        for context in document.metadata.contexts.reversed() {
+            let index = try XCTUnwrap(tabIDs.firstIndex(of: context.identity.contextID))
+            let expected = try JSONSerialization.data(withJSONObject: tabs[index], options: [.sortedKeys])
+            XCTAssertEqual(try context.documentBytes, expected)
+            XCTAssertEqual(context.contentDigest, DomainContentDigest.sha256(expected))
+        }
+        let encoded = try JSONEncoder().encode(document)
+        XCTAssertEqual(try JSONDecoder().decode(DomainWorkspaceDocument.self, from: encoded), document)
+    }
+
     func testExternalEditPreservesDirtyPinnedTabAndDraftAcrossRestart() async throws {
         let fixture = try CatalogFixture()
         defer { fixture.remove() }

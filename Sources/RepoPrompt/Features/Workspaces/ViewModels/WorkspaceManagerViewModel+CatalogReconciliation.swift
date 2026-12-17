@@ -319,8 +319,7 @@ extension WorkspaceManagerViewModel {
 
     nonisolated static func decodeDomainWorkspaceCatalogRecordBytes(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
         let model = try Self.decodeDomainWorkspaceProjection(
-            documentBytes: record.document.documentBytes,
-            fileURL: record.document.fileURL
+            documentBytes: record.document.documentBytes, fileURL: record.document.fileURL, knownDigest: record.document.contentDigest
         )
         guard model.id == record.document.workspaceID else {
             throw NSError(domain: "WorkspaceChooserCatalog", code: 2, userInfo: [

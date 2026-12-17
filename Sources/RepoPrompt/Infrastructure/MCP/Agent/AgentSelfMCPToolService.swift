@@ -5,6 +5,15 @@ import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
+extension AgentSelfMCPCallOrigin.WakeAdmission {
+    @MainActor
+    init?(session: AgentTabSession) {
+        let fence = AgentRunStartStopFence(session: session)
+        guard fence.permitsStart(of: session) else { return nil }
+        self.init(stopFence: fence, activation: session.oversight.overseerActivation)
+    }
+}
+
 /// One self-only MCP surface. Caller authority comes exclusively from server-owned run routing and
 /// the immutable registration-time run attempt; tool arguments cannot name a target.
 @MainActor
@@ -134,7 +143,7 @@ struct AgentSelfMCPToolService {
             "result": .string("not_allowed"), "detail": .string("Wake settings are not available to this caller.")
         ])
         let settings = settings ?? GlobalSettingsStore.shared
-        guard settings.allowsSelfWakeConfiguration(), let origin = captureCallOrigin() else { return denied }
+        guard settings.allowsSelfWakeConfiguration(), let origin = captureCallOrigin(), origin.wakeAdmission != nil else { return denied }
         guard let (autoWake, routine, keepAlive, keepAliveSeconds) = Self.parseWakePatch(args) else {
             throw MCPError.invalidParams(Self.invalidWakePatchDetail)
         }
@@ -143,7 +152,7 @@ struct AgentSelfMCPToolService {
         let patch = WakePatch(
             autoWake: autoWake, routineSeconds: routine, keepAlive: keepAlive, keepAliveSeconds: keepAliveSeconds
         )
-        let outbound: DomainAgentSessionLinkOutboundCommit? = if patch.changesAutoWake {
+        let outbound: DomainAgentSessionLinkOutboundCommit? = if patch.changesAutoWake, origin.wakeAdmission?.activation == nil {
             await authority.outboundGrantCommit(observerEndpoint: endpoint)
         } else {
             nil

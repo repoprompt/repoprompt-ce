@@ -8485,6 +8485,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testRoutinePendingRetryDisregardsOnlyItsOwnDispatchInterval() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
         let fixture = try makeFixture(fenceProviderLaunch: true)
         let runtime = fixture.viewModel.linkExecutionRuntime
         let session = fixture.session
@@ -8501,6 +8505,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let first = runtime.agentSessionLinkHandoffProviderInput(for: session, dispatchID: claim.dispatchID, claim: claim, proof: proof)
         let sent = try XCTUnwrap(first.claim)
         let stamp = try XCTUnwrap(session.oversight.lastOversightWakeDispatch)
+        settings.setAutomaticWakesPaused(true, commit: false)
         let retry = try runtime.agentSessionLinkRetryPendingBaseline(for: session, dispatchID: claim.dispatchID, claim: sent, proof: proof)
         XCTAssertEqual(retry?.fragment, sent.fragment)
         XCTAssertEqual(session.oversight.lastOversightWakeDispatch, stamp)
@@ -12597,6 +12602,10 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
     }
 
     func testPeriodicRetryRetainsIndependentInputAfterOverseerMessageWithdrawal() async throws {
+        let settings = GlobalSettingsStore.shared
+        let previous = settings.scalarPreferences.agentMode?.automaticWakesPaused
+        settings.setAutomaticWakesPaused(false, commit: false)
+        defer { settings.updateAgentModeScalar(commit: false) { $0.automaticWakesPaused = previous } }
         let (fixture, clock, observer) = try periodicFixture()
         let session = fixture.session
         defer { session.oversight.retirePeriodicScheduling() }
@@ -12635,6 +12644,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertThrowsError(try runtime.agentSessionLinkRetryPendingBaseline(
             for: session, dispatchID: .codexNativeSend(UUID()), claim: original, proof: proof
         ))
+        settings.setAutomaticWakesPaused(true, commit: false)
         let retry = try runtime.agentSessionLinkRetryPendingBaseline(for: session, dispatchID: id, claim: original, proof: proof)
         XCTAssertNil(retry?.overseerMessage)
         XCTAssertNil(retry?.passive)

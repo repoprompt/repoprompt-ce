@@ -5212,6 +5212,13 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 metadata: .init(connectionID: transport.connectionID, clientName: transport.clientName, windowID: origin.routeID),
                 dispatchAuthorization: authorization
             )
+            let workspaceInvocation = ToolInvocationContext(
+                origin: .network, invocationID: UUID(), requestID: nil, toolName: MCPWindowToolName.sessionAdmin,
+                metadata: invocation.metadata, dispatchAuthorization: authorization
+            )
+            XCTAssertNil(origin.route.captureWorkspaceOpenOrigin(invocation))
+            let ownsWorkspaceOpen = try XCTUnwrap(origin.route.captureWorkspaceOpenOrigin(workspaceInvocation))
+            XCTAssertTrue(ownsWorkspaceOpen(observerEndpoint))
             let owns = try XCTUnwrap(origin.route.captureOverseerMessageOrigin(invocation))
             XCTAssertTrue(owns(observerEndpoint))
             for newSession in [true, false] {
@@ -5222,6 +5229,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                     bindingTransitionGeneration: observerEndpoint.bindingTransitionGeneration
                 )
                 XCTAssertFalse(owns(replaced))
+                XCTAssertFalse(ownsWorkspaceOpen(replaced))
             }
             // Use the ordinary in-memory producer before the request; concurrent UI publications
             // may legitimately replace a synthetic test-only catalogue entry.
@@ -5289,6 +5297,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 displacedWriter.modelWriterAtBinding = .unavailable
                 routeBindings.tabContextByConnectionID[transport.connectionID] = displacedWriter
                 XCTAssertFalse(owns(observerEndpoint))
+                XCTAssertFalse(ownsWorkspaceOpen(observerEndpoint))
                 let ambiguous = try await transport.callTool(name: MCPWindowToolName.agentSessionLink, arguments: args)
                 XCTAssertTrue(ambiguous.rawJSON.contains("already-installed"), ambiguous.rawJSON)
                 routeBindings.tabContextByConnectionID[transport.connectionID] = installed
@@ -5320,9 +5329,11 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
                 XCTAssertTrue(successor.isCurrent)
                 XCTAssertFalse(original.isCurrent)
                 XCTAssertFalse(owns(observerEndpoint))
+                XCTAssertFalse(ownsWorkspaceOpen(observerEndpoint))
             }
             await manager.cleanupRunRoutingState(ownedBy: registration)
             XCTAssertFalse(owns(observerEndpoint))
+            XCTAssertFalse(ownsWorkspaceOpen(observerEndpoint))
         }
     }
 

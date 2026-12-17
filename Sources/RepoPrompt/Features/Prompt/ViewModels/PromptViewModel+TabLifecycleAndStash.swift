@@ -196,7 +196,9 @@ extension PromptViewModel {
                   tabsBeingClosed.contains(previousActiveID) else { return nil }
             return adjacentTabID(afterClosing: previousActiveID, tabs: tabsBeforeClose, closingIDs: tabsBeingClosed)
         }()
-        if reason == .stash,
+        // Projection-only recovery already flushed and validated the exact snapshot.
+        // A second notification here could change the tab after final validation.
+        if reason == .stash, detachProjectionOnly == nil,
            let activeID = manager.workspaces[index].activeComposeTabID,
            tabsBeingClosed.contains(activeID)
         {
@@ -263,10 +265,11 @@ extension PromptViewModel {
             guard manager.activeWorkspaceID == workspace.id else { return nil }
             guard let owner = manager.composeTabCarrierWorkspace(workspaceID: workspace.id) else { return nil }
             if detachProjectionOnly != nil {
+                let expectedStashes = stashedTabs.filter { tabsBeingClosed.contains($0.tab.id) }
                 guard AgentSavedSessionTargetLoader.sameStorage(workspace, owner.workspace),
                       let removalDocument, removalDocument == manager.qualifiedUnavailableTabDocument(for: owner.workspace),
                       !owner.workspace.composeTabs.contains(where: { tabsBeingClosed.contains($0.id) }),
-                      !owner.workspace.stashedTabs.contains(where: { tabsBeingClosed.contains($0.tab.id) })
+                      owner.workspace.stashedTabs.filter({ tabsBeingClosed.contains($0.tab.id) }) == expectedStashes
                 else { return nil }
             }
             return owner
@@ -876,6 +879,26 @@ extension PromptViewModel {
     func toggleComposeTabPinned(_ tabID: UUID) {
         guard let tab = currentComposeTabs.first(where: { $0.id == tabID }) else { return }
         setComposeTabPinned(!tab.isPinned, for: tabID)
+    }
+
+    /// Sets (or clears, with nil) the sidebar colour of one active-workspace tab. Presentation-only:
+    /// it does not touch `lastModified`, so colouring a chat never reorders the sidebar.
+    @discardableResult
+    @MainActor
+    func setComposeTabColor(_ color: WorkspaceColor?, for tabID: UUID) -> Bool {
+        guard let manager = workspaceManager, let workspace = manager.activeWorkspace,
+              manager.canPresentComposeTab(workspaceID: workspace.id, tabID: tabID),
+              let current = manager.modelRoutingTab(workspaceID: workspace.id, tabID: tabID)
+        else { return false }
+        guard current.color != color?.rawValue else { return true }
+        let changed = manager.updateComposeTabPresentation(workspaceID: workspace.id, tabIDs: [tabID]) { _, tab in
+            tab.color = color?.rawValue
+        }
+        guard changed.contains(tabID) else { return false }
+        if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
+        manager.markWorkspaceDirty()
+        manager.pollAndSaveState()
+        return true
     }
 
     @MainActor

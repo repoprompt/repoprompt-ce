@@ -1,6 +1,6 @@
-import CryptoKit
 import Foundation
 import os
+import RepoPromptDomainRuntime
 import RepoPromptShared
 
 enum WorkspaceStoragePaths {
@@ -124,11 +124,10 @@ final class WorkspaceFileDecodeCache: @unchecked Sendable {
     }
 
     static func decodeWorkspace(
-        documentBytes: Data
+        documentBytes: Data,
+        knownDigest: String? = nil
     ) throws -> (workspace: WorkspaceModel, normalizationRequiresSave: Bool) {
-        let digest = Data(SHA256.hash(data: documentBytes))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let digest = knownDigest ?? DomainContentDigest.sha256(documentBytes)
         if let cached = shared.cachedDecode(for: digest) {
             return cached
         }

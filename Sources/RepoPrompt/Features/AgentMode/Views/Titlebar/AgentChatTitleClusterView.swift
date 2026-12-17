@@ -52,6 +52,8 @@ struct AgentChatTitleClusterView: View {
 
     var body: some View {
         HStack(spacing: 4) {
+            WorkspaceTitleColorDot(model: workspaceAccent)
+
             Text(model.state.title)
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)

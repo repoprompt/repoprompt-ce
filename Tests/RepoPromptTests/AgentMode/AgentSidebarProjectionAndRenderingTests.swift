@@ -643,6 +643,18 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
 /// process can render rows without delivering even a stationary control tap.
 @MainActor
 final class AgentSidebarRunningTapTests: XCTestCase {
+    func testFilterStripPreservesTopInsetAtEveryFontSize() {
+        for preset in FontScalePreset.allCases {
+            let metrics = AgentSidebarMetrics(preset: preset)
+            let host = NSHostingView(
+                rootView: AgentSidebarTabStrip(selection: .all, metrics: metrics, onSelect: { _ in })
+                    .padding(.top, metrics.topInset)
+                    .frame(width: AgentSidebarSizing.minWidth(for: preset) - 2 * metrics.gutter)
+            )
+            XCTAssertGreaterThanOrEqual(host.fittingSize.height, metrics.trackHeight + metrics.trackInset, "\(preset)")
+        }
+    }
+
     func testRenderedRowIdentitySurvivesAStationaryUpdate() throws {
         let rows = Self.sessions(now: Self.now)
         var updated = rows

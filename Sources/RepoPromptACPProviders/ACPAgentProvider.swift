@@ -270,6 +270,26 @@ package struct ACPDirectModelSelectionRequest {
     }
 }
 
+/// The provider's reading of a direct model-selection RPC outcome. Only `.confirmed` may
+/// move local model authority; `.ambiguous` means the server may or may not have applied
+/// the request, so the controller must invalidate current model/effort authority.
+package enum ACPDirectModelSelectionAcknowledgement: Equatable {
+    /// The acknowledgement echoed the requested base model. `effortConfirmed` is true only
+    /// when it also echoed the exact effort wire value the request carried.
+    case confirmed(effortConfirmed: Bool)
+    /// The provider explicitly refused the selection; the session's model is unchanged.
+    case rejected(reason: String)
+    /// Missing, malformed, mixed, or mismatched acknowledgement.
+    case ambiguous(description: String)
+}
+
+/// A provider-verified refusal. Keep it distinct from a generic transport failure
+/// so a diagnostic that quotes the refusal cannot preserve stale model state.
+package struct ACPDirectModelSelectionRejection: Error {
+    package let reason: String
+    package let code: Int
+}
+
 /// A report applies to the advertised base named in the same update. A nil effort means
 /// the report was applicable but unresolvable; a nil report means no applicable update.
 package struct ACPDirectSessionEffortReport {
@@ -309,6 +329,17 @@ package protocol ACPDirectSessionModelProvider: Sendable {
         baseModelRaw: String,
         reasoningEffortRaw: String?
     ) -> ACPDirectModelSelectionRequest
+
+    /// Interprets the success `result` of `request`. Wire shapes are provider-owned and
+    /// change across CLI releases, so the controller never reads them directly.
+    func parseDirectModelSelectionAcknowledgement(
+        _ result: [String: Any],
+        for request: ACPDirectModelSelectionRequest
+    ) -> ACPDirectModelSelectionAcknowledgement
+
+    /// Inspect the original JSON-RPC error before formatting loses the distinction
+    /// between a provider refusal and unrelated diagnostic text.
+    func directModelSelectionRejection(forResponseError error: [String: Any]) -> ACPDirectModelSelectionRejection?
 }
 
 package enum ACPStderrLineDisposition {

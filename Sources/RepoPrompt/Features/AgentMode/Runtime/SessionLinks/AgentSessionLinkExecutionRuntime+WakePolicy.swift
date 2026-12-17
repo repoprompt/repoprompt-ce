@@ -156,6 +156,7 @@ extension AgentSessionLinkExecutionRuntime {
                   agentSessionLinkObserverEndpoint(tabID: $0)
               }), session.parentSessionID == nil, session.runState == .running, !session.terminalCommitInProgress,
               session.hasLoadedPersistedState,
+              let admission = origin.wakeAdmission, admission.stopFence.permitsStart(of: session),
               let command = admit(endpoint: endpoint), command.writer.session === session, command.isCurrent,
               settings.allowsSelfWakeConfiguration(),
               ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake)
@@ -170,11 +171,15 @@ extension AgentSessionLinkExecutionRuntime {
             )
         }
         let changed: [String: Value]
-        if patch.changesAutoWake, bridge.overseerBootstrapState(for: endpoint)?.activation == nil {
+        if !patch.changesAutoWake {
+            changed = mutate()
+        } else if let activation = admission.activation {
+            guard bridge.overseerBootstrapState(for: endpoint)?.activation == activation else { return nil }
+            changed = mutate()
+        } else {
+            // A later activation cannot replace the sampled grant after revocation.
             guard let committed = outbound?.withLiveGrant(mutate) else { return nil }
             changed = committed
-        } else {
-            changed = mutate()
         }
         publishWakeSettings(changed, for: endpoint, session: session, owner: command.writer.scope)
         if changed["auto_wake_on_updates"] != nil {

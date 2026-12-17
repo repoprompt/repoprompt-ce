@@ -64,6 +64,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private static let enabledKey = "RepoPrompt.remote.gatewayEnabled"
     private static let defaultAuthorityKey = "RepoPrompt.remote.defaultAuthority"
 
+    /// Lightweight opt-in check that avoids instantiating Keychain or ServiceManagement
+    /// state on cold launch when Remote is disabled.
+    static func isEnabledInDefaults(_ defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: enabledKey)
+    }
+
     private weak var windowStatesManager: WindowStatesManager?
     // Each service owns its device's staged uploads, including quota and expiry.
     private var controlServices: [String: WindowRemoteAgentControlService] = [:]
@@ -71,7 +77,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private let workspacePresentation = RemoteWorkspacePresentationController()
     private let defaults: UserDefaults
     private let pairingManager: RemotePairingManager
-    private let irohIdentityStore = RemoteIrohIdentityStore()
+    private let irohIdentityStore: RemoteIrohIdentityStore
     let availabilityController = RemoteAvailabilityController()
     private let replayBuffer = RemoteEventReplayBuffer(capacity: 512)
     private let transcriptRevisionTracker = RemoteTranscriptRevisionTracker()
@@ -108,7 +114,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         self.init(pairingManager: RemotePairingManager(), defaults: .standard)
     }
 
-    init(pairingManager: RemotePairingManager, defaults: UserDefaults) {
+    init(
+        pairingManager: RemotePairingManager,
+        defaults: UserDefaults,
+        irohIdentityStore: RemoteIrohIdentityStore = RemoteIrohIdentityStore()
+    ) {
+        self.irohIdentityStore = irohIdentityStore
         self.pairingManager = pairingManager
         self.defaults = defaults
         isEnabled = defaults.bool(forKey: Self.enabledKey)
@@ -121,15 +132,22 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         refreshPairingStatus()
     }
 
-    func configure(windowStatesManager: WindowStatesManager) {
+    @discardableResult
+    func configure(windowStatesManager: WindowStatesManager) -> Task<Void, Never>? {
+        guard !windowStatesManager.isTerminating else { return nil }
         if self.windowStatesManager !== windowStatesManager {
             retainControlServices(for: [])
             self.windowStatesManager = windowStatesManager
         }
-        if isEnabled, !isRunning {
-            Task { [weak self] in
-                try? await self?.start()
-            }
+        guard isEnabled, !isRunning, !isStarting else { return nil }
+        // A stop keeps the user's opt-in, but invalidates even a start which hasn't run yet.
+        let generation = irohGeneration
+        return Task { [weak self, weak windowStatesManager] in
+            guard let self, let windowStatesManager, !windowStatesManager.isTerminating,
+                  self.windowStatesManager === windowStatesManager, irohGeneration == generation,
+                  !Task.isCancelled
+            else { return }
+            try? await start()
         }
     }
 
@@ -210,7 +228,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
     func start() async throws {
         guard isEnabled, !isRunning, !isStarting else { return }
-        guard windowStatesManager != nil else { throw RemoteGatewayError.configurationUnavailable }
+        guard windowStatesManager?.isTerminating == false else { throw RemoteGatewayError.configurationUnavailable }
 
         isStarting = true
         irohGeneration &+= 1

@@ -11,6 +11,9 @@ extension WorkspaceManagerViewModel {
         var name: String?
         var pinned: Bool?
         var order: Int?
+        // A clear must replay as nil. An untouched colour belongs to the projection.
+        var editsColor = false
+        var color: String?
 
         func accepts(_ tab: ComposeTabState) -> Bool {
             if let sessionID { return sessionID == tab.activeAgentSessionID }
@@ -19,11 +22,13 @@ extension WorkspaceManagerViewModel {
 
         func matches(_ tab: ComposeTabState) -> Bool {
             (name == nil || name == tab.name)
+                && (!editsColor || color == tab.color)
                 && (pinned == nil || (pinned == tab.isPinned && order == tab.pinnedOrder))
         }
 
         func apply(to tab: inout ComposeTabState) {
             if let name { tab.name = name }
+            if editsColor { tab.color = color }
             if let pinned {
                 tab.isPinned = pinned
                 tab.pinnedOrder = order
@@ -35,10 +40,15 @@ extension WorkspaceManagerViewModel {
         let key = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
         guard previous.isForegroundAgentDraft || pendingDraftPresentations[key] != nil else { return }
         let pinChanged = previous.isPinned != tab.isPinned || previous.pinnedOrder != tab.pinnedOrder
-        guard pinChanged || previous.name != tab.name else { return }
+        let colorChanged = previous.color != tab.color
+        guard pinChanged || colorChanged || previous.name != tab.name else { return }
         var edit = pendingDraftPresentations[key] ?? DraftPresentationEdit()
         edit.revision = UUID()
         if previous.name != tab.name { edit.name = tab.name }
+        if colorChanged {
+            edit.editsColor = true
+            edit.color = tab.color
+        }
         if pinChanged {
             edit.pinned = tab.isPinned
             edit.order = tab.pinnedOrder

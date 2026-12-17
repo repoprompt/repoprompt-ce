@@ -46,31 +46,6 @@ package enum MCPDomainSessionAdminToolDefinition {
     private static let openWorkspaceGuide = "- `open_workspace`: pass either `workspace_id` or `folder_path`. Reuses a window or opens a new one without switching yours. Creates a saved workspace for an unmatched folder. For multiple matches, retry with a candidate UUID. Requires one-time approval unless Overseer Full Access is on."
     private static let openWorkspaceParameter = " [open_workspace] Alias for workspace_id."
 
-    /// Session Admin uses grouped descriptions such as [bulk ops]. Those
-    /// headings are prose, so the generic per-operation tag filter is lossy.
-    package static let independentOperations = implementedOperations.subtracting(["open_workspace"])
-
-    package static func withoutWorkspaceOpen(_ source: MCPDomainToolDefinition) -> MCPDomainToolDefinition {
-        guard case var .object(schema) = source.inputSchema,
-              case var .object(properties)? = schema["properties"],
-              case var .object(op)? = properties["op"],
-              let operations = op["enum"]?.arrayValue else { return source }
-        op["enum"] = .array(operations.filter { $0 != .string("open_workspace") })
-        properties["op"] = .object(op)
-        properties["workspace_id"] = nil
-        properties["folder_path"] = nil
-        if case var .object(workspace)? = properties["workspace"], let text = workspace["description"]?.stringValue {
-            workspace["description"] = .string(text.replacingOccurrences(of: openWorkspaceParameter, with: ""))
-            properties["workspace"] = .object(workspace)
-        }
-        schema["properties"] = .object(properties)
-        return .init(
-            name: source.name,
-            description: source.description.replacingOccurrences(of: openWorkspaceGuide + "\n\n", with: ""),
-            inputSchema: .object(schema), annotations: source.annotations, isEnabledByDefault: source.isEnabledByDefault
-        )
-    }
-
     package static let definition = MCPDomainToolDefinition(
         name: MCPWindowToolName.sessionAdmin,
         description: """

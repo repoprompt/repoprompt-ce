@@ -52,7 +52,6 @@ Require:
 - Fix ownership and isolation causes; never silence diagnostics with blind annotations.
 - Every `await` inside an actor is a reentrancy boundary; continuations must resume exactly once across success, failure, and cancellation.
 - Keep proven locks/queues unless there is a demonstrated defect.
-- Never launch, relaunch, or stop the visible app without immediate explicit user approval.
 
 ## Handoff
 Report active compiler/package settings, baseline command/ticket, diagnostic delta, completed vs. remaining phases, escape-hatch changes, validation evidence, blockers, and non-goals.

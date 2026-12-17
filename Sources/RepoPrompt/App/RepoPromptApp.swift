@@ -178,13 +178,7 @@ struct RepoPromptSwiftUIApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             UpdateMenu(sparkleManager: appDelegate.sparkleManager)
-            CommandCenterCommands()
-
-            CommandGroup(before: .windowList) {
-                Button("MCP Connections…") {
-                    MCPBackgroundModeCoordinator.shared.showConnectionsDashboard()
-                }
-            }
+            WindowMenuCommands()
 
             // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
             MainWindowCommands(
@@ -223,7 +217,7 @@ struct RepoPromptSwiftUIApp: App {
         }
         .handlesExternalEvents(matching: [])
         .defaultSize(width: 1050, height: 700)
-        // CommandCenterCommands supplies the remappable menu entry, not a second native command.
+        // WindowMenuCommands supplies the remappable menu entry.
         .commandsRemoved()
     }
 }

@@ -16,16 +16,18 @@ Use the coordinated developer daemon (`AGENTS.md`). If a job reports `global-wai
 Before closing a phase or switching a target from `.v5` to `.v6`:
 
 1. Confirm target-level `.swiftLanguageMode(.v6)` flags apply cleanly in SwiftPM and `make xcode-validate` if `Package.swift` changed.
-2. Run:
+2. Run the affected boundary checks (avoid running unrelated full suites on a cold build — hosted CI runs the full sharded suite):
 
 ```bash
-make dev-format   # only if formatting changes are intended
 make dev-lint
-make dev-test
-make dev-provider-test
 make guardrails
+# plus the affected target's tests and owning product build:
+# make dev-test MODULE=<Target>Tests     (app-free targets)
+# make dev-test FILTER=<AffectedSuites>  (root app suites)
+# make dev-provider-test                 (only if Packages/RepoPromptAgentProviders changed)
+# make dev-swift-build PRODUCT=<RepoPrompt|repoprompt-mcp>
 ```
 
-3. Add `make dev-build` when packaging or assembled-app behavior changed; add non-disruptive `make dev-smoke` for MCP/Agent Mode/CLI changes when a CE debug app is already running. Launching, relaunching, or stopping the visible app requires immediate explicit user approval.
+3. Run `make dev-build` for packaging or assembled-app changes. For MCP, CLI or Agent Mode changes, use `make dev-smoke` with a current running CE debug app or `make dev-smoke-launch` when a fresh debug build is needed.
 4. Review public API/`Sendable` changes and verify every new escape hatch has a documented invariant and removal condition.
 5. Run `.agents/skills/rpce-contribution-check/scripts/preflight.sh commit` before committing and `push` before pushing.

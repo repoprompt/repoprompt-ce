@@ -55,7 +55,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
         let attempt = session.beginRunAttempt(source: "test.self-wake")
         session.runState = .running
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: tabID)
-        fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+        fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID, wakeAdmission: .init(session: session))
         fixture.resolvedEndpoint = endpoint
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -87,12 +87,12 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
         let disconnected = try await service.configureWake(args: ["keep_alive_enabled": .bool(false)], settings: settings)
         XCTAssertEqual(disconnected, off)
         fixture.wakeRouteCurrent = true
-        fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: UUID())
+        fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: UUID(), wakeAdmission: .init(session: session))
         let stale = try await service.configureWake(args: ["keep_alive_enabled": .bool(false)], settings: settings)
         XCTAssertEqual(stale, off)
         XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
         #if DEBUG
-            fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+            fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID, wakeAdmission: .init(session: session))
             let authority = DomainAgentSessionLinkAuthority(identity: .init(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
@@ -124,6 +124,31 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
             XCTAssertTrue(reachedBoundary)
             XCTAssertEqual(revoked, off)
             XCTAssertEqual(session.oversight.autoWakeOnUpdates, oldAutoWake)
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+
+            var optingOut = service
+            optingOut.testBeforeWakeMutation = { settings.setAllowsSelfWakeConfiguration(false) }
+            let afterOptOut = try await optingOut.configureWake(args: ["keep_alive_enabled": .bool(false)], settings: settings)
+            XCTAssertEqual(afterOptOut, off)
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+            settings.setAllowsSelfWakeConfiguration(true)
+
+            // Claiming Stop and finishing cleanup are separate turns. Neither the
+            // outstanding claim nor its later release can revive this tool call.
+            let binding = try XCTUnwrap(session.persistentSessionBindingIdentity)
+            let stopID = UUID()
+            var stoppedService = service
+            stoppedService.testBeforeWakeMutation = {
+                XCTAssertTrue(session.stopState.claimManagedStop(id: stopID, binding: binding))
+            }
+            let disable: [String: Value] = ["keep_alive_enabled": .bool(false)]
+            let duringStop = try await stoppedService.configureWake(args: disable, settings: settings)
+            XCTAssertEqual(duringStop, off)
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+            session.stopState.invalidateScheduledStarts()
+            XCTAssertTrue(session.stopState.releaseManagedStop(id: stopID, binding: binding))
+            let afterStop = try await service.configureWake(args: disable, settings: settings)
+            XCTAssertEqual(afterStop, off)
             XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
         #endif
     }
@@ -271,7 +296,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
 
                     GlobalSettingsStore.shared.updateAgentModeScalar(commit: false) { $0.allowsSelfWakeConfiguration = true }
                     let service = window.mcpServer.agentSelfToolService(route: window.mcpServer.routeResources)
-                    let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+                    let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID, wakeAdmission: .init(session: session))
                     let invocation = ToolInvocationContext(
                         origin: .network, invocationID: UUID(), requestID: nil, toolName: MCPWindowToolName.selfConfigureWake,
                         metadata: .init(connectionID: connectionID, clientName: clientName, windowID: window.windowID),
@@ -295,10 +320,29 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                     XCTAssertTrue(session.oversight.routineWakeIntervalEnabled)
                     XCTAssertEqual(session.oversight.routineWakeIntervalSeconds, 300)
 
-                    // Revoking the shared outbound grant refuses further Auto-wake writes while Keep-alive still works.
-                    _ = await sharedAuthority.revoke(
-                        linkID: activated.grant.id, generation: activated.grant.generation, reason: .userRequested
-                    )
+                    // The user activates the same endpoint after removing the grant
+                    // sampled by a pending request. Only a fresh call may use it.
+                    let activation = AgentSessionOverseerActivation(endpoint: endpoint, token: UUID())
+                    var revokingService = service
+                    revokingService.testBeforeWakeMutation = {
+                        _ = await sharedAuthority.revoke(
+                            linkID: activated.grant.id, generation: activated.grant.generation, reason: .userRequested
+                        )
+                        session.oversight.overseerActivation = activation
+                    }
+                    let originalKeepAlive = session.oversight.periodicIdleWakeEnabled
+                    let stale: Value = try await MCPInvocationContextBridge.withInvocation(invocation) {
+                        try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                            try await revokingService.configureWake(args: [
+                                "auto_wake_on_updates": .bool(false), "keep_alive_enabled": .bool(!originalKeepAlive)
+                            ])
+                        }
+                    }
+                    XCTAssertEqual(AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint)?.activation, activation)
+                    XCTAssertEqual(stale.objectValue?["result"], .string("not_allowed"))
+                    XCTAssertTrue(session.oversight.autoWakeOnUpdates)
+                    XCTAssertEqual(session.oversight.periodicIdleWakeEnabled, originalKeepAlive)
+                    session.oversight.overseerActivation = nil
                     activatedGrant = nil
                     let deniedAutoWake: Value = try await MCPInvocationContextBridge.withInvocation(invocation) {
                         try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
@@ -500,7 +544,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                     session.parentSessionID = nil
 
                     // 2. Top-level Keep-alive change through the live independent host and current catalog route token succeeds.
-                    let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+                    let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID, wakeAdmission: .init(session: session))
                     let liveInvocation = ToolInvocationContext(
                         origin: .network, invocationID: UUID(), requestID: nil, toolName: MCPWindowToolName.selfConfigureWake,
                         metadata: .init(connectionID: connectionID, clientName: clientName, windowID: host.routeID),

@@ -7,6 +7,69 @@ import XCTest
 
 @MainActor
 final class WindowStateTabbingTests: XCTestCase {
+    func testShortcutReconciliationIgnoresWindowAndDetachedMenuChurnAndUsesLatestFileMenu() async {
+        let center = NotificationCenter()
+        let main = NSMenu(), windows = NSMenu(), file = NSMenu()
+        main.addItem(withTitle: "Window", action: nil, keyEquivalent: "").submenu = windows
+        let fileItem = main.addItem(withTitle: "File", action: nil, keyEquivalent: "")
+        fileItem.submenu = file
+        func closeItem(in menu: NSMenu) -> NSMenuItem {
+            let item = menu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            item.keyEquivalentModifierMask = .command
+            return item
+        }
+        let native = closeItem(in: windows)
+        let original = closeItem(in: file)
+        var reads = 0
+        let adapter = ManagedCloseMenuShortcut(notifications: center) {
+            reads += 1
+            return (main, windows)
+        }
+        defer { withExtendedLifetime(adapter) {} }
+        center.post(name: NSMenu.didBeginTrackingNotification, object: windows)
+        center.post(name: NSMenu.didChangeItemNotification, object: NSMenu())
+        await nextMenuTurn()
+        XCTAssertEqual(original.keyEquivalent, "w")
+
+        reads = 0
+        let replacement = NSMenu()
+        let current = closeItem(in: replacement)
+        for _ in 0 ..< 10 {
+            center.post(name: NSMenu.didChangeItemNotification, object: replacement)
+        }
+        fileItem.submenu = replacement
+        await nextMenuTurn()
+        XCTAssertEqual(reads, 1, "One deferred lookup for the burst")
+        XCTAssertEqual(current.keyEquivalent, "")
+        XCTAssertEqual(original.keyEquivalent, "w")
+        XCTAssertEqual(native.keyEquivalent, "w")
+    }
+
+    func testWindowCommandVisibilityPublishesOnlyEffectiveChanges() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Menu-\(UUID()).json")
+        let settings = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        settings.setExperimentalCommandCenter(false, commit: false)
+        let display = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
+        let item = CommandCenterMenuItem(settings: settings, display: display)
+        var changes: [String?] = []
+        let observation = item.$title.sink { changes.append($0) }
+        defer { observation.cancel() }
+        settings.setMCPAutoStart(!settings.mcpAutoStart(), commit: false)
+        await nextMenuTurn()
+        XCTAssertEqual(changes, [nil])
+        settings.setExperimentalCommandCenter(true, commit: false)
+        await nextMenuTurn()
+        settings.setExperimentalCommandCenter(false, commit: false)
+        await nextMenuTurn()
+        XCTAssertEqual(changes, [nil, display.title("Command Center", for: .showCommandCenter), nil])
+    }
+
+    private func nextMenuTurn() async {
+        await withCheckedContinuation { continuation in
+            RunLoop.main.perform(inModes: [.default]) { continuation.resume() }
+        }
+    }
+
     func testAttachedMainWindowsShareAutomaticTabbingIdentity() async {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -67,6 +130,60 @@ final class WindowStatesManagerObservationScopeTests: XCTestCase {
     func testWorkspaceCommandsDoNotObserveWindowStatesManager() {
         let commands = WorkspaceCommands(windowStatesManager: WindowStatesManager.shared)
         XCTAssertEqual(observingManagerWrapperLabels(in: commands), [])
+    }
+
+    func testWindowNotificationRouterDeliversTargetedNotificationsAndCleansUpOnUninstall() async {
+        let tempSessionURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("startup-router-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
+        let router = WindowNotificationRouter()
+        let windowState = WindowState(
+            windowStatesManager: manager,
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        defer { try? FileManager.default.removeItem(at: tempSessionURL) }
+
+        var createPresetHits = 0
+        var restartHits = 0
+        router.install(
+            windowState: windowState,
+            onShowWizard: {},
+            onShowMCPPopover: {},
+            onShowCreatePresetSheet: { createPresetHits += 1 },
+            onShowMCPStatusSheet: {},
+            onShowRecommendationWizard: {},
+            onAppWillRestartForUpdate: { restartHits += 1 }
+        )
+
+        NotificationCenter.default.post(
+            name: .showCreatePresetSheet,
+            object: nil,
+            userInfo: ["windowID": windowState.windowID + 999]
+        )
+        XCTAssertEqual(createPresetHits, 0)
+
+        NotificationCenter.default.post(
+            name: .showCreatePresetSheet,
+            object: nil,
+            userInfo: ["windowID": windowState.windowID]
+        )
+        XCTAssertEqual(createPresetHits, 1)
+
+        NotificationCenter.default.post(name: .appWillRestartForUpdate, object: nil)
+        XCTAssertEqual(restartHits, 1)
+
+        router.uninstall()
+        NotificationCenter.default.post(
+            name: .showCreatePresetSheet,
+            object: nil,
+            userInfo: ["windowID": windowState.windowID]
+        )
+        NotificationCenter.default.post(name: .appWillRestartForUpdate, object: nil)
+        XCTAssertEqual(createPresetHits, 1)
+        XCTAssertEqual(restartHits, 1)
+        windowState.beginClose()
+        await windowState.tearDown()
     }
 
     func testRegisteringWindowPublishesManagerChangeOnce() async throws {

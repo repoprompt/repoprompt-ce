@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptFoundation
 
 private enum DomainWorkspaceModelEncoder {
     static func encode(_ workspace: WorkspaceModel) throws -> Data {
@@ -38,30 +39,94 @@ actor WorkspaceDocumentPreparation {
         let wasOnMainThread: Bool
     }
 
-    func decode(_ records: [DomainWorkspaceSnapshot]) throws -> Catalog {
+    private nonisolated static func currentIsMainThread() -> Bool {
+        Thread.isMainThread
+    }
+
+    private let decodeMutex: AsyncMutex
+
+    init(decodeMutex: AsyncMutex = AsyncMutex()) {
+        self.decodeMutex = decodeMutex
+    }
+
+    func decode(_ records: [DomainWorkspaceSnapshot]) async throws -> Catalog {
+        // The actor can admit another window while awaiting child tasks. Share one
+        // batch slot across the subscriptions that use this process-wide cache.
+        try await decodeMutex.withLock {
+            try await self.decodeBatch(records)
+        }
+    }
+
+    private func decodeBatch(_ records: [DomainWorkspaceSnapshot]) async throws -> Catalog {
         #if DEBUG
             let start = AgentModePerfDiagnostics.timestampMSIfEnabled()
         #endif
         var models: [UUID: WorkspaceModel] = [:]
         var failedIDs: Set<UUID> = []
-        for record in records {
-            try Task.checkCancellation()
-            do {
-                models[record.document.workspaceID] = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
-            } catch {
-                failedIDs.insert(record.document.workspaceID)
+        if records.count <= 2 {
+            for record in records {
+                try Task.checkCancellation()
+                do {
+                    models[record.document.workspaceID] = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
+                } catch {
+                    failedIDs.insert(record.document.workspaceID)
+                }
+            }
+        } else {
+            // Decode independent workspace documents across a bounded worker pool so
+            // large workspace corpora scale across CPU cores without starving UI layout.
+            let workerCount = min(
+                records.count,
+                min(max(2, ProcessInfo.processInfo.activeProcessorCount / 2), 6)
+            )
+            models.reserveCapacity(records.count)
+            try await withThrowingTaskGroup(
+                of: (models: [(Int, WorkspaceModel)], failedIDs: [UUID]).self
+            ) { group in
+                for workerIndex in 0 ..< workerCount {
+                    group.addTask {
+                        var localModels: [(Int, WorkspaceModel)] = []
+                        var localFailed: [UUID] = []
+                        var index = workerIndex
+                        while index < records.count {
+                            try Task.checkCancellation()
+                            let record = records[index]
+                            do {
+                                let decoded = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
+                                localModels.append((index, decoded))
+                            } catch {
+                                localFailed.append(record.document.workspaceID)
+                            }
+                            index += workerCount
+                        }
+                        return (localModels, localFailed)
+                    }
+                }
+                // Preserve the serial path's last successful record for a repeated ID,
+                // independent of which worker finishes first.
+                var selectedIndices: [UUID: Int] = [:]
+                for try await partial in group {
+                    for (index, model) in partial.models {
+                        let id = records[index].document.workspaceID
+                        guard index > (selectedIndices[id] ?? -1) else { continue }
+                        selectedIndices[id] = index
+                        models[id] = model
+                    }
+                    failedIDs.formUnion(partial.failedIDs)
+                }
             }
         }
         try Task.checkCancellation()
+        let isMainThread = Self.currentIsMainThread()
         #if DEBUG
             AgentModePerfDiagnostics.durationEvent("workspace.prepare.decode", startMS: start, fields: [
                 "recordCount": String(records.count),
                 "inputBytes": String(records.reduce(0) { $0 + $1.document.documentBytes.count }),
                 "failedCount": String(failedIDs.count),
-                "onMainThread": String(Thread.isMainThread)
+                "onMainThread": String(isMainThread)
             ])
         #endif
-        return Catalog(models: models, failedIDs: failedIDs, wasOnMainThread: Thread.isMainThread)
+        return Catalog(models: models, failedIDs: failedIDs, wasOnMainThread: isMainThread)
     }
 
     func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {

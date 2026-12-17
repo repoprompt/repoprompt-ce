@@ -14,7 +14,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
             readers.signal()
         }
         let captured = await Task.detached {
-            CLIEnvironmentCache.test_captureEnvironment(
+            await CLIEnvironmentCache.test_captureEnvironment(
                 arguments: ["-c", "printf 'FIRST=one\\nVALUE=two=three\\nLAST=complete'; printf 'diagnostic\\n' >&2"],
                 beforeStdoutRead: { readers.wait() },
                 beforeStderrRead: { readers.wait() },
@@ -39,7 +39,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         defer { reader.signal() }
         let capture = Task.detached {
             defer { finished.fulfill() }
-            return CLIEnvironmentCache.test_captureEnvironment(
+            return await CLIEnvironmentCache.test_captureEnvironment(
                 arguments: ["-c", "printf 'COMPLETE=yes\\n'; printf 'diagnostic\\n' >&2"],
                 beforeStderrRead: {
                     stderrEntered.fulfill()
@@ -76,7 +76,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         }
         let capture = Task.detached {
             defer { finished.fulfill() }
-            return CLIEnvironmentCache.test_captureEnvironment(
+            return await CLIEnvironmentCache.test_captureEnvironment(
                 shell: "/nonexistent-repoprompt-shell-\(UUID().uuidString)",
                 arguments: [],
                 beforeStdoutRead: beforeRead,
@@ -126,7 +126,7 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         let exited = expectation(description: "shell exited before draining")
         defer { drain.signal() }
         let capture = Task.detached {
-            CLIEnvironmentCache.test_captureEnvironment(
+            await CLIEnvironmentCache.test_captureEnvironment(
                 arguments: ["-c", "printf 'COMPLETE=yes\\n'"],
                 beforeDrain: {
                     exited.fulfill()
@@ -140,5 +140,78 @@ final class CLIEnvironmentCaptureTests: XCTestCase {
         drain.signal()
         let captured = await capture.value
         XCTAssertNil(captured)
+    }
+
+    func testSlowCapturesDoNotStarveCooperativePool() async {
+        // Launch more slow subprocess captures than cooperative worker threads;
+        // independent async tasks must still make immediate forward progress.
+        let captureCount = max(8, ProcessInfo.processInfo.activeProcessorCount + 2)
+        let running = expectation(description: "Every capture launched its own child")
+        running.expectedFulfillmentCount = captureCount
+        let captures: [Task<[String: String]?, Never>] = (0 ..< captureCount).map { _ in
+            Task.detached(priority: .userInitiated) {
+                await CLIEnvironmentCache.test_captureEnvironment(
+                    shell: "/bin/sleep",
+                    arguments: ["30"],
+                    timeout: 30,
+                    onProcessStarted: { running.fulfill() }
+                )
+            }
+        }
+        await fulfillment(of: [running], timeout: 10)
+
+        let start = ContinuousClock.now
+        let completedProbeCount = await withTaskGroup(of: Int.self) { group in
+            for index in 0 ..< captureCount {
+                group.addTask(priority: .userInitiated) {
+                    await Task.yield()
+                    return index
+                }
+            }
+            var count = 0
+            for await _ in group {
+                count += 1
+            }
+            return count
+        }
+        let elapsed = start.duration(to: ContinuousClock.now)
+
+        for task in captures {
+            task.cancel()
+        }
+        for task in captures {
+            let result = await task.value
+            XCTAssertNil(result)
+        }
+        XCTAssertEqual(completedProbeCount, captureCount)
+        XCTAssertLessThan(
+            elapsed,
+            .seconds(2),
+            "Slow CLIEnvironmentCache captures must not block Swift's cooperative thread pool"
+        )
+    }
+
+    func testCancellationWhileProcessIsRunningTerminatesPromptly() async {
+        let running = expectation(description: "Capture launched its child")
+        let capture = Task.detached(priority: .userInitiated) {
+            await CLIEnvironmentCache.test_captureEnvironment(
+                shell: "/bin/sleep",
+                arguments: ["30"],
+                timeout: 30,
+                onProcessStarted: { running.fulfill() }
+            )
+        }
+        await fulfillment(of: [running], timeout: 5)
+        let start = ContinuousClock.now
+        capture.cancel()
+        let captured = await capture.value
+        let elapsed = start.duration(to: ContinuousClock.now)
+
+        XCTAssertNil(captured)
+        XCTAssertLessThan(
+            elapsed,
+            .seconds(2),
+            "Cancelling an in-flight shell capture must return promptly instead of waiting for timeout"
+        )
     }
 }

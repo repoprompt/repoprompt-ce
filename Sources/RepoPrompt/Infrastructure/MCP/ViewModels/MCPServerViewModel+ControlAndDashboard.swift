@@ -983,7 +983,10 @@ extension MCPServerViewModel {
                                                      let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: context.tabID),
                                                      endpoint.sessionID == sessionID, endpoint.workspaceID == context.workspaceID
         {
-            .init(endpoint: endpoint, runID: runID, runAttemptID: ownership.attemptID)
+            .init(
+                endpoint: endpoint, runID: runID, runAttemptID: ownership.attemptID,
+                wakeAdmission: .init(session: session)
+            )
         } else { nil }
         let shouldTrackActiveTool = await shouldTrackActiveTool(for: metadata)
         let executionRunID = modelOnly ? modelRoute?.runID

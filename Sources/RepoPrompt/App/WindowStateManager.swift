@@ -254,9 +254,23 @@ class WindowStatesManager: ObservableObject {
         return manager
     }()
 
-    /// One gateway per application window catalog. Lazy ownership keeps Remote
-    /// credentials and availability services out of ordinary window/test setup.
-    lazy var remoteGatewayController = RemoteGatewayController()
+    /// One gateway per application window catalog. Truly lazy backing keeps Remote
+    /// Keychain and ServiceManagement work out of cold launch, ordinary tests, and
+    /// shutdown paths whenever Remote is disabled.
+    private var _remoteGatewayController: RemoteGatewayController?
+    var remoteGatewayController: RemoteGatewayController {
+        if let existing = _remoteGatewayController {
+            return existing
+        }
+        let controller = RemoteGatewayController()
+        _remoteGatewayController = controller
+        return controller
+    }
+
+    /// Returns the Remote gateway controller only if it was already instantiated.
+    var initializedRemoteGatewayController: RemoteGatewayController? {
+        _remoteGatewayController
+    }
 
     /// App-global bundled router registry plus shared backend credential/readiness authorities.
     let modelRouterRuntime = AgentTaskRouterRuntime()
@@ -454,6 +468,7 @@ class WindowStatesManager: ObservableObject {
               GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
               let session = shared.agentSessionLinkCatalogSession(for: endpoint),
               session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
+              !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
               session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration else { return false }
         return session.parentSessionID == nil
     }
@@ -1867,6 +1882,7 @@ extension WindowStatesManager: SettingsProviderRuntimeHost {
     }
 
     func configureRemoteGateway() {
+        guard !isTerminating else { return }
         remoteGatewayController.configure(windowStatesManager: self)
     }
 }

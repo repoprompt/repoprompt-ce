@@ -546,6 +546,18 @@ final actor ServerController: ObservableObject {
     }
 
     private func performStart(generation: UInt64) async throws {
+        // A bootstrap can be superseded while suspended. Keep its bounded activity
+        // independent of the running listener's assertion, and allow idle sleep.
+        let bootstrap = Task {
+            guard !Task.isCancelled else { return }
+            let activity = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Register MCP services"
+            )
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            try? await Task.sleep(for: .seconds(15))
+        }
+        defer { bootstrap.cancel() }
         do {
             try await globalRegistrationOperation()
             try requireCurrentStart(generation)

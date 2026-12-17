@@ -612,8 +612,21 @@ extension WorkspaceFileContextStore {
         }
 
         let runtime: CodeMapArtifactRuntime
+        let runtimeProvider = codemapRuntimeProvider
         do {
-            runtime = try codemapRuntimeProvider()
+            // CodeMapArtifactRuntime initialization performs synchronous filesystem/flock setup.
+            // Run it off the WorkspaceFileContextStore actor and off Swift's cooperative pool so
+            // root catalog hydration and sidebar/session restoration can never stall on it.
+            runtime = try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        let resolved = try runtimeProvider()
+                        continuation.resume(returning: resolved)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
         } catch {
             let disposition = CodemapSetupDisposition.unavailable(.runtimeFailure)
             publishCodemapSetupDisposition(disposition, authority: authority)

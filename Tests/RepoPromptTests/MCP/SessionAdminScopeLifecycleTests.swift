@@ -2097,7 +2097,7 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
         }
     }
 
-    func testIndependentScopeStatusDoesNotOfferAWindowOperation() async throws {
+    func testScopeStatusOmitsWorkspaceOpenWithoutHandler() async throws {
         let fixture = Fixture()
         let endpoint = fixture.makeEndpoint(session: UUID())
         var service = fixture.service
@@ -2107,6 +2107,34 @@ final class SessionAdminScopeLifecycleTests: XCTestCase {
             .compactMap { $0.objectValue?["op"]?.stringValue }
         XCTAssertTrue(operations.contains("link"))
         XCTAssertFalse(operations.contains("open_workspace"))
+    }
+
+    func testIndependentWorkspaceOpenRequiresCanonicalCallerAndNeverFallsBackToWindow() async throws {
+        let fixture = Fixture()
+        let endpoint = fixture.makeEndpoint(session: UUID())
+        fixture.endpoint = fixture.makeEndpoint(session: UUID())
+        var service = fixture.service
+        service.resolveCanonicalObserverEndpoint = { _ in endpoint }
+        let id = UUID()
+        let args: [String: Value] = ["op": .string("open_workspace"), "workspace_id": .string(id.uuidString)]
+        var calls = 0
+        service.openWorkspace = { selector, caller, window, _ in
+            calls += 1
+            XCTAssertEqual(selector, .id(id))
+            XCTAssertEqual(caller, endpoint)
+            XCTAssertNil(window)
+            return .object(["status": .string("opened")])
+        }
+        let status = try await service.execute(args: ["op": .string("scope_status")])
+        let operations = try XCTUnwrap(status.objectValue?["operation_catalog"]?.arrayValue)
+        XCTAssertTrue(operations.contains { $0.objectValue?["op"] == .string("open_workspace") })
+        _ = try await service.execute(args: args)
+        service.resolveCanonicalObserverEndpoint = { _ in nil }
+        do {
+            _ = try await service.execute(args: args)
+            XCTFail("A missing canonical writer must fail closed")
+        } catch is MCPError {}
+        XCTAssertEqual(calls, 1)
     }
 
     func testOpenWorkspaceRequiresExactlyOneSelectorAndRejectsSiblingOperationArguments() async throws {

@@ -703,10 +703,15 @@ package enum SecureStorageIdentityMigrationBootstrap {
     static let successorUnsupportedPhaseMessage =
         "Update installation is paused because this build has an unsupported secure credential migration configuration."
     static let successorMissingBridgeMessage =
-        "Update installation is paused because this Mac's credentials have not finished migrating from the previous RepoPrompt CE version. Open the previous RepoPrompt CE version to complete credential migration, then relaunch this app. Your existing credentials were not deleted."
+        "Update installation is paused because this Mac's credentials have not finished migrating from the previous RepoPrompt CE version. Open the previous RepoPrompt CE version to finish migration. Check Legacy secure storage repair in Settings for older credentials before returning to this app. Your credentials were not deleted."
+    static let successorUnresolvedMigrationMessage =
+        "Secure storage and update installation are paused. This Mac has migration records without a readable journal. Contact RepoPrompt CE support before opening an earlier version or changing any Keychain items."
 
-    /// Pure phase gate for a successor-identity launch. Returns nil when bridge
-    /// activation may proceed, or the stable blocked guidance otherwise.
+    enum SuccessorActivationError: Error {
+        case conflictingCredentialStores
+    }
+
+    /// Phase gate for a successor launch without a committed bridge.
     static func successorBlockedMessage(forPhase phase: Phase?) -> String? {
         switch phase {
         case .disabled:
@@ -784,16 +789,101 @@ package enum SecureStorageIdentityMigrationBootstrap {
                 prepareLegacyBridge(bundle: bundle)
             }
         case .successorOfficialDeveloperID:
-            let blockedMessage = successorBlockedMessage(forPhase: phase) ?? successorMissingBridgeMessage
-            recordDiagnostic(
-                stage: "configuration",
-                outcome: .blocked,
-                bundle: bundle,
-                domain: domain
-            )
-            blockOfficialStorageAndUpdates(blockedMessage)
+            prepareSuccessorStorage(bundle: bundle, phase: phase, committedOutcome: committedOutcome)
         case .localSelfSigned, .appleDevelopmentDebug, .ephemeral:
             return
+        }
+    }
+
+    enum SuccessorStorageDecision: Equatable {
+        case invalidConfiguration(String)
+        case standalone
+        case needsPreparer
+        case unresolvedMigration
+        case conflict
+    }
+
+    static func successorStorageDecision(
+        phase: Phase?,
+        after outcome: SecureStorageIdentityMigrationCommittedStartupOutcome,
+        legacyFootprint: () throws -> KeychainService.LegacyMigrationFootprint,
+        hasSuccessorCredentials: () throws -> Bool
+    ) rethrows -> SuccessorStorageDecision {
+        if let message = successorBlockedMessage(forPhase: phase) {
+            return .invalidConfiguration(message)
+        }
+        let recovery: SuccessorStorageDecision
+        switch outcome {
+        case .absent:
+            switch try legacyFootprint() {
+            case .absent:
+                return .standalone
+            case .legacyCredentials:
+                recovery = .needsPreparer
+            case .unresolvedMigration:
+                recovery = .unresolvedMigration
+            }
+        case .preparing:
+            recovery = .needsPreparer
+        case .activated, .blocked:
+            // These are terminal in prepareIfConfigured. Never fall back to
+            // standalone storage or the preparer if called after resolution.
+            return .unresolvedMigration
+        }
+        return try hasSuccessorCredentials() ? .conflict : recovery
+    }
+
+    private static func blockSuccessorStorageConflict(bundle: Bundle) {
+        recordDiagnostic(
+            stage: "successor-storage-conflict",
+            outcome: .blocked,
+            bundle: bundle,
+            domain: .successorOfficialDeveloperID
+        )
+        blockOfficialStorageAndUpdates(
+            "Update installation is paused because this Mac has both legacy migration data and standalone RepoPrompt CE credentials. Contact RepoPrompt CE support before changing either store."
+        )
+    }
+
+    private static func prepareSuccessorStorage(
+        bundle: Bundle,
+        phase: Phase?,
+        committedOutcome: SecureStorageIdentityMigrationCommittedStartupOutcome
+    ) {
+        let domain = RuntimeSecureStorageDomain.successorOfficialDeveloperID
+        do {
+            let decision = try successorStorageDecision(
+                phase: phase,
+                after: committedOutcome,
+                legacyFootprint: { try KeychainService.legacyMigrationFootprint() },
+                hasSuccessorCredentials: { try KeychainService.hasSuccessorCredentials() }
+            )
+            switch decision {
+            case let .invalidConfiguration(message):
+                recordDiagnostic(stage: "configuration", outcome: .blocked, bundle: bundle, domain: domain)
+                blockOfficialStorageAndUpdates(message)
+            case .standalone:
+                let storage = try KeychainService.standaloneSuccessor(bundleURL: bundle.bundleURL)
+                SecureKeyValueStorageFactory.installOfficialBackendOverride(storage)
+                recordDiagnostic(stage: "successor-storage", outcome: .succeeded, bundle: bundle, domain: domain)
+            case .needsPreparer:
+                recordDiagnostic(stage: "successor-storage", outcome: .blocked, bundle: bundle, domain: domain)
+                blockOfficialStorageAndUpdates(successorMissingBridgeMessage)
+            case .unresolvedMigration:
+                recordDiagnostic(stage: "successor-storage", outcome: .blocked, bundle: bundle, domain: domain)
+                blockOfficialStorageAndUpdates(successorUnresolvedMigrationMessage)
+            case .conflict:
+                blockSuccessorStorageConflict(bundle: bundle)
+            }
+        } catch {
+            recordDiagnostic(
+                stage: "successor-storage",
+                outcome: .blocked,
+                bundle: bundle,
+                domain: domain,
+                error: error
+            )
+            blockOfficialStorageAndUpdates(for: error)
         }
     }
 
@@ -985,6 +1075,7 @@ package enum SecureStorageIdentityMigrationBootstrap {
             activate: { manifest in
                 try activateCommittedBridge(
                     manifest: manifest,
+                    domain: domain,
                     accessValidator: accessValidator
                 )
             }
@@ -1005,6 +1096,8 @@ package enum SecureStorageIdentityMigrationBootstrap {
                 bundle: bundle,
                 domain: domain
             )
+        case .blocked(is SuccessorActivationError):
+            blockSuccessorStorageConflict(bundle: bundle)
         case let .blocked(error):
             recordDiagnostic(
                 stage: "committed-bridge-resolve",
@@ -1020,6 +1113,7 @@ package enum SecureStorageIdentityMigrationBootstrap {
 
     private static func activateCommittedBridge(
         manifest: SecureStorageIdentityMigrationManifest,
+        domain: RuntimeSecureStorageDomain,
         accessValidator: ClassicKeychainACLValidator
     ) throws {
         let resolution = try SecureStorageIdentityMigrationCommittedBridgeResolver(
@@ -1048,6 +1142,9 @@ package enum SecureStorageIdentityMigrationBootstrap {
         ) else {
             throw SecureStorageIdentityMigrationActivationError.invalidJournal
         }
+        if domain == .successorOfficialDeveloperID {
+            try verifySuccessorBridgeDoesNotConflict { try KeychainService.hasSuccessorCredentials() }
+        }
         let accessProvider = ExistingKeychainItemAccessAttributeProvider(
             serviceName: bridgeServiceName,
             account: SecureStorageIdentityMigrationCoordinator.bridgeManifestAccount,
@@ -1059,6 +1156,12 @@ package enum SecureStorageIdentityMigrationBootstrap {
             itemAccessValidator: accessValidator
         )
         SecureKeyValueStorageFactory.installOfficialBackendOverride(bridge)
+    }
+
+    static func verifySuccessorBridgeDoesNotConflict(hasSuccessorCredentials: () throws -> Bool) throws {
+        if try hasSuccessorCredentials() {
+            throw SuccessorActivationError.conflictingCredentialStores
+        }
     }
 
     private static func bridgeStore(

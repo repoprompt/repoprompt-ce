@@ -326,6 +326,10 @@ struct AgentMonitorPopoverView: View {
                             observerControlsSection(now: timeline.date)
                         }
                     }
+                    // Wake now and per-lane choices are still available while paused.
+                    if props.isOverseer, let autoWakeFailureMessage {
+                        messageText(autoWakeFailureMessage)
+                    }
                     if props.isOverseer, let pending = props.pendingUpdates, !pending.isEmpty {
                         Divider()
                         pendingUpdatesSection
@@ -733,9 +737,6 @@ struct AgentMonitorPopoverView: View {
             routineWakeIntervalRow(now: now)
             if let reason = props.autoWakeUnavailableReason {
                 messageText(reason)
-            }
-            if let autoWakeFailureMessage {
-                messageText(autoWakeFailureMessage)
             }
         }
     }
