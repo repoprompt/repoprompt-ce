@@ -247,11 +247,13 @@ extension AgentModeViewModel {
         return dict?[agentRaw]
     }
 
-    func remoteDefaultSelection() -> AgentSessionResolvedConfiguration {
+    func remoteDefaultSelection(
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]? = nil
+    ) -> AgentSessionResolvedConfiguration {
         let savedAgentRaw = UserDefaults.standard.string(forKey: Self.lastUsedAgentKey)
         let savedModelRaw = savedAgentRaw.flatMap { Self.lastUsedModelRaw(forAgentRaw: $0) }
         let normalized = normalizedSelection(agentRaw: savedAgentRaw, modelRaw: savedModelRaw)
-        let discoveryAgent = remoteSelectableDiscoveryAgent(for: normalized.agent)
+        let discoveryAgent = discoveryAgents?[normalized.agent] ?? remoteSelectableDiscoveryAgent(for: normalized.agent)
         let discoveryModel = discoveryAgent.flatMap {
             Self.discoveryModel(matching: normalized.modelRaw, in: $0)
         }
