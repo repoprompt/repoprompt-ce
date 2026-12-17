@@ -924,6 +924,60 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertFalse(reopened.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
     }
 
+    func testUnavailableHandoffArchivesWithCopiedChatAndPreservesIdentity() async throws {
+        let root = try makeRoot()
+        let tabID = UUID(), sessionID = UUID()
+        var workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+        workspace.composeTabs[0].name = "Original (handoff)"
+        workspace.composeTabs.append(ComposeTabState(name: "Next"))
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let oracle = try XCTUnwrap(fixture.oracle)
+        _ = await oracle.startNewChatSession(tabID: tabID)
+        var chat = ChatSession(
+            workspaceID: workspace.id, composeTabID: tabID,
+            messages: [StoredMessage(isUser: false, rawText: "Copied answer")]
+        )
+        let file = try await ChatDataService().saveChatSession(chat, for: workspace)
+        let bytes = try Data(contentsOf: file)
+        chat.fileURL = file
+        oracle.sessions.append(chat.listStub())
+        let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
+        let carrier = try XCTUnwrap(fixture.manager.composeTab(with: tabID))
+        XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        let prepared = await fixture.vm.prepareUnavailableTabClose(for: missing)
+        let close = try XCTUnwrap(prepared)
+        let target = close.target
+        XCTAssertTrue(target.archiving)
+        oracle.storeDraftText(for: chat.id, "Unsaved")
+        let refused = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertEqual(refused, .refused)
+        oracle.storeDraftText(for: chat.id, "")
+        let result = await fixture.vm.removeUnavailableTab(target, savedChatProof: close.chatProof)
+        XCTAssertEqual(result, .removed)
+        XCTAssertNil(fixture.vm.sessions[tabID])
+        XCTAssertEqual(fixture.prompt.activeComposeTabID, workspace.composeTabs[1].id)
+        let saved = try await persistCarrier(fixture)
+        XCTAssertFalse(saved.composeTabs.contains { $0.id == tabID })
+        XCTAssertEqual(saved.stashedTabs.map(\.tab), [carrier])
+        XCTAssertEqual(fixture.vm.filteredArchivedSessionTabs(saved.stashedTabs).map(\.tab.id), [tabID])
+        let stale = AgentSessionIndexEntry(
+            id: sessionID, tabID: tabID, name: carrier.name,
+            lastUserMessageAt: nil, savedAt: Date(), lastRunStateRaw: nil,
+            itemCount: 0, agentKindRaw: nil, agentModelRaw: nil, agentReasoningEffortRaw: nil,
+            autoEditEnabled: false, parentSessionID: nil, hasUnknownConversationContent: false,
+            isMCPOriginated: false, worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+        )
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+        fixture.vm.test_installSessionIndexSnapshot([sessionID: stale], owner: owner, latestOwner: owner, activeWorkspace: saved)
+        XCTAssertEqual(fixture.vm.test_ownerValidatedSessionIndex[sessionID], stale)
+        XCTAssertEqual(fixture.vm.filteredArchivedSessionTabs(saved.stashedTabs).map(\.tab.id), [tabID])
+        let restored = await fixture.prompt.restoreStashedComposeTab(containingTabID: tabID)
+        XCTAssertEqual(restored?.activeAgentSessionID, sessionID)
+        XCTAssertEqual(restored?.activeChatSessionID, carrier.activeChatSessionID)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: root, sessionID: sessionID).path))
+    }
+
     func testRemoveUnavailableTabWithEmptyChatPlaceholder() async throws {
         let root = try makeRoot()
         let tabID = UUID()
@@ -1184,7 +1238,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let folder = root.appendingPathComponent("Chats")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
-        let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        let prepared = await fixture.vm.prepareUnavailableTabClose(for: missing)
+        let close = try XCTUnwrap(prepared)
+        XCTAssertFalse(close.target.archiving)
         let session = ChatSession(workspaceID: workspace.id, composeTabID: tabID)
         let bytes = try JSONEncoder().encode(session)
         let file = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
@@ -1197,7 +1253,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             } catch { XCTFail("Could not create competing Chat file: \(error)") }
         }
         defer { observation.cancel() }
-        let result = await fixture.vm.removeUnavailableTab(target)
+        let result = await fixture.vm.removeUnavailableTab(close.target, savedChatProof: close.chatProof)
         XCTAssertTrue(wrote)
         XCTAssertEqual(result, .refused)
         XCTAssertEqual(try Data(contentsOf: file), bytes)

@@ -14,10 +14,6 @@ import SwiftUI
 /// Holds resolved values only: the preset-aware initializer lives next to the call site in
 /// `AgentSessionsSidebarView`, so this file stays free of App-layer font references.
 struct AgentSidebarMetrics {
-    /// The unified toolbar is 52pt tall and centers its 28pt buttons, leaving this much empty
-    /// toolbar under them. The header's top inset absorbs it, so the visible gap is the intended one.
-    private static let titlebarSlackBelowButtons: CGFloat = 12
-
     /// The status plate leading each row. Section header chevrons and the search icon use this slot
     /// too, so all of them line up in one column.
     static let statusPlateSize: CGFloat = 16
@@ -38,8 +34,8 @@ struct AgentSidebarMetrics {
     var trackInset: CGFloat
     /// Tabs to search.
     var controlSpacing: CGFloat
-    /// Titlebar buttons to tabs, as seen.
-    var titlebarToTabsGap: CGFloat
+    /// The split view already accounts for toolbar chrome. Inset the track inside the sidebar.
+    var topInset: CGFloat
     /// Search to the first section header, as seen.
     var searchToFirstHeaderGap: CGFloat
     var searchIconSize: CGFloat
@@ -53,10 +49,6 @@ struct AgentSidebarMetrics {
 
     var segmentHeight: CGFloat {
         trackHeight - trackInset * 2
-    }
-
-    var topInset: CGFloat {
-        titlebarToTabsGap - Self.titlebarSlackBelowButtons
     }
 
     /// The first section header's own top padding counts toward the gap.

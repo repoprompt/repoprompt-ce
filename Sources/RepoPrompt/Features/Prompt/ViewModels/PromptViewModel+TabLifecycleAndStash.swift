@@ -196,7 +196,9 @@ extension PromptViewModel {
                   tabsBeingClosed.contains(previousActiveID) else { return nil }
             return adjacentTabID(afterClosing: previousActiveID, tabs: tabsBeforeClose, closingIDs: tabsBeingClosed)
         }()
-        if reason == .stash,
+        // Projection-only recovery already flushed and validated the exact snapshot.
+        // A second notification here could change the tab after final validation.
+        if reason == .stash, detachProjectionOnly == nil,
            let activeID = manager.workspaces[index].activeComposeTabID,
            tabsBeingClosed.contains(activeID)
         {
@@ -263,10 +265,11 @@ extension PromptViewModel {
             guard manager.activeWorkspaceID == workspace.id else { return nil }
             guard let owner = manager.composeTabCarrierWorkspace(workspaceID: workspace.id) else { return nil }
             if detachProjectionOnly != nil {
+                let expectedStashes = stashedTabs.filter { tabsBeingClosed.contains($0.tab.id) }
                 guard AgentSavedSessionTargetLoader.sameStorage(workspace, owner.workspace),
                       let removalDocument, removalDocument == manager.qualifiedUnavailableTabDocument(for: owner.workspace),
                       !owner.workspace.composeTabs.contains(where: { tabsBeingClosed.contains($0.id) }),
-                      !owner.workspace.stashedTabs.contains(where: { tabsBeingClosed.contains($0.tab.id) })
+                      owner.workspace.stashedTabs.filter({ tabsBeingClosed.contains($0.tab.id) }) == expectedStashes
                 else { return nil }
             }
             return owner
