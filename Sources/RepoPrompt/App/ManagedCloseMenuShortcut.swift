@@ -14,9 +14,9 @@ final class ManagedCloseMenuShortcut {
 
     init(
         notifications: NotificationCenter = .default,
-        menus: @escaping () -> (main: NSMenu?, windows: NSMenu?) = { (NSApplication.shared.mainMenu, NSApplication.shared.windowsMenu) }
+        menus: (() -> (main: NSMenu?, windows: NSMenu?))? = nil
     ) {
-        self.menus = menus
+        self.menus = menus ?? { (NSApplication.shared.mainMenu, NSApplication.shared.windowsMenu) }
         for name in [NSMenu.didAddItemNotification, NSMenu.didChangeItemNotification, NSMenu.didBeginTrackingNotification] {
             notifications.publisher(for: name)
                 .sink { [weak self] note in

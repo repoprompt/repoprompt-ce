@@ -829,6 +829,7 @@ extension AgentModeChatDetailView {
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             if let retry {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { recoveryActions(reason: reason, retry: retry) }
@@ -836,6 +837,7 @@ extension AgentModeChatDetailView {
                 }
             }
         }
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, alignment: .center)
     }
 
@@ -861,10 +863,13 @@ extension AgentModeChatDetailView {
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Button("Retry") {
                 Task { await agentModeVM.retryWorkspaceActivation(owner) }
             }
         }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     var emptyStateView: some View {

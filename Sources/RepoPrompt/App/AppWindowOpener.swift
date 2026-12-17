@@ -249,22 +249,22 @@ enum WindowOpenError: Error, LocalizedError {
 }
 
 struct MainWindowCommands: Commands {
-    let title: String
     let versionManager: VersionManager
     let sparkleManager: SparkleUpdaterManager
     @Environment(\.openWindow) private var openWindow
-    @ObservedObject private var opener = AppWindowOpener.shared
+    @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button(title) {
-                opener.requestMainWindowFromDock()
+            Button(shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow)) {
+                AppWindowOpener.shared.requestMainWindowFromDock()
             }
-            .onChange(of: opener.pendingURLWindowRequest, initial: true) { _, _ in
-                opener.installSceneActions(openWindow, versionManager: versionManager, sparkleManager: sparkleManager)
-            }
-            .onChange(of: opener.pendingDockWindowRequestCount, initial: true) { _, _ in
-                opener.install { openWindow(id: "main", value: $0) }
+            .onChange(of: true, initial: true) { _, _ in
+                AppWindowOpener.shared.installSceneActions(
+                    openWindow,
+                    versionManager: versionManager,
+                    sparkleManager: sparkleManager
+                )
             }
         }
     }
