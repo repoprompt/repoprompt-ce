@@ -49,6 +49,20 @@ actor WorkspaceDocumentPreparation {
         self.decodeMutex = decodeMutex
     }
 
+    nonisolated static func decodeRecordBytes(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
+        let model = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+            documentBytes: record.document.documentBytes,
+            fileURL: record.document.fileURL,
+            knownDigest: record.document.contentDigest
+        )
+        guard model.id == record.document.workspaceID else {
+            throw NSError(domain: "WorkspaceChooserCatalog", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Decoded workspace identity does not match authoritative record identity."
+            ])
+        }
+        return model
+    }
+
     func decode(_ records: [DomainWorkspaceSnapshot]) async throws -> Catalog {
         // The actor can admit another window while awaiting child tasks. Share one
         // batch slot across the subscriptions that use this process-wide cache.
@@ -67,7 +81,7 @@ actor WorkspaceDocumentPreparation {
             for record in records {
                 try Task.checkCancellation()
                 do {
-                    models[record.document.workspaceID] = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
+                    models[record.document.workspaceID] = try Self.decodeRecordBytes(record)
                 } catch {
                     failedIDs.insert(record.document.workspaceID)
                 }
@@ -92,7 +106,7 @@ actor WorkspaceDocumentPreparation {
                             try Task.checkCancellation()
                             let record = records[index]
                             do {
-                                let decoded = try WorkspaceManagerViewModel.decodeDomainWorkspaceCatalogRecordBytes(record)
+                                let decoded = try Self.decodeRecordBytes(record)
                                 localModels.append((index, decoded))
                             } catch {
                                 localFailed.append(record.document.workspaceID)
@@ -127,6 +141,29 @@ actor WorkspaceDocumentPreparation {
             ])
         #endif
         return Catalog(models: models, failedIDs: failedIDs, wasOnMainThread: isMainThread)
+    }
+
+    /// Decodes an entire workspace catalog off the main thread, throwing the exact error of the
+    /// first unreadable record so all-or-nothing reconciliation paths never decode on `@MainActor`.
+    func decodeAllOrThrow(_ records: [DomainWorkspaceSnapshot]) async throws -> [WorkspaceModel] {
+        guard !records.isEmpty else { return [] }
+        let catalog = try await decode(records)
+        if !catalog.failedIDs.isEmpty {
+            if let failedRecord = records.first(where: { catalog.failedIDs.contains($0.document.workspaceID) }) {
+                _ = try Self.decodeRecordBytes(failedRecord)
+            }
+            throw NSError(
+                domain: "WorkspaceChooserCatalog",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to decode authoritative workspace catalog."]
+            )
+        }
+        return try records.map { record in
+            guard let model = catalog.models[record.document.workspaceID] else {
+                return try Self.decodeRecordBytes(record)
+            }
+            return model
+        }
     }
 
     func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {

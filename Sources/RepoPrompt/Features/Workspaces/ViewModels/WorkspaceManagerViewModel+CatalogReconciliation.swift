@@ -307,7 +307,7 @@ extension WorkspaceManagerViewModel {
     /// Shared identity-checked record decode for catalog projection and scoped restore classification.
     func decodeDomainWorkspaceCatalogRecord(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
         try checkDomainWorkspaceCatalogRecordDecoding(record)
-        return try Self.decodeDomainWorkspaceCatalogRecordBytes(record)
+        return try WorkspaceDocumentPreparation.decodeRecordBytes(record)
     }
 
     /// Fault injection stays on the manager's actor; immutable bytes are decoded separately.
@@ -315,18 +315,6 @@ extension WorkspaceManagerViewModel {
         #if DEBUG
             if let error = catalogRecordDecodeFailureForTesting?(record.document.workspaceID) { throw error }
         #endif
-    }
-
-    nonisolated static func decodeDomainWorkspaceCatalogRecordBytes(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
-        let model = try Self.decodeDomainWorkspaceProjection(
-            documentBytes: record.document.documentBytes, fileURL: record.document.fileURL, knownDigest: record.document.contentDigest
-        )
-        guard model.id == record.document.workspaceID else {
-            throw NSError(domain: "WorkspaceChooserCatalog", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Decoded workspace identity does not match authoritative record identity."
-            ])
-        }
-        return model
     }
 
     /// Local provenance observed across CPU preparation. Even an equal-value setter or a point
@@ -1275,7 +1263,9 @@ extension WorkspaceManagerViewModel {
             }
             let result: DomainCatalogApplicationResult
             do {
-                let projectedWorkspaces = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
+                try snapshot.workspaces.forEach(checkDomainWorkspaceCatalogRecordDecoding)
+                let projectedWorkspaces = try await WorkspaceFileDecodeCache.shared.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
+                guard !Task.isCancelled, !isPreparingForWindowClose else { return false }
                 result = applyDomainWorkspaceCatalog(
                     snapshot,
                     projection: .full(projectedWorkspaces),
@@ -1283,6 +1273,8 @@ extension WorkspaceManagerViewModel {
                     rootMapPolicy: .decodedModels,
                     attempt: attempt
                 )
+            } catch is CancellationError {
+                return false
             } catch {
                 reportDomainCatalogFailure(
                     .modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt

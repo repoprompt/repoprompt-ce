@@ -16,7 +16,8 @@ class CodeHighlightCache {
     ///   - language: Optional language hint.
     ///   - fontPointSize: Monospaced font size to render with.
     func highlighted(_ code: String, language: String? = nil, fontPointSize: CGFloat) -> NSAttributedString {
-        let key = "\(language ?? "plain")|\(code.hashValue)|\(Int(fontPointSize))" as NSString
+        let isDark = CodeHighlighter.currentMainThreadDarkAppearance()
+        let key = "\(language ?? "plain")|\(isDark ? 1 : 0)|\(code.hashValue)|\(Int(fontPointSize))" as NSString
         if let cached = cache.object(forKey: key) {
             return cached
         }
@@ -29,8 +30,8 @@ class CodeHighlightCache {
         ]
         let mutable = NSMutableAttributedString(string: code, attributes: attrs)
 
-        // Reuse the app's highlighter
-        CodeHighlighter.applyHighlighting(to: mutable, code: code)
+        // Reuse the app's highlighter with explicit appearance to avoid main-thread lookups.
+        CodeHighlighter.applyHighlighting(to: mutable, code: code, darkAppearance: isDark)
 
         cache.setObject(mutable, forKey: key)
         return mutable

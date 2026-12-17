@@ -134,6 +134,52 @@ final class DeferredAgentModelsProfileSaveTests: XCTestCase {
         XCTAssertEqual(onDisk.scalarPreferences?.ui?.appearanceMode, "Dark")
     }
 
+    func testRapidDeferredEditsCoalesceIntermediateDiskWritesToLatestSnapshot() async throws {
+        let url = try makeSettingsURL()
+        let firstWriteStarted = expectation(description: "first write paused")
+        let releaseFirstWrite = DispatchSemaphore(value: 0)
+        defer { releaseFirstWrite.signal() }
+        let writeCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url, atomicWriter: { data, url in
+            let currentWrite = writeCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if currentWrite == 1 {
+                XCTAssertFalse(Thread.isMainThread)
+                firstWriteStarted.fulfill()
+                guard releaseFirstWrite.wait(timeout: .now() + 10) == .success else {
+                    XCTFail("First write was not released")
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }
+            try data.write(to: url, options: .atomic)
+        }))
+
+        XCTAssertTrue(apply("edit 1", to: store))
+        await fulfillment(of: [firstWriteStarted], timeout: 5)
+
+        for index in 2 ... 11 {
+            XCTAssertTrue(apply("edit \(index)", to: store))
+        }
+        releaseFirstWrite.signal()
+
+        store.freezeDeferredProfileSavesForTermination()
+        await store.settleDeferredProfileSavesForTermination()
+
+        XCTAssertNil(store.persistenceBlockReason)
+        XCTAssertEqual(
+            writeCount.withLock { $0 },
+            2,
+            "Intermediate deferred edits queued during an in-flight write must coalesce into one final disk write"
+        )
+        let onDisk = try GlobalSettingsFileStore(fileURL: url).load()
+        XCTAssertEqual(onDisk.scalarPreferences?.modelSelection?.oracleReconciliationGuidance, "edit 11")
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(raw["fixtureFutureField"] as? String, "keep me")
+    }
+
     private func apply(_ guidance: String, to store: GlobalSettingsStore) -> Bool {
         var profile = store.globalAgentModelsProfile()
         profile.oracleReconciliationGuidance = guidance

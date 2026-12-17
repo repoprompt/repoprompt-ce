@@ -2882,10 +2882,20 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
 /// The main actor is the sole submitter. Synchronous mutations drain the queue before
 /// accessing transaction state, preserving their write-through contracts. Deferred writes
-/// use the same transaction state. Snapshot reads are stateless and skip the queue.
+/// coalesce intermediate snapshots to the latest pending document while a disk write is in
+/// flight, using the same transaction state. Snapshot reads are stateless and skip the queue.
 private final class GlobalSettingsPersistence: @unchecked Sendable {
+    typealias SaveCompletion = @MainActor @Sendable (GlobalSettingsPersistenceBlockReason?) -> Void
+
+    private struct PendingState {
+        var latestDocument: GlobalSettingsDocument?
+        var completions: [SaveCompletion] = []
+        var workerScheduled = false
+    }
+
     let fileStore: GlobalSettingsFileStoring
     private let queue = DispatchQueue(label: "com.repoprompt.settings.profile-saves", qos: .userInitiated)
+    private let pendingState = OSAllocatedUnfairLock(initialState: PendingState())
 
     init(fileStore: GlobalSettingsFileStoring) {
         self.fileStore = fileStore
@@ -2894,16 +2904,50 @@ private final class GlobalSettingsPersistence: @unchecked Sendable {
     @MainActor
     func enqueueSave(
         _ document: GlobalSettingsDocument,
-        completion: @escaping @MainActor @Sendable (GlobalSettingsPersistenceBlockReason?) -> Void
+        completion: @escaping SaveCompletion
     ) {
+        let shouldSchedule = pendingState.withLock { state -> Bool in
+            state.latestDocument = document
+            state.completions.append(completion)
+            if state.workerScheduled {
+                return false
+            }
+            state.workerScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
         queue.async { [self] in
+            drainPendingSavesOnQueue()
+        }
+    }
+
+    private func drainPendingSavesOnQueue() {
+        while true {
+            let batch = pendingState.withLock { state -> (
+                document: GlobalSettingsDocument,
+                completions: [SaveCompletion]
+            )? in
+                guard let document = state.latestDocument else {
+                    state.workerScheduled = false
+                    return nil
+                }
+                let completions = state.completions
+                state.latestDocument = nil
+                state.completions.removeAll(keepingCapacity: true)
+                return (document, completions)
+            }
+            guard let batch else { return }
             do {
-                try fileStore.save(document)
+                try fileStore.save(batch.document)
             } catch {
                 print("⚠️ Failed to save global settings JSON at \(fileStore.fileURL.path): \(error)")
             }
             let blockReason = fileStore.blockReason
-            DispatchQueue.main.async { completion(blockReason) }
+            DispatchQueue.main.async {
+                for completion in batch.completions {
+                    completion(blockReason)
+                }
+            }
         }
     }
 

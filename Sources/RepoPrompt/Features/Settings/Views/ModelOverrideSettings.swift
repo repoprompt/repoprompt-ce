@@ -1,5 +1,3 @@
-import RepoPromptSettingsCore
-
 //
 //  ModelOverrideSettings.swift
 //  RepoPrompt
@@ -9,106 +7,193 @@ import RepoPromptSettingsCore
 
 import Combine
 import Foundation
+import os
+import RepoPromptSettingsCore
 
 /// This singleton stores per-model override values (diff editing and streaming)
-/// in the JSON-backed global settings store.
-class ModelOverridesSettings: ObservableObject {
+/// in the JSON-backed global settings store. Background readers consult a lock-protected
+/// snapshot so AI model helpers never block or deadlock on `DispatchQueue.main.sync`.
+final class ModelOverridesSettings: ObservableObject, @unchecked Sendable {
     static let shared = ModelOverridesSettings()
 
+    private struct OverrideSnapshot: Equatable {
+        var diff: [String: Bool]
+        var stream: [String: Bool]
+        var temperature: [String: Double]
+        var responses: [String: Bool]
+        var hasLocalMutation = false
+
+        static let empty = OverrideSnapshot(diff: [:], stream: [:], temperature: [:], responses: [:])
+    }
+
+    private let snapshotLock: OSAllocatedUnfairLock<OverrideSnapshot>
+    private var isApplyingStoreLoad = false
+
     @Published var diffOverrides: [String: Bool] {
-        didSet {
-            saveOverrides()
-        }
+        didSet { handlePublishedMutation() }
     }
 
     @Published var streamOverrides: [String: Bool] {
-        didSet {
-            saveOverrides()
-        }
+        didSet { handlePublishedMutation() }
     }
 
     @Published var temperatureOverrides: [String: Double] {
-        didSet { saveOverrides() }
+        didSet { handlePublishedMutation() }
     }
 
     // NEW: Per-model Responses-API route override
     @Published var responsesOverrides: [String: Bool] {
-        didSet { saveOverrides() }
+        didSet { handlePublishedMutation() }
     }
 
     private init() {
-        let snapshot = Self.loadInitialOverrides()
-        diffOverrides = snapshot.diff
-        streamOverrides = snapshot.stream
-        temperatureOverrides = snapshot.temperature
-        responsesOverrides = snapshot.responses
+        let initialSnapshot: OverrideSnapshot
+        let needsAsyncHydration: Bool
+        if Thread.isMainThread {
+            initialSnapshot = Self.loadFromGlobalStoreOnMainActor()
+            needsAsyncHydration = false
+        } else {
+            initialSnapshot = .empty
+            needsAsyncHydration = true
+        }
+        snapshotLock = OSAllocatedUnfairLock(initialState: initialSnapshot)
+        isApplyingStoreLoad = true
+        diffOverrides = initialSnapshot.diff
+        streamOverrides = initialSnapshot.stream
+        temperatureOverrides = initialSnapshot.temperature
+        responsesOverrides = initialSnapshot.responses
+        isApplyingStoreLoad = false
+
+        if needsAsyncHydration {
+            Task { @MainActor [weak self] in
+                self?.hydrateFromGlobalStoreIfUnmodified()
+            }
+        }
     }
 
     func diffOverride(for modelRaw: String) -> Bool? {
-        diffOverrides[modelRaw]
+        snapshotLock.withLock { $0.diff[modelRaw] }
     }
 
     func setDiffOverride(for modelRaw: String, value: Bool) {
-        diffOverrides[modelRaw] = value
+        if Thread.isMainThread {
+            diffOverrides[modelRaw] = value
+        } else {
+            let updated = snapshotLock.withLock { state -> OverrideSnapshot in
+                state.diff[modelRaw] = value
+                state.hasLocalMutation = true
+                return state
+            }
+            applySnapshotOnMain(updated)
+        }
     }
 
     func streamOverride(for modelRaw: String) -> Bool? {
-        streamOverrides[modelRaw]
+        snapshotLock.withLock { $0.stream[modelRaw] }
     }
 
     func setStreamOverride(for modelRaw: String, value: Bool) {
-        streamOverrides[modelRaw] = value
+        if Thread.isMainThread {
+            streamOverrides[modelRaw] = value
+        } else {
+            let updated = snapshotLock.withLock { state -> OverrideSnapshot in
+                state.stream[modelRaw] = value
+                state.hasLocalMutation = true
+                return state
+            }
+            applySnapshotOnMain(updated)
+        }
     }
 
     func temperatureOverride(for modelRaw: String) -> Double? {
-        temperatureOverrides[modelRaw]
+        snapshotLock.withLock { $0.temperature[modelRaw] }
     }
 
     /// Pass nil to remove the override
     func setTemperatureOverride(for modelRaw: String, value: Double?) {
-        if let v = value {
-            temperatureOverrides[modelRaw] = v
+        if Thread.isMainThread {
+            if let v = value {
+                temperatureOverrides[modelRaw] = v
+            } else {
+                temperatureOverrides.removeValue(forKey: modelRaw)
+            }
         } else {
-            temperatureOverrides.removeValue(forKey: modelRaw)
+            let updated = snapshotLock.withLock { state -> OverrideSnapshot in
+                if let v = value {
+                    state.temperature[modelRaw] = v
+                } else {
+                    state.temperature.removeValue(forKey: modelRaw)
+                }
+                state.hasLocalMutation = true
+                return state
+            }
+            applySnapshotOnMain(updated)
         }
     }
 
     // MARK: - Responses-API helpers
 
     func responsesOverride(for modelRaw: String) -> Bool? {
-        responsesOverrides[modelRaw]
+        snapshotLock.withLock { $0.responses[modelRaw] }
     }
 
     func setResponsesOverride(for modelRaw: String, value: Bool) {
-        responsesOverrides[modelRaw] = value
+        if Thread.isMainThread {
+            responsesOverrides[modelRaw] = value
+        } else {
+            let updated = snapshotLock.withLock { state -> OverrideSnapshot in
+                state.responses[modelRaw] = value
+                state.hasLocalMutation = true
+                return state
+            }
+            applySnapshotOnMain(updated)
+        }
     }
 
-    private func saveOverrides() {
+    private func handlePublishedMutation() {
+        guard !isApplyingStoreLoad else { return }
         let snapshot = OverrideSnapshot(
             diff: diffOverrides,
             stream: streamOverrides,
             temperature: temperatureOverrides,
-            responses: responsesOverrides
+            responses: responsesOverrides,
+            hasLocalMutation: true
         )
+        snapshotLock.withLock { $0 = snapshot }
         Self.persist(snapshot)
     }
 
-    private struct OverrideSnapshot {
-        var diff: [String: Bool]
-        var stream: [String: Bool]
-        var temperature: [String: Double]
-        var responses: [String: Bool]
+    private func applySnapshotOnMain(_ snapshot: OverrideSnapshot) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let latest = snapshotLock.withLock { $0 }
+            isApplyingStoreLoad = true
+            diffOverrides = latest.diff
+            streamOverrides = latest.stream
+            temperatureOverrides = latest.temperature
+            responsesOverrides = latest.responses
+            isApplyingStoreLoad = false
+            Self.persist(latest)
+        }
     }
 
-    private static func loadInitialOverrides() -> OverrideSnapshot {
-        if Thread.isMainThread {
-            return loadFromGlobalStoreOnMainActor()
+    @MainActor
+    private func hydrateFromGlobalStoreIfUnmodified() {
+        let shouldHydrate = snapshotLock.withLock { !$0.hasLocalMutation }
+        guard shouldHydrate else { return }
+        let loaded = Self.loadFromGlobalStoreOnMainActor()
+        let applied = snapshotLock.withLock { state -> Bool in
+            guard !state.hasLocalMutation else { return false }
+            state = loaded
+            return true
         }
-        var snapshot: OverrideSnapshot?
-        DispatchQueue.main.sync {
-            snapshot = loadFromGlobalStoreOnMainActor()
-        }
-        return snapshot ?? OverrideSnapshot(diff: [:], stream: [:], temperature: [:], responses: [:])
+        guard applied else { return }
+        isApplyingStoreLoad = true
+        diffOverrides = loaded.diff
+        streamOverrides = loaded.stream
+        temperatureOverrides = loaded.temperature
+        responsesOverrides = loaded.responses
+        isApplyingStoreLoad = false
     }
 
     private static func loadFromGlobalStoreOnMainActor() -> OverrideSnapshot {
@@ -123,21 +208,21 @@ class ModelOverridesSettings: ObservableObject {
     }
 
     private static func persist(_ snapshot: OverrideSnapshot) {
-        let persistOnMain = {
-            MainActor.assumeIsolated {
-                GlobalSettingsStore.shared.updateModelOverrides({ settings in
-                    settings.diffOverrides = snapshot.diff
-                    settings.streamOverrides = snapshot.stream
-                    settings.temperatureOverrides = snapshot.temperature
-                    settings.responsesOverrides = snapshot.responses
-                }, commit: true)
-            }
+        let persistOnMain: @MainActor @Sendable () -> Void = {
+            GlobalSettingsStore.shared.updateModelOverrides({ settings in
+                settings.diffOverrides = snapshot.diff
+                settings.streamOverrides = snapshot.stream
+                settings.temperatureOverrides = snapshot.temperature
+                settings.responsesOverrides = snapshot.responses
+            }, commit: true)
         }
 
         if Thread.isMainThread {
-            persistOnMain()
+            MainActor.assumeIsolated { persistOnMain() }
         } else {
-            DispatchQueue.main.sync(execute: persistOnMain)
+            Task { @MainActor in
+                persistOnMain()
+            }
         }
     }
 }

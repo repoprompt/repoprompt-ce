@@ -53,7 +53,10 @@ extension WorkspaceManagerViewModel {
                 guard !Task.isCancelled, !isPreparingForWindowClose else { return }
                 let loaded: [WorkspaceModel]
                 do {
-                    loaded = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
+                    try snapshot.workspaces.forEach(checkDomainWorkspaceCatalogRecordDecoding)
+                    loaded = try await WorkspaceFileDecodeCache.shared.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
+                } catch is CancellationError {
+                    return
                 } catch {
                     // All-or-nothing: a partially decoded catalog must never remove membership.
                     reportDomainCatalogFailure(
@@ -61,6 +64,7 @@ extension WorkspaceManagerViewModel {
                     )
                     return
                 }
+                guard !Task.isCancelled, !isPreparingForWindowClose else { return }
                 applyDomainWorkspaceCatalog(
                     snapshot, projection: .full(loaded), preferredActiveWorkspaceID: activeWorkspaceID,
                     rootMapPolicy: .decodedModels, attempt: attempt
