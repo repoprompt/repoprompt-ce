@@ -1,5 +1,5 @@
 {
-  "description": "Per-module purity ceilings for non-UI core SwiftPM targets. Unlisted modules and rules have an implicit ceiling of 0. AppKit/SwiftUI imports are unconditionally banned. Tighten after cleanup with `python3 Scripts/core_module_purity_guardrails.py update`.",
+  "description": "Per-module and per-file purity ceilings for non-UI core SwiftPM targets. Unlisted modules, files, and rules have an implicit ceiling of 0 so new core files cannot inherit grandfathered @MainActor/Combine/backdoor budgets. AppKit/SwiftUI imports are unconditionally banned. Tighten after cleanup with `python3 Scripts/core_module_purity_guardrails.py update`.",
   "rules": [
     "import_combine",
     "import_core_graphics",
@@ -8,8 +8,11 @@
     "userdefaults_standard",
     "bundle_main",
     "dispatch_semaphore",
-    "main_actor"
+    "main_actor",
+    "type_erased_storage",
+    "closure_bag_struct"
   ],
+  "closure_bag_max_properties": 8,
   "ceilings": {
     "RepoPromptACPProviders": {
       "main_actor": 6
@@ -18,9 +21,11 @@
       "main_actor": 2
     },
     "RepoPromptAgentRuntime": {
+      "closure_bag_struct": 7,
       "import_combine": 7,
       "import_core_graphics": 1,
       "main_actor": 386,
+      "type_erased_storage": 5,
       "userdefaults_standard": 3
     },
     "RepoPromptClaudeProvider": {
@@ -29,6 +34,7 @@
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
       "import_uniform_type_identifiers": 6,
+      "type_erased_storage": 1,
       "userdefaults_standard": 1
     },
     "RepoPromptFileSystem": {
@@ -44,6 +50,7 @@
       "dispatch_semaphore": 7
     },
     "RepoPromptPersistence": {
+      "closure_bag_struct": 1,
       "main_actor": 2
     },
     "RepoPromptProviderQuota": {
@@ -63,7 +70,378 @@
     },
     "RepoPromptWorkspaceContext": {
       "import_combine": 3,
-      "main_actor": 12
+      "main_actor": 12,
+      "type_erased_storage": 1
+    }
+  },
+  "file_ceilings": {
+    "Sources/RepoPromptACPProviders/ACPAgentSessionController+TurnsAndConfig.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptACPProviders/ACPAgentSessionController.swift": {
+      "main_actor": 4
+    },
+    "Sources/RepoPromptAgentProviderContracts/NativeAgentRuntimeContracts.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/ACP/ACPExecutionPolicy.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/ACP/ACPToolCorrelationState.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/ACP/AgentACPSteeringAttemptLedger.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/AgentRunAttemptLifecycle.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/AgentRunLifecycleContracts.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/AgentRunPendingInstruction.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/AgentRunTerminalCommitBarrier.swift": {
+      "main_actor": 4
+    },
+    "Sources/RepoPromptAgentRuntime/AgentRunTerminalSessionBinding.swift": {
+      "closure_bag_struct": 2,
+      "main_actor": 64
+    },
+    "Sources/RepoPromptAgentRuntime/AgentSessionMessageDelivery.swift": {
+      "main_actor": 6
+    },
+    "Sources/RepoPromptAgentRuntime/Claude/ClaudeControllerEventListener.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Claude/ClaudeCoordinatorSession.swift": {
+      "main_actor": 7
+    },
+    "Sources/RepoPromptAgentRuntime/Codex/CodexPreferences.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Codex/CodexSteerAckTracker.swift": {
+      "main_actor": 4
+    },
+    "Sources/RepoPromptAgentRuntime/Codex/CodexTurnPrimitives.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Codex/CodexTurnRuntimeState.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Delegation/AgentSessionOversightIntentStore.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Delegation/BatchConfirmationCoordinator.swift": {
+      "import_combine": 1,
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Delegation/WorktreeOwnershipStore.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/AgentModeProcessRunIdentity.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/AgentRunExecutionHooks.swift": {
+      "main_actor": 11
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/AgentRunStartOutcome.swift": {
+      "main_actor": 6
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/AgentSessionComposerSubmitRuntime.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/AgentSessionHostDrainRuntime.swift": {
+      "import_combine": 1,
+      "main_actor": 37,
+      "type_erased_storage": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/AgentSessionRunContinuationRuntime.swift": {
+      "main_actor": 4
+    },
+    "Sources/RepoPromptAgentRuntime/Execution/ClaudeWakeContextPressure.swift": {
+      "main_actor": 5
+    },
+    "Sources/RepoPromptAgentRuntime/History/HistoryMCPToolService+GroupingAndRendering.swift": {
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Models/AgentTranscriptModels.swift": {
+      "import_core_graphics": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Oracle/OracleBackgroundAwareness.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Oracle/OracleBackgroundInvocationRegistry.swift": {
+      "import_combine": 1,
+      "main_actor": 34
+    },
+    "Sources/RepoPromptAgentRuntime/Primitives/AgentSessionSaveQueue.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Primitives/ListenerRegistry.swift": {
+      "main_actor": 5
+    },
+    "Sources/RepoPromptAgentRuntime/Primitives/PerKeyTaskStore.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Routing/AgentTaskRouterDemandSource.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingProfileStore.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactNativeCompletionCoordinator.swift": {
+      "main_actor": 27
+    },
+    "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactTerminalScheduler.swift": {
+      "main_actor": 23
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentRunCancellationOutcome.swift": {
+      "main_actor": 8
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentRunWorkspaceInput.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionDataService+Deletion.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionDataServiceRuntimeHooks.swift": {
+      "closure_bag_struct": 1,
+      "main_actor": 10
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionDraftRuntime.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionExecutionContracts.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionObservationRuntime.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionPayloadBuilder.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionPayloadWriter.swift": {
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionPersistenceRuntime.swift": {
+      "closure_bag_struct": 1,
+      "main_actor": 4
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionPresentationRuntime.swift": {
+      "closure_bag_struct": 1,
+      "import_combine": 1,
+      "main_actor": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeStore+Settlement.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeStore.swift": {
+      "closure_bag_struct": 1,
+      "main_actor": 16,
+      "type_erased_storage": 3
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionRuntimeSupportTypes.swift": {
+      "main_actor": 9
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionSaveRuntime.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionTranscriptRefreshRuntime.swift": {
+      "main_actor": 1,
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionTranscriptRuntime.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentSessionTurnTimingRuntime.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+ContextUsage.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+RestorationAndCreation.swift": {
+      "import_combine": 1,
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+RunAttempts.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+TranscriptAndTools.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
+      "import_combine": 1,
+      "main_actor": 12,
+      "type_erased_storage": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSessionComposerState.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/Session/AgentTabSessionUIState.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentRunQuietLedger.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
+      "main_actor": 6
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkManagedSteer.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPromptContext.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkProviderInputRelease.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkRuntimeSignals.swift": {
+      "main_actor": 4
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkSendTransaction.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkStopTransaction.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightLaunchCoordinator.swift": {
+      "main_actor": 6
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightLaunchHost.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionOversightState.swift": {
+      "import_combine": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Transcript/AgentConversationReplayTypes.swift": {
+      "closure_bag_struct": 1
+    },
+    "Sources/RepoPromptAgentRuntime/Transcript/AgentTranscriptProjectionBuilder.swift": {
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptClaudeProvider/ClaudeHeadlessHost.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptClaudeProvider/ClaudeNativeProcessSessionController.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptDomainRuntime/Attachments/AttachmentImageNormalizer.swift": {
+      "import_core_graphics": 1,
+      "import_uniform_type_identifiers": 1
+    },
+    "Sources/RepoPromptDomainRuntime/Attachments/AttachmentPresentation.swift": {
+      "import_uniform_type_identifiers": 1
+    },
+    "Sources/RepoPromptDomainRuntime/Attachments/AttachmentPreviewRenderer.swift": {
+      "import_core_graphics": 1,
+      "import_uniform_type_identifiers": 1
+    },
+    "Sources/RepoPromptDomainRuntime/Diffing/EditFlowPerf.swift": {
+      "type_erased_storage": 1,
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptDomainRuntime/ProviderContent/ACPPromptContentBuilder.swift": {
+      "import_uniform_type_identifiers": 1
+    },
+    "Sources/RepoPromptDomainRuntime/ProviderContent/AgentImageAttachmentIntake.swift": {
+      "import_uniform_type_identifiers": 1
+    },
+    "Sources/RepoPromptDomainRuntime/ProviderContent/AgentSessionAttachmentStore.swift": {
+      "import_uniform_type_identifiers": 1
+    },
+    "Sources/RepoPromptFileSystem/FileSystemService+FSEvents.swift": {
+      "import_combine": 1
+    },
+    "Sources/RepoPromptFileSystem/FileSystemService.swift": {
+      "import_combine": 1
+    },
+    "Sources/RepoPromptInstrumentation/WorkspaceRestorePerfInstrumentation.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptMCPCore/DirectHeadlessRuntimeConfiguration.swift": {
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptMCPCore/MCPCLIProcess.swift": {
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptMCPServer/Transport/BootstrapSocketServer.swift": {
+      "dispatch_semaphore": 7
+    },
+    "Sources/RepoPromptPersistence/CodeMapArtifacts/CodeMapRootManifestStore.swift": {
+      "closure_bag_struct": 1
+    },
+    "Sources/RepoPromptPersistence/SessionCatalog/SessionCatalogStore.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptProviderQuota/ProviderUsageBalancer.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift": {
+      "bundle_main": 1
+    },
+    "Sources/RepoPromptSecureStorage/KeychainService.swift": {
+      "import_security": 1
+    },
+    "Sources/RepoPromptSecureStorage/OfficialApplicationValidation.swift": {
+      "import_security": 1
+    },
+    "Sources/RepoPromptSecureStorage/RuntimeCodeSigningDetector.swift": {
+      "import_security": 1
+    },
+    "Sources/RepoPromptSecureStorage/RuntimeCodeSigningPolicy.swift": {
+      "bundle_main": 2
+    },
+    "Sources/RepoPromptSettingsCore/ClaudeRunTelemetryDisplayBridge.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptSettingsCore/GlobalSettingsStore.swift": {
+      "import_combine": 1,
+      "main_actor": 9
+    },
+    "Sources/RepoPromptSettingsCore/GlobalSettingsValues.swift": {
+      "import_combine": 1
+    },
+    "Sources/RepoPromptSettingsCore/ProviderQuotaIndicatorStore.swift": {
+      "import_combine": 1,
+      "main_actor": 1
+    },
+    "Sources/RepoPromptSettingsCore/ProviderQuotaUIStore.swift": {
+      "import_combine": 1,
+      "main_actor": 5
+    },
+    "Sources/RepoPromptSettingsCore/SettingsCoreContracts.swift": {
+      "bundle_main": 1,
+      "main_actor": 1
+    },
+    "Sources/RepoPromptShared/AppProfileLocations.swift": {
+      "userdefaults_standard": 1
+    },
+    "Sources/RepoPromptShared/MCP/JSONRPCBridgeLedger.swift": {
+      "userdefaults_standard": 3
+    },
+    "Sources/RepoPromptWorkspaceContext/Models/WorkspaceFileContextModels.swift": {
+      "type_erased_storage": 1
+    },
+    "Sources/RepoPromptWorkspaceContext/Presentation/WorkspaceCodemapStructureQueryExecutor.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptWorkspaceContext/PromptPackaging/StoredPromptPersistenceService.swift": {
+      "main_actor": 2
+    },
+    "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift": {
+      "main_actor": 1
+    },
+    "Sources/RepoPromptWorkspaceContext/Selection/WorkspaceSelectionCoordinator.swift": {
+      "import_combine": 1,
+      "main_actor": 8
+    },
+    "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+InternalTypes.swift": {
+      "import_combine": 1
+    },
+    "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+WatchersAndSeededAuthority.swift": {
+      "import_combine": 1
     }
   }
 }

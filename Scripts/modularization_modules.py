@@ -21,21 +21,17 @@ def added_swift_paths(root: Path) -> set[str]:
         ['git', 'merge-base', 'HEAD', 'origin/main'], cwd=root,
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    changed = subprocess.run(
-        ['git', 'diff', '--name-status', '-M', base], cwd=root,
-        capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    result = set()
-    for line in changed:
-        fields = line.split('\t')
-        if fields[0].startswith(('A', 'R', 'C')):
-            result.add(fields[-1])
+    # Keep exact paths, including names Git would quote. For renames --name-only
+    # returns the destination, which is the path subject to placement rules.
+    added = subprocess.run(
+        ['git', 'diff', '-z', '--name-only', '--diff-filter=ACR', '-M', base, '--'],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout.split('\0')
     untracked = subprocess.run(
-        ['git', 'ls-files', '--others', '--exclude-standard'], cwd=root,
+        ['git', 'ls-files', '-z', '--others', '--exclude-standard'], cwd=root,
         capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    result.update(untracked)
-    return {path for path in result if path.endswith('.swift')}
+    ).stdout.split('\0')
+    return {path for path in added + untracked if path.endswith('.swift')}
 
 
 def target_dependency_names(target: dict, errors: list[str]) -> set[str]:
@@ -108,6 +104,14 @@ def check(root: Path, package: dict, catalog: dict) -> list[str]:
                 path.startswith(old.rstrip('/') + '/') for old in entry.get('former_app_roots', [])
             ):
                 errors.append(f"{family}: new Swift source belongs in {owner}, not {path}")
+    for frozen_dir, entry in catalog.get('frozen_app_directories', {}).items():
+        owner = entry['owner']
+        if owner not in modules:
+            errors.append(f"frozen_app_directory[{frozen_dir}]: unknown owner {owner}")
+        prefix = frozen_dir.rstrip('/') + '/'
+        for path in sorted(added):
+            if path.startswith(prefix):
+                errors.append(f"frozen_app_directory[{frozen_dir}]: new Swift source belongs in {owner}, not {path}")
     return errors
 
 

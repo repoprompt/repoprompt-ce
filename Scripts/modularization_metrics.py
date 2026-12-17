@@ -28,9 +28,9 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
-from swift_imports import SwiftImportScanError, imported_modules
+from swift_imports import SwiftImportScanError, imported_modules, mask_non_code, strip_bom
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ROOT = SCRIPT_DIR.parent
@@ -66,6 +66,39 @@ TRACKED_METRICS: Tuple[str, ...] = (
 )
 
 APP_LINE_HEADROOM = 2000
+DECLARATION_TYPE_FAMILY_CEILING_THRESHOLD = 2500
+MEGA_PROTOCOL_MAX_REQUIREMENTS = 15
+
+# High-value intra-app architectural seams gated locally via unambiguous single-owner
+# top-level type references (replaces the saturated 51/53 global SCC cycle metric).
+WATCHED_SEAM_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("Features/AgentMode/Runtime", "App"),
+    ("Features/AgentMode/Runtime", "Features/AgentMode/ViewModels"),
+    ("Features/AgentMode/Runtime", "Features/Workspaces"),
+    ("Features/AgentMode/ViewModels", "App"),
+    ("Features/AgentMode/ViewModels", "Features/AgentMode/Views"),
+    ("Infrastructure/AI/Providers", "Features/AgentMode/Runtime"),
+    ("Infrastructure/AI/Providers", "Infrastructure/MCP"),
+    ("Infrastructure/MCP", "App"),
+    ("Infrastructure/MCP/Agent", "App"),
+    ("Infrastructure/MCP/Agent", "Features/AgentMode/Runtime"),
+    ("Infrastructure/MCP/Agent", "Features/AgentMode/ViewModels"),
+    ("Infrastructure/MCP/ViewModels", "App"),
+    ("Infrastructure/MCP/WindowTools", "Features/Prompt"),
+)
+
+# Inspect a declaration's own braces, including multiline inheritance and where clauses.
+# Exclude class members such as "class func" from nominal type declarations.
+_TYPE_BLOCK = re.compile(
+    r"\b(class|struct|enum|actor|protocol|extension)\s+"
+    r"(?!(?:func|var|let|subscript|override)\b)`?([A-Za-z_]\w*)`?[^{};]*\{"
+)
+_PROTOCOL_REQUIREMENT = re.compile(
+    r"(?:^|;)[ \t]*(?:@[\w.]+(?:\([^)\n]*\))?[ \t]+)*"
+    r"(?:(?:mutating|nonmutating|static|class|async|nonisolated)[ \t]+)*"
+    r"(?:func|var|subscript|init|associatedtype)\b",
+    re.M,
+)
 
 _STRIP_PATTERNS = (
     re.compile(r'"""[\s\S]*?"""'),
@@ -194,11 +227,126 @@ class SourceSet:
         self.base = root / directory
         self.raw: Dict[str, str] = {}
         self.stripped: Dict[str, str] = {}
+        self._masked: Dict[str, str] = {}
         for path in swift_files(self.base):
             rel = path.relative_to(self.base).as_posix()
             text = path.read_text(encoding="utf-8", errors="ignore")
             self.raw[rel] = text
             self.stripped[rel] = strip_swift(text)
+
+    def masked(self, rel: str) -> str:
+        cached = self._masked.get(rel)
+        if cached is None:
+            stripped = strip_bom(self.raw[rel])
+            try:
+                cached = mask_non_code(stripped, preserve_interpolations=True)
+            except SwiftImportScanError as error:
+                raise SwiftImportScanError(f"{rel}: {error}") from error
+            self._masked[rel] = cached
+        return cached
+
+
+class TypeBlock(NamedTuple):
+    kind: str
+    name: str
+    start: int
+    opening: int
+    closing: int
+    top_level: bool
+
+
+def declaration_blocks(masked: str) -> Iterator[TypeBlock]:
+    """Find nominal type and extension bodies in offset-preserving, masked Swift."""
+    headers = {match.end() - 1: match for match in _TYPE_BLOCK.finditer(masked)}
+    if not headers:
+        return
+    stack: List[int] = []
+    for brace in re.finditer(r"[{}]", masked):
+        if brace.group() == "{":
+            stack.append(brace.start())
+        elif stack:
+            opening = stack.pop()
+            header = headers.get(opening)
+            if header:
+                yield TypeBlock(header[1], header[2], header.start(), opening, brace.start(), not stack)
+
+
+def direct_member_text(masked: str, block: TypeBlock) -> str:
+    """Hide nested bodies without moving their braces or subsequent source offsets."""
+    text = masked[block.opening + 1:block.closing]
+    pieces = []
+    depth = cursor = 0
+    for brace in re.finditer(r"[{}]", text):
+        if brace.group() == "{":
+            if not depth:
+                pieces.append(text[cursor:brace.end()])
+                cursor = brace.end()
+            depth += 1
+        else:
+            depth -= 1
+            if not depth:
+                pieces.append(" " * (brace.start() - cursor))
+                cursor = brace.start()
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def declaration_type_family_stats(sources: SourceSet) -> Dict[str, Tuple[int, int]]:
+    """Attribute top-level type and extension spans to the declared name regardless of filename."""
+    totals: Dict[str, int] = collections.Counter()
+    files_by_type: Dict[str, Set[str]] = collections.defaultdict(set)
+    for rel in sources.raw:
+        masked = sources.masked(rel)
+        for block in declaration_blocks(masked):
+            if block.top_level:
+                totals[block.name] += masked.count("\n", block.start, block.closing) + 1
+                files_by_type[block.name].add(rel)
+    return {name: (len(files_by_type[name]), lines) for name, lines in totals.items()}
+
+
+def mega_protocol_requirements(sources: SourceSet) -> Dict[str, int]:
+    """Count direct protocol requirements even under a wrapped declaration header."""
+    counts: Dict[str, int] = {}
+    for rel in sources.raw:
+        masked = sources.masked(rel)
+        for block in declaration_blocks(masked):
+            if block.kind != "protocol":
+                continue
+            count = len(_PROTOCOL_REQUIREMENT.findall(direct_member_text(masked, block)))
+            if count > MEGA_PROTOCOL_MAX_REQUIREMENTS:
+                counts[block.name] = max(counts.get(block.name, 0), count)
+    return dict(sorted(counts.items()))
+
+
+def seam_pair_key(source_component: str, target_component: str) -> str:
+    return f"{source_component} -> {target_component}"
+
+
+def seam_pair_edge_counts(sources: SourceSet) -> Dict[str, int]:
+    """Count file-level references across WATCHED_SEAM_PAIRS using unambiguous single-owner top-level types."""
+    type_owners: Dict[str, Set[str]] = collections.defaultdict(set)
+    for rel in sources.raw:
+        text = sources.masked(rel)
+        for name in _TOP_LEVEL_TYPE.findall(text):
+            if len(name) >= 6:
+                type_owners[name].add(rel)
+    unique_owner = {name: next(iter(owners)) for name, owners in type_owners.items() if len(owners) == 1}
+
+    watched = set(WATCHED_SEAM_PAIRS)
+    counts: Dict[str, int] = {seam_pair_key(src, tgt): 0 for src, tgt in WATCHED_SEAM_PAIRS}
+    for rel in sources.raw:
+        text = sources.masked(rel)
+        src_comp = component_for(rel)
+        referenced_files: Set[str] = set()
+        for ident in set(_IDENTIFIER.findall(text)):
+            owner = unique_owner.get(ident)
+            if owner and owner != rel:
+                referenced_files.add(owner)
+        for target_rel in referenced_files:
+            tgt_comp = component_for(target_rel)
+            if (src_comp, tgt_comp) in watched:
+                counts[seam_pair_key(src_comp, tgt_comp)] += 1
+    return dict(sorted(counts.items()))
 
 
 def declaration_index(sources: SourceSet) -> Dict[str, Set[str]]:
@@ -354,6 +502,9 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
     }
     graph, details = graph_metrics(app)
     metrics.update(graph)
+    decl_families = declaration_type_family_stats(app)
+    seam_pairs = seam_pair_edge_counts(app)
+    mega_protocols = mega_protocol_requirements(app)
     details["largest_files"] = [
         {"file": rel, "lines": n}
         for rel, n in sorted(app_lines.items(), key=lambda item: (-item[1], item[0]))[:25]
@@ -364,6 +515,13 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
             app_families.items(), key=lambda item: (-item[1][1], -item[1][0], item[0])
         )[:25]
     ]
+    details["declaration_type_family_ceilings"] = {
+        name: lines
+        for name, (_, lines) in sorted(decl_families.items())
+        if lines >= DECLARATION_TYPE_FAMILY_CEILING_THRESHOLD
+    }
+    details["seam_pair_ceilings"] = seam_pairs
+    details["mega_protocol_ceilings"] = mega_protocols
     return dict(sorted(metrics.items())), details
 
 
@@ -418,24 +576,103 @@ def tracked_drift(current: Mapping[str, int], baseline: Mapping[str, int]) -> Li
     ]
 
 
+def _parse_int_map(raw: object, section_name: str) -> Dict[str, int]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"baseline '{section_name}' must be an object")
+    result: Dict[str, int] = {}
+    for key, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"invalid ceiling in {section_name}.{key}: {value!r}")
+        result[str(key)] = int(value)
+    return dict(sorted(result.items()))
+
+
 def load_baseline(path: Path) -> Dict[str, int]:
     document = json.loads(path.read_text(encoding="utf-8"))
     return {k: int(v) for k, v in document["metrics"].items()}
 
 
-def write_baseline(path: Path, metrics: Mapping[str, int]) -> None:
+def load_ceiling_sections(path: Path) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    return (
+        _parse_int_map(document.get("declaration_type_family_ceilings"), "declaration_type_family_ceilings"),
+        _parse_int_map(document.get("seam_pair_ceilings"), "seam_pair_ceilings"),
+        _parse_int_map(document.get("mega_protocol_ceilings"), "mega_protocol_ceilings"),
+    )
+
+
+def ceiling_regressions(
+    details: Mapping[str, object],
+    decl_baseline: Mapping[str, int],
+    seam_baseline: Mapping[str, int],
+    proto_baseline: Mapping[str, int],
+) -> List[str]:
+    problems: List[str] = []
+    current_decl: Mapping[str, int] = details.get("declaration_type_family_ceilings", {})  # type: ignore[assignment]
+    for family, lines in sorted(current_decl.items()):
+        allowed = decl_baseline.get(family, DECLARATION_TYPE_FAMILY_CEILING_THRESHOLD)
+        if lines > allowed:
+            problems.append(f"declaration_type_family[{family}]: {lines} > ceiling {allowed}")
+    current_seam: Mapping[str, int] = details.get("seam_pair_ceilings", {})  # type: ignore[assignment]
+    for pair, count in sorted(current_seam.items()):
+        allowed = seam_baseline.get(pair, 0)
+        if count > allowed:
+            problems.append(f"seam_pair[{pair}]: {count} > ceiling {allowed}")
+    current_proto: Mapping[str, int] = details.get("mega_protocol_ceilings", {})  # type: ignore[assignment]
+    for proto, reqs in sorted(current_proto.items()):
+        allowed = proto_baseline.get(proto, MEGA_PROTOCOL_MAX_REQUIREMENTS)
+        if reqs > allowed:
+            problems.append(f"mega_protocol[{proto}]: {reqs} > ceiling {allowed}")
+    return problems
+
+
+def ceiling_improvements(
+    details: Mapping[str, object],
+    decl_baseline: Mapping[str, int],
+    seam_baseline: Mapping[str, int],
+    proto_baseline: Mapping[str, int],
+) -> List[str]:
+    better: List[str] = []
+    current_decl: Mapping[str, int] = details.get("declaration_type_family_ceilings", {})  # type: ignore[assignment]
+    for family, allowed in sorted(decl_baseline.items()):
+        actual = current_decl.get(family, 0)
+        if actual < allowed:
+            better.append(f"declaration_type_family[{family}]: {allowed} -> {actual}")
+    current_seam: Mapping[str, int] = details.get("seam_pair_ceilings", {})  # type: ignore[assignment]
+    for pair, allowed in sorted(seam_baseline.items()):
+        actual = current_seam.get(pair, 0)
+        if actual < allowed:
+            better.append(f"seam_pair[{pair}]: {allowed} -> {actual}")
+    current_proto: Mapping[str, int] = details.get("mega_protocol_ceilings", {})  # type: ignore[assignment]
+    for proto, allowed in sorted(proto_baseline.items()):
+        actual = current_proto.get(proto, 0)
+        if actual < allowed:
+            better.append(f"mega_protocol[{proto}]: {allowed} -> {actual}")
+    return better
+
+
+def write_baseline(
+    path: Path,
+    metrics: Mapping[str, int],
+    details: Mapping[str, object],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    document = {
+    document: Dict[str, object] = {
         "description": (
-            "Build-modularization ratchet baselines. Ratcheted metrics may only decrease; "
-            "regenerate with `python3 Scripts/modularization_metrics.py update` after an improving slice. "
+            "Build-modularization ratchet baselines. Ratcheted metrics and per-family, "
+            "seam-pair, and mega-protocol ceilings may only decrease; regenerate with "
+            "`python3 Scripts/modularization_metrics.py update` after an improving slice. "
             "App Swift lines above baseline plus headroom are advisory, not a failing gate."
         ),
         "ratcheted": list(RATCHETED_METRICS),
         "app_target_swift_lines_headroom": APP_LINE_HEADROOM,
+        "declaration_type_family_ceiling_threshold": DECLARATION_TYPE_FAMILY_CEILING_THRESHOLD,
+        "mega_protocol_max_requirements": MEGA_PROTOCOL_MAX_REQUIREMENTS,
         "tracked": list(TRACKED_METRICS),
         "metrics": dict(sorted(metrics.items())),
     }
+    for key in ("declaration_type_family_ceilings", "seam_pair_ceilings", "mega_protocol_ceilings"):
+        document[key] = _parse_int_map(details.get(key), key)
     path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
 
 
@@ -538,10 +775,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"modularization ratchets: missing baseline {baseline_path}", file=sys.stderr)
             return 1
         baseline = load_baseline(baseline_path)
+        try:
+            decl_base, seam_base, proto_base = load_ceiling_sections(baseline_path)
+        except ValueError as error:
+            print(f"modularization ratchets: {error}", file=sys.stderr)
+            return 1
         advisory = app_line_advisory(metrics, baseline)
         if advisory:
             print("modularization advisory: " + advisory)
-        problems = regressions(metrics, baseline)
+        problems = regressions(metrics, baseline) + ceiling_regressions(
+            details, decl_base, seam_base, proto_base
+        )
         if problems:
             print("modularization ratchets regressed:", file=sys.stderr)
             for problem in problems:
@@ -550,19 +794,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         drift = tracked_drift(metrics, baseline)
         if drift:
             print("modularization tracked metrics grew (not gated): " + "; ".join(drift))
-        better = improvements(metrics, baseline)
+        better = improvements(metrics, baseline) + ceiling_improvements(
+            details, decl_base, seam_base, proto_base
+        )
         print("modularization ratchets: ok" + (" (improved; run update: " + "; ".join(better) + ")" if better else ""))
         return 0
 
     if baseline_path.is_file() and not args.allow_regression:
         baseline = load_baseline(baseline_path)
-        problems = regressions(metrics, baseline) + baseline_raises(metrics, baseline)
+        try:
+            decl_base, seam_base, proto_base = load_ceiling_sections(baseline_path)
+        except ValueError as error:
+            print(f"modularization ratchets: {error}", file=sys.stderr)
+            return 1
+        problems = (
+            regressions(metrics, baseline)
+            + baseline_raises(metrics, baseline)
+            + ceiling_regressions(details, decl_base, seam_base, proto_base)
+        )
         if problems:
             print("refusing to raise baseline (use --allow-regression with justification):", file=sys.stderr)
             for problem in problems:
                 print(f"  - {problem}", file=sys.stderr)
             return 1
-    write_baseline(baseline_path, metrics)
+    write_baseline(baseline_path, metrics, details)
     print(f"wrote {baseline_path}")
     return 0
 
