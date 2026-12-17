@@ -1113,6 +1113,41 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         XCTAssertNil(model.window)
         XCTAssertEqual(model.props, .empty)
     }
+
+    func testIdleRefreshAndDraftTypingDoNotInvalidateComposerModel() {
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(prior, commit: false) }
+
+        let model = CommandCenterComposerModel()
+        defer { model.stop() }
+        let projectA = UUID()
+        let projectB = UUID()
+        model.chooseProject(projectA)
+        model.start()
+
+        var invalidations = 0
+        let cancellable = model.objectWillChange.sink { _ in
+            invalidations += 1
+        }
+        defer { cancellable.cancel() }
+
+        for _ in 0 ..< 10 {
+            model.refresh()
+        }
+        XCTAssertEqual(invalidations, 0, "Idle Command Center safety refreshes must not invalidate the composer model")
+
+        for i in 0 ..< 20 {
+            model.storeLocalDraftText("draft \(i)")
+        }
+        XCTAssertEqual(invalidations, 0, "Typing into the Command Center draft must route through composerUI without invalidating CommandCenterComposerModel")
+        XCTAssertEqual(model.draftText, "draft 19")
+        XCTAssertEqual(model.composerUI.props.draftText, "draft 19")
+
+        model.chooseProject(projectB)
+        XCTAssertGreaterThan(invalidations, 0, "Structural target changes must still notify observers")
+    }
 }
 
 @MainActor

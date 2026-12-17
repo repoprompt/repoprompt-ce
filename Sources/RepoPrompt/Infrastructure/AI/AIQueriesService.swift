@@ -25,23 +25,31 @@ struct PartialBuffer {
 }
 
 enum ReasoningTextFormatter {
-    static func normalize(_ text: String) -> String {
-        guard !text.isEmpty else { return text }
-
-        var normalized = text
-        let replacements: [(pattern: String, template: String)] = [
+    private static let replacements: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(pattern: String, template: String)] = [
             (#"\*\*([^\n*]+)\*\*\*\*([^\n*]+)\*\*"#, "**$1**\n\n**$2**"),
             (#"\*\*([^\n*]+)\*\*\*\*([^\n*]+)$"#, "**$1**\n\n**$2")
         ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
+        }
+    }()
 
+    static func normalize(_ text: String) -> String {
+        guard !text.isEmpty, text.contains("****") else { return text }
+
+        var normalized = text
         var didChange = true
         while didChange {
             didChange = false
             for replacement in replacements {
-                let updated = normalized.replacingOccurrences(
-                    of: replacement.pattern,
-                    with: replacement.template,
-                    options: .regularExpression
+                let range = NSRange(normalized.startIndex ..< normalized.endIndex, in: normalized)
+                let updated = replacement.regex.stringByReplacingMatches(
+                    in: normalized,
+                    options: [],
+                    range: range,
+                    withTemplate: replacement.template
                 )
                 if updated != normalized {
                     normalized = updated

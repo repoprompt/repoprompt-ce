@@ -452,14 +452,24 @@ extension OracleViewModel {
                     throw CancellationError()
                 }
 
-                await MainActor.run {
-                    guard canPublish() else { return }
+                if canPublish() {
                     self.streamIDsByQueryId[aiResponseId] = streamID
                     self.setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: streamID)
                 }
 
-                var partialBuffer = ""
-                var reasoningBuffer = ""
+                let streamSession = OracleStreamCoalescerSession { snapshot, coalescer in
+                    guard canPublish() else { return }
+                    self.ephemeralState.setReasoningContent(snapshot.reasoning, for: aiResponseId)
+                    self.withSessionMessages(targetSessionID) { msgs in
+                        if let idx = coalescer.resolveMessageIndex(in: msgs, id: aiResponseId) {
+                            msgs[idx].updateContent(snapshot.content)
+                            msgs[idx].updateReasoningContent(snapshot.reasoning)
+                        }
+                    }
+                    onProgress?(snapshot.content, snapshot.reasoning.isEmpty ? nil : snapshot.reasoning)
+                }
+                defer { streamSession.cancel() }
+
                 var latestTokenInfo = ChatTokenInfo()
                 var incompleteProviderReason: String?
                 var streamEndDiagnostics: ProviderStreamEndDiagnostics?
@@ -474,14 +484,14 @@ extension OracleViewModel {
                     }
                     let activityKind = Self.lifecycleActivityKind(for: output)
                     if output.isTransportActivity {
-                        await MainActor.run {
-                            guard canPublish() else { return }
-                            if activityKind != nil {
-                                guard self.recordObservedStreamActivity(for: aiResponseId, at: self.streamWatchdogNow) else { return }
+                        if canPublish() {
+                            if activityKind == nil
+                                || self.recordObservedStreamActivity(for: aiResponseId, at: self.streamWatchdogNow)
+                            {
+                                #if DEBUG
+                                    self.streamOutputObservedForTesting?(aiResponseId, output)
+                                #endif
                             }
-                            #if DEBUG
-                                self.streamOutputObservedForTesting?(aiResponseId, output)
-                            #endif
                         }
                         continue
                     }
@@ -500,127 +510,99 @@ extension OracleViewModel {
                         providerCleanupHandle = cleanupHandle
                     }
 
-                    partialBuffer += delta
-                    reasoningBuffer += reasoningDelta ?? ""
-                    reasoningBuffer = ReasoningTextFormatter.normalize(reasoningBuffer)
+                    streamSession.coalescer.append(delta: delta, reasoningDelta: reasoningDelta)
 
-                    await MainActor.run {
-                        guard canPublish() else { return }
+                    if canPublish() {
                         let sawText = !delta.isEmpty
                         let now = self.streamWatchdogNow
-                        if activityKind != nil {
-                            guard self.recordObservedStreamActivity(for: aiResponseId, at: now) else { return }
-                        }
-                        if sawText {
-                            self.hasSeenNonReasoningText.insert(aiResponseId)
-                            self.lastTextStreamActivityAt[aiResponseId] = now
-                        }
-                        // MCP reads the live reasoning from ephemeral state.
-                        self.ephemeralState.setReasoningContent(reasoningBuffer, for: aiResponseId)
-
-                        self.withSessionMessages(targetSessionID) { msgs in
-                            if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
-                                msgs[idx].updateContent(partialBuffer)
-                                msgs[idx].updateReasoningContent(reasoningBuffer)
+                        let activityAdmitted = activityKind == nil
+                            || self.recordObservedStreamActivity(for: aiResponseId, at: now)
+                        if activityAdmitted {
+                            if sawText {
+                                self.hasSeenNonReasoningText.insert(aiResponseId)
+                                self.lastTextStreamActivityAt[aiResponseId] = now
                             }
+                            #if DEBUG
+                                let hasTestObserver = self.streamOutputObservedForTesting != nil
+                            #else
+                                let hasTestObserver = false
+                            #endif
+                            streamSession.flushOrSchedule(
+                                isActiveSession: self.currentSessionID == targetSessionID,
+                                sawText: sawText,
+                                forceImmediate: isStreamFinalized || hasTestObserver
+                            )
+                            #if DEBUG
+                                self.streamOutputObservedForTesting?(aiResponseId, output)
+                            #endif
                         }
-                        onProgress?(partialBuffer, reasoningBuffer.isEmpty ? nil : reasoningBuffer)
-                        #if DEBUG
-                            self.streamOutputObservedForTesting?(aiResponseId, output)
-                        #endif
                     }
 
                     if isStreamFinalized {
                         didFinalize = true
-
-                        // Store token counts and cost when stream is finalized
-                        await MainActor.run {
-                            guard canPublish() else { return }
-                            self.withSessionMessages(targetSessionID) { msgs in
-                                if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
-                                    msgs[idx].updateTokenInfo(tokenInfo)
-                                }
-                            }
-                            if self.currentSessionID == targetSessionID {
-                                self.updateLatestTokenCounts()
-                            }
-                        }
-
-                        await MainActor.run {
-                            guard canPublish() else { return }
-                            self.providerStopSeen.insert(aiResponseId)
-                            self.emitMessageLifecycleActivity(.providerStopObserved, for: aiResponseId)
-                            self.cancelStreamInactivityWatchdog(for: aiResponseId)
-                        }
-
-                        let cleanupHandle = providerCleanupHandle
-                        if contextBuilderScope != nil { providerCleanupHandle = nil }
-                        let finalizer = Task {
-                            await self.finalizeAIResponse(
-                                aiResponseId: aiResponseId,
-                                sessionID: targetSessionID,
-                                partialBuffer: partialBuffer,
-                                outcome: .providerCompleted,
-                                contextBuilderScope: contextBuilderScope,
-                                backgroundQuery: backgroundQuery
-                            )
-                            if contextBuilderScope == nil {
-                                await self.cleanupOracleProviderConversation(cleanupHandle, model: model)
-                            }
-                        }
-                        contextBuilderScope?.retain(finalizer)
-                        backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
-                        if contextBuilderScope != nil {
-                            self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: finalizer)
-                        }
+                        latestTokenInfo = tokenInfo
                         break
                     }
                 }
 
-                if !didFinalize {
-                    guard canPublish() else {
-                        self.scheduleUnownedProviderCleanup(providerCleanupHandle, model: model)
-                        return
-                    }
-                    await MainActor.run {
-                        self.cancelStreamInactivityWatchdog(for: aiResponseId)
-                    }
-                    await MainActor.run {
-                        guard canPublish() else { return }
+                streamSession.flushNow()
+                let finalOutcome: OracleMessageFinalizationOutcome
+                if didFinalize {
+                    if canPublish() {
                         self.withSessionMessages(targetSessionID) { msgs in
-                            if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
+                            if let idx = streamSession.coalescer.resolveMessageIndex(in: msgs, id: aiResponseId) {
                                 msgs[idx].updateTokenInfo(latestTokenInfo)
                             }
                         }
                         if self.currentSessionID == targetSessionID {
                             self.updateLatestTokenCounts()
                         }
+                        self.providerStopSeen.insert(aiResponseId)
+                        self.emitMessageLifecycleActivity(.providerStopObserved, for: aiResponseId)
+                        self.cancelStreamInactivityWatchdog(for: aiResponseId)
                     }
-                    let outcome: OracleMessageFinalizationOutcome = if let incompleteProviderReason {
+                    finalOutcome = .providerCompleted
+                } else {
+                    guard canPublish() else {
+                        self.scheduleUnownedProviderCleanup(providerCleanupHandle, model: model)
+                        return
+                    }
+                    self.cancelStreamInactivityWatchdog(for: aiResponseId)
+                    self.withSessionMessages(targetSessionID) { msgs in
+                        if let idx = streamSession.coalescer.resolveMessageIndex(in: msgs, id: aiResponseId) {
+                            msgs[idx].updateTokenInfo(latestTokenInfo)
+                        }
+                    }
+                    if self.currentSessionID == targetSessionID {
+                        self.updateLatestTokenCounts()
+                    }
+                    finalOutcome = if let incompleteProviderReason {
                         .providerTerminatedIncomplete(reason: incompleteProviderReason)
                     } else {
                         .streamEndedWithoutProviderCompletion(diagnostics: streamEndDiagnostics)
                     }
-                    let cleanupHandle = providerCleanupHandle
-                    if contextBuilderScope != nil { providerCleanupHandle = nil }
-                    let finalizer = Task {
-                        await self.finalizeAIResponse(
-                            aiResponseId: aiResponseId,
-                            sessionID: targetSessionID,
-                            partialBuffer: partialBuffer,
-                            outcome: outcome,
-                            contextBuilderScope: contextBuilderScope,
-                            backgroundQuery: backgroundQuery
-                        )
-                        if contextBuilderScope == nil {
-                            await self.cleanupOracleProviderConversation(cleanupHandle, model: model)
-                        }
+                }
+
+                let finalPartialBuffer = streamSession.coalescer.partialBuffer
+                let cleanupHandle = providerCleanupHandle
+                if contextBuilderScope != nil { providerCleanupHandle = nil }
+                let finalizer = Task {
+                    await self.finalizeAIResponse(
+                        aiResponseId: aiResponseId,
+                        sessionID: targetSessionID,
+                        partialBuffer: finalPartialBuffer,
+                        outcome: finalOutcome,
+                        contextBuilderScope: contextBuilderScope,
+                        backgroundQuery: backgroundQuery
+                    )
+                    if contextBuilderScope == nil {
+                        await self.cleanupOracleProviderConversation(cleanupHandle, model: model)
                     }
-                    contextBuilderScope?.retain(finalizer)
-                    backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
-                    if contextBuilderScope != nil {
-                        self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: finalizer)
-                    }
+                }
+                contextBuilderScope?.retain(finalizer)
+                backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: finalizer)
+                if contextBuilderScope != nil {
+                    self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: finalizer)
                 }
             } catch {
                 #if DEBUG
@@ -1509,5 +1491,143 @@ extension OracleViewModel {
     @MainActor
     func isFileSelected(_ path: String) -> Bool {
         promptViewModel.fileManager.isFileSelected(path)
+    }
+}
+
+/// Coalesces high-frequency Oracle SSE text and reasoning chunks into bounded UI flushes,
+/// skips reasoning normalization on non-reasoning chunks, and caches the streaming message index.
+struct OracleStreamCoalescer {
+    struct FlushSnapshot: Equatable {
+        let content: String
+        let reasoning: String
+    }
+
+    static let defaultActiveIntervalNanos: UInt64 = 33_000_000
+    static let defaultBackgroundIntervalNanos: UInt64 = 250_000_000
+
+    private(set) var partialBuffer = ""
+    private(set) var rawReasoningBuffer = ""
+    private(set) var normalizedReasoningBuffer = ""
+    private(set) var reasoningNormalizationCount = 0
+    private var reasoningDirty = false
+    private var hasPendingChanges = false
+    private var hasPublishedFirstText = false
+    private var lastFlushUptimeNanos: UInt64?
+    private var cachedMessageIndex: Int?
+    let activeIntervalNanos: UInt64
+    let backgroundIntervalNanos: UInt64
+
+    init(
+        activeIntervalNanos: UInt64 = defaultActiveIntervalNanos,
+        backgroundIntervalNanos: UInt64 = defaultBackgroundIntervalNanos
+    ) {
+        self.activeIntervalNanos = activeIntervalNanos
+        self.backgroundIntervalNanos = backgroundIntervalNanos
+    }
+
+    var hasPendingFlush: Bool {
+        hasPendingChanges
+    }
+
+    mutating func append(delta: String, reasoningDelta: String?) {
+        if !delta.isEmpty {
+            partialBuffer += delta
+            hasPendingChanges = true
+        }
+        if let reasoningDelta, !reasoningDelta.isEmpty {
+            rawReasoningBuffer += reasoningDelta
+            reasoningDirty = true
+            hasPendingChanges = true
+        }
+    }
+
+    func flushIntervalNanos(isActiveSession: Bool) -> UInt64 {
+        isActiveSession ? activeIntervalNanos : backgroundIntervalNanos
+    }
+
+    func shouldFlushNow(
+        nowNanos: UInt64,
+        isActiveSession: Bool,
+        sawText: Bool,
+        forceImmediate: Bool
+    ) -> Bool {
+        guard hasPendingChanges else { return false }
+        if forceImmediate { return true }
+        if sawText, !hasPublishedFirstText { return true }
+        guard let lastFlushUptimeNanos else { return true }
+        let interval = flushIntervalNanos(isActiveSession: isActiveSession)
+        return nowNanos >= lastFlushUptimeNanos && (nowNanos - lastFlushUptimeNanos) >= interval
+    }
+
+    mutating func takeFlushSnapshot(nowNanos: UInt64) -> FlushSnapshot? {
+        guard hasPendingChanges else { return nil }
+        if reasoningDirty {
+            normalizedReasoningBuffer = ReasoningTextFormatter.normalize(rawReasoningBuffer)
+            reasoningDirty = false
+            reasoningNormalizationCount += 1
+        }
+        hasPendingChanges = false
+        if !partialBuffer.isEmpty {
+            hasPublishedFirstText = true
+        }
+        lastFlushUptimeNanos = nowNanos
+        return FlushSnapshot(content: partialBuffer, reasoning: normalizedReasoningBuffer)
+    }
+
+    mutating func resolveMessageIndex(in messages: [AIChatMessage], id: UUID) -> Int? {
+        if let cached = cachedMessageIndex,
+           messages.indices.contains(cached),
+           messages[cached].id == id
+        {
+            return cached
+        }
+        let found = messages.firstIndex(where: { $0.id == id })
+        cachedMessageIndex = found
+        return found
+    }
+}
+
+@MainActor
+private final class OracleStreamCoalescerSession {
+    var coalescer = OracleStreamCoalescer()
+    private var trailingFlushTask: Task<Void, Never>?
+    private let publish: @MainActor (OracleStreamCoalescer.FlushSnapshot, inout OracleStreamCoalescer) -> Void
+
+    init(publish: @escaping @MainActor (OracleStreamCoalescer.FlushSnapshot, inout OracleStreamCoalescer) -> Void) {
+        self.publish = publish
+    }
+
+    func cancel() {
+        trailingFlushTask?.cancel()
+        trailingFlushTask = nil
+    }
+
+    func flushNow(nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        cancel()
+        guard let snapshot = coalescer.takeFlushSnapshot(nowNanos: nowNanos) else { return }
+        publish(snapshot, &coalescer)
+    }
+
+    func flushOrSchedule(isActiveSession: Bool, sawText: Bool, forceImmediate: Bool) {
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        if coalescer.shouldFlushNow(
+            nowNanos: nowNanos,
+            isActiveSession: isActiveSession,
+            sawText: sawText,
+            forceImmediate: forceImmediate
+        ) {
+            flushNow(nowNanos: nowNanos)
+        } else if coalescer.hasPendingFlush, trailingFlushTask == nil {
+            let delayNanos = coalescer.flushIntervalNanos(isActiveSession: isActiveSession)
+            trailingFlushTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(nanoseconds: delayNanos)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.flushNow()
+            }
+        }
     }
 }

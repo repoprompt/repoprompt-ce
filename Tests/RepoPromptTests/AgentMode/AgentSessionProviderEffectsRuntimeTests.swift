@@ -386,6 +386,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             testWorkspacePath: NSTemporaryDirectory(),
             codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
         )
+        viewModel.streamRuntime.claudeReasoningStatusMinIntervalNanos = 0
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
         // Exercise immediate updates to an already visible reasoning status, without a timer.
@@ -409,6 +410,58 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertEqual(session.claudeReasoningStatusBuffer, String((oversizedDelta + "bounded line").suffix(4000)))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
         XCTAssertEqual(session.runningStatusText, "Latest bounded line")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testClaudeReasoningStatusThrottlesRapidUpdatesWhileAlreadyVisible() async throws {
+        let f = Fixture()
+        let runtime = f.scope.stream
+        let session = f.session
+        session.selectedAgent = .claudeCode
+        _ = session.setRunningStatus("Thinking", source: .reasoning)
+
+        var refreshes = 0
+        let attachment = f.scope.presentation.attach(
+            session,
+            sink: .init(
+                activityChanged: { _, _ in },
+                refresh: { _, _, _ in refreshes += 1 },
+                turnComplete: { _ in },
+                turnFailed: { _, _ in }
+            )
+        )
+        defer { f.scope.presentation.detach(attachment) }
+
+        var nowNanos: UInt64 = 1_000_000_000
+        runtime.claudeReasoningStatusNowNanos = { nowNanos }
+        let gate = TestReleaseFence(name: "claude reasoning throttle")
+        defer { gate.release() }
+        runtime.claudeReasoningStatusFlushDelay = { await gate.enterAndWait() }
+
+        XCTAssertTrue(runtime.test_applyClaudeReasoningStatusDelta("Step 0", session: session))
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertEqual(session.runningStatusText, "Step 0")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+
+        for i in 1 ..< 20 {
+            nowNanos += 5_000_000
+            XCTAssertFalse(
+                runtime.test_applyClaudeReasoningStatusDelta("\nStep \(i)", session: session),
+                "Rapid reasoning deltas within the 120ms window must coalesce instead of refreshing per token"
+            )
+        }
+        XCTAssertEqual(refreshes, 1)
+        let flushTask = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
+        guard await gate.waitUntilEntered() else {
+            return XCTFail("Expected coalesced reasoning flush task to wait on delay gate")
+        }
+
+        nowNanos += 120_000_000
+        gate.release()
+        await flushTask.value
+
+        XCTAssertEqual(refreshes, 2)
+        XCTAssertEqual(session.runningStatusText, "Step 19")
         XCTAssertNil(session.claudeReasoningStatusFlushTask)
     }
 
