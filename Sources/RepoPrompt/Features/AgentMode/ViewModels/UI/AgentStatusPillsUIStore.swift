@@ -108,7 +108,7 @@ struct AgentStatusPillsSnapshot: Equatable {
 final class AgentStatusPillsUIStore: ObservableObject {
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     @Published private(set) var snapshot: AgentStatusPillsSnapshot
-    @Published private(set) var revision: UInt64 = 0
+    private(set) var revision: UInt64 = 0
 
     init(snapshot: AgentStatusPillsSnapshot = .empty) {
         self.snapshot = snapshot

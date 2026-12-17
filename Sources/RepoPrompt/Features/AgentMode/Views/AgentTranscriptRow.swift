@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
@@ -216,6 +217,22 @@ struct CodexManagedLoginAction: Equatable {
     let deviceCode: (@MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void) async throws -> Bool
 }
 
+/// Narrow handoff defaults projected into transcript rows so streaming `runningStatusText`,
+/// `runState`, and pending-interaction changes on `AgentRunInteractionUISnapshot` never break
+/// row `.equatable()` caching.
+struct AgentRowHandoffDefaults: Equatable {
+    let defaultDestinationAgent: AgentProviderKind
+    let defaultModelRaw: String
+    let defaultReasoningEffortRaw: String?
+
+    init?(from runInteraction: AgentRunInteractionUISnapshot) {
+        guard runInteraction.canForkCurrentSession else { return nil }
+        defaultDestinationAgent = runInteraction.selectedAgent
+        defaultModelRaw = runInteraction.selectedModelRaw
+        defaultReasoningEffortRaw = runInteraction.selectedReasoningEffortRaw
+    }
+}
+
 /// Value inputs at the transcript row boundary. Actions are constructed from these values and
 /// the compared owners below, rather than passing incomparable render-time closures through equality.
 struct AgentTranscriptRowInputs: Equatable {
@@ -230,7 +247,7 @@ struct AgentTranscriptRowInputs: Equatable {
     let rawToolResultPayload: String?
     let rawToolResultPayloadRenderRevision: Int
     let cancelRunID: UUID?
-    let runInteraction: AgentRunInteractionUISnapshot
+    let handoffDefaults: AgentRowHandoffDefaults?
     let runtimeFooter: AgentMessageRuntimeFooter?
     let autoExpandEnabled: Bool
     let liveBashExecution: AgentModeViewModel.BashLiveExecutionState?
@@ -346,7 +363,7 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
                 showRunScopedToolCancel: inputs.cancelRunID != nil, cancelActiveToolsAction: cancelAction
             ),
             promptManager: promptManager,
-            handoffConfig: !isToolRow && inputs.runInteraction.canForkCurrentSession ? handoffConfig : nil,
+            handoffConfig: !isToolRow ? handoffConfig : nil,
             rawToolResultPayload: inputs.rawToolResultPayload,
             rawToolResultPayloadRenderRevision: inputs.rawToolResultPayloadRenderRevision,
             showRunScopedToolCancel: inputs.cancelRunID != nil,
@@ -418,13 +435,14 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    var handoffConfig: AgentHandoffConfig {
+    var handoffConfig: AgentHandoffConfig? {
+        guard let defaults = inputs.handoffDefaults else { return nil }
         let itemID = inputs.item.id
         return AgentHandoffConfig(
             itemID: itemID,
-            defaultDestinationAgent: inputs.runInteraction.selectedAgent,
-            defaultModelRaw: inputs.runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: inputs.runInteraction.selectedReasoningEffortRaw,
+            defaultDestinationAgent: defaults.defaultDestinationAgent,
+            defaultModelRaw: defaults.defaultModelRaw,
+            defaultReasoningEffortRaw: defaults.defaultReasoningEffortRaw,
             availableAgentsProvider: { [weak agentModeVM] in agentModeVM?.availableAgents ?? [] },
             modelOptionsProvider: { [weak agentModeVM] agent in agentModeVM?.modelOptions(for: agent) ?? [] },
             windowID: inputs.windowID,
@@ -554,7 +572,7 @@ struct AgentAssistantChunkRowInputs: Equatable {
     let footerCopyText: String
     let footerTimestamp: Date?
     let footerRuntimeFooter: AgentMessageRuntimeFooter?
-    let footerRunInteraction: AgentRunInteractionUISnapshot?
+    let footerHandoffDefaults: AgentRowHandoffDefaults?
 }
 
 /// Top-level `LazyVStack` leaf for one append-stable chunk of a long assistant message.
@@ -629,17 +647,15 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
     }
 
     private var footerHandoffConfig: AgentHandoffConfig? {
-        guard let runInteraction = inputs.footerRunInteraction,
-              runInteraction.canForkCurrentSession
-        else {
+        guard let defaults = inputs.footerHandoffDefaults else {
             return nil
         }
         let itemID = inputs.itemID
         return AgentHandoffConfig(
             itemID: itemID,
-            defaultDestinationAgent: runInteraction.selectedAgent,
-            defaultModelRaw: runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: runInteraction.selectedReasoningEffortRaw,
+            defaultDestinationAgent: defaults.defaultDestinationAgent,
+            defaultModelRaw: defaults.defaultModelRaw,
+            defaultReasoningEffortRaw: defaults.defaultReasoningEffortRaw,
             availableAgentsProvider: { [weak agentModeVM] in agentModeVM?.availableAgents ?? [] },
             modelOptionsProvider: { [weak agentModeVM] agent in agentModeVM?.modelOptions(for: agent) ?? [] },
             windowID: inputs.windowID,

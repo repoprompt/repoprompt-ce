@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
@@ -1722,9 +1723,290 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,
             promptManager: state.promptManager, apiSettingsVM: state.apiSettingsViewModel,
-            currentTabID: tabID, onManageWorkspaces: {}, onNewSession: {}
+            currentTabID: tabID, activeWorkspaceID: state.workspaceManager.activeWorkspace?.id,
+            onManageWorkspaces: {}, onNewSession: {}
         )
     }
 
     private enum ProviderLaunchRefused: Error { case refused }
+}
+
+@MainActor
+final class AgentModeRootAndTranscriptInvalidationTests: XCTestCase {
+    private final class CountingPerfRecorder: AgentModePerfRecording, @unchecked Sendable {
+        private let lock = NSLock()
+        private var counters: [String: Int] = [:]
+
+        var isEnabled: Bool {
+            true
+        }
+
+        func timestampMSIfEnabled() -> Double? {
+            timestampMS()
+        }
+
+        func timestampMS() -> Double {
+            CFAbsoluteTimeGetCurrent() * 1000
+        }
+
+        func elapsedMS(since startMS: Double) -> Double {
+            timestampMS() - startMS
+        }
+
+        func formatMS(_ value: Double) -> String {
+            String(format: "%.1fms", value)
+        }
+
+        func formatElapsedMS(since startMS: Double) -> String {
+            formatMS(elapsedMS(since: startMS))
+        }
+
+        func shortID(_ id: UUID?) -> String {
+            id?.uuidString.prefix(8).description ?? "nil"
+        }
+
+        func counterKey(_ base: String, source: String?) -> String {
+            "\(base).\(source ?? "unknown")"
+        }
+
+        func increment(_ key: String, tabID _: UUID?, by amount: Int) {
+            lock.lock()
+            counters[key, default: 0] += amount
+            lock.unlock()
+        }
+
+        func count(_ key: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return counters[key, default: 0]
+        }
+
+        func reset() {
+            lock.lock()
+            counters.removeAll()
+            lock.unlock()
+        }
+
+        func event(_: String, tabID _: UUID?, fields _: [String: String]) {}
+        func durationEvent(_: String, startMS _: Double?, tabID _: UUID?, fields _: [String: String]) {}
+        func recordStoreUpdate(_: String, published _: Bool, details _: [String: String]) {}
+        func recordConversationReplay(_: AgentPerfConversationReplayEvent, startMS _: Double?) {}
+
+        func beginSidebarDelete(_: AgentPerfSidebarDeleteBeginContext) -> UUID {
+            UUID()
+        }
+
+        func markSidebarDeleteVisibleRemoved(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func markSidebarDeleteAgentCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func markSidebarDeleteFullCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func cancelSidebarDeleteTracking(tabID _: UUID, source _: String, fields _: [String: String]) {}
+        func recordSessionSnapshot(tabID _: UUID, fields _: [String: AgentPerfSnapshotValue]) {}
+        func recordCodexLifecyclePhase(
+            _: AgentPerfCodexLifecyclePhase,
+            outcome _: AgentPerfCodexLifecycleOutcome,
+            startMS _: Double?,
+            tabID _: UUID,
+            transportGeneration _: UInt64?
+        ) {}
+    }
+
+    func testStatusPillsAndComposerStoresEmitObjectWillChangeOncePerUpdate() {
+        let statusStore = AgentStatusPillsUIStore()
+        var statusEmits = 0
+        let statusSub = statusStore.objectWillChange.sink { statusEmits += 1 }
+        defer { statusSub.cancel() }
+
+        var nextStatus = AgentStatusPillsSnapshot.empty
+        nextStatus.reprompt.isOn = true
+        statusStore.update(nextStatus)
+
+        XCTAssertEqual(statusEmits, 1, "Updating statusPills snapshot must publish objectWillChange exactly once")
+        XCTAssertEqual(statusStore.revision, 1)
+
+        // Updating with an identical snapshot must emit zero times.
+        statusStore.update(nextStatus)
+        XCTAssertEqual(statusEmits, 1)
+        XCTAssertEqual(statusStore.revision, 1)
+
+        let composerStore = AgentComposerUIStore()
+        var composerEmits = 0
+        let composerSub = composerStore.objectWillChange.sink { composerEmits += 1 }
+        defer { composerSub.cancel() }
+
+        var nextComposer = AgentComposerProps.empty
+        nextComposer.submitDisabledReason = "waiting"
+        composerStore.update(nextComposer)
+
+        XCTAssertEqual(composerEmits, 1, "Updating composer props must publish objectWillChange exactly once")
+        XCTAssertEqual(composerStore.revision, 1)
+    }
+
+    func testRowHandoffDefaultsIgnoreStreamingStatusAndPendingInteractionChanges() {
+        var before = AgentRunInteractionUISnapshot.empty
+        before.canForkCurrentSession = true
+        before.selectedAgent = .claudeCode
+        before.selectedModelRaw = "claude-sonnet-4-6"
+        before.selectedReasoningEffortRaw = "high"
+        before.runState = .running
+        before.runningStatusText = "Thinking…"
+        before.activeAgentRunStartedAt = Date(timeIntervalSince1970: 100)
+
+        var after = before
+        after.runState = .completed
+        after.runningStatusText = "Reading Sources/RepoPrompt/App/RepoPromptApp.swift…"
+        after.activeAgentRunStartedAt = Date(timeIntervalSince1970: 200)
+        after.waitingPrompt = "Confirm apply?"
+        after.activeRunID = UUID()
+
+        let defaultsBefore = AgentRowHandoffDefaults(from: before)
+        let defaultsAfter = AgentRowHandoffDefaults(from: after)
+        XCTAssertNotNil(defaultsBefore)
+        XCTAssertEqual(
+            defaultsBefore,
+            defaultsAfter,
+            "Streaming status/run-state/pending-card changes must not break transcript row Equatable inputs"
+        )
+
+        var disabled = before
+        disabled.canForkCurrentSession = false
+        XCTAssertNil(AgentRowHandoffDefaults(from: disabled))
+
+        var changedModel = before
+        changedModel.selectedModelRaw = "claude-opus-4-6"
+        XCTAssertNotEqual(defaultsBefore, AgentRowHandoffDefaults(from: changedModel))
+    }
+
+    func testDrawerRejectsThePreviousTabsSessionDuringTabSwitch() {
+        let oldTab = UUID(), newTab = UUID(), session = UUID()
+        let old = AgentContextDrawerSession(tabID: oldTab, sessionID: session)
+        let updated = AgentContextDrawerSession(tabID: newTab, sessionID: session)
+        XCTAssertEqual(old.sessionID(for: oldTab), session)
+        XCTAssertNil(old.sessionID(for: newTab))
+        XCTAssertNil(old.sessionID(for: nil))
+        XCTAssertNotEqual(old, updated, "A tab change must publish even when the session ID is unchanged")
+        XCTAssertEqual(updated.sessionID(for: newTab), session)
+        XCTAssertNil(AgentContextDrawerSession(tabID: nil, sessionID: session).sessionID(for: nil))
+    }
+
+    func testWorkspaceSelectionTracksCatalogMembershipAndNonemptySwitches() async throws {
+        let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: UUID(), name: "First")
+        let first = try XCTUnwrap(manager.activeWorkspace)
+        let second = WorkspaceModel(name: "Second", repoPaths: [], ephemeralFlag: true)
+        var ids: [UUID?] = []
+        let subscription = AgentModeView.activeWorkspaceIDs(in: manager).sink { ids.append($0) }
+        defer { subscription.cancel() }
+
+        /// Drain the publisher's main-queue delivery after each committed change.
+        func drain() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        await drain()
+        manager.workspaces = [first, second]
+        await drain()
+        XCTAssertEqual(ids, [first.id], "Editing the catalog alone must not invalidate the root")
+
+        manager.activeWorkspace = second
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id])
+
+        manager.workspaces = [first]
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id, nil])
+
+        manager.workspaces = [first, second]
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id, nil, second.id])
+    }
+
+    func testAgentModeViewAndDetailIsolateFocusPromptAndStatusPillsUpdates() async {
+        _ = NSApplication.shared
+        let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock {
+            await MainActor.run {
+                GlobalSettingsStore.shared.setMCPAutoStart(oldAutoStart, commit: false)
+            }
+        }
+
+        let state = WindowState(automaticProviderModelDiscoveryEnabled: false)
+        addTeardownBlock {
+            await state.tearDown()
+        }
+
+        await state.workspaceManager.awaitInitialized()
+        let spy = CountingPerfRecorder()
+        let rootView = AgentModeView(
+            windowState: state,
+            agentModeVM: state.agentModeViewModel,
+            promptManager: state.promptManager
+        )
+        .environment(\.agentModePerfRecorder, spy)
+        .environment(\.repoPromptFontScalePreset, .normal)
+
+        let host = NSHostingView(rootView: rootView)
+        host.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let window = NSWindow(
+            contentRect: host.frame,
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        await flushMainLayout(host)
+
+        XCTAssertGreaterThan(spy.count("ui.body.agentModeRoot"), 0, "Sanity: AgentModeView must render initially")
+        XCTAssertGreaterThan(spy.count("ui.body.agentSessionsSidebar"), 0, "Sanity: sidebar must render initially")
+        XCTAssertGreaterThan(spy.count("ui.body.agentModeDetailWithSidebar"), 0, "Sanity: detail must render initially")
+        spy.reset()
+
+        // Each focus change must reach the detail environment, even while the parent stays idle.
+        for _ in 0 ..< 2 {
+            let previous = spy.count("ui.body.agentWindowFocus")
+            state.isCurrentlyFocused.toggle()
+            await flushMainLayout(host)
+            XCTAssertGreaterThan(spy.count("ui.body.agentWindowFocus"), previous)
+        }
+        // Unrelated prompt writes must not rebuild the root or sidebar.
+        state.promptManager.promptText = "draft prompt text"
+        state.promptManager.instructionsHeight += 12
+        // Unrelated status updates must not rebuild the parent with the inspector closed.
+        var nextPills = state.agentModeViewModel.ui.statusPills.snapshot
+        nextPills.reprompt.isOn.toggle()
+        state.agentModeViewModel.ui.statusPills.update(nextPills)
+
+        await flushMainLayout(host)
+
+        XCTAssertEqual(
+            spy.count("ui.body.agentModeRoot"),
+            0,
+            "Focus flips, unrelated prompt writes, and status pill updates must not invalidate AgentModeView"
+        )
+        XCTAssertEqual(
+            spy.count("ui.body.agentSessionsSidebar"),
+            0,
+            "Focus flips and unrelated prompt writes must not invalidate AgentModeSessionsSidebarView"
+        )
+        XCTAssertEqual(
+            spy.count("ui.body.agentModeDetailWithSidebar"),
+            0,
+            "Status pill updates must not invalidate AgentModeDetailWithSidebarView"
+        )
+    }
+
+    private func flushMainLayout(_ host: NSView) async {
+        for _ in 0 ..< 3 {
+            await Task.yield()
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+        }
+    }
 }

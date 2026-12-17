@@ -798,7 +798,7 @@
                         workspaceID: fixture.state.workspaceManager.activeWorkspaceID, tabID: fixture.tabID,
                         suppressAskUserTranscriptUI: false, activeContextBuilderCallID: nil, activeContextBuilderResultID: nil,
                         rawToolResultPayload: payload, rawToolResultPayloadRenderRevision: revision, cancelRunID: run.activeRunID,
-                        runInteraction: run, runtimeFooter: nil, autoExpandEnabled: true,
+                        handoffDefaults: AgentRowHandoffDefaults(from: run), runtimeFooter: nil, autoExpandEnabled: true,
                         liveBashExecution: nil, isRecentAssistant: false, approvalVisible: false
                     ),
                     agentModeVM: vm,
@@ -808,16 +808,20 @@
                 )
             }
             let item = fixture.source[0]
-            let run = vm.ui.runInteraction.snapshot
+            var run = vm.ui.runInteraction.snapshot
+            run.canForkCurrentSession = true
             let original = row(item: item, run: run)
             XCTAssertEqual(original, row(item: item, run: run))
+            var statusChangedRun = run
+            statusChangedRun.runningStatusText = "Streaming status update…"
+            XCTAssertEqual(original, row(item: item, run: statusChangedRun), "Streaming status updates must not break row equality")
             XCTAssertNotEqual(original, row(item: item, run: run, payload: "new raw result", revision: 1))
             XCTAssertNotEqual(original, row(item: fixture.source[5], run: run))
             var changedRun = run
             changedRun.selectedModelRaw = "changed-model"
             XCTAssertNotEqual(original, row(item: item, run: changedRun))
-            XCTAssertEqual(row(item: item, run: changedRun).handoffConfig.defaultModelRaw, "changed-model")
-            let config = original.handoffConfig
+            XCTAssertEqual(row(item: item, run: changedRun).handoffConfig?.defaultModelRaw, "changed-model")
+            let config = try XCTUnwrap(original.handoffConfig)
             XCTAssertEqual(config.itemID, item.id)
             XCTAssertEqual(config.windowID, fixture.state.windowID)
             let payload = await config.buildPayloadForClipboard()

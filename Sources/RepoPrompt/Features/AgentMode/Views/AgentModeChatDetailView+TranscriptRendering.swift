@@ -47,8 +47,10 @@ extension AgentModeChatDetailView {
     }
 
     private func transcriptBottomRevealContent(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
-        let _ = (scrollEngine.viewportSize = geometry.size)
-        return versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+        versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+            .onChange(of: geometry.size, initial: true) { _, size in
+                scrollEngine.viewportSize = size
+            }
             .onChange(of: bottomRevealScope) { _, scope in
                 if let pendingBottomReveal, pendingBottomReveal.scope != scope {
                     cancelBottomRevealIfNeeded()
@@ -1069,7 +1071,7 @@ extension AgentModeChatDetailView {
                             footerCopyText: isLast ? item.text : "",
                             footerTimestamp: isLast ? item.timestamp : nil,
                             footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil,
-                            footerRunInteraction: isLast ? runInteractionSnapshot : nil
+                            footerHandoffDefaults: isLast ? AgentRowHandoffDefaults(from: runInteractionSnapshot) : nil
                         ),
                         agentModeVM: agentModeVM,
                         promptManager: promptManager
@@ -1201,6 +1203,8 @@ extension AgentModeChatDetailView {
         let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
+        let isToolRow = item.kind == .toolCall || item.kind == .toolResult
+        let handoffDefaults = isToolRow ? nil : AgentRowHandoffDefaults(from: runInteraction)
         return AgentTranscriptRow(
             inputs: .init(
                 item: item,
@@ -1212,7 +1216,7 @@ extension AgentModeChatDetailView {
                 rawToolResultPayload: agentModeVM.rawToolResultPayloadForRendering(tabID: ownerTabID, itemID: item.id),
                 rawToolResultPayloadRenderRevision: transcript.presentation.rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
                 cancelRunID: showCancel ? runInteraction.activeRunID : nil,
-                runInteraction: runInteraction,
+                handoffDefaults: handoffDefaults,
                 runtimeFooter: transcript.runtimeFooterByItemID[item.id],
                 autoExpandEnabled: autoExpandEnabled,
                 liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],

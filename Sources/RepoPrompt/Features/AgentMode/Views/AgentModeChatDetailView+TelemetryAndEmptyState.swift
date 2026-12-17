@@ -752,28 +752,6 @@ extension AgentModeChatDetailView {
         #endif
     }
 
-    var primaryEmptyStateWorkflows: [AgentEmptyStateWorkflowItem] {
-        workflowStore.featuredWorkflows.filter { agentModeVM.effectiveWorkflowAvailability(for: $0) == .available }.map { workflow in
-            AgentEmptyStateWorkflowItem(
-                definition: workflow,
-                description: emptyStateDescription(for: workflow)
-            )
-        }
-    }
-
-    /// All available workflows for the empty state, featured first then remaining.
-    var allEmptyStateWorkflows: [AgentEmptyStateWorkflowItem] {
-        let featured = workflowStore.featuredWorkflows
-        let featuredIDs = Set(featured.map(\.id))
-        let remaining = workflowStore.allWorkflows.filter { !featuredIDs.contains($0.id) }
-        return (featured + remaining).filter { agentModeVM.effectiveWorkflowAvailability(for: $0) == .available }.map { workflow in
-            AgentEmptyStateWorkflowItem(
-                definition: workflow,
-                description: emptyStateDescription(for: workflow)
-            )
-        }
-    }
-
     var emptyStateTips: [AgentTipItem] {
         [
             AgentTipItem(
@@ -885,9 +863,9 @@ extension AgentModeChatDetailView {
 
             VStack(spacing: 10) {
                 AgentEmptyStateWorkflowsObserverView(
+                    agentModeVM: agentModeVM,
                     statusPillsUI: statusPillsUI,
                     currentTabID: currentTabID,
-                    workflows: allEmptyStateWorkflows,
                     onSelect: { workflow, isAlreadySelected in
                         if isAlreadySelected {
                             agentModeVM.selectWorkflow(nil)
@@ -913,8 +891,40 @@ extension AgentModeChatDetailView {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)
     }
+}
 
-    func emptyStateDescription(for workflow: AgentWorkflowDefinition) -> String {
+@MainActor
+private struct AgentEmptyStateWorkflowsObserverView: View {
+    let agentModeVM: AgentModeViewModel
+    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    @ObservedObject private var workflowToolSettings = ToolAvailabilityStore.shared
+    @ObservedObject private var workflowStore = AgentWorkflowStore.shared
+    let currentTabID: UUID?
+    let onSelect: (AgentEmptyStateWorkflowItem, Bool) -> Void
+    let editAction: () -> Void
+
+    private var selectedWorkflowID: String? {
+        let snapshot = statusPillsUI.snapshot
+        guard snapshot.currentTabID == currentTabID else { return nil }
+        return snapshot.selectedWorkflow?.id
+    }
+
+    private var workflows: [AgentEmptyStateWorkflowItem] {
+        _ = workflowToolSettings
+        let featured = workflowStore.featuredWorkflows
+        let featuredIDs = Set(featured.map(\.id))
+        let remaining = workflowStore.allWorkflows.filter { !featuredIDs.contains($0.id) }
+        return (featured + remaining)
+            .filter { agentModeVM.effectiveWorkflowAvailability(for: $0) == .available }
+            .map { workflow in
+                AgentEmptyStateWorkflowItem(
+                    definition: workflow,
+                    description: Self.emptyStateDescription(for: workflow)
+                )
+            }
+    }
+
+    private static func emptyStateDescription(for workflow: AgentWorkflowDefinition) -> String {
         if let builtInWorkflow = workflow.builtInWorkflow {
             return builtInWorkflow.descriptionText
         }
@@ -923,21 +933,6 @@ extension AgentModeChatDetailView {
             return description
         }
         return "Use this workflow to structure your next message."
-    }
-}
-
-@MainActor
-private struct AgentEmptyStateWorkflowsObserverView: View {
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
-    let currentTabID: UUID?
-    let workflows: [AgentEmptyStateWorkflowItem]
-    let onSelect: (AgentEmptyStateWorkflowItem, Bool) -> Void
-    let editAction: () -> Void
-
-    private var selectedWorkflowID: String? {
-        let snapshot = statusPillsUI.snapshot
-        guard snapshot.currentTabID == currentTabID else { return nil }
-        return snapshot.selectedWorkflow?.id
     }
 
     var body: some View {

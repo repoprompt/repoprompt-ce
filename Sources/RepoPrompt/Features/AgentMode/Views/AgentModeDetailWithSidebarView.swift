@@ -1,10 +1,13 @@
+import RepoPromptDesignSystem
+import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
 import SwiftUI
 
 struct AgentModeDetailWithSidebarView: View {
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel
     let runtimeVM: AgentRuntimeSidebarViewModel
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel
     let promptManager: PromptViewModel
@@ -20,15 +23,18 @@ struct AgentModeDetailWithSidebarView: View {
     @State private var isContextBuilderQuestionPresented = false
 
     var body: some View {
+        #if DEBUG
+            let _ = perfRecorder.increment("ui.body.agentModeDetailWithSidebar")
+        #endif
         AgentContextInspectorPresenter(
             drawerStore: agentModeVM.ui.contextDrawer,
+            statusPillsUI: statusPillsUI,
             promptManager: promptManager,
             runtimeVM: runtimeVM,
             contextBuilderAgentVM: contextBuilderAgentVM,
             oracleViewModel: oracleViewModel,
             selectionCoordinator: selectionCoordinator,
             workspaceSearchService: workspaceSearchService,
-            activeAgentSessionID: statusPillsUI.snapshot.activeAgentSessionID,
             agentModeVM: agentModeVM,
             windowID: windowID,
             currentTabID: currentTabID
@@ -185,6 +191,7 @@ enum AgentContextInspectorColumnSizing {
 
 private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     let drawerStore: AgentContextDrawerUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var presentationStore: AgentContextDrawerPresentationStore
     let promptManager: PromptViewModel
     let runtimeVM: AgentRuntimeSidebarViewModel
@@ -193,27 +200,28 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     let selectionCoordinator: WorkspaceSelectionCoordinator
     let workspaceSearchService: WorkspaceSearchService
     @StateObject private var fileBrowseModel: AgentContextFileBrowseModel
-    let activeAgentSessionID: UUID?
     let agentModeVM: AgentModeViewModel
     let windowID: Int
     let currentTabID: UUID?
     let primaryContent: PrimaryContent
+    @State private var detailWidthBucket: CGFloat = 960
 
     init(
         drawerStore: AgentContextDrawerUIStore,
+        statusPillsUI: AgentStatusPillsUIStore,
         promptManager: PromptViewModel,
         runtimeVM: AgentRuntimeSidebarViewModel,
         contextBuilderAgentVM: ContextBuilderAgentViewModel,
         oracleViewModel: OracleViewModel,
         selectionCoordinator: WorkspaceSelectionCoordinator,
         workspaceSearchService: WorkspaceSearchService,
-        activeAgentSessionID: UUID?,
         agentModeVM: AgentModeViewModel,
         windowID: Int,
         currentTabID: UUID?,
         @ViewBuilder primaryContent: () -> PrimaryContent
     ) {
         self.drawerStore = drawerStore
+        self.statusPillsUI = statusPillsUI
         _presentationStore = ObservedObject(wrappedValue: drawerStore.presentation)
         self.promptManager = promptManager
         self.runtimeVM = runtimeVM
@@ -235,20 +243,27 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
                 lookupContext: lookupContext
             )
         })
-        self.activeAgentSessionID = activeAgentSessionID
         self.agentModeVM = agentModeVM
         self.windowID = windowID
         self.currentTabID = currentTabID
         self.primaryContent = primaryContent()
     }
 
-    var body: some View {
-        GeometryReader { geometry in
-            let metrics = AgentContextInspectorColumnSizing.metrics(forDetailWidth: geometry.size.width)
+    private static func quantizedDetailWidth(_ width: CGFloat) -> CGFloat {
+        guard width.isFinite, width > 0 else { return 960 }
+        return max(320, (width / 16).rounded(.down) * 16)
+    }
 
-            primaryContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .inspector(isPresented: presentationBinding) {
+    var body: some View {
+        let metrics = AgentContextInspectorColumnSizing.metrics(forDetailWidth: detailWidthBucket)
+
+        primaryContent
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .inspector(isPresented: presentationBinding) {
+                AgentContextDrawerActiveSessionBridge(
+                    statusPillsUI: statusPillsUI,
+                    currentTabID: currentTabID
+                ) { sessionID in
                     AgentContextControlDrawerView(
                         drawerStore: drawerStore,
                         detailStore: drawerStore.detail,
@@ -261,21 +276,29 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
                         fileBrowseModel: fileBrowseModel,
                         windowID: windowID,
                         currentTabID: currentTabID,
-                        activeAgentSessionID: activeAgentSessionID,
+                        activeAgentSessionID: sessionID,
                         worktreeBindingsProvider: { sessionID, tabID in
                             agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
                         }
                     )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(NSColor.windowBackgroundColor))
-                    .clipped()
-                    .inspectorColumnWidth(
-                        min: metrics.minimumWidth,
-                        ideal: metrics.idealWidth,
-                        max: metrics.maximumWidth
-                    )
                 }
-        }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(NSColor.windowBackgroundColor))
+                .clipped()
+                .inspectorColumnWidth(
+                    min: metrics.minimumWidth,
+                    ideal: metrics.idealWidth,
+                    max: metrics.maximumWidth
+                )
+            }
+            // Size from the entire detail host. Measuring only the chat pane
+            // would feed the inspector's own width back into its maximum.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                Self.quantizedDetailWidth(proxy.size.width)
+            } action: { bucket in
+                detailWidthBucket = bucket
+            }
     }
 
     private var presentationBinding: Binding<Bool> {
@@ -289,5 +312,50 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
                 }
             }
         )
+    }
+}
+
+/// Status pills can still describe the old tab while the new one is being presented.
+struct AgentContextDrawerSession: Equatable {
+    let tabID: UUID?
+    let sessionID: UUID?
+
+    func sessionID(for presentedTabID: UUID?) -> UUID? {
+        guard let presentedTabID, tabID == presentedTabID else { return nil }
+        return sessionID
+    }
+}
+
+private extension AgentStatusPillsSnapshot {
+    var drawerSession: AgentContextDrawerSession {
+        AgentContextDrawerSession(tabID: currentTabID, sessionID: activeAgentSessionID)
+    }
+}
+
+/// Only the presented inspector observes the tab and session pair.
+private struct AgentContextDrawerActiveSessionBridge<Content: View>: View {
+    let statusPillsUI: AgentStatusPillsUIStore
+    let currentTabID: UUID?
+    let content: (UUID?) -> Content
+    @State private var selection: AgentContextDrawerSession
+
+    init(
+        statusPillsUI: AgentStatusPillsUIStore,
+        currentTabID: UUID?,
+        @ViewBuilder content: @escaping (UUID?) -> Content
+    ) {
+        self.statusPillsUI = statusPillsUI
+        self.currentTabID = currentTabID
+        self.content = content
+        _selection = State(initialValue: statusPillsUI.snapshot.drawerSession)
+    }
+
+    var body: some View {
+        content(selection.sessionID(for: currentTabID))
+            .onReceive(statusPillsUI.$snapshot.map(\.drawerSession).removeDuplicates()) { next in
+                if selection != next {
+                    selection = next
+                }
+            }
     }
 }

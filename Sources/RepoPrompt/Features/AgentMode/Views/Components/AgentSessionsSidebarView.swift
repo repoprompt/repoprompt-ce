@@ -45,18 +45,21 @@ struct AgentModeSessionsSidebarView: View {
     let rootsStore: AgentWorkspaceRootsSidebarStore
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
-    @ObservedObject var promptManager: PromptViewModel
+    /// Plain `let` — collapse-all tab observation lives in `AgentSidebarCollapseAllToolbarButton`
+    /// so unrelated `PromptViewModel` publishes never invalidate the sidebar container.
+    let promptManager: PromptViewModel
     /// Plain `let` — this view only forwards the reference into the workspace
     /// roots section; it does not read any published state. Observing would
     /// invalidate the entire sessions sidebar on unrelated API settings
     /// changes (model lists, connection state, etc.).
     let apiSettingsVM: APISettingsViewModel
     let currentTabID: UUID?
+    let activeWorkspaceID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
     /// Remembered per window; mirrored into the sidebar store, which owns filtering.
     @SceneStorage("agentModeSidebarTab") private var storedSidebarTab = AgentSidebarTab.all.rawValue
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Worktree indicators for the active session, keyed by logical
     /// workspace-root path. Drives the `WT <label>` capsules on bound root
@@ -86,7 +89,7 @@ struct AgentModeSessionsSidebarView: View {
                 sidebarUI: sidebarUI,
                 promptManager: promptManager,
                 currentTabID: currentTabID,
-                activeWorkspaceID: agentModeVM.workspaceManager?.activeWorkspaceID
+                activeWorkspaceID: activeWorkspaceID
             )
             .equatable()
 
@@ -129,7 +132,7 @@ struct AgentModeSessionsSidebarView: View {
 
     /// Tabs choose the dataset; search, directly above the results, narrows it.
     private var sidebarHeader: some View {
-        let metrics = AgentSidebarMetrics(preset: fontScale.preset)
+        let metrics = AgentSidebarMetrics(preset: fontPreset)
         return VStack(spacing: metrics.controlSpacing) {
             AgentSidebarTabStrip(selection: sidebarUI.snapshot.sidebarTab, metrics: metrics) { selected in
                 storedSidebarTab = selected.rawValue
@@ -164,19 +167,47 @@ struct AgentModeSessionsSidebarView: View {
     @ToolbarContentBuilder
     private var titlebarActionsGroup: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            let searchText = sidebarUI.snapshot.searchText
-            AgentSidebarCollapseAllButton(
-                state: agentModeVM.sidebarCollapseAllState(
-                    for: promptManager.currentComposeTabs,
-                    currentTabID: currentTabID,
-                    searchText: searchText,
-                    diagnosticSource: "collapseAllButton.body"
-                ),
-                tab: sidebarUI.snapshot.sidebarTab,
-                isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                action: toggleAllThreads
+            AgentSidebarCollapseAllToolbarButton(
+                agentModeVM: agentModeVM,
+                sidebarUI: sidebarUI,
+                promptManager: promptManager,
+                currentTabID: currentTabID
             )
             AgentModeTitlebarNewSessionButton(action: onNewSession)
+        }
+    }
+
+    #if DEBUG
+        private func recordBodyMetric() {
+            perfRecorder.increment("ui.body.agentSessionsSidebar")
+        }
+    #endif
+}
+
+@MainActor
+private struct AgentSidebarCollapseAllToolbarButton: View {
+    let agentModeVM: AgentModeViewModel
+    @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    let promptManager: PromptViewModel
+    let currentTabID: UUID?
+    @State private var composeTabsTick: UInt64 = 0
+
+    var body: some View {
+        let _ = composeTabsTick
+        let searchText = sidebarUI.snapshot.searchText
+        AgentSidebarCollapseAllButton(
+            state: agentModeVM.sidebarCollapseAllState(
+                for: promptManager.currentComposeTabs,
+                currentTabID: currentTabID,
+                searchText: searchText,
+                diagnosticSource: "collapseAllButton.body"
+            ),
+            tab: sidebarUI.snapshot.sidebarTab,
+            isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            action: toggleAllThreads
+        )
+        .onReceive(promptManager.$currentComposeTabs.dropFirst()) { _ in
+            composeTabsTick &+= 1
         }
     }
 
@@ -198,12 +229,6 @@ struct AgentModeSessionsSidebarView: View {
             }
         }
     }
-
-    #if DEBUG
-        private func recordBodyMetric() {
-            perfRecorder.increment("ui.body.agentSessionsSidebar")
-        }
-    #endif
 }
 
 // MARK: - Sessions List
