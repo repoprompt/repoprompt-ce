@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -60,11 +61,16 @@ final class AgentSessionLinkExecutionRuntime {
     /// Required host-owned drain probe. Absence blocks terminal dispatch.
     var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
 
+    private var automaticWakePauseObservation: AnyCancellable?
+
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
         self.scope = scope
         self.routeID = routeID
         self.commands = commands
         catalogDiagnosticsSink = diagnostics
+        automaticWakePauseObservation = GlobalSettingsStore.shared.automaticWakePauseChanges.sink { [weak self] paused in
+            MainActor.assumeIsolated { self?.agentSessionLinkAutomaticWakePauseDidChange(paused) }
+        }
     }
 
     var sessions: [UUID: AgentTabSession] {

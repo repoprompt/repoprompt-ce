@@ -120,6 +120,32 @@ struct AgentModeGeneralSettingsView: View {
                 Text("Claude Code only. A measured high context load can trigger one native compaction before an automatic wake. RepoPrompt may start sooner to leave space for the wake and its reply.")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .foregroundStyle(.secondary)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Wake settings").font(fontPreset.swiftUIFont(sizeAtNormal: 15, weight: .semibold))
+                    SettingToggle(
+                        title: "Pause all automatic wakes",
+                        description: "Stops Keep-alive and Auto-wake in every chat until you turn this off. Updates from overseen sessions are kept for later. Wake now and your own messages still work.",
+                        isOn: Binding(
+                            get: { globalSettings.automaticWakesPaused() },
+                            set: { globalSettings.setAutomaticWakesPaused($0) }
+                        )
+                    )
+                    SettingToggle(
+                        title: "Allow agents to change their own wake settings",
+                        description: "Each agent can change only its own chat's Keep-alive; overseers can also change their Auto-wake settings. More frequent wakes can use more model turns and incur provider charges.",
+                        isOn: Binding(
+                            get: { globalSettings.allowsSelfWakeConfiguration() },
+                            set: {
+                                globalSettings.setAllowsSelfWakeConfiguration($0)
+                                ServerNetworkManager.catalogAdvertisementDidChange()
+                                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
+                            }
+                        )
+                    )
+                }
             }
             .padding(fontPreset.scaledClamped(20, max: 28))
             .frame(maxWidth: .infinity, alignment: .topLeading)

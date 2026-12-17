@@ -205,6 +205,11 @@ extension ServerNetworkManager {
         }
         defer { endPreLimiterEnvelopeIfNeeded() }
 
+        // A self patch has no selector or nested args syntax. The generic normalizer
+        // would otherwise strip extras before the strict tool body could reject them.
+        if toolName == MCPWindowToolName.selfConfigureWake, AgentSelfMCPToolService.parseWakePatch(transportAnnotatedArguments) == nil {
+            return Self.toolErrorResult(rawJSON: false, message: AgentSelfMCPToolService.invalidWakePatchDetail)
+        }
         // Normalize arguments using shared module
         connectionLog("tools/call \(toolName): normalizing args")
         let normalized = MCPToolCallPreparation.normalize(
@@ -415,6 +420,7 @@ extension ServerNetworkManager {
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
                     || toolName == MCPWindowToolName.selfNoop
+                    || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                 : nil
@@ -445,6 +451,7 @@ extension ServerNetworkManager {
                 where toolName == MCPWindowToolName.agentSessionLink
                 || toolName == MCPWindowToolName.becomeOverseer
                 || toolName == MCPWindowToolName.sessionAdmin
+                || toolName == MCPWindowToolName.selfConfigureWake
             {
                 #if DEBUG
                     await debugPolicyDiagnostic("toolsCallRejected", connectionID: connectionID, policy: effectivePolicy, extra: [
@@ -524,6 +531,7 @@ extension ServerNetworkManager {
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
                     || toolName == MCPWindowToolName.selfNoop
+                    || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
                 : nil
@@ -551,7 +559,9 @@ extension ServerNetworkManager {
         } catch MCPDomainCallPolicyDenial.restricted {
             log.notice("Connection \(connectionID) attempted to call restricted tool \(toolName)")
             return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Tool '\(toolName)' is disabled for this connection.")
-        } catch MCPDomainCallPolicyDenial.roleUnavailable where toolName == MCPWindowToolName.sessionAdmin {
+        } catch MCPDomainCallPolicyDenial.roleUnavailable
+            where toolName == MCPWindowToolName.sessionAdmin || toolName == MCPWindowToolName.selfConfigureWake
+        {
             // Same uniform text as an ungranted call, so the role gate reveals nothing more.
             return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Tool '\(toolName)' is not available for this session.")
         } catch MCPDomainCallPolicyDenial.roleUnavailable {

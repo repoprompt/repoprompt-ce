@@ -62,6 +62,7 @@ enum MCPAppToolGroup: CaseIterable, Hashable {
             [
                 MCPWindowToolName.agentSelf,
                 MCPWindowToolName.selfNoop,
+                MCPWindowToolName.selfConfigureWake,
                 MCPWindowToolName.shareThoughts,
                 MCPWindowToolName.setStatus,
                 MCPWindowToolName.waitForNextInstruction
