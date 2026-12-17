@@ -54,6 +54,7 @@ struct AgentModeSessionsSidebarView: View {
     /// changes (model lists, connection state, etc.).
     let apiSettingsVM: APISettingsViewModel
     let currentTabID: UUID?
+    let activeWorkspaceID: UUID?
     let onManageWorkspaces: () -> Void
     let onNewSession: () -> Void
     /// Remembered per window; mirrored into the sidebar store, which owns filtering.
@@ -88,7 +89,7 @@ struct AgentModeSessionsSidebarView: View {
                 sidebarUI: sidebarUI,
                 promptManager: promptManager,
                 currentTabID: currentTabID,
-                activeWorkspaceID: agentModeVM.workspaceManager?.activeWorkspaceID
+                activeWorkspaceID: activeWorkspaceID
             )
             .equatable()
 

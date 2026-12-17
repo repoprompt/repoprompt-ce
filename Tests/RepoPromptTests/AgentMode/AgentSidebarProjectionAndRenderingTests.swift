@@ -1723,7 +1723,8 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
             ),
             agentModeVM: state.agentModeViewModel, sidebarUI: state.agentModeViewModel.ui.sessionSidebar,
             promptManager: state.promptManager, apiSettingsVM: state.apiSettingsViewModel,
-            currentTabID: tabID, onManageWorkspaces: {}, onNewSession: {}
+            currentTabID: tabID, activeWorkspaceID: state.workspaceManager.activeWorkspace?.id,
+            onManageWorkspaces: {}, onNewSession: {}
         )
     }
 
@@ -1875,7 +1876,52 @@ final class AgentModeRootAndTranscriptInvalidationTests: XCTestCase {
         XCTAssertNotEqual(defaultsBefore, AgentRowHandoffDefaults(from: changedModel))
     }
 
-    func testAgentModeViewAndDetailIsolateFocusPromptWorkspaceAndStatusPillsUpdates() async {
+    func testDrawerRejectsThePreviousTabsSessionDuringTabSwitch() {
+        let oldTab = UUID(), newTab = UUID(), session = UUID()
+        let old = AgentContextDrawerSession(tabID: oldTab, sessionID: session)
+        let updated = AgentContextDrawerSession(tabID: newTab, sessionID: session)
+        XCTAssertEqual(old.sessionID(for: oldTab), session)
+        XCTAssertNil(old.sessionID(for: newTab))
+        XCTAssertNil(old.sessionID(for: nil))
+        XCTAssertNotEqual(old, updated, "A tab change must publish even when the session ID is unchanged")
+        XCTAssertEqual(updated.sessionID(for: newTab), session)
+        XCTAssertNil(AgentContextDrawerSession(tabID: nil, sessionID: session).sessionID(for: nil))
+    }
+
+    func testWorkspaceSelectionTracksCatalogMembershipAndNonemptySwitches() async throws {
+        let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: UUID(), name: "First")
+        let first = try XCTUnwrap(manager.activeWorkspace)
+        let second = WorkspaceModel(name: "Second", repoPaths: [], ephemeralFlag: true)
+        var ids: [UUID?] = []
+        let subscription = AgentModeView.activeWorkspaceIDs(in: manager).sink { ids.append($0) }
+        defer { subscription.cancel() }
+
+        /// Drain the publisher's main-queue delivery after each committed change.
+        func drain() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        await drain()
+        manager.workspaces = [first, second]
+        await drain()
+        XCTAssertEqual(ids, [first.id], "Editing the catalog alone must not invalidate the root")
+
+        manager.activeWorkspace = second
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id])
+
+        manager.workspaces = [first]
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id, nil])
+
+        manager.workspaces = [first, second]
+        await drain()
+        XCTAssertEqual(ids, [first.id, second.id, nil, second.id])
+    }
+
+    func testAgentModeViewAndDetailIsolateFocusPromptAndStatusPillsUpdates() async {
         _ = NSApplication.shared
         let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -1890,6 +1936,7 @@ final class AgentModeRootAndTranscriptInvalidationTests: XCTestCase {
             await state.tearDown()
         }
 
+        await state.workspaceManager.awaitInitialized()
         let spy = CountingPerfRecorder()
         let rootView = AgentModeView(
             windowState: state,
@@ -1921,13 +1968,17 @@ final class AgentModeRootAndTranscriptInvalidationTests: XCTestCase {
         XCTAssertGreaterThan(spy.count("ui.body.agentModeDetailWithSidebar"), 0, "Sanity: detail must render initially")
         spy.reset()
 
-        // 1. Focus flip must not rebuild AgentModeView or sidebar.
-        state.isCurrentlyFocused.toggle()
-        state.isCurrentlyFocused.toggle()
-        // 2. Unrelated PromptViewModel publishes must not rebuild AgentModeView or sidebar.
+        // Each focus change must reach the detail environment, even while the parent stays idle.
+        for _ in 0 ..< 2 {
+            let previous = spy.count("ui.body.agentWindowFocus")
+            state.isCurrentlyFocused.toggle()
+            await flushMainLayout(host)
+            XCTAssertGreaterThan(spy.count("ui.body.agentWindowFocus"), previous)
+        }
+        // Unrelated prompt writes must not rebuild the root or sidebar.
         state.promptManager.promptText = "draft prompt text"
         state.promptManager.instructionsHeight += 12
-        // 3. Unrelated statusPillsUI updates (inspector closed) must not rebuild AgentModeDetailWithSidebarView or AgentModeView.
+        // Unrelated status updates must not rebuild the parent with the inspector closed.
         var nextPills = state.agentModeViewModel.ui.statusPills.snapshot
         nextPills.reprompt.isOn.toggle()
         state.agentModeViewModel.ui.statusPills.update(nextPills)

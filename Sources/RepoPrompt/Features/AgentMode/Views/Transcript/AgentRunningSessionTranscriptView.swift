@@ -118,9 +118,12 @@ struct AgentSharedSessionView: View {
             AgentSessionTranscriptRows(transcript: transcript, windowID: windowID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            if !transcript.isDetached, transcript.snapshot != nil {
-                AgentSharedSessionComposerBar(projection: projection, draft: draft)
-            }
+            // Preserve the pending send and its result across a writer detach or reload.
+            AgentSharedSessionComposerBar(
+                projection: projection,
+                draft: draft,
+                canSend: !transcript.isDetached && transcript.snapshot != nil
+            )
         }
     }
 }
@@ -130,26 +133,29 @@ struct AgentSharedSessionView: View {
 private struct AgentSharedSessionComposerBar: View {
     let projection: AgentWindowSessionProjection
     @ObservedObject var draft: AgentWindowSessionDraft
+    let canSend: Bool
     @State private var sending = false
     @State private var notice: String?
 
     var body: some View {
         VStack(spacing: 0) {
             if let notice { Text(notice).foregroundStyle(.secondary).padding(.horizontal) }
-            HStack {
-                TextField("Message this session", text: $draft.text, axis: .vertical)
-                    .lineLimit(1 ... 8)
-                    .onSubmit { send() }
-                Button("Send") { send() }
-                    .disabled(sending || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if canSend {
+                HStack {
+                    TextField("Message this session", text: $draft.text, axis: .vertical)
+                        .lineLimit(1 ... 8)
+                        .onSubmit { send() }
+                    Button("Send") { send() }
+                        .disabled(sending || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding()
             }
-            .padding()
         }
     }
 
     private func send() {
         let text = draft.text
-        guard !sending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard canSend, !sending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         sending = true
         notice = nil
         Task {

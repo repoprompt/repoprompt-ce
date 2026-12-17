@@ -24,7 +24,7 @@ struct AgentModeView: View {
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @State private var currentTabID: UUID?
-    @State private var hasNoActiveWorkspace: Bool
+    @State private var activeWorkspaceID: UUID?
     @State private var containerWidthBucket: CGFloat = 1200
     @State private var omittedHandoffImageCount = 0
 
@@ -41,7 +41,7 @@ struct AgentModeView: View {
         _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _currentTabID = State(initialValue: promptManager.activeComposeTabID)
-        _hasNoActiveWorkspace = State(initialValue: windowState.workspaceManager.activeWorkspace == nil)
+        _activeWorkspaceID = State(initialValue: windowState.workspaceManager.activeWorkspace?.id)
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
             rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
             rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
@@ -80,6 +80,19 @@ struct AgentModeView: View {
             }
     }
 
+    /// Both properties publish in willSet. Read the committed workspace index on
+    /// the main queue instead of retaining or scanning every published catalog.
+    static func activeWorkspaceIDs(in manager: WorkspaceManagerViewModel) -> AnyPublisher<UUID?, Never> {
+        Publishers.Merge(
+            manager.$activeWorkspaceID.map { _ in () },
+            manager.$workspaces.map { _ in () }
+        )
+        .receive(on: DispatchQueue.main)
+        .map { [weak manager] _ in manager?.activeWorkspace?.id }
+        .removeDuplicates()
+        .eraseToAnyPublisher()
+    }
+
     private static func quantizedContainerWidth(_ width: CGFloat) -> CGFloat {
         guard width.isFinite, width > 0 else { return 1200 }
         return max(320, (width / 16).rounded(.down) * 16)
@@ -102,6 +115,7 @@ struct AgentModeView: View {
                 promptManager: promptManager,
                 apiSettingsVM: windowState.apiSettingsViewModel,
                 currentTabID: currentTabID,
+                activeWorkspaceID: activeWorkspaceID,
                 onManageWorkspaces: {
                     NotificationCenter.default.post(
                         name: .showManageWorkspacesTab,
@@ -172,17 +186,9 @@ struct AgentModeView: View {
                 currentTabID = tabID
             }
         }
-        .onReceive(
-            workspaceManager.$activeWorkspaceID
-                .combineLatest(workspaceManager.$workspaces)
-                .map { activeID, workspaces in
-                    guard let activeID else { return true }
-                    return !workspaces.contains { $0.id == activeID }
-                }
-                .removeDuplicates()
-        ) { isEmpty in
-            if hasNoActiveWorkspace != isEmpty {
-                hasNoActiveWorkspace = isEmpty
+        .onReceive(Self.activeWorkspaceIDs(in: workspaceManager)) { workspaceID in
+            if activeWorkspaceID != workspaceID {
+                activeWorkspaceID = workspaceID
             }
         }
         .onAppear {
@@ -190,12 +196,12 @@ struct AgentModeView: View {
             if currentTabID != liveTabID {
                 currentTabID = liveTabID
             }
-            let liveEmpty = workspaceManager.activeWorkspace == nil
-            if hasNoActiveWorkspace != liveEmpty {
-                hasNoActiveWorkspace = liveEmpty
+            let liveWorkspaceID = workspaceManager.activeWorkspace?.id
+            if activeWorkspaceID != liveWorkspaceID {
+                activeWorkspaceID = liveWorkspaceID
             }
             navigationController.onAppear(
-                isEmptyWorkspace: liveEmpty,
+                isEmptyWorkspace: liveWorkspaceID == nil,
                 windowState: windowState,
                 agentModeVM: agentModeVM
             )
@@ -206,7 +212,7 @@ struct AgentModeView: View {
         .onChange(of: navigationController.columnVisibility, initial: true) { _, visibility in
             windowState.setAgentSidebarCollapsed(visibility == .detailOnly)
         }
-        .onChange(of: hasNoActiveWorkspace) { _, isEmpty in
+        .onChange(of: activeWorkspaceID == nil) { _, isEmpty in
             navigationController.onWorkspaceModeChanged(
                 isEmptyWorkspace: isEmpty,
                 windowState: windowState,
@@ -218,7 +224,7 @@ struct AgentModeView: View {
         ) { note in
             if let id = note.userInfo?["windowID"] as? Int,
                id == windowState.windowID,
-               !hasNoActiveWorkspace
+               workspaceManager.activeWorkspace != nil
             {
                 toggleAgentSessionSidebar()
             }
@@ -1013,6 +1019,9 @@ private struct AgentIsolatedInputBar: View, @MainActor Equatable {
 /// transitions do not invalidate `AgentModeView` or `NavigationSplitView`.
 @MainActor
 private struct AgentWindowFocusEnvironmentModifier: ViewModifier {
+    #if DEBUG
+        @Environment(\.agentModePerfRecorder) private var perfRecorder
+    #endif
     let windowState: WindowState
     @State private var isFocused: Bool
 
@@ -1022,6 +1031,9 @@ private struct AgentWindowFocusEnvironmentModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        #if DEBUG
+            let _ = perfRecorder.increment("ui.body.agentWindowFocus")
+        #endif
         content
             .environment(\.agentWindowIsFocused, isFocused)
             .onAppear {
