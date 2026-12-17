@@ -211,7 +211,7 @@ extension AgentComposerActions {
     /// An unbound human draft has no claimable session yet. Only its explicit Submit callback may
     /// allocate a writer; editor/options/attachments otherwise remain local or provider-global.
     static func draft(
-        props: AgentComposerProps, donor: AgentModeViewModel?, isCurrent: @escaping () -> Bool,
+        composerUI: AgentComposerUIStore, donor: AgentModeViewModel?, isCurrent: @escaping () -> Bool,
         store: @escaping (String) -> Void, load: @escaping () -> String,
         configure: @escaping (String?, String?, String?, [ACPModelParameterSelection]) -> Void,
         autoEdit: @escaping (Bool) -> Void, attach: @escaping ([URL]) -> Void, remove: @escaping (UUID) -> Void,
@@ -240,7 +240,9 @@ extension AgentComposerActions {
             canSelectAgentInCurrentChat: { _ in true },
             selectAgentModel: { agent, raw in if isCurrent() { configure(agent.rawValue, raw, nil, []) } },
             reasoningEffortOptionsForCurrentSelection: {
-                donor?.codexCoordinator.reasoningEffortOptions(forModelRaw: props.selectedModelRaw, agentKind: props.selectedAgent)
+                guard isCurrent() else { return [] }
+                let props = composerUI.props
+                return donor?.codexCoordinator.reasoningEffortOptions(forModelRaw: props.selectedModelRaw, agentKind: props.selectedAgent)
                     ?? AgentModelCatalog.options(for: props.selectedAgent).first(where: { $0.rawValue == props.selectedModelRaw })?.supportedReasoningEfforts ?? []
             },
             selectReasoningEffort: { effort in if isCurrent() { configure(nil, nil, effort?.rawValue, []) } },

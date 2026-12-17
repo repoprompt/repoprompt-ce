@@ -18,6 +18,15 @@ final class AgentSessionStreamRuntime {
     weak var codexCoordinator: CodexAgentModeCoordinator?
     var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 25_000_000) }
     var backgroundAssistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
+    var claudeReasoningStatusFlushDelay: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+
+    var claudeReasoningStatusNowNanos: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    var claudeReasoningStatusMinIntervalNanos: UInt64 = AgentSessionStreamRuntime.claudeReasoningStatusUpdateIntervalNanos
+    #if DEBUG
+        var claudeReasoningExtractionEnabled = ClaudeReasoningExtractionFeature.isEnabled
+    #else
+        private let claudeReasoningExtractionEnabled = ClaudeReasoningExtractionFeature.isEnabled
+    #endif
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -167,18 +176,7 @@ final class AgentSessionStreamRuntime {
 
     @discardableResult
     func applyClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
-        guard ClaudeReasoningExtractionFeature.isEnabled else { return false }
-        return applyEnabledClaudeReasoningStatusDelta(delta, session: session)
-    }
-
-    #if DEBUG
-        /// Exercise the enabled path without changing the production feature flag.
-        func test_applyClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
-            applyEnabledClaudeReasoningStatusDelta(delta, session: session)
-        }
-    #endif
-
-    private func applyEnabledClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
+        guard claudeReasoningExtractionEnabled else { return false }
         guard session.selectedAgent.usesClaudeNativeRuntime else {
             Self.claudeReasoningDebug("drop delta for non-Claude-native agent tab=\(session.tabID.uuidString) selectedAgent=\(session.selectedAgent.rawValue)")
             return false
@@ -194,73 +192,65 @@ final class AgentSessionStreamRuntime {
             session.claudeReasoningStatusBuffer = String(session.claudeReasoningStatusBuffer.suffix(Self.claudeReasoningStatusBufferCharacterLimit))
             Self.claudeReasoningDebug("trimmed reasoning buffer tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count)")
         }
-        guard let preview = Self.claudeReasoningStatusPreview(from: session.claudeReasoningStatusBuffer) else {
-            Self.claudeReasoningDebug("no displayable preview tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count)")
-            return false
-        }
-        Self.claudeReasoningDebug("pending preview tab=\(session.tabID.uuidString) preview=\(Self.claudeReasoningDebugSnippet(preview)) existingFlushTask=\(session.claudeReasoningStatusFlushTask != nil)")
-        if session.runningStatusSource == .reasoning {
-            session.claudeReasoningStatusPendingText = nil
-            session.claudeReasoningStatusFlushTask?.cancel()
-            session.claudeReasoningStatusFlushTask = nil
-            let changed = session.setRunningStatus(preview, source: .reasoning)
-            Self.claudeReasoningDebug("replace visible preview tab=\(session.tabID.uuidString) changed=\(changed) preview=\(Self.claudeReasoningDebugSnippet(preview))")
-            if changed {
-                presentation.makeRunHooks().requestUIRefresh(session, false)
-            }
-            return changed
-        }
-        session.claudeReasoningStatusPendingText = preview
+        // A single pending task reads the latest bounded buffer. Do not build a second
+        // preview per token, even if the previous display string did not change.
         guard session.claudeReasoningStatusFlushTask == nil else { return false }
-        let binding = session.persistentSessionBindingIdentity
+        let now = claudeReasoningStatusNowNanos()
+        let interval = claudeReasoningStatusMinIntervalNanos
+        var delay = interval
+        if session.runningStatusSource == .reasoning {
+            if let last = session.claudeReasoningLastPreviewNanos {
+                let elapsed = now - min(last, now)
+                delay = interval - min(interval, elapsed)
+            } else {
+                delay = 0
+            }
+            if delay == 0 { return publishClaudeReasoningStatus(session) }
+        }
+
+        let binding = session.currentRestorationBindingToken
+        let attempt = session.activeRunAttemptID
         let capturedScope = scope
-        session.claudeReasoningStatusFlushTask = Task { [self, session, capturedScope] in
+        session.claudeReasoningStatusFlushTask = Task { [self, session, capturedScope, delay] in
             do {
-                try await Task.sleep(nanoseconds: Self.claudeReasoningStatusUpdateIntervalNanos)
+                try await claudeReasoningStatusFlushDelay(delay)
             } catch {
+                if !Task.isCancelled { session.claudeReasoningStatusFlushTask = nil }
                 return
             }
+            // A cancelled task no longer owns this slot. A new preview may already be queued.
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                guard capturedScope?.sessions[session.tabID] === session,
-                      session.persistentSessionBindingIdentity == binding
-                else {
-                    // This uncancelled task still owns the pending slot. Do not leave a completed
-                    // task there to suppress every later preview after a binding transition.
-                    session.claudeReasoningStatusPendingText = nil
-                    session.claudeReasoningStatusFlushTask = nil
-                    return
-                }
-                session.claudeReasoningStatusFlushTask = nil
-                guard session.selectedAgent.usesClaudeNativeRuntime else {
-                    Self.claudeReasoningDebug("flush dropped for non-Claude-native agent tab=\(session.tabID.uuidString) selectedAgent=\(session.selectedAgent.rawValue)")
-                    return
-                }
-                guard let pendingText = session.claudeReasoningStatusPendingText else {
-                    Self.claudeReasoningDebug("flush found no pending text tab=\(session.tabID.uuidString)")
-                    return
-                }
-                session.claudeReasoningStatusPendingText = nil
-                let changed = session.setRunningStatus(pendingText, source: .reasoning)
-                Self.claudeReasoningDebug("flush preview tab=\(session.tabID.uuidString) changed=\(changed) pending=\(Self.claudeReasoningDebugSnippet(pendingText)) statusAfter=\(session.runningStatusText ?? "nil") sourceAfter=\(String(describing: session.runningStatusSource))")
-                if changed {
-                    self.presentation.makeRunHooks().requestUIRefresh(session, false)
-                }
+            session.claudeReasoningStatusFlushTask = nil
+            guard capturedScope?.sessions[session.tabID] === session,
+                  session.currentRestorationBindingToken == binding,
+                  session.activeRunAttemptID == attempt,
+                  session.selectedAgent.usesClaudeNativeRuntime
+            else {
+                session.clearClaudeReasoningStatus(clearDisplayedStatus: false)
+                return
             }
+            _ = publishClaudeReasoningStatus(session)
         }
         return false
+    }
+
+    private func publishClaudeReasoningStatus(_ session: AgentTabSession) -> Bool {
+        session.claudeReasoningLastPreviewNanos = claudeReasoningStatusNowNanos()
+        guard let preview = Self.claudeReasoningStatusPreview(from: session.claudeReasoningStatusBuffer),
+              session.setRunningStatus(preview, source: .reasoning)
+        else { return false }
+        presentation.makeRunHooks().requestUIRefresh(session, false)
+        return true
     }
 
     @discardableResult
     func clearClaudeReasoningStatus(_ session: AgentTabSession) -> Bool {
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
         let shouldLog = !session.claudeReasoningStatusBuffer.isEmpty
-            || session.claudeReasoningStatusPendingText != nil
             || session.claudeReasoningStatusFlushTask != nil
             || session.runningStatusSource == .reasoning
         if shouldLog {
-            Self.claudeReasoningDebug("clear status tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count) pending=\(session.claudeReasoningStatusPendingText ?? "nil") source=\(String(describing: session.runningStatusSource))")
+            Self.claudeReasoningDebug("clear status tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count) pending=\(session.claudeReasoningStatusFlushTask != nil) source=\(String(describing: session.runningStatusSource))")
         }
         let changed = session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         if shouldLog {
@@ -289,333 +279,331 @@ final class AgentSessionStreamRuntime {
             )
             return
         }
-        await MainActor.run {
-            guard session.runID == runID,
-                  session.activeRunAttemptID == runAttemptID,
-                  let owner = session.activeRunOwnership,
-                  session.isCurrentRunAttemptForCurrentBinding(owner) else { return }
-            session.noteAcceptedStream(result, owner: owner)
-            var shouldUpdateBindings = false
-            @MainActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
+        guard session.runID == runID,
+              session.activeRunAttemptID == runAttemptID,
+              let owner = session.activeRunOwnership,
+              session.isCurrentRunAttemptForCurrentBinding(owner) else { return }
+        session.noteAcceptedStream(result, owner: owner)
+        var shouldUpdateBindings = false
+        @MainActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
+            flushPendingAssistantDelta(session)
+            endActiveAssistantSegment(session)
+            endActiveReasoningSegment(session)
+            if runService?.handleProviderToolStreamEvent(result, session: session) == true {
+                shouldUpdateBindings = true
+                return true
+            }
+            return AgentToolTrackingSupport.shouldSuppressProviderToolEvent(
+                toolName: toolName, invocationID: result.toolInvocationID
+            )
+        }
+        switch result.type {
+        case "content":
+            // Normal content text
+            guard let content = result.text, !content.isEmpty else { break }
+            shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
+            enqueueAssistantDelta(content, session: session)
+
+        case "final_content":
+            // Final authoritative message content for the turn.
+            guard let content = result.text else { break }
+            shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
+            // Materialize any pending content delta first so we preserve ordering.
+            flushPendingAssistantDelta(session)
+            guard AgentDisplayableText.hasDisplayableBody(content) else { break }
+
+            // Search backward for a trailing assistant bubble. It may not be the
+            // very last item if system events (e.g. rate-limit telemetry) were
+            // interleaved, which can prematurely finalize the streaming segment.
+            // Walk past system items but stop at tool calls, user messages, etc.
+            let attemptStartKey = session.quietLedger.startKey(owner: owner) ?? session.nextSequenceIndex
+            let providerStartKey = session.claudeProviderOutputBoundary.flatMap { $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil }
+            let outputStartKey = max(attemptStartKey, providerStartKey ?? attemptStartKey)
+            let tailAssistantIndex: Int? = {
+                if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session),
+                   session.items[streamingAssistantIndex].sequenceIndex >= outputStartKey
+                {
+                    return streamingAssistantIndex
+                }
+                for i in session.items.indices.reversed() {
+                    switch session.items[i].kind {
+                    case .assistant:
+                        return session.items[i].sequenceIndex >= outputStartKey ? i : nil
+                    case .system:
+                        continue
+                    default:
+                        return nil
+                    }
+                }
+                return nil
+            }()
+
+            if let index = tailAssistantIndex {
+                var updated = session.items[index]
+                updated.text = content
+                updated.isStreaming = false
+                session.replaceItem(at: index, with: updated)
+            } else {
+                let assistantItem = AgentChatItem.assistant(content, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(assistantItem)
+            }
+            shouldUpdateBindings = true
+
+        case "reasoning":
+            guard claudeReasoningExtractionEnabled else { break }
+            // Claude provider-internal reasoning/thinking traces update only the
+            // transient running-status row. They are intentionally never added to
+            // the persisted chat transcript.
+            Self.claudeReasoningDebug("handleStreamResult reasoning tab=\(session.tabID.uuidString) hasReasoning=\(result.reasoning != nil) textLen=\(result.text?.count ?? 0) reasoningLen=\(result.reasoning?.count ?? 0) selectedAgent=\(session.selectedAgent.rawValue)")
+            if session.selectedAgent.usesClaudeNativeRuntime,
+               let reasoning = result.reasoning ?? result.text
+            {
+                applyClaudeReasoningStatusDelta(reasoning, session: session)
+            } else {
+                Self.claudeReasoningDebug("reasoning result ignored tab=\(session.tabID.uuidString) usesClaudeNative=\(session.selectedAgent.usesClaudeNativeRuntime)")
+            }
+
+        case "tool_call":
+            // Structured tool call event with args. Keep any Claude reasoning
+            // status visible through tool execution; it is replaced by the next
+            // reasoning update or cleared when assistant content starts.
+            guard let toolName = result.toolName else { break }
+            let argsJSON = result.toolArgsJSON ?? result.toolArgs
+            if consumedProviderToolEvent(toolName) { break }
+            usage.addToolInputTokens(argsJSON, for: session)
+            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
+            if AgentToolTrackingSupport.shouldAutoCompleteProviderToolCall(
+                for: session,
+                toolName: toolName,
+                invocationID: result.toolInvocationID
+            ) {
+                let syntheticResultJSON = AgentToolTrackingSupport.syntheticCompletedToolResultJSON(
+                    note: "Provider emitted tool_call without a matching tool_result event."
+                )
+                var toolResultItem = AgentChatItem.toolResult(
+                    name: toolName,
+                    invocationID: result.toolInvocationID,
+                    resultJSON: syntheticResultJSON,
+                    isError: false,
+                    sequenceIndex: session.nextSequenceIndex
+                )
+                toolResultItem.toolArgsJSON = argsJSON
+                session.appendItem(toolResultItem)
+            } else {
+                let toolItem = AgentChatItem.toolCall(name: toolName, invocationID: result.toolInvocationID, argsJSON: argsJSON, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(toolItem)
+            }
+            shouldUpdateBindings = true
+
+        case "tool_result":
+            // Structured tool result event with output. Preserve Claude reasoning
+            // status across tool results.
+            guard let toolName = result.toolName else { break }
+            let outputJSON = result.toolResultJSON ?? result.toolOutput ?? ""
+            let argsJSON = result.toolArgsJSON ?? result.toolArgs
+            if consumedProviderToolEvent(toolName) { break }
+            usage.addToolOutputTokens(outputJSON, for: session)
+            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
+            let invocationID = result.toolInvocationID
+            if let invocationID,
+               let index = session.items.lastIndex(where: { $0.toolInvocationID == invocationID })
+            {
+                var updated = session.items[index]
+                updated.kind = .toolResult
+                updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
+                if let payload = AgentToolResultPayloadRetention.resolvedPayload(
+                    existing: updated.toolResultJSON,
+                    incoming: outputJSON,
+                    incomingIsError: result.toolIsError
+                ) {
+                    updated.toolResultJSON = payload
+                    updated.toolIsError = result.toolIsError
+                    updated.text = payload
+                }
+                session.replaceItem(at: index, with: updated)
+            } else if let index = session.items.lastIndex(where: { $0.kind == .toolCall && $0.toolName == toolName }) {
+                var updated = session.items[index]
+                updated.kind = .toolResult
+                updated.toolInvocationID = invocationID ?? updated.toolInvocationID
+                updated.toolResultJSON = outputJSON
+                updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
+                updated.toolIsError = result.toolIsError
+                updated.text = outputJSON
+                session.replaceItem(at: index, with: updated)
+            } else {
+                let toolResultItem = AgentChatItem.toolResult(
+                    name: toolName,
+                    invocationID: invocationID,
+                    resultJSON: outputJSON,
+                    isError: result.toolIsError,
+                    sequenceIndex: session.nextSequenceIndex
+                )
+                session.appendItem(toolResultItem)
+            }
+            codexCoordinator?.reconcileCodexCommandExecutionRunningUpdate(
+                toolName: toolName,
+                argsJSON: argsJSON,
+                resultJSON: outputJSON,
+                isError: result.toolIsError,
+                session: session
+            )
+            shouldUpdateBindings = true
+
+        case "event":
+            // Legacy tool usage event (e.g., "Using tool: read_file") - fallback for compatibility
+            if let eventText = result.text, eventText.hasPrefix("Using tool: ") {
                 flushPendingAssistantDelta(session)
                 endActiveAssistantSegment(session)
                 endActiveReasoningSegment(session)
-                if runService?.handleProviderToolStreamEvent(result, session: session) == true {
-                    shouldUpdateBindings = true
-                    return true
+                let toolName = String(eventText.dropFirst("Using tool: ".count))
+                if AgentToolTrackingSupport.shouldSuppressProviderToolEvent(toolName: toolName, invocationID: nil) {
+                    break
                 }
-                return AgentToolTrackingSupport.shouldSuppressProviderToolEvent(
-                    toolName: toolName, invocationID: result.toolInvocationID
-                )
+                guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
+                let toolItem = AgentChatItem.toolCall(name: toolName, argsJSON: nil, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(toolItem)
+                shouldUpdateBindings = true
             }
-            switch result.type {
-            case "content":
-                // Normal content text
-                guard let content = result.text, !content.isEmpty else { break }
-                shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
-                enqueueAssistantDelta(content, session: session)
 
-            case "final_content":
-                // Final authoritative message content for the turn.
-                guard let content = result.text else { break }
-                shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
-                // Materialize any pending content delta first so we preserve ordering.
-                flushPendingAssistantDelta(session)
-                guard AgentDisplayableText.hasDisplayableBody(content) else { break }
+        case "tool_progress":
+            if let progress = result.text?.trimmingCharacters(in: .whitespacesAndNewlines), !progress.isEmpty {
+                shouldUpdateBindings = setTransportRunningStatus(progress, session: session) || shouldUpdateBindings
+            }
 
-                // Search backward for a trailing assistant bubble. It may not be the
-                // very last item if system events (e.g. rate-limit telemetry) were
-                // interleaved, which can prematurely finalize the streaming segment.
-                // Walk past system items but stop at tool calls, user messages, etc.
-                let attemptStartKey = session.quietLedger.startKey(owner: owner) ?? session.nextSequenceIndex
-                let providerStartKey = session.claudeProviderOutputBoundary.flatMap { $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil }
-                let outputStartKey = max(attemptStartKey, providerStartKey ?? attemptStartKey)
-                let tailAssistantIndex: Int? = {
-                    if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session),
-                       session.items[streamingAssistantIndex].sequenceIndex >= outputStartKey
-                    {
-                        return streamingAssistantIndex
-                    }
-                    for i in session.items.indices.reversed() {
-                        switch session.items[i].kind {
-                        case .assistant:
-                            return session.items[i].sequenceIndex >= outputStartKey ? i : nil
-                        case .system:
-                            continue
-                        default:
-                            return nil
-                        }
-                    }
-                    return nil
-                }()
+        case "status":
+            usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?.ingestStatusSignal(result.text, session: session)
+            let statusText = session.selectedAgent.usesClaudeNativeRuntime
+                ? Self.claudeDisplayableStatusText(result.text)
+                : result.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let statusText, !statusText.isEmpty {
+                shouldUpdateBindings = setTransportRunningStatus(statusText, session: session) || shouldUpdateBindings
+            } else if session.selectedAgent.usesClaudeNativeRuntime,
+                      result.text?.range(of: "Permission mode:", options: [.caseInsensitive]) != nil,
+                      session.runningStatusSource != .reasoning
+            {
+                shouldUpdateBindings = session.setRunningStatus(nil, source: nil) || shouldUpdateBindings
+            }
 
-                if let index = tailAssistantIndex {
-                    var updated = session.items[index]
-                    updated.text = content
-                    updated.isStreaming = false
-                    session.replaceItem(at: index, with: updated)
-                } else {
-                    let assistantItem = AgentChatItem.assistant(content, sequenceIndex: session.nextSequenceIndex)
-                    session.appendItem(assistantItem)
-                }
+        case "usage":
+            if usage.ingestNonCodexUsageReport(
+                promptTokens: result.promptTokens,
+                completionTokens: result.completionTokens,
+                contextUsedTokens: result.contextUsedTokens,
+                modelContextWindow: result.modelContextWindow,
+                session: session
+            ) {
                 shouldUpdateBindings = true
+            }
 
-            case "reasoning":
-                guard ClaudeReasoningExtractionFeature.isEnabled else { break }
-                // Claude provider-internal reasoning/thinking traces update only the
-                // transient running-status row. They are intentionally never added to
-                // the persisted chat transcript.
-                Self.claudeReasoningDebug("handleStreamResult reasoning tab=\(session.tabID.uuidString) hasReasoning=\(result.reasoning != nil) textLen=\(result.text?.count ?? 0) reasoningLen=\(result.reasoning?.count ?? 0) selectedAgent=\(session.selectedAgent.rawValue)")
-                if session.selectedAgent.usesClaudeNativeRuntime,
-                   let reasoning = result.reasoning ?? result.text
-                {
-                    shouldUpdateBindings = applyClaudeReasoningStatusDelta(reasoning, session: session) || shouldUpdateBindings
-                } else {
-                    Self.claudeReasoningDebug("reasoning result ignored tab=\(session.tabID.uuidString) usesClaudeNative=\(session.selectedAgent.usesClaudeNativeRuntime)")
-                }
-
-            case "tool_call":
-                // Structured tool call event with args. Keep any Claude reasoning
-                // status visible through tool execution; it is replaced by the next
-                // reasoning update or cleared when assistant content starts.
-                guard let toolName = result.toolName else { break }
-                let argsJSON = result.toolArgsJSON ?? result.toolArgs
-                if consumedProviderToolEvent(toolName) { break }
-                usage.addToolInputTokens(argsJSON, for: session)
-                guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
-                if AgentToolTrackingSupport.shouldAutoCompleteProviderToolCall(
-                    for: session,
-                    toolName: toolName,
-                    invocationID: result.toolInvocationID
-                ) {
-                    let syntheticResultJSON = AgentToolTrackingSupport.syntheticCompletedToolResultJSON(
-                        note: "Provider emitted tool_call without a matching tool_result event."
-                    )
-                    var toolResultItem = AgentChatItem.toolResult(
-                        name: toolName,
-                        invocationID: result.toolInvocationID,
-                        resultJSON: syntheticResultJSON,
-                        isError: false,
-                        sequenceIndex: session.nextSequenceIndex
-                    )
-                    toolResultItem.toolArgsJSON = argsJSON
-                    session.appendItem(toolResultItem)
-                } else {
-                    let toolItem = AgentChatItem.toolCall(name: toolName, invocationID: result.toolInvocationID, argsJSON: argsJSON, sequenceIndex: session.nextSequenceIndex)
-                    session.appendItem(toolItem)
-                }
+        case "auth_status":
+            if let status = result.text?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+                shouldUpdateBindings = setTransportRunningStatus(status, session: session, allowOverrideReasoning: true) || shouldUpdateBindings
+                let systemItem = AgentChatItem.system(status, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(systemItem)
                 shouldUpdateBindings = true
+            }
 
-            case "tool_result":
-                // Structured tool result event with output. Preserve Claude reasoning
-                // status across tool results.
-                guard let toolName = result.toolName else { break }
-                let outputJSON = result.toolResultJSON ?? result.toolOutput ?? ""
-                let argsJSON = result.toolArgsJSON ?? result.toolArgs
-                if consumedProviderToolEvent(toolName) { break }
-                usage.addToolOutputTokens(outputJSON, for: session)
-                guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
-                let invocationID = result.toolInvocationID
-                if let invocationID,
-                   let index = session.items.lastIndex(where: { $0.toolInvocationID == invocationID })
-                {
-                    var updated = session.items[index]
-                    updated.kind = .toolResult
-                    updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-                    if let payload = AgentToolResultPayloadRetention.resolvedPayload(
-                        existing: updated.toolResultJSON,
-                        incoming: outputJSON,
-                        incomingIsError: result.toolIsError
-                    ) {
-                        updated.toolResultJSON = payload
-                        updated.toolIsError = result.toolIsError
-                        updated.text = payload
-                    }
-                    session.replaceItem(at: index, with: updated)
-                } else if let index = session.items.lastIndex(where: { $0.kind == .toolCall && $0.toolName == toolName }) {
-                    var updated = session.items[index]
-                    updated.kind = .toolResult
-                    updated.toolInvocationID = invocationID ?? updated.toolInvocationID
-                    updated.toolResultJSON = outputJSON
-                    updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-                    updated.toolIsError = result.toolIsError
-                    updated.text = outputJSON
-                    session.replaceItem(at: index, with: updated)
-                } else {
-                    let toolResultItem = AgentChatItem.toolResult(
-                        name: toolName,
-                        invocationID: invocationID,
-                        resultJSON: outputJSON,
-                        isError: result.toolIsError,
-                        sequenceIndex: session.nextSequenceIndex
-                    )
-                    session.appendItem(toolResultItem)
-                }
-                codexCoordinator?.reconcileCodexCommandExecutionRunningUpdate(
-                    toolName: toolName,
-                    argsJSON: argsJSON,
-                    resultJSON: outputJSON,
-                    isError: result.toolIsError,
-                    session: session
-                )
-                shouldUpdateBindings = true
-
-            case "event":
-                // Legacy tool usage event (e.g., "Using tool: read_file") - fallback for compatibility
-                if let eventText = result.text, eventText.hasPrefix("Using tool: ") {
-                    flushPendingAssistantDelta(session)
-                    endActiveAssistantSegment(session)
-                    endActiveReasoningSegment(session)
-                    let toolName = String(eventText.dropFirst("Using tool: ".count))
-                    if AgentToolTrackingSupport.shouldSuppressProviderToolEvent(toolName: toolName, invocationID: nil) {
-                        break
-                    }
-                    guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
-                    let toolItem = AgentChatItem.toolCall(name: toolName, argsJSON: nil, sequenceIndex: session.nextSequenceIndex)
-                    session.appendItem(toolItem)
-                    shouldUpdateBindings = true
-                }
-
-            case "tool_progress":
-                if let progress = result.text?.trimmingCharacters(in: .whitespacesAndNewlines), !progress.isEmpty {
-                    shouldUpdateBindings = setTransportRunningStatus(progress, session: session) || shouldUpdateBindings
-                }
-
-            case "status":
-                usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?.ingestStatusSignal(result.text, session: session)
-                let statusText = session.selectedAgent.usesClaudeNativeRuntime
-                    ? Self.claudeDisplayableStatusText(result.text)
-                    : result.text?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let statusText, !statusText.isEmpty {
-                    shouldUpdateBindings = setTransportRunningStatus(statusText, session: session) || shouldUpdateBindings
-                } else if session.selectedAgent.usesClaudeNativeRuntime,
-                          result.text?.range(of: "Permission mode:", options: [.caseInsensitive]) != nil,
-                          session.runningStatusSource != .reasoning
-                {
-                    shouldUpdateBindings = session.setRunningStatus(nil, source: nil) || shouldUpdateBindings
-                }
-
-            case "usage":
-                if usage.ingestNonCodexUsageReport(
-                    promptTokens: result.promptTokens,
-                    completionTokens: result.completionTokens,
-                    contextUsedTokens: result.contextUsedTokens,
-                    modelContextWindow: result.modelContextWindow,
-                    session: session
-                ) {
-                    shouldUpdateBindings = true
-                }
-
-            case "auth_status":
-                if let status = result.text?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
-                    shouldUpdateBindings = setTransportRunningStatus(status, session: session, allowOverrideReasoning: true) || shouldUpdateBindings
-                    let systemItem = AgentChatItem.system(status, sequenceIndex: session.nextSequenceIndex)
-                    session.appendItem(systemItem)
-                    shouldUpdateBindings = true
-                }
-
-            case "session_state_changed":
-                // Claude Code lifecycle event — update run-state UI only, no transcript rows.
-                let state = result.text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                switch state {
-                case "idle":
-                    shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
-                    shouldUpdateBindings = session.setRunningStatus(nil, source: nil) || shouldUpdateBindings
-                case "running":
-                    // Keep active reasoning previews; otherwise show the generic fallback.
-                    if session.runningStatusText == nil {
-                        shouldUpdateBindings = setTransportRunningStatus("Thinking…", session: session) || shouldUpdateBindings
-                    }
-                default:
-                    if !state.isEmpty {
-                        // Humanize: replace underscores with spaces, capitalize words
-                        let humanized = state.replacingOccurrences(of: "_", with: " ").capitalized
-                        shouldUpdateBindings = setTransportRunningStatus(humanized, session: session) || shouldUpdateBindings
-                    }
-                }
-
-            case "task_progress":
-                // Claude Code task progress — update running status text, no transcript rows.
-                // Do not displace a visible Claude reasoning preview.
-                if let progressText = result.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !progressText.isEmpty
-                {
-                    shouldUpdateBindings = setTransportRunningStatus(progressText, session: session) || shouldUpdateBindings
-                }
-
-            case "system":
-                // System messages - skip lifecycle messages that don't need UI display.
-                // Preserve Claude reasoning previews until the next reasoning or assistant message.
-                if let text = result.text, !text.isEmpty {
-                    usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?.ingestSystemSignal(text, session: session)
-                    flushPendingAssistantDelta(session)
-                    endActiveAssistantSegment(session)
-                    // Filter out agent lifecycle messages that shouldn't appear in chat
-                    let skipMessages = ["Agent initialized", "Agent completed", "Agent cancelled"]
-                    guard !skipMessages.contains(text) else { break }
-                    let systemItem = AgentChatItem.system(text, sequenceIndex: session.nextSequenceIndex)
-                    session.appendItem(systemItem)
-                    shouldUpdateBindings = true
-                }
-
-            case "error":
-                // Error messages. Preserve Claude reasoning previews until terminal
-                // finalization clears run state.
-                if let text = result.text, !text.isEmpty {
-                    flushPendingAssistantDelta(session)
-                    endActiveAssistantSegment(session)
-                    let errorItem = AgentChatItem.error(text, sequenceIndex: session.nextSequenceIndex)
-                    session.appendItem(errorItem)
-                    shouldUpdateBindings = true
-                }
-
-            case "message_stop":
+        case "session_state_changed":
+            // Claude Code lifecycle event — update run-state UI only, no transcript rows.
+            let state = result.text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            switch state {
+            case "idle":
                 shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
                 shouldUpdateBindings = session.setRunningStatus(nil, source: nil) || shouldUpdateBindings
+            case "running":
+                // Keep active reasoning previews; otherwise show the generic fallback.
+                if session.runningStatusText == nil {
+                    shouldUpdateBindings = setTransportRunningStatus("Thinking…", session: session) || shouldUpdateBindings
+                }
+            default:
+                if !state.isEmpty {
+                    // Humanize: replace underscores with spaces, capitalize words
+                    let humanized = state.replacingOccurrences(of: "_", with: " ").capitalized
+                    shouldUpdateBindings = setTransportRunningStatus(humanized, session: session) || shouldUpdateBindings
+                }
+            }
+
+        case "task_progress":
+            // Claude Code task progress — update running status text, no transcript rows.
+            // Do not displace a visible Claude reasoning preview.
+            if let progressText = result.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !progressText.isEmpty
+            {
+                shouldUpdateBindings = setTransportRunningStatus(progressText, session: session) || shouldUpdateBindings
+            }
+
+        case "system":
+            // System messages - skip lifecycle messages that don't need UI display.
+            // Preserve Claude reasoning previews until the next reasoning or assistant message.
+            if let text = result.text, !text.isEmpty {
+                usage.nonCodexContextUsageEstimator(for: session.selectedAgent)?.ingestSystemSignal(text, session: session)
                 flushPendingAssistantDelta(session)
                 endActiveAssistantSegment(session)
-                // Stream completed - assistant streaming segments already finalized above.
-
-                // Store provider session ID for resumption (native Claude or ACP runtimes).
-                if let sessionID = result.providerSessionID,
-                   session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil
-                {
-                    session.providerSessionID = sessionID
-                    session.providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
-                        provider: session.selectedAgent.rawValue,
-                        explicit: nil,
-                        providerSessionID: sessionID,
-                        codexConversationID: session.codexConversationID,
-                        codexRolloutPath: session.codexRolloutPath
-                    )
-                    session.isDirty = true
-                    persistence.scheduleSave(for: session)
-                }
-
-                // Track per-turn token usage for resumable non-Codex agents.
-                if usage.ingestNonCodexTurnFinalization(
-                    promptTokens: result.promptTokens,
-                    completionTokens: result.completionTokens,
-                    contextUsedTokens: result.contextUsedTokens,
-                    modelContextWindow: result.modelContextWindow,
-                    session: session
-                ) {
-                    persistence.scheduleSave(for: session)
-                }
+                // Filter out agent lifecycle messages that shouldn't appear in chat
+                let skipMessages = ["Agent initialized", "Agent completed", "Agent cancelled"]
+                guard !skipMessages.contains(text) else { break }
+                let systemItem = AgentChatItem.system(text, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(systemItem)
                 shouldUpdateBindings = true
-
-            case AIStreamResult.lifecycleType:
-                // Lifecycle events (init/complete/cancel) are not rendered in chat
-                // They're handled via session.runState for UI state management
-                break
-
-            default:
-                break
             }
 
-            if shouldUpdateBindings {
-                presentation.makeRunHooks().requestUIRefresh(session, false)
+        case "error":
+            // Error messages. Preserve Claude reasoning previews until terminal
+            // finalization clears run state.
+            if let text = result.text, !text.isEmpty {
+                flushPendingAssistantDelta(session)
+                endActiveAssistantSegment(session)
+                let errorItem = AgentChatItem.error(text, sequenceIndex: session.nextSequenceIndex)
+                session.appendItem(errorItem)
+                shouldUpdateBindings = true
             }
+
+        case "message_stop":
+            shouldUpdateBindings = clearClaudeReasoningStatus(session) || shouldUpdateBindings
+            shouldUpdateBindings = session.setRunningStatus(nil, source: nil) || shouldUpdateBindings
+            flushPendingAssistantDelta(session)
+            endActiveAssistantSegment(session)
+            // Stream completed - assistant streaming segments already finalized above.
+
+            // Store provider session ID for resumption (native Claude or ACP runtimes).
+            if let sessionID = result.providerSessionID,
+               session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil
+            {
+                session.providerSessionID = sessionID
+                session.providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
+                    provider: session.selectedAgent.rawValue,
+                    explicit: nil,
+                    providerSessionID: sessionID,
+                    codexConversationID: session.codexConversationID,
+                    codexRolloutPath: session.codexRolloutPath
+                )
+                session.isDirty = true
+                persistence.scheduleSave(for: session)
+            }
+
+            // Track per-turn token usage for resumable non-Codex agents.
+            if usage.ingestNonCodexTurnFinalization(
+                promptTokens: result.promptTokens,
+                completionTokens: result.completionTokens,
+                contextUsedTokens: result.contextUsedTokens,
+                modelContextWindow: result.modelContextWindow,
+                session: session
+            ) {
+                persistence.scheduleSave(for: session)
+            }
+            shouldUpdateBindings = true
+
+        case AIStreamResult.lifecycleType:
+            // Lifecycle events (init/complete/cancel) are not rendered in chat
+            // They're handled via session.runState for UI state management
+            break
+
+        default:
+            break
+        }
+
+        if shouldUpdateBindings {
+            presentation.makeRunHooks().requestUIRefresh(session, false)
         }
     }
 

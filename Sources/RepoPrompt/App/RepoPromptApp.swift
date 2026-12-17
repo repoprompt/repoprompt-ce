@@ -240,6 +240,7 @@ private struct CommandCenterSceneRootView: View {
     var body: some View {
         CommandCenterRootView()
             .environmentObject(fontScale)
+            .environment(\.repoPromptFontScalePreset, fontScale.preset)
             .environment(\.font, fontScale.preset.font)
             .handlesExternalEvents(preferring: [], allowing: [])
     }

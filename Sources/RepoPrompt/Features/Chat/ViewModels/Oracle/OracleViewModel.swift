@@ -238,6 +238,7 @@ class OracleViewModel: ObservableObject {
     struct PhysicalOracleWork {
         let producer: Task<Void, Never>
         var streamID: ChatStreamID?
+        weak var bufferedOutput: OracleStreamCoalescerSession?
     }
 
     var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
