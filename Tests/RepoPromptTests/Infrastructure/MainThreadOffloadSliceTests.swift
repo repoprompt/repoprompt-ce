@@ -182,7 +182,10 @@ final class MainThreadOffloadSliceTests: XCTestCase {
         XCTAssertEqual(store.customWorkflows.map(\.id), [created.id, favorite])
         let saved = try XCTUnwrap(store.resolveWorkflowReference("original"))
         XCTAssertEqual(saved.id, favorite)
-        XCTAssertEqual(store.fileURL(for: saved), originalURL)
+        // Directory enumeration can expand macOS's /var symlink to /private/var.
+        let savedURL = try XCTUnwrap(store.fileURL(for: saved))
+        XCTAssertEqual(savedURL.resolvingSymlinksInPath().path, originalURL.resolvingSymlinksInPath().path)
+        XCTAssertEqual(try Data(contentsOf: savedURL), Data(original.utf8))
         XCTAssertEqual(store.featuredWorkflows.map(\.id), [favorite])
 
         // A temporarily unreadable file must not erase its saved favorite.
