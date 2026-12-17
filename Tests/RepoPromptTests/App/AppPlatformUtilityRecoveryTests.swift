@@ -1736,6 +1736,45 @@ final class TipHistoryStoreTests: XCTestCase {
         await waitUntil { store.catalogState != .loading }
     }
 
+    func testDownloadNoticeUsesCommittedConfirmationAndReusesOnePanel() async throws {
+        let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
+        try await load(store, fetcher: fetcher, data: envelope([6, 5, 2]))
+        var firstTags: [String?] = []
+        var visibility: [Bool] = []
+        let controller = TipHistoryDownloadNoticeController(store: store) { store in
+            firstTags.append(store.confirmationEntry?.tag)
+            return { visibility.append($0) }
+        }
+        defer { withExtendedLifetime(controller) {} }
+
+        /// The controller delivers state on the main queue after @Published's willSet.
+        func deliverChanges() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+
+        await deliverChanges()
+        XCTAssertTrue(firstTags.isEmpty)
+        store.requestDownload(tag: tag(2))
+        XCTAssertEqual(store.confirmationEntry?.tag, tag(2))
+        store.confirmationEntry = nil
+        await deliverChanges()
+        XCTAssertTrue(firstTags.isEmpty, "A cancelled request must not create the panel")
+
+        store.requestDownload(tag: tag(2))
+        await deliverChanges()
+        XCTAssertEqual(firstTags, [tag(2)])
+        XCTAssertEqual(visibility, [true])
+
+        store.confirmationEntry = nil
+        await deliverChanges()
+        store.requestDownload(tag: tag(2))
+        await deliverChanges()
+        XCTAssertEqual(firstTags, [tag(2)])
+        XCTAssertEqual(visibility, [true, false, true])
+    }
+
     func testDisclosureOnlyCacheExplicitRefreshAndFailureKeepSelection() async throws {
         let fetcher = TipHistoryControlledFetcher(), store = makeStore(fetcher)
         await assertCount(fetcher, 0)
