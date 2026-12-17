@@ -872,6 +872,7 @@ private struct AgentSessionRestorationRecoveryView: View {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(recoveryMessage)
                     .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Menu("Recovery") {
                     Button("Retry Loading") {
@@ -887,6 +888,7 @@ private struct AgentSessionRestorationRecoveryView: View {
                 }
                 .fixedSize()
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(Color.orange.opacity(0.1), ignoresSafeAreaEdges: [])
         } else if let creation = session.creationState, !session.isSavingInitialConfiguration,
