@@ -124,6 +124,10 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     var sidebarGroup: String?
     /// Order of `sidebarGroup` among the workspace's groups, mirrored on every tab in the group.
     var sidebarGroupOrder: Int?
+    /// User-chosen sidebar colour id for this tab's Agent session (`WorkspaceColor` ids); nil means
+    /// None. Stored raw, so an id unknown to this build survives a re-save. Render through
+    /// `sessionColor`.
+    var color: String?
     var activeChatSessionID: UUID?
     /// Only New Session creates this unbound draft. Ordinary compose tabs, copies
     /// and provisional handoff carriers must never acquire first-send privileges.
@@ -182,6 +186,10 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         Self.isDefaultName(name)
     }
 
+    var sessionColor: WorkspaceColor? {
+        WorkspaceColor.resolve(color)
+    }
+
     init(
         id: UUID = UUID(),
         name: String = "T1",
@@ -190,6 +198,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         pinnedOrder: Int? = nil,
         sidebarGroup: String? = nil,
         sidebarGroupOrder: Int? = nil,
+        color: String? = nil,
         activeChatSessionID: UUID? = nil,
         activeAgentSessionID: UUID? = nil,
         selection: StoredSelection = .init(),
@@ -207,6 +216,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         self.pinnedOrder = pinnedOrder
         self.sidebarGroup = sidebarGroup
         self.sidebarGroupOrder = sidebarGroupOrder
+        self.color = WorkspaceColor.normalizedID(color)
         self.activeChatSessionID = activeChatSessionID
         self.activeAgentSessionID = activeAgentSessionID
         self.selection = selection
@@ -230,6 +240,8 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         sidebarGroup = (try? c.decode(String.self, forKey: .sidebarGroup))
             .flatMap(DomainAgentSessionSidebarGroup.normalizedName)
         sidebarGroupOrder = sidebarGroup == nil ? nil : try? c.decode(Int.self, forKey: .sidebarGroupOrder)
+        // Additive and optional: absent or malformed values decode as None.
+        color = WorkspaceColor.normalizedID(try? c.decode(String.self, forKey: .color))
         activeChatSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeChatSessionID)
         activeAgentSessionID = try c.decodeIfPresent(UUID.self, forKey: .activeAgentSessionID)
         isForegroundAgentDraft = activeAgentSessionID == nil && (try? c.decode(Bool.self, forKey: .isForegroundAgentDraft)) == true
@@ -251,6 +263,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(pinnedOrder, forKey: .pinnedOrder)
         try c.encodeIfPresent(sidebarGroup, forKey: .sidebarGroup)
         try c.encodeIfPresent(sidebarGroupOrder, forKey: .sidebarGroupOrder)
+        try c.encodeIfPresent(color, forKey: .color)
         try c.encodeIfPresent(activeChatSessionID, forKey: .activeChatSessionID)
         try c.encodeIfPresent(activeAgentSessionID, forKey: .activeAgentSessionID)
         if isForegroundAgentDraft, activeAgentSessionID == nil {
@@ -273,6 +286,7 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         case pinnedOrder
         case sidebarGroup
         case sidebarGroupOrder
+        case color
         case activeChatSessionID
         case activeAgentSessionID
         case isForegroundAgentDraft

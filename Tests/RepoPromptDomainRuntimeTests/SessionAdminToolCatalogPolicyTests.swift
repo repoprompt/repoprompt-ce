@@ -91,6 +91,7 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         )
         for operation in [
             "confirmation_status",
+            "open_workspace",
             "attenuate",
             "link",
             "unlink",

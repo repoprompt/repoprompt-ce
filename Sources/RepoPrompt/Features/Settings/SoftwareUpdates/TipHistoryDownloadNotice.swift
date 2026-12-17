@@ -7,35 +7,45 @@ import SwiftUI
 /// forget a committed result. It never launches the downloaded application.
 @MainActor
 final class TipHistoryDownloadNoticeController {
-    private let store: TipHistoryStore
-    /// Built lazily on first presentation. Constructing the hosting view during
-    /// application launch performs cold SwiftUI graph setup on the main thread
-    /// and can hang launch, even though this panel is hidden while idle.
-    private var panel: NSPanel?
+    typealias SetPanelVisible = @MainActor (Bool) -> Void
+
+    private var setPanelVisible: SetPanelVisible?
     private var subscription: AnyCancellable?
 
-    init(store: TipHistoryStore) {
-        self.store = store
-        subscription = store.$downloadState.combineLatest(store.$confirmationEntry).sink { [weak self] state, confirmation in
-            guard let self else { return }
-            if state == .idle, confirmation == nil {
-                panel?.orderOut(nil)
-            } else {
-                makePanelIfNeeded().orderFront(nil)
-            }
-        }
+    convenience init(store: TipHistoryStore) {
+        self.init(store: store, makePanel: Self.makePanel)
     }
 
-    private func makePanelIfNeeded() -> NSPanel {
-        if let panel { return panel }
+    init(store: TipHistoryStore, makePanel: @escaping @MainActor (TipHistoryStore) -> SetPanelVisible) {
+        // @Published sends in willSet. Read the committed values on the next main
+        // queue turn so the first hosting view sees the requested confirmation.
+        subscription = store.$downloadState.combineLatest(store.$confirmationEntry)
+            .receive(on: DispatchQueue.main)
+            .map { _ in store.downloadState != .idle || store.confirmationEntry != nil }
+            .removeDuplicates()
+            .sink { [weak self] visible in
+                guard let self else { return }
+                if visible, setPanelVisible == nil { setPanelVisible = makePanel(store) }
+                setPanelVisible?(visible)
+            }
+    }
+
+    /// Keep the cold SwiftUI graph off the launch path. The returned closure
+    /// retains the same panel across downloads.
+    private static func makePanel(store: TipHistoryStore) -> SetPanelVisible {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 510, height: 510), styleMask: [.titled, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: true)
         panel.title = "Tip Build Download"
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.contentView = NSHostingView(rootView: TipHistoryDownloadNoticeRoot(store: store))
         panel.center()
-        self.panel = panel
-        return panel
+        return { visible in
+            if visible {
+                panel.orderFront(nil)
+            } else {
+                panel.orderOut(nil)
+            }
+        }
     }
 }
 

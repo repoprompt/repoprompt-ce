@@ -16,11 +16,14 @@ final class WorkspaceCoreValueTypesTests: XCTestCase {
 
         XCTAssertEqual(WorkspaceColor.grey.displayName, "Gray")
         XCTAssertEqual(WorkspaceColor.grey.accessibilityLabel, "Workspace color: Gray")
-        XCTAssertEqual(WorkspaceColor.blue.lightHex, 0x305FBD)
-        XCTAssertEqual(WorkspaceColor.blue.darkHex, 0x6893E6)
+        XCTAssertEqual(WorkspaceColor.blue.lightHex, 0x0088FF)
+        XCTAssertEqual(WorkspaceColor.blue.darkHex, 0x0091FF)
+        XCTAssertEqual(WorkspaceColor.lime.displayName, "Mint")
 
         let options = WorkspaceColorPickerOption.options(selection: .green)
-        XCTAssertEqual(options.count, WorkspaceColor.allCases.count + 1)
+        XCTAssertEqual(options.count, WorkspaceColor.pickerColors().count + 1)
+        XCTAssertFalse(options.contains { $0.color == .magenta })
+        XCTAssertEqual(WorkspaceColorPickerOption.options(selection: .magenta).last?.color, .magenta)
         XCTAssertNil(options.first?.color)
         XCTAssertEqual(options.first?.label, "None")
         XCTAssertEqual(options.filter(\.isSelected).map(\.color), [.green])

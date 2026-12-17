@@ -1400,6 +1400,7 @@ extension PromptViewModel {
     func removeUnavailableComposeTab(
         _ carrier: ComposeTabState,
         workspaceID: UUID,
+        archiving: Bool = false,
         isMutationContextCurrent: @escaping @MainActor () -> Bool = { true },
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
         validate: @escaping () -> Bool,
@@ -1433,6 +1434,7 @@ extension PromptViewModel {
         else { return .refused }
         let report = await removeComposeTabs(
             withIDs: [carrier.id],
+            reason: archiving ? .stash : .close,
             expandCascade: false,
             isMutationContextCurrent: {
                 isMutationContextCurrent() && self.activeComposeTabID == activeID && !self.isSwitchingComposeTab

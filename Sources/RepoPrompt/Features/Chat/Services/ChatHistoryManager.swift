@@ -696,6 +696,10 @@ actor ChatDataService {
         fileprivate let revision: UInt64
         fileprivate let tabIDs: Set<UUID>
         fileprivate let chatIDs: Set<UUID>
+
+        func containsChat(for carrier: ComposeTabState) -> Bool {
+            tabIDs.contains(carrier.id) || carrier.activeChatSessionID.map(chatIDs.contains) == true
+        }
     }
 
     fileprivate struct DirectoryStamp: Equatable {
@@ -790,7 +794,7 @@ actor ChatDataService {
     /// not a filesystem lock: the MainActor tab-work admission at the sole app save ingress
     /// (OracleViewModel.autosaveSession) excludes target writes through carrier publication.
     nonisolated static func confirmsNoSavedChat(_ proof: SavedChatAbsenceProof, for carrier: ComposeTabState, workspace: WorkspaceModel) -> Bool {
-        !proof.tabIDs.contains(carrier.id) && carrier.activeChatSessionID.map(proof.chatIDs.contains) != true
+        !proof.containsChat(for: carrier)
             && isSavedChatAbsenceProofCurrent(proof, workspace: workspace)
     }
 

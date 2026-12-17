@@ -330,6 +330,93 @@ final class SecureStorageIdentityMigrationTests: XCTestCase {
         )
     }
 
+    func testSuccessorWithAbsentJournalAndEmptyLegacyFootprintUsesStandaloneBackend() {
+        XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+            phase: .disabled,
+            after: .absent,
+            legacyFootprint: { .absent },
+            hasSuccessorCredentials: { XCTFail("No legacy state to conflict with")
+                return true
+            }
+        ), .standalone)
+    }
+
+    func testSuccessorWithInvalidPhaseSkipsKeychainProbes() {
+        XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+            phase: nil,
+            after: .absent,
+            legacyFootprint: { XCTFail("Invalid phase")
+                return .absent
+            },
+            hasSuccessorCredentials: { XCTFail("Invalid phase")
+                return false
+            }
+        ), .invalidConfiguration(SecureStorageIdentityMigrationBootstrap.unrecognizedConfigurationMessage))
+    }
+
+    func testSuccessorChecksForConflictsBeforeRecommendingPreparer() {
+        for outcome in [SecureStorageIdentityMigrationCommittedStartupOutcome.absent, .preparing] {
+            for hasSuccessorCredentials in [false, true] {
+                XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+                    phase: .disabled,
+                    after: outcome,
+                    legacyFootprint: {
+                        if case .preparing = outcome { XCTFail("Preparing journal already establishes legacy state") }
+                        return .legacyCredentials
+                    },
+                    hasSuccessorCredentials: { hasSuccessorCredentials }
+                ), hasSuccessorCredentials ? .conflict : .needsPreparer)
+            }
+        }
+    }
+
+    func testSuccessorNeverRecommendsNewPreparationForUnresolvedBridge() {
+        for hasCredentials in [true, false] {
+            XCTAssertEqual(SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+                phase: .disabled,
+                after: .absent,
+                legacyFootprint: { .unresolvedMigration },
+                hasSuccessorCredentials: { hasCredentials }
+            ), hasCredentials ? .conflict : .unresolvedMigration)
+        }
+        XCTAssertTrue(SecureStorageIdentityMigrationBootstrap.successorUnresolvedMigrationMessage.contains("support"))
+    }
+
+    func testSuccessorFootprintProbeFailurePropagates() {
+        XCTAssertThrowsError(try SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+            phase: .disabled,
+            after: .absent,
+            legacyFootprint: { throw TestStateError.failed },
+            hasSuccessorCredentials: { false }
+        ))
+        XCTAssertThrowsError(try SecureStorageIdentityMigrationBootstrap.successorStorageDecision(
+            phase: .disabled,
+            after: .preparing,
+            legacyFootprint: { .absent },
+            hasSuccessorCredentials: { throw TestStateError.failed }
+        ))
+    }
+
+    func testCommittedBridgeStartupBlocksWhenSuccessorCredentialsAlsoExist() {
+        var installedBridge = false
+        let outcome = SecureStorageIdentityMigrationBootstrap.committedStartupOutcome(
+            loadManifest: { makeManifest(status: .committed) },
+            activate: { _ in
+                try SecureStorageIdentityMigrationBootstrap.verifySuccessorBridgeDoesNotConflict { true }
+                installedBridge = true
+            }
+        )
+
+        guard case let .blocked(error) = outcome else {
+            return XCTFail("Expected a credential store conflict to block activation")
+        }
+        XCTAssertEqual(
+            error as? SecureStorageIdentityMigrationBootstrap.SuccessorActivationError,
+            .conflictingCredentialStores
+        )
+        XCTAssertFalse(installedBridge)
+    }
+
     func testCommittedJournalWithoutMatchingBridgeManifestBlocks() {
         let manifest = makeManifest(status: .committed)
 

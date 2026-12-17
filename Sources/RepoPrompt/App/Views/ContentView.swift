@@ -47,19 +47,23 @@ struct ContentView: View {
             // Evaluate initial route (workspace entry vs main) and auto-onboarding
             viewModel.evaluateInitialRouteIfNeeded()
 
-            // Initialize recommendation wizard view model
+            // Defer recommendation wizard initialization past the initial frame so
+            // provider status evaluation does not compete with first-window presentation.
             if recommendationWizardViewModel == nil {
-                let engine = AutoRecommendationEngine(
-                    settingsStore: GlobalSettingsStore.shared,
-                    profileSettingsManager: GlobalSettingsStore.shared,
-                    apiSettingsViewModel: viewModel.apiSettingsViewModel
-                )
-                recommendationWizardViewModel = RecommendationWizardViewModel(
-                    engine: engine,
-                    settingsStore: GlobalSettingsStore.shared,
-                    workspaceManager: viewModel.workspaceManager,
-                    windowID: viewModel.state.windowID
-                )
+                Task { @MainActor in
+                    guard !viewModel.state.isClosing, recommendationWizardViewModel == nil else { return }
+                    let engine = AutoRecommendationEngine(
+                        settingsStore: GlobalSettingsStore.shared,
+                        profileSettingsManager: GlobalSettingsStore.shared,
+                        apiSettingsViewModel: viewModel.apiSettingsViewModel
+                    )
+                    recommendationWizardViewModel = RecommendationWizardViewModel(
+                        engine: engine,
+                        settingsStore: GlobalSettingsStore.shared,
+                        workspaceManager: viewModel.workspaceManager,
+                        windowID: viewModel.state.windowID
+                    )
+                }
             }
         }
         .onReceive(

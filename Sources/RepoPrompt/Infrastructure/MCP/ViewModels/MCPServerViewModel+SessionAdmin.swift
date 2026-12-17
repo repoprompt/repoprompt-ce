@@ -22,87 +22,112 @@ extension MCPServerViewModel {
             scopes: { scopes },
             administration: { AgentSessionLinkRuntimeBridge.shared.sessionAdministrationFrontDoor },
             openWorkspace: { selector, endpoint, window, metadata in
-                try await Self.openWorkspaceForOverseer(
-                    selector: selector, endpoint: endpoint, window: window, metadata: metadata, route: routeResources
-                )
+                guard let window else { return OverseerWorkspaceOpen.ineligible }
+                return try await OverseerWorkspaceOpen(
+                    route: routeResources, window: window, client: window.workspaceManager.domainWorkspaceAuthorityClient,
+                    callerIsCurrent: { endpoint in endpoint.windowID == window.windowID && !window.isClosing && window.nsWindow != nil },
+                    presentationIsCurrent: { true }
+                ).execute(selector: selector, endpoint: endpoint, metadata: metadata)
             }
         )
     }
+}
 
-    @MainActor
-    private static func openWorkspaceForOverseer(
+/// The registered route authenticates the caller. Only a one-time approval needs a physical presenter.
+@MainActor
+struct OverseerWorkspaceOpen {
+    let route: MCPHostRouteResources
+    let window: WindowState?
+    let client: DomainWorkspaceAuthorityClient?
+    let callerIsCurrent: @MainActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool
+    let presentationIsCurrent: @MainActor @Sendable () -> Bool
+
+    static var ineligible: Value {
+        workspaceOpenRefusal("workspace_open_caller_ineligible", "The requesting Agent session is no longer eligible to open this workspace.")
+    }
+
+    func execute(
         selector: SessionAdminMCPToolService.WorkspaceSelector,
         endpoint: DomainAgentSessionLinkEndpointIdentity,
-        window: WindowState,
-        metadata: MCPRequestMetadata,
-        route: MCPHostRouteResources
+        metadata: MCPRequestMetadata
     ) async throws -> Value {
-        let ineligible = workspaceOpenRefusal("workspace_open_caller_ineligible", "The requesting Agent session is no longer eligible to open this workspace.")
-        let unavailable = workspaceOpenRefusal("workspace_unavailable", "Saved workspace is unavailable.")
-        let missingFolder = workspaceOpenRefusal("workspace_folder_unavailable", "A required workspace folder is unavailable.")
+        let ineligible = Self.ineligible
+        let fullAccess = OverseerAuthorizationEngine.current.mayOpenWorkspaceWithoutApproval
+        let attachedWindow = window?.nsWindow
+        let livePresenter: @MainActor @Sendable () -> WindowState? = {
+            guard let window, !window.isClosing, let attachedWindow, window.nsWindow === attachedWindow,
+                  presentationIsCurrent() else { return nil }
+            return window
+        }
+        let routeID = route.identity.routeID
+        let unavailable = Self.workspaceOpenRefusal("workspace_unavailable", "Saved workspace is unavailable.")
+        let missingFolder = Self.workspaceOpenRefusal("workspace_folder_unavailable", "A required workspace folder is unavailable.")
         let bindings = route.runRouteBindings
         guard let connection = metadata.connectionID, let run = bindings.connectionIDToRunID[connection],
               let token = await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
-                  runID: run, windowID: window.windowID, tabID: endpoint.tabID
+                  runID: run, windowID: routeID, tabID: endpoint.tabID
               ), token.observerEndpoint == endpoint, token.connectionID == connection else { return ineligible }
-        let eligible: @MainActor @Sendable () -> Bool = {
-            !window.isClosing && window.nsWindow != nil
-                && bindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
+        let canDispatch: @MainActor @Sendable () -> Bool = {
+            guard !route.isClosing, callerIsCurrent(endpoint) else { return false }
+            if fullAccess {
+                guard OverseerAuthorizationEngine.current.mayOpenWorkspaceWithoutApproval else { return false }
+            } else {
+                guard livePresenter() != nil else { return false }
+            }
+            return bindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
                 && ServerNetworkManager.shared.claimWorkspaceOpenDispatch(token: token) { true }
                 && ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink)
                 && ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.sessionAdmin)
                 && AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: endpoint) != nil
         }
-        guard eligible() else { return ineligible }
+        guard canDispatch() else { return ineligible }
         let routing = WindowState.sharedMCPWindowRouting
         let destination: WorkspaceModel.AgentOpenDestination
         let folderPlan: DomainWorkspaceAuthorityClient.AgentFolderPlan?
         switch selector {
         case let .id(id):
-            guard let workspace = await routing.savedWorkspaceForAgentOpen(id: id, source: window) else { return unavailable }
+            guard let workspace = await routing.savedWorkspaceForAgentOpen(id: id, source: livePresenter(), client: client) else { return unavailable }
             destination = workspace.agentOpenDestination
             folderPlan = nil
         case let .folder(raw):
-            guard let client = window.workspaceManager.domainWorkspaceAuthorityClient else { return unavailable }
+            guard let client else { return unavailable }
             guard let plan = await client.planAgentFolder(raw) else { return missingFolder }
-            guard eligible(), !Task.isCancelled else { return ineligible }
+            guard canDispatch(), !Task.isCancelled else { return ineligible }
             if plan.matches.count > 1 { return ambiguousAgentWorkspaces(plan.matches) }
             guard let choice = plan.destination else { return unavailable }
             folderPlan = plan
             destination = choice
         }
-        let fullAccess = OverseerAuthorizationEngine.current.mayOpenWorkspaceWithoutApproval
-        let canDispatch: @MainActor @Sendable () -> Bool = {
-            eligible() && (!fullAccess || OverseerAuthorizationEngine.current.mayOpenWorkspaceWithoutApproval)
-        }
         guard canDispatch() else { return ineligible }
         try Task.checkCancellation()
         if !fullAccess {
+            guard let window = livePresenter() else { return ineligible }
             let request = WorkspaceApprovalRequest(
                 clientID: "Agent \(endpoint.sessionID.uuidString)", operation: .openWorkspace,
                 workspaceName: destination.name, workspaceID: destination.id,
                 folderPath: folderPlan?.creation == nil ? nil : folderPlan?.folder.path,
                 workspaceRoots: destination.repoPaths, windowID: window.windowID
             )
-            let result = await awaitWorkspaceOpenApproval(request, eligible: eligible)
+            let result = await awaitWorkspaceOpenApproval(request, eligible: canDispatch)
             try Task.checkCancellation()
-            guard eligible(), let result else { return ineligible }
+            guard canDispatch(), let result else { return ineligible }
             switch result {
             case .approved(alwaysAllow: false): break
             case .timeout:
-                return workspaceOpenRefusal("workspace_open_approval_expired", "Workspace opening approval expired.")
+                return Self.workspaceOpenRefusal("workspace_open_approval_expired", "Workspace opening approval expired.")
             case .approved, .denied:
-                return workspaceOpenRefusal("workspace_open_denied", "Workspace opening was not approved.")
+                return Self.workspaceOpenRefusal("workspace_open_denied", "Workspace opening was not approved.")
             }
         }
         let id = destination.id
         if let folderPlan {
-            guard let client = window.workspaceManager.domainWorkspaceAuthorityClient else { return unavailable }
+            guard let client else { return unavailable }
             guard await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
-                runID: run, windowID: window.windowID, tabID: endpoint.tabID
+                runID: run, windowID: routeID, tabID: endpoint.tabID
             ) == token else { return ineligible }
             let resolution = try await client.resolveAgentFolder(folderPlan.folder.input, approved: folderPlan, fileURL: {
-                window.workspaceManager.workspaceFileURL(for: $0)
+                livePresenter()?.workspaceManager.workspaceFileURL(for: $0)
+                    ?? WorkspaceManagerViewModel.documentURL(for: $0, baseRoot: route.workspaceStorageDirectory)
             }, canDispatch: canDispatch)
             guard canDispatch() else { return ineligible }
             switch resolution {
@@ -114,24 +139,24 @@ extension MCPServerViewModel {
         }
         await routing.waitForAgentWorkspaceRestore(id: id)
         try Task.checkCancellation()
-        guard eligible() else { return ineligible }
-        guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: window),
+        guard canDispatch() else { return ineligible }
+        guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: livePresenter(), client: client),
               current.agentOpenDestination == destination else { return unavailable }
         if let folderPlan {
-            guard let client = window.workspaceManager.domainWorkspaceAuthorityClient,
+            guard let client,
                   let latest = await client.planAgentFolder(folderPlan.folder.input),
                   latest.creation == nil, latest.destination == destination, latest.folder == folderPlan.folder
             else { return unavailable }
         }
         let rootsExist = await WorkspaceManagerViewModel.agentOpenRootsExist(current.repoPaths)
         guard await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
-            runID: run, windowID: window.windowID, tabID: endpoint.tabID
+            runID: run, windowID: routeID, tabID: endpoint.tabID
         ) == token else { return ineligible }
         try Task.checkCancellation()
         guard canDispatch() else { return ineligible }
         guard rootsExist else { return missingFolder }
         let result = try await routing.ensureAgentWorkspaceWindow(
-            current, sourceWindowID: window.windowID, agentFolder: folderPlan?.folder, canDispatch: canDispatch
+            current, sourceWindowID: livePresenter()?.windowID, agentFolder: folderPlan?.folder, canDispatch: canDispatch
         ) { claim in
             ServerNetworkManager.shared.claimWorkspaceOpenDispatch(token: token, claim: claim)
         }
@@ -144,9 +169,9 @@ extension MCPServerViewModel {
         case .ineligible:
             return ineligible
         case .failed:
-            return workspaceOpenRefusal("window_open_failed", "Workspace window could not be opened.")
+            return Self.workspaceOpenRefusal("window_open_failed", "Workspace window could not be opened.")
         case let .unconfirmed(id):
-            return workspaceOpenRefusal(
+            return Self.workspaceOpenRefusal(
                 "window_open_unconfirmed",
                 "Window opening was requested but the destination could not be confirmed. Check open windows before retrying.",
                 windowID: id
@@ -155,7 +180,7 @@ extension MCPServerViewModel {
         return .object(["status": .string(status), "workspace_id": .string(id.uuidString), "window_id": .int(windowID)])
     }
 
-    private static func ambiguousAgentWorkspaces(_ matches: [DomainWorkspaceCatalogEntry]) -> Value {
+    private func ambiguousAgentWorkspaces(_ matches: [DomainWorkspaceCatalogEntry]) -> Value {
         .object([
             "status": .string("refused"),
             "reason": .string("workspace_ambiguous"),
@@ -166,8 +191,7 @@ extension MCPServerViewModel {
         ])
     }
 
-    @MainActor
-    private static func awaitWorkspaceOpenApproval(
+    private func awaitWorkspaceOpenApproval(
         _ request: WorkspaceApprovalRequest,
         eligible: @escaping @MainActor @Sendable () -> Bool
     ) async -> WorkspaceApprovalResult? {

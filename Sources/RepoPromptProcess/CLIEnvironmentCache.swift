@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import RepoPromptFoundation
 
 package actor CLIEnvironmentCache {
@@ -52,7 +53,7 @@ package actor CLIEnvironmentCache {
         loadGenerations[captureMode, default: 0] &+= 1
         let generation = loadGenerations[captureMode, default: 0]
         let task = Task<CLIEnvironmentSnapshot, Never> {
-            Self.loadLoginShellEnvironment(
+            await Self.loadLoginShellEnvironment(
                 enableLogging: enableLogging,
                 previousEnvironment: previousEnvironment,
                 captureMode: captureMode
@@ -82,17 +83,74 @@ package actor CLIEnvironmentCache {
         ProcessDebugLogging.log(prefix: "CLIEnvironmentCache", message(), enabled: enabled)
     }
 
+    private static let subprocessControlQueue = DispatchQueue(
+        label: "RepoPromptProcess.CLIEnvironmentCache.control",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    fileprivate final class CancellableDispatchTimer: @unchecked Sendable {
+        private let timer: DispatchSourceTimer
+        private let isCancelled = OSAllocatedUnfairLock(initialState: false)
+
+        init(queue: DispatchQueue, deadline: DispatchTime, handler: @escaping @Sendable () -> Void) {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            self.timer = timer
+            timer.schedule(deadline: deadline, leeway: .milliseconds(10))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                let shouldRun = isCancelled.withLock { cancelled -> Bool in
+                    guard !cancelled else { return false }
+                    cancelled = true
+                    return true
+                }
+                self.timer.cancel()
+                if shouldRun {
+                    handler()
+                }
+            }
+            timer.resume()
+        }
+
+        func cancel() {
+            let shouldCancel = isCancelled.withLock { cancelled -> Bool in
+                guard !cancelled else { return false }
+                cancelled = true
+                return true
+            }
+            if shouldCancel {
+                timer.cancel()
+            }
+        }
+    }
+
+    private enum SubprocessWaitOutcome: Sendable {
+        case exited
+        case timedOut
+        case cancelled
+    }
+
+    private struct SubprocessWaitState: Sendable {
+        var isProcessExited = false
+        var isCompleted = false
+        var isTimedOut = false
+        var isCancelled = false
+        var continuation: CheckedContinuation<SubprocessWaitOutcome, Never>?
+        var timeoutTimer: CancellableDispatchTimer?
+        var killTimer: CancellableDispatchTimer?
+    }
+
     private static func loadLoginShellEnvironment(
         enableLogging: Bool,
         previousEnvironment: [String: String]?,
         captureMode: ShellEnvironmentCaptureMode
-    ) -> CLIEnvironmentSnapshot {
+    ) async -> CLIEnvironmentSnapshot {
         // Native app launches can inherit a minimal launchd PATH, while terminal launches
         // usually inherit a fully initialized shell PATH. Capture the user's login shell
         // when possible and then enrich with shared native defaults so providers do not
         // each carry stale package-manager or version-manager path guesses.
         let baseEnv = ProcessInfo.processInfo.environment
-        func fallbackEnv(_ reason: String) -> CLIEnvironmentSnapshot {
+        func fallbackEnv(_ reason: String) async -> CLIEnvironmentSnapshot {
             let source = previousEnvironment == nil ? "base environment" : "last successful environment"
             log("\(reason); falling back to \(source)", enabled: enableLogging)
             if let previousEnvironment {
@@ -102,12 +160,12 @@ package actor CLIEnvironmentCache {
                 )
             }
             return CLIEnvironmentSnapshot(
-                environment: buildFinalEnvironment(captured: [:], baseEnv: baseEnv, enableLogging: enableLogging),
+                environment: await buildFinalEnvironment(captured: [:], baseEnv: baseEnv, enableLogging: enableLogging),
                 source: .enrichedFallback
             )
         }
         guard let shell = userLoginShell() else {
-            return fallbackEnv("Unable to determine user login shell")
+            return await fallbackEnv("Unable to determine user login shell")
         }
         log("Launching login shell \(shell) to capture environment mode=\(captureMode)", enabled: enableLogging)
         let seededEnv = composeShellCommandEnvironment(from: baseEnv, shell: shell)
@@ -117,20 +175,20 @@ package actor CLIEnvironmentCache {
         case .loginShell:
             ["-l", "-c", "env"]
         }
-        guard var captured = captureEnvironment(
+        guard var captured = await captureEnvironment(
             shell: shell,
             arguments: primaryArguments,
             environment: seededEnv,
             enableLogging: enableLogging,
             timeout: loginShellCaptureTimeout
         ) else {
-            return fallbackEnv("Login shell capture failed or timed out")
+            return await fallbackEnv("Login shell capture failed or timed out")
         }
         if captureMode == .interactiveLoginShell,
            pathLooksInsufficient(captured["PATH"])
         {
             log("Captured PATH is minimal; retrying without interactive flag", enabled: enableLogging)
-            if let retry = captureEnvironment(
+            if let retry = await captureEnvironment(
                 shell: shell,
                 arguments: ["-l", "-c", "env"],
                 environment: seededEnv,
@@ -141,7 +199,7 @@ package actor CLIEnvironmentCache {
             }
         }
         return CLIEnvironmentSnapshot(
-            environment: buildFinalEnvironment(captured: captured, baseEnv: baseEnv, enableLogging: enableLogging),
+            environment: await buildFinalEnvironment(captured: captured, baseEnv: baseEnv, enableLogging: enableLogging),
             source: .capturedLoginShell
         )
     }
@@ -155,8 +213,9 @@ package actor CLIEnvironmentCache {
         beforeStdoutRead: (@Sendable () -> Void)? = nil,
         beforeStderrRead: (@Sendable () -> Void)? = nil,
         beforeDrain: (@Sendable () -> Void)? = nil,
+        onProcessStarted: (@Sendable () -> Void)? = nil,
         onPipeClosed: (@Sendable () -> Void)? = nil
-    ) -> [String: String]? {
+    ) async -> [String: String]? {
         guard !Task.isCancelled else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
@@ -183,39 +242,154 @@ package actor CLIEnvironmentCache {
             try? stdoutPipe.fileHandleForWriting.close()
             try? stderrPipe.fileHandleForWriting.close()
         }
-        let terminationGroup = DispatchGroup()
-        terminationGroup.enter()
-        process.terminationHandler = { _ in
-            terminationGroup.leave()
+
+        // Wait on process exit asynchronously via terminationHandler + deadline timers so
+        // Swift's cooperative concurrency thread pool is never blocked by a slow login shell.
+        let waitState = OSAllocatedUnfairLock(initialState: SubprocessWaitState())
+        let finishWait: @Sendable (SubprocessWaitOutcome) -> Void = { outcome in
+            let continuation: CheckedContinuation<SubprocessWaitOutcome, Never>? = waitState.withLock { state in
+                guard !state.isCompleted else { return nil }
+                state.isCompleted = true
+                state.timeoutTimer?.cancel()
+                state.timeoutTimer = nil
+                if state.isProcessExited {
+                    state.killTimer?.cancel()
+                    state.killTimer = nil
+                }
+                let cont = state.continuation
+                state.continuation = nil
+                return cont
+            }
+            continuation?.resume(returning: outcome)
         }
+
+        let escalateTermination: @Sendable (SubprocessWaitOutcome) -> Void = { outcome in
+            let shouldTerminate: Bool = waitState.withLock { state in
+                guard !state.isProcessExited else { return false }
+                if outcome == .timedOut {
+                    guard !state.isTimedOut, !state.isCancelled else { return false }
+                    state.isTimedOut = true
+                } else if outcome == .cancelled {
+                    guard !state.isCancelled else { return false }
+                    state.isCancelled = true
+                }
+                state.timeoutTimer?.cancel()
+                state.timeoutTimer = nil
+                return true
+            }
+            guard shouldTerminate else { return }
+            if outcome == .timedOut {
+                log("Login shell capture timed out after \(timeout)s; terminating process", enabled: enableLogging)
+            }
+            if process.isRunning {
+                process.terminate()
+            }
+            let pid = process.processIdentifier
+            let killTimer = CancellableDispatchTimer(
+                queue: subprocessControlQueue,
+                deadline: .now() + loginShellTerminationGraceInterval
+            ) {
+                let needsKill = waitState.withLock { state -> Bool in
+                    !state.isProcessExited
+                }
+                if needsKill, process.isRunning {
+                    log("Login shell did not exit after SIGTERM; sending SIGKILL", enabled: enableLogging)
+                    kill(pid, SIGKILL)
+                }
+                finishWait(outcome)
+            }
+            let kept = waitState.withLock { state -> Bool in
+                guard !state.isProcessExited else { return false }
+                state.killTimer?.cancel()
+                state.killTimer = killTimer
+                return true
+            }
+            if !kept {
+                killTimer.cancel()
+            }
+            // On explicit cancellation, return promptly after sending SIGTERM while keeping
+            // the grace SIGKILL timer armed until terminationHandler observes process exit.
+            if outcome == .cancelled {
+                finishWait(.cancelled)
+            }
+        }
+
+        process.terminationHandler = { _ in
+            let outcome = waitState.withLock { state -> SubprocessWaitOutcome in
+                state.isProcessExited = true
+                state.timeoutTimer?.cancel()
+                state.timeoutTimer = nil
+                state.killTimer?.cancel()
+                state.killTimer = nil
+                if state.isCancelled { return .cancelled }
+                if state.isTimedOut { return .timedOut }
+                return .exited
+            }
+            finishWait(outcome)
+        }
+
         let captureDeadline = DispatchTime.now() + timeout
         do {
             log("Running: \(shell) \(arguments.joined(separator: " "))", enabled: enableLogging)
             try process.run()
+            onProcessStarted?()
         } catch {
-            terminationGroup.leave()
+            process.terminationHandler = nil
             log("Failed to run login shell: \(error)", enabled: enableLogging)
             return nil
         }
-        if terminationGroup.wait(timeout: captureDeadline) == .timedOut {
-            log("Login shell capture timed out after \(timeout)s; terminating process", enabled: enableLogging)
-            if process.isRunning {
-                process.terminate()
+
+        let waitOutcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<SubprocessWaitOutcome, Never>) in
+                let timeoutTimer = CancellableDispatchTimer(
+                    queue: subprocessControlQueue,
+                    deadline: captureDeadline
+                ) {
+                    escalateTermination(.timedOut)
+                }
+                let immediateOutcome: SubprocessWaitOutcome? = waitState.withLock { state in
+                    if state.isCompleted {
+                        return state.isCancelled ? .cancelled : (state.isTimedOut ? .timedOut : .exited)
+                    }
+                    if state.isProcessExited {
+                        state.isCompleted = true
+                        return state.isCancelled ? .cancelled : (state.isTimedOut ? .timedOut : .exited)
+                    }
+                    if state.isCancelled {
+                        state.isCompleted = true
+                        return .cancelled
+                    }
+                    state.continuation = continuation
+                    state.timeoutTimer = timeoutTimer
+                    return nil
+                }
+                if let immediateOutcome {
+                    timeoutTimer.cancel()
+                    continuation.resume(returning: immediateOutcome)
+                }
             }
-            let killDeadline = DispatchTime.now() + loginShellTerminationGraceInterval
-            if terminationGroup.wait(timeout: killDeadline) == .timedOut {
-                log("Login shell did not exit after SIGTERM; sending SIGKILL", enabled: enableLogging)
-                kill(process.processIdentifier, SIGKILL)
-                _ = terminationGroup.wait(timeout: .now() + loginShellTerminationGraceInterval)
-            }
+        } onCancel: {
+            escalateTermination(.cancelled)
+        }
+
+        guard waitOutcome == .exited, !Task.isCancelled else {
             return nil
         }
+
         // A child can exit while either reader still has buffered bytes. Parse only
         // after both drains finish, under the same deadline as the shell itself.
         // DispatchIO can stop a drain if a shell descendant keeps its writer open.
-        beforeDrain?()
-        guard let stdoutAccum = stdoutCapture.drainedData(deadline: captureDeadline),
-              let stderrAccum = stderrCapture.drainedData(deadline: captureDeadline),
+        if let beforeDrain {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                subprocessControlQueue.async {
+                    beforeDrain()
+                    continuation.resume()
+                }
+            }
+        }
+        guard !Task.isCancelled,
+              let stdoutAccum = await stdoutCapture.drainedDataAsync(deadline: captureDeadline),
+              let stderrAccum = await stderrCapture.drainedDataAsync(deadline: captureDeadline),
               !Task.isCancelled
         else {
             log("Login shell output did not finish before the capture deadline", enabled: enableLogging)
@@ -239,13 +413,31 @@ package actor CLIEnvironmentCache {
         return env
     }
 
-    private static func buildFinalEnvironment(captured: [String: String], baseEnv: [String: String], enableLogging: Bool) -> [String: String] {
+    private static func buildFinalEnvironment(
+        captured: [String: String],
+        baseEnv: [String: String],
+        enableLogging: Bool
+    ) async -> [String: String] {
         var finalEnv = mergeEnvironments(primary: captured, fallback: baseEnv)
         let home = finalEnv["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
         finalEnv["HOME"] = home
-        let enriched = enrichedPath(existing: finalEnv["PATH"], home: home, enableLogging: enableLogging)
+        let fallbackPath: String
+        if let existing = finalEnv["PATH"], !existing.isEmpty {
+            fallbackPath = existing
+        } else {
+            fallbackPath = await defaultSystemPathAsync() ?? fallbackSystemPath
+        }
+        let enriched = enrichedPath(existing: fallbackPath, home: home, enableLogging: enableLogging)
         finalEnv["PATH"] = enriched
         return finalEnv
+    }
+
+    private static func defaultSystemPathAsync() async -> String? {
+        await withCheckedContinuation { continuation in
+            subprocessControlQueue.async {
+                continuation.resume(returning: defaultSystemPath())
+            }
+        }
     }
 
     private static func mergeEnvironments(primary: [String: String], fallback: [String: String]) -> [String: String] {
@@ -361,9 +553,10 @@ package actor CLIEnvironmentCache {
             beforeStdoutRead: (@Sendable () -> Void)? = nil,
             beforeStderrRead: (@Sendable () -> Void)? = nil,
             beforeDrain: (@Sendable () -> Void)? = nil,
+            onProcessStarted: (@Sendable () -> Void)? = nil,
             onPipeClosed: (@Sendable () -> Void)? = nil
-        ) -> [String: String]? {
-            captureEnvironment(
+        ) async -> [String: String]? {
+            await captureEnvironment(
                 shell: shell,
                 arguments: arguments,
                 environment: environment,
@@ -372,6 +565,7 @@ package actor CLIEnvironmentCache {
                 beforeStdoutRead: beforeStdoutRead,
                 beforeStderrRead: beforeStderrRead,
                 beforeDrain: beforeDrain,
+                onProcessStarted: onProcessStarted,
                 onPipeClosed: onPipeClosed
             )
         }
@@ -449,6 +643,54 @@ final class ShellOutputCapture: @unchecked Sendable {
     func drainedData(deadline: DispatchTime) -> Data? {
         guard completion.wait(timeout: deadline) == .success else { return nil }
         return queue.sync { readError == 0 ? data : nil }
+    }
+
+    private struct AsyncDrainState: Sendable {
+        var resumed = false
+        var continuation: CheckedContinuation<Data?, Never>?
+        var timeout: CLIEnvironmentCache.CancellableDispatchTimer?
+    }
+
+    /// Awaits pipe drain completion without blocking a Swift cooperative thread.
+    func drainedDataAsync(deadline: DispatchTime) async -> Data? {
+        guard !Task.isCancelled else { return nil }
+        let state = OSAllocatedUnfairLock(initialState: AsyncDrainState())
+        let finish: @Sendable (Data?) -> Void = { result in
+            let continuation = state.withLock { state -> CheckedContinuation<Data?, Never>? in
+                guard !state.resumed else { return nil }
+                state.resumed = true
+                state.timeout?.cancel()
+                state.timeout = nil
+                defer { state.continuation = nil }
+                return state.continuation
+            }
+            continuation?.resume(returning: result)
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // The source must already be active if cancellation wins before installation.
+                let timer = CLIEnvironmentCache.CancellableDispatchTimer(queue: .global(qos: .utility), deadline: deadline) {
+                    finish(nil)
+                }
+                let installed = state.withLock { state in
+                    guard !state.resumed else { return false }
+                    state.continuation = continuation
+                    state.timeout = timer
+                    return true
+                }
+                guard installed else {
+                    timer.cancel()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                completion.notify(queue: queue) { [self] in
+                    let result: Data? = readError == 0 ? data : nil
+                    finish(result)
+                }
+            }
+        } onCancel: {
+            finish(nil)
+        }
     }
 
     func stop() {

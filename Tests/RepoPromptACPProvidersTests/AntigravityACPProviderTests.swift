@@ -51,8 +51,7 @@ final class AntigravityACPProviderTests: XCTestCase {
         XCTAssertEqual(session.mcpServers, [server])
     }
 
-    func testIsolatedChatUsesInstalledCLIWithoutStartingGoogleOAuthOrInjectingMCP() throws {
-        let profile = URL(fileURLWithPath: "/tmp/antigravity-chat-profile", isDirectory: true)
+    func testStandaloneCLIProviderLaunchesPlainACPWithoutCustomAgentOrCustomizationFlags() async throws {
         let provider = AntigravityACPAgentProvider(
             executablePath: "/usr/bin/true",
             harnessPath: nil,
@@ -60,18 +59,64 @@ final class AntigravityACPProviderTests: XCTestCase {
             prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) },
             toolNames: toolNames,
             installedCLI: { "/usr/bin/true" },
-            includeRepoPromptMCPServer: false,
-            isolatedProfile: profile,
-            customAgentName: "repoprompt-chat"
+            operation: .chat
         )
         let request = ACPRunRequest(agentKind: .antigravity, modelString: "fixture-low", workspacePath: "/tmp", resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let support = try await provider.support(for: request)
+        XCTAssertEqual(support, .supported)
         let launch = try provider.makeLaunchConfiguration(for: request)
         XCTAssertEqual(launch.command, "/usr/bin/true")
-        XCTAssertEqual(launch.arguments, ["acp", "--gemini-dir", profile.path, "--include-default-customizations=false", "--agent", "repoprompt-chat"])
+        XCTAssertEqual(launch.arguments, ["acp"])
         XCTAssertTrue(launch.environment.isEmpty)
         XCTAssertNil(provider.preferredAuthMethodID(context: .init(authMethodIDs: ["oauth-personal"], environment: [:])))
         let session = try provider.makeSessionConfiguration(for: request, mcpServer: .init(command: "/usr/bin/true"))
         XCTAssertTrue(session.mcpServers.isEmpty)
+
+        // Model discovery (no MCP, default runtime preference) also launches plain `agy acp`.
+        let modelDiscovery = AntigravityACPAgentProvider(
+            executablePath: "/usr/bin/true",
+            harnessPath: nil,
+            installedRuntime: { nil },
+            prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) },
+            toolNames: toolNames,
+            installedCLI: { "/usr/bin/true" },
+            operation: .modelDiscovery
+        )
+        XCTAssertEqual(try modelDiscovery.makeLaunchConfiguration(for: request).arguments, ["acp"])
+        XCTAssertTrue(try modelDiscovery.makeSessionConfiguration(for: request, mcpServer: .init(command: "/usr/bin/true")).mcpServers.isEmpty)
+
+        // Requiring the installed CLI must fail closed instead of falling back to the legacy managed runtime.
+        let missingCLI = AntigravityACPAgentProvider(
+            executablePath: "/usr/bin/true",
+            harnessPath: nil,
+            installedRuntime: { ("/usr/bin/true", "/usr/bin/true") },
+            prepareSessionHome: { URL(fileURLWithPath: "/tmp") },
+            toolNames: toolNames,
+            installedCLI: { nil },
+            operation: .contextBuilder
+        )
+        do {
+            _ = try await missingCLI.support(for: request)
+            XCTFail("Expected support(for:) to throw when installed CLI is missing")
+        } catch {}
+        XCTAssertThrowsError(try missingCLI.makeLaunchConfiguration(for: request))
+    }
+
+    func testHeadlessAndModelDiscoveryRejectFullAccessBeforeLaunch() throws {
+        for operation in [AntigravityACPAgentProvider.Operation.chat, .contextBuilder, .modelDiscovery] {
+            let provider = AntigravityACPAgentProvider(
+                executablePath: "/usr/bin/true", harnessPath: nil, installedRuntime: { nil },
+                prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) }, toolNames: toolNames,
+                installedCLI: { "/usr/bin/true" }, operation: operation
+            )
+            let request = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+                attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+            )
+            XCTAssertThrowsError(try provider.makeLaunchConfiguration(for: request)) { error in
+                guard case AIProviderError.invalidConfiguration = error else { return XCTFail("Unexpected error: \(error)") }
+            }
+        }
     }
 
     func testInstalledCLILaunchUsesPermissionFlagOnlyForYolo() throws {

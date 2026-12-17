@@ -1,6 +1,6 @@
-import CoreFoundation
 import CryptoKit
 import Foundation
+import os
 import RepoPromptWorkspaceCore
 
 package enum DomainWorkspaceStoragePath {
@@ -97,13 +97,139 @@ package struct DomainProtectedAgentIdentity: Codable, Equatable, Hashable, Senda
     }
 }
 
-package struct DomainContextMetadata: Codable, Equatable {
+/// The admission pass validates the entire immutable document with the same parser
+/// used for payloads. Keep only the original bytes until a context is requested.
+fileprivate final class LazyWorkspaceContextsIndex: @unchecked Sendable {
+    private enum State {
+        case unparsed(Data)
+        case parsed([UUID: (bytes: Data, digest: String)])
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    let workspaceDigest: String
+
+    init(workspaceBytes: Data, workspaceDigest: String) {
+        self.workspaceDigest = workspaceDigest
+        lock = OSAllocatedUnfairLock(initialState: .unparsed(workspaceBytes))
+    }
+
+    func payload(for contextID: UUID) throws -> (bytes: Data, digest: String) {
+        let table: [UUID: (bytes: Data, digest: String)]
+        switch lock.withLock({ $0 }) {
+        case let .parsed(existing):
+            table = existing
+        case let .unparsed(workspaceBytes):
+            let extracted = try DomainWorkspaceDocumentDecoder.extractAllContextPayloads(from: workspaceBytes)
+            table = lock.withLock { state in
+                if case let .parsed(existing) = state { return existing }
+                state = .parsed(extracted)
+                return extracted
+            }
+        }
+        guard let payload = table[contextID] else {
+            throw DomainWorkspaceDocumentError.invalidContext(contextID)
+        }
+        return payload
+    }
+}
+
+private final class LazyExecutionDigestBox: @unchecked Sendable {
+    private enum State {
+        case computed(String)
+        case deferred(documentBytes: Data, fallbackDigest: String)
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(computed digest: String) {
+        lock = OSAllocatedUnfairLock(initialState: .computed(digest))
+    }
+
+    init(documentBytes: Data, fallbackDigest: String) {
+        lock = OSAllocatedUnfairLock(initialState: .deferred(documentBytes: documentBytes, fallbackDigest: fallbackDigest))
+    }
+
+    func resolve() -> String {
+        let current = lock.withLock { $0 }
+        switch current {
+        case let .computed(digest):
+            return digest
+        case let .deferred(documentBytes, fallbackDigest):
+            let computed = DomainWorkspaceDocumentDecoder.executionContentDigest(
+                from: documentBytes,
+                fallbackDigest: fallbackDigest
+            )
+            return lock.withLock { state in
+                if case let .computed(existing) = state {
+                    return existing
+                }
+                state = .computed(computed)
+                return computed
+            }
+        }
+    }
+
+    func isEqual(to other: LazyExecutionDigestBox) -> Bool {
+        if self === other { return true }
+        let lhsState = lock.withLock { $0 }
+        let rhsState = other.lock.withLock { $0 }
+        switch (lhsState, rhsState) {
+        case let (.deferred(lhsBytes, lhsFallback), .deferred(rhsBytes, rhsFallback))
+            where lhsFallback == rhsFallback && lhsBytes == rhsBytes:
+            return true
+        case let (.computed(lhsDigest), .computed(rhsDigest)):
+            return lhsDigest == rhsDigest
+        default:
+            return resolve() == other.resolve()
+        }
+    }
+}
+
+package struct DomainContextMetadata: Codable, Equatable, Sendable {
+    private enum ContextPayload: Sendable {
+        case materialized(bytes: Data, digest: String)
+        case deferred(index: LazyWorkspaceContextsIndex, contextID: UUID)
+
+        func resolve() throws -> (bytes: Data, digest: String) {
+            switch self {
+            case let .materialized(bytes, digest):
+                (bytes, digest)
+            case let .deferred(index, contextID):
+                try index.payload(for: contextID)
+            }
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identity
+        case name
+        case activeAgentSessionID
+        case activeChatSessionID
+        case documentBytes
+        case contentDigest
+    }
+
     package let identity: DomainContextIdentity
     package let name: String
     package let activeAgentSessionID: UUID?
     package let activeChatSessionID: UUID?
-    package let documentBytes: Data
-    package let contentDigest: String
+    private let payload: ContextPayload
+
+    package var documentBytes: Data {
+        get throws { try payload.resolve().bytes }
+    }
+
+    package var contentDigest: String {
+        switch payload {
+        case let .materialized(_, digest):
+            return digest
+        case let .deferred(index, contextID):
+            // If canonical serialization ever fails, invalidate on any document change.
+            // Reading or exporting that context still throws rather than returning empty bytes.
+            return (try? index.payload(for: contextID).digest) ?? index.workspaceDigest
+        }
+    }
 
     package init(
         identity: DomainContextIdentity,
@@ -117,8 +243,62 @@ package struct DomainContextMetadata: Codable, Equatable {
         self.name = name
         self.activeAgentSessionID = activeAgentSessionID
         self.activeChatSessionID = activeChatSessionID
-        self.documentBytes = documentBytes
-        self.contentDigest = contentDigest
+        payload = .materialized(bytes: documentBytes, digest: contentDigest)
+    }
+
+    fileprivate init(
+        identity: DomainContextIdentity,
+        name: String,
+        activeAgentSessionID: UUID?,
+        activeChatSessionID: UUID?,
+        deferredIndex: LazyWorkspaceContextsIndex
+    ) {
+        self.identity = identity
+        self.name = name
+        self.activeAgentSessionID = activeAgentSessionID
+        self.activeChatSessionID = activeChatSessionID
+        payload = .deferred(index: deferredIndex, contextID: identity.contextID)
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        identity = try container.decode(DomainContextIdentity.self, forKey: .identity)
+        name = try container.decode(String.self, forKey: .name)
+        activeAgentSessionID = try container.decodeIfPresent(UUID.self, forKey: .activeAgentSessionID)
+        activeChatSessionID = try container.decodeIfPresent(UUID.self, forKey: .activeChatSessionID)
+        let bytes = try container.decode(Data.self, forKey: .documentBytes)
+        let digest = try container.decode(String.self, forKey: .contentDigest)
+        payload = .materialized(bytes: bytes, digest: digest)
+    }
+
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(identity, forKey: .identity)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(activeAgentSessionID, forKey: .activeAgentSessionID)
+        try container.encodeIfPresent(activeChatSessionID, forKey: .activeChatSessionID)
+        let resolved = try payload.resolve()
+        try container.encode(resolved.bytes, forKey: .documentBytes)
+        try container.encode(resolved.digest, forKey: .contentDigest)
+    }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.identity == rhs.identity,
+              lhs.name == rhs.name,
+              lhs.activeAgentSessionID == rhs.activeAgentSessionID,
+              lhs.activeChatSessionID == rhs.activeChatSessionID
+        else { return false }
+        if case let .deferred(lhsIndex, lhsID) = lhs.payload,
+           case let .deferred(rhsIndex, rhsID) = rhs.payload,
+           lhsIndex === rhsIndex,
+           lhsID == rhsID
+        {
+            return true
+        }
+        guard let lhsResolved = try? lhs.payload.resolve(),
+              let rhsResolved = try? rhs.payload.resolve()
+        else { return false }
+        return lhsResolved.digest == rhsResolved.digest && lhsResolved.bytes == rhsResolved.bytes
     }
 }
 
@@ -200,13 +380,26 @@ package struct DomainWorkspaceMetadata: Codable, Equatable, Sendable {
     }
 }
 
-package struct DomainWorkspaceDocument: Codable, Equatable {
+package struct DomainWorkspaceDocument: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case workspaceID
+        case fileURL
+        case documentBytes
+        case contentDigest
+        case executionContentDigest
+        case metadata
+    }
+
     package let workspaceID: UUID
     package let fileURL: URL
     package let documentBytes: Data
     package let contentDigest: String
-    package let executionContentDigest: String
+    private let executionDigestBox: LazyExecutionDigestBox
     package let metadata: DomainWorkspaceMetadata
+
+    package var executionContentDigest: String {
+        executionDigestBox.resolve()
+    }
 
     package init(workspaceID: UUID, fileURL: URL, documentBytes: Data, metadata: DomainWorkspaceMetadata) {
         self.workspaceID = workspaceID
@@ -214,10 +407,23 @@ package struct DomainWorkspaceDocument: Codable, Equatable {
         self.documentBytes = documentBytes
         let rawDigest = DomainContentDigest.sha256(documentBytes)
         contentDigest = rawDigest
-        executionContentDigest = DomainWorkspaceDocumentDecoder.executionContentDigest(
-            from: documentBytes,
-            fallbackDigest: rawDigest
-        )
+        executionDigestBox = LazyExecutionDigestBox(documentBytes: documentBytes, fallbackDigest: rawDigest)
+        self.metadata = metadata
+    }
+
+    private init(
+        workspaceID: UUID,
+        fileURL: URL,
+        documentBytes: Data,
+        contentDigest: String,
+        executionDigestBox: LazyExecutionDigestBox,
+        metadata: DomainWorkspaceMetadata
+    ) {
+        self.workspaceID = workspaceID
+        self.fileURL = fileURL
+        self.documentBytes = documentBytes
+        self.contentDigest = contentDigest
+        self.executionDigestBox = executionDigestBox
         self.metadata = metadata
     }
 
@@ -228,20 +434,46 @@ package struct DomainWorkspaceDocument: Codable, Equatable {
         documentBytes = try container.decode(Data.self, forKey: .documentBytes)
         let decodedDigest = try container.decode(String.self, forKey: .contentDigest)
         contentDigest = decodedDigest
-        executionContentDigest = try container.decodeIfPresent(String.self, forKey: .executionContentDigest)
-            ?? DomainWorkspaceDocumentDecoder.executionContentDigest(
-                from: documentBytes,
-                fallbackDigest: decodedDigest
-            )
+        if let decodedExecutionDigest = try container.decodeIfPresent(String.self, forKey: .executionContentDigest) {
+            executionDigestBox = LazyExecutionDigestBox(computed: decodedExecutionDigest)
+        } else {
+            executionDigestBox = LazyExecutionDigestBox(documentBytes: documentBytes, fallbackDigest: decodedDigest)
+        }
         metadata = try container.decode(DomainWorkspaceMetadata.self, forKey: .metadata)
     }
 
-    package static func decode(documentBytes: Data, fileURL: URL) throws -> DomainWorkspaceDocument {
-        let metadata = try DomainWorkspaceDocumentDecoder.decodeMetadata(from: documentBytes)
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(workspaceID, forKey: .workspaceID)
+        try container.encode(fileURL, forKey: .fileURL)
+        try container.encode(documentBytes, forKey: .documentBytes)
+        try container.encode(contentDigest, forKey: .contentDigest)
+        try container.encode(executionContentDigest, forKey: .executionContentDigest)
+        try container.encode(metadata, forKey: .metadata)
+    }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.workspaceID == rhs.workspaceID
+            && lhs.fileURL == rhs.fileURL
+            && lhs.contentDigest == rhs.contentDigest
+            && lhs.documentBytes == rhs.documentBytes
+            && lhs.metadata == rhs.metadata
+            && lhs.executionDigestBox.isEqual(to: rhs.executionDigestBox)
+    }
+
+    package static func decode(
+        documentBytes: Data,
+        fileURL: URL,
+        precomputedContentDigest: String? = nil
+    ) throws -> DomainWorkspaceDocument {
+        let rawDigest = precomputedContentDigest ?? DomainContentDigest.sha256(documentBytes)
+        let metadata = try DomainWorkspaceDocumentDecoder.decodeMetadata(from: documentBytes, workspaceDigest: rawDigest)
         return DomainWorkspaceDocument(
             workspaceID: metadata.workspaceID,
             fileURL: fileURL,
             documentBytes: documentBytes,
+            contentDigest: rawDigest,
+            executionDigestBox: LazyExecutionDigestBox(documentBytes: documentBytes, fallbackDigest: rawDigest),
             metadata: metadata
         )
     }
@@ -576,13 +808,23 @@ package struct DomainWorkspaceSnapshotSubscription {
 package enum DomainWorkspaceDocumentError: Error, Equatable {
     case invalidTopLevel
     case missingWorkspaceID
+    case invalidSchemaVersion
     case futureSchema(Int)
     case invalidContext(UUID?)
 }
 
 package enum DomainContentDigest {
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     package static func sha256(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: data)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 
@@ -603,6 +845,7 @@ private enum DomainWorkspaceDocumentDecoder {
         "pinnedOrder",
         "sidebarGroup",
         "sidebarGroupOrder",
+        "color",
         "activeChatSessionID", // Selection in the separate Chat mode.
         "expandedFolders"
     ]
@@ -612,9 +855,14 @@ private enum DomainWorkspaceDocumentDecoder {
     /// tab's own prompt, file selection, and Agent session identity still contribute to the
     /// digest. Unreadable or non-object payloads fall back to `fallbackDigest`.
     static func executionContentDigest(from data: Data, fallbackDigest: String) -> String {
-        guard var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return fallbackDigest
         }
+        return executionContentDigest(fromObject: object, fallbackDigest: fallbackDigest)
+    }
+
+    static func executionContentDigest(fromObject parsedObject: [String: Any], fallbackDigest: String) -> String {
+        var object = parsedObject
         for key in workspacePresentationOnlyKeys {
             object.removeValue(forKey: key)
         }
@@ -634,6 +882,17 @@ private enum DomainWorkspaceDocumentDecoder {
             }
             object["composeTabs"] = normalizedTabs
         }
+        // Stashing moves the same tab under a wrapper. Keep the archive identity
+        // and content in the digest, excluding only the tab's presentation colour.
+        if var stashes = object["stashedTabs"] as? [[String: Any]] {
+            for index in stashes.indices {
+                guard var tab = stashes[index]["tab"] as? [String: Any],
+                      tab.removeValue(forKey: "color") != nil
+                else { continue }
+                stashes[index]["tab"] = tab
+            }
+            object["stashedTabs"] = stashes
+        }
         guard let normalizedBytes = try? JSONSerialization.data(
             withJSONObject: object,
             options: [.sortedKeys]
@@ -641,6 +900,24 @@ private enum DomainWorkspaceDocumentDecoder {
             return fallbackDigest
         }
         return DomainContentDigest.sha256(normalizedBytes)
+    }
+
+    static func extractAllContextPayloads(from data: Data) throws -> [UUID: (bytes: Data, digest: String)] {
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawTabs = object["composeTabs"] as? [Any]
+        else { throw DomainWorkspaceDocumentError.invalidTopLevel }
+        var result: [UUID: (bytes: Data, digest: String)] = [:]
+        result.reserveCapacity(rawTabs.count)
+        for raw in rawTabs {
+            guard let context = raw as? [String: Any],
+                  let idString = context["id"] as? String,
+                  let contextID = UUID(uuidString: idString)
+            else { throw DomainWorkspaceDocumentError.invalidContext(nil) }
+            guard result[contextID] == nil else { throw DomainWorkspaceDocumentError.invalidContext(contextID) }
+            let bytes = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+            result[contextID] = (bytes, DomainContentDigest.sha256(bytes))
+        }
+        return result
     }
 
     private static func persistedDate(forKey key: String, in object: [String: Any]) -> Date? {
@@ -654,17 +931,27 @@ private enum DomainWorkspaceDocumentDecoder {
         return Date(timeIntervalSinceReferenceDate: interval)
     }
 
-    static func decodeMetadata(from data: Data) throws -> DomainWorkspaceMetadata {
+    static func decodeMetadata(from data: Data, workspaceDigest: String) throws -> DomainWorkspaceMetadata {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DomainWorkspaceDocumentError.invalidTopLevel
         }
         guard let idString = object["id"] as? String, let workspaceID = UUID(uuidString: idString) else {
             throw DomainWorkspaceDocumentError.missingWorkspaceID
         }
-        let schemaVersion = (object["schemaVersion"] as? NSNumber)?.intValue ?? 1
+        let schemaVersion: Int
+        if let raw = object["schemaVersion"], !(raw is NSNull) {
+            guard let number = raw as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let version = Int(exactly: number), version >= 0
+            else { throw DomainWorkspaceDocumentError.invalidSchemaVersion }
+            schemaVersion = version
+        } else {
+            schemaVersion = 1
+        }
         guard schemaVersion <= maximumSupportedSchemaVersion else {
             throw DomainWorkspaceDocumentError.futureSchema(schemaVersion)
         }
+        let deferredIndex = LazyWorkspaceContextsIndex(workspaceBytes: data, workspaceDigest: workspaceDigest)
         var contextIDs = Set<UUID>()
         var agentIdentityClaims: [DomainProtectedAgentIdentity] = []
         let contexts = try ((object["composeTabs"] as? [Any]) ?? []).map { raw -> DomainContextMetadata in
@@ -683,14 +970,12 @@ private enum DomainWorkspaceDocumentDecoder {
                 activeAgentSessionID: (context["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)),
                 isPinned: context["isPinned"] as? Bool ?? false
             ))
-            let bytes = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
             return DomainContextMetadata(
                 identity: DomainContextIdentity(workspaceID: workspaceID, contextID: contextID),
                 name: context["name"] as? String ?? "Untitled",
                 activeAgentSessionID: (context["activeAgentSessionID"] as? String).flatMap(UUID.init(uuidString:)),
                 activeChatSessionID: (context["activeChatSessionID"] as? String).flatMap(UUID.init(uuidString:)),
-                documentBytes: bytes,
-                contentDigest: DomainContentDigest.sha256(bytes)
+                deferredIndex: deferredIndex
             )
         }
         // WorkspaceModel treats stashed tabs as recoverable compatibility data: malformed arrays

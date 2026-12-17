@@ -23,8 +23,22 @@ extension MCPHostRouteResources {
     func captureOverseerMessageOrigin(
         _ invocation: ToolInvocationContext, windowRuntime: AgentSessionLinkExecutionRuntime? = nil
     ) -> (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
+        guard invocation.toolName == MCPWindowToolName.agentSessionLink else { return nil }
+        return captureOverseerOrigin(invocation, windowRuntime: windowRuntime)
+    }
+
+    func captureWorkspaceOpenOrigin(
+        _ invocation: ToolInvocationContext
+    ) -> (@MainActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
+        guard identity.kind == .independent, invocation.toolName == MCPWindowToolName.sessionAdmin,
+              invocation.dispatchAuthorization?.runRoutingRegistrationID != nil else { return nil }
+        return captureOverseerOrigin(invocation, windowRuntime: nil)
+    }
+
+    private func captureOverseerOrigin(
+        _ invocation: ToolInvocationContext, windowRuntime: AgentSessionLinkExecutionRuntime?
+    ) -> (@MainActor @Sendable (DomainAgentSessionLinkEndpointIdentity) -> Bool)? {
         guard case .network = invocation.origin, !isClosing,
-              invocation.toolName == MCPWindowToolName.agentSessionLink,
               let auth = invocation.dispatchAuthorization,
               let window = auth.windowIdentity, window.windowID == identity.routeID,
               window.catalogRegistrationHandle == catalogHandle,

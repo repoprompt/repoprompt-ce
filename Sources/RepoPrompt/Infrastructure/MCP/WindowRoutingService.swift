@@ -160,21 +160,18 @@ final class WindowRoutingService: Service {
         @MainActor
         func confirmingDestination(
             joining: Bool,
-            folderIsCurrent: () async -> Bool,
+            destinationIsCurrent: (Int) async -> Bool,
             canDispatch: () -> Bool,
             readyWindowID: (Int) -> Int?
         ) async throws -> Self {
             try Task.checkCancellation()
             guard canDispatch() else { return .ineligible }
-            if joining {
-                let valid = await folderIsCurrent()
-                try Task.checkCancellation()
-                guard canDispatch() else { return .ineligible }
-                guard valid else { return .failed }
-            }
             switch self {
             case let .opened(id), let .alreadyOpen(id):
-                guard readyWindowID(id) == id else { return .unconfirmed(id) }
+                let valid = joining ? await destinationIsCurrent(id) : true
+                try Task.checkCancellation()
+                guard canDispatch() else { return .ineligible }
+                guard valid, readyWindowID(id) == id else { return .unconfirmed(id) }
                 return joining ? .alreadyOpen(id) : self
             case .ineligible, .failed, .unconfirmed:
                 return self
@@ -1246,10 +1243,11 @@ final class WindowRoutingService: Service {
         _ = await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
     }
 
-    func savedWorkspaceForAgentOpen(id: UUID, source: WindowState) async -> WorkspaceModel? {
-        if let client = source.workspaceManager.domainWorkspaceAuthorityClient {
-            return await source.workspaceManager.savedAgentOpenDestination(id: id, client: client)
+    func savedWorkspaceForAgentOpen(id: UUID, source: WindowState?, client: DomainWorkspaceAuthorityClient?) async -> WorkspaceModel? {
+        if let client {
+            return await WorkspaceManagerViewModel.savedAgentOpenDestination(id: id, client: client, presenter: source?.workspaceManager)
         }
+        guard let source else { return nil }
         let matches = await loadWorkspaceInventorySnapshot(from: source.workspaceManager, includeHidden: true)
             .filter { $0.id == id }
         guard let workspace = matches.only,
@@ -1259,7 +1257,7 @@ final class WindowRoutingService: Service {
 
     func ensureAgentWorkspaceWindow(
         _ workspace: WorkspaceModel,
-        sourceWindowID: Int,
+        sourceWindowID: Int?,
         agentFolder: DomainWorkspaceAuthorityClient.AgentFolder? = nil,
         canDispatch: @escaping @MainActor () -> Bool,
         claimDispatch: @escaping @MainActor (@Sendable () -> Bool) -> Bool
@@ -1341,9 +1339,9 @@ final class WindowRoutingService: Service {
         } onCancel: {
             if !joins { cancelledBeforeDispatch.withLock { $0 = true } }
         }
-        let confirmed = try await result.confirmingDestination(joining: joins, folderIsCurrent: {
-            guard let agentFolder else { return true }
-            return await agentFolder.isCurrent(in: workspace.repoPaths)
+        let confirmed = try await result.confirmingDestination(joining: joins, destinationIsCurrent: { id in
+            guard let window = windowStates.window(withID: id) else { return false }
+            return await window.workspaceManager.agentOpenDestinationIsEligible(workspace, agentFolder: agentFolder)
         }, canDispatch: canDispatch, readyWindowID: { id in
             readyAgentWorkspaceWindow(workspace.id, preferred: id)?.windowID
         })
