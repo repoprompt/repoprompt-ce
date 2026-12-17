@@ -1,3 +1,5 @@
+import AppKit
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -123,6 +125,58 @@ final class AgentNavigationHUDTests: XCTestCase {
         vm.query = "hidden"
         XCTAssertEqual(vm.filteredItems.map(\.title), ["Hidden"])
         XCTAssertEqual(vm.test_searchFieldsMaterializationCount, 2)
+    }
+
+    func testNewApprovalNotifiesThePresenterWhileNavigationIsOpen() async throws {
+        _ = NSApplication.shared
+        let targetWindowID = 7777
+        let unrelatedWindowID = 3
+        let manager = WorkspaceApprovalManager.shared
+        let clientID = "window-overlay-\(UUID().uuidString)"
+        try XCTSkipIf(manager.settings.shouldAutoApprove(operation: .addFolder, clientID: clientID))
+        let request = WorkspaceApprovalRequest(
+            clientID: clientID, operation: .addFolder, workspaceName: "Overlay",
+            workspaceID: UUID(), folderPath: "/tmp/workspace-approval-overlay", windowID: nil
+        )
+        let hud = AgentNavigationHUDViewModel()
+        hud.present(mode: .currentWindow) { mode, _ in
+            AgentNavigationHUDSnapshot(mode: mode, title: mode.title, items: [])
+        }
+        let notified = expectation(description: "The overlay displaced the HUD")
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: WorkspaceApprovalOverlayPresenter(windowID: unrelatedWindowID) {
+            hud.dismiss()
+            notified.fulfill()
+        })
+        window.contentView = host
+        defer {
+            manager.cancelPending(requestID: request.id)
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(hud.isPresented)
+        let presented = expectation(description: "Request reached the presenter")
+        let observation = manager.$pendingRequest.first { $0?.id == request.id }
+            .sink { _ in presented.fulfill() }
+        defer { observation.cancel() }
+        let pending = Task { await manager.requestApproval(for: request) }
+        await fulfillment(of: [presented], timeout: 5)
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [notified], timeout: 5)
+        XCTAssertFalse(hud.isPresented)
+        XCTAssertEqual(manager.presentedRequest(inWindowID: targetWindowID)?.id, request.id)
+        XCTAssertEqual(manager.presentedRequest(inWindowID: unrelatedWindowID)?.id, request.id)
+
+        manager.resolveApproval(requestID: request.id, respondingWindowID: unrelatedWindowID, allow: false)
+        let result = await pending.value
+        XCTAssertFalse(result.isApproved)
+        XCTAssertNil(manager.presentedRequest(inWindowID: unrelatedWindowID))
     }
 
     func testShellIsPresentedBeforeSnapshotWorkAndDismissCancelsPendingLoad() async {

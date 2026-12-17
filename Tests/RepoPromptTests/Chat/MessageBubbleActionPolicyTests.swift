@@ -1,4 +1,8 @@
+import AppKit
+import Foundation
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
+import SwiftUI
 import XCTest
 
 final class MessageBubbleActionPolicyTests: XCTestCase {
@@ -66,5 +70,194 @@ final class MessageBubbleActionPolicyTests: XCTestCase {
                 "Tokens: \(expected) in | \(expected) out"
             )
         }
+    }
+}
+
+@MainActor
+final class MessageBubbleInvalidationTests: XCTestCase {
+    private struct ObservingTranscript: View {
+        @ObservedObject var oracle: OracleViewModel
+        let message: AIChatMessage
+        let onProjection: () -> Void
+        let onRender: (Bool) -> Void
+
+        var body: some View {
+            let _ = onProjection()
+            let debug = oracle.debugMode
+            MessageBubble(
+                message: message,
+                viewModel: oracle,
+                isLatestMessage: false,
+                actionPolicy: .nonMutating,
+                mutationSessionID: nil,
+                isSessionStreaming: false,
+                debugMode: debug,
+                onBodyEvaluatedForTesting: { onRender(debug) }
+            )
+            .equatable()
+        }
+    }
+
+    private func makeComposition(_ windowID: Int) async -> WindowStateComposition {
+        let composition = WindowStateCompositionFactory.make(
+            windowID: windowID,
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        await composition.workspaceManager.awaitInitialized()
+        return composition
+    }
+
+    func testOracleViewModelObjectWillChangeDoesNotInvalidateSettledMessageBubble() async {
+        let composition = await makeComposition(-9412)
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let oracle = composition.oracleViewModel
+        oracle.debugMode = false
+        let projected = expectation(description: "Parent reprojected identical inputs")
+        let changed = expectation(description: "Debug mode reached the message body")
+        var waitingForProjection = false
+        var renders: [Bool] = []
+        let root = ObservingTranscript(
+            oracle: oracle,
+            message: AIChatMessage(content: "Settled assistant response.", isUser: false, isFinalized: true),
+            onProjection: {
+                if waitingForProjection {
+                    waitingForProjection = false
+                    projected.fulfill()
+                }
+            },
+            onRender: { debug in
+                if debug, renders.last != true { changed.fulfill() }
+                renders.append(debug)
+            }
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: root)
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(renders.last, false)
+        let baseline = renders.count
+
+        waitingForProjection = true
+        for _ in 0 ..< 10 {
+            oracle.objectWillChange.send()
+        }
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [projected], timeout: 5)
+        XCTAssertEqual(renders.count, baseline)
+
+        oracle.debugMode = true
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [changed], timeout: 5)
+        XCTAssertEqual(renders.last, true)
+    }
+
+    func testMessageBubbleEquatableDetectsMeaningfulPropChanges() async {
+        let composition = await makeComposition(-9413)
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let id = UUID()
+        let owner = UUID()
+        func row(
+            user: Bool = true, text: String = "Hello", reasoning: String = "",
+            attachment: AIChatFileAttachment? = nil, streaming: Bool = false,
+            debug: Bool = false, session: UUID? = nil
+        ) -> MessageBubble {
+            MessageBubble(
+                message: AIChatMessage(
+                    id: id, content: text, isUser: user, isFinalized: true,
+                    reasoningContent: reasoning, fileAttachments: attachment.map { [$0] } ?? []
+                ),
+                viewModel: composition.oracleViewModel,
+                isLatestMessage: false,
+                actionPolicy: .standard,
+                mutationSessionID: session,
+                isSessionStreaming: streaming,
+                debugMode: debug
+            )
+        }
+        XCTAssertEqual(row(), row())
+        XCTAssertNotEqual(row(), row(user: false))
+        XCTAssertNotEqual(row(session: owner), row(streaming: true, session: owner))
+        XCTAssertNotEqual(row(session: owner), row(session: UUID()))
+        XCTAssertNotEqual(row(user: false), row(user: false, debug: true))
+        XCTAssertNotEqual(row(), row(text: "Updated"))
+        XCTAssertNotEqual(row(text: "\u{E9}"), row(text: "e\u{301}"))
+        XCTAssertNotEqual(row(user: false, reasoning: "\u{E9}"), row(user: false, reasoning: "e\u{301}"))
+        let original = AIChatFileAttachment(id: id, thumbnailData: Data([1]), fileName: "image.jpg")
+        let replaced = AIChatFileAttachment(id: id, thumbnailData: Data([2]), fileName: "image.jpg")
+        XCTAssertNotEqual(row(attachment: original), row(attachment: replaced))
+    }
+
+    func testRefusedEditRetainsOriginalMessagesAndRouting() async {
+        let composition = await makeComposition(-9415)
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let oracle = composition.oracleViewModel
+        let session = ChatSession(name: "Closing")
+        let question = AIChatMessage(content: "Original", isUser: true, isFinalized: true)
+        let answer = AIChatMessage(content: "Answer", isUser: false, isFinalized: true)
+        oracle.sessions = [session]
+        oracle.currentSessionID = session.id
+        oracle.withSessionMessages(session.id) { $0 = [question, answer] }
+        oracle.sessionIDByMessageId[question.id] = session.id
+        let admission = OracleHistoryAdmission.shared
+        let scope = OracleHistoryAdmission.Scope.session(nil, session.id)
+        XCTAssertTrue(admission.close(scope))
+        defer { admission.reopen(scope) }
+
+        let edited = await oracle.editAndResendMessage(messageId: question.id, newContent: "Replacement", in: session.id)
+        XCTAssertFalse(edited)
+        XCTAssertEqual(oracle.messagesSnapshot(for: session.id).map(\.content), ["Original", "Answer"])
+        XCTAssertEqual(oracle.sessionIDByMessageId[question.id], session.id)
+        XCTAssertNil(admission.activeTurn(for: session.id))
+    }
+
+    func testForksSharingMessageIDsCannotMutateTheWrongTranscript() async {
+        let composition = await makeComposition(-9414)
+        defer { composition.workspaceManager.prepareForWindowClose() }
+        let oracle = composition.oracleViewModel
+        let original = ChatSession(name: "Original", messages: [])
+        let fork = ChatSession(name: "Fork", messages: [])
+        let message = AIChatMessage(content: "Shared history", isUser: true, isFinalized: true)
+        oracle.sessions = [original, fork]
+        oracle.currentSessionID = fork.id
+        oracle.withSessionMessages(original.id) { $0 = [message] }
+        oracle.withSessionMessages(fork.id) { $0 = [message] }
+        oracle.sessionIDByMessageId[message.id] = original.id
+
+        let policy = ChatTranscriptActionPolicy.standard
+        XCTAssertNil(policy.mutationSessionID(rendered: original.id, current: fork.id))
+        XCTAssertNil(ChatTranscriptActionPolicy.nonMutating.mutationSessionID(rendered: fork.id, current: fork.id))
+        XCTAssertEqual(policy.mutationSessionID(rendered: fork.id, current: fork.id), fork.id)
+
+        // An already-enqueued action can outlive the active session.
+        await oracle.removeMessage(message.id, from: original.id)
+        let edited = await oracle.editAndResendMessage(messageId: message.id, newContent: "Stale edit", in: original.id)
+        let forked = await oracle.forkChatSession(from: message.id, in: original.id)
+        XCTAssertFalse(edited)
+        XCTAssertNil(forked)
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork.id), [message])
+        XCTAssertEqual(oracle.messagesSnapshot(for: original.id), [message])
+
+        oracle.setSessionSwitchInProgressID(original.id)
+        await oracle.removeMessage(message.id, from: fork.id)
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork.id), [message])
+        oracle.setSessionSwitchInProgressID(nil)
+
+        await oracle.removeMessage(message.id, from: fork.id)
+        XCTAssertTrue(oracle.messagesSnapshot(for: fork.id).isEmpty)
+        XCTAssertEqual(oracle.messagesSnapshot(for: original.id), [message])
+        XCTAssertEqual(oracle.sessionIDByMessageId[message.id], original.id)
     }
 }
