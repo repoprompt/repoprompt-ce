@@ -96,9 +96,7 @@ struct AgentSharedSessionView: View {
     let projection: AgentWindowSessionProjection
     @ObservedObject var transcript: AgentRunningSessionTranscript
     let windowID: Int
-    @ObservedObject var draft: AgentWindowSessionDraft
-    @State private var sending = false
-    @State private var notice: String?
+    let draft: AgentWindowSessionDraft
 
     var body: some View {
         VStack(spacing: 0) {
@@ -120,17 +118,32 @@ struct AgentSharedSessionView: View {
             AgentSessionTranscriptRows(transcript: transcript, windowID: windowID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            if let notice { Text(notice).foregroundStyle(.secondary).padding(.horizontal) }
             if !transcript.isDetached, transcript.snapshot != nil {
-                HStack {
-                    TextField("Message this session", text: $draft.text, axis: .vertical)
-                        .lineLimit(1 ... 8)
-                        .onSubmit { send() }
-                    Button("Send") { send() }
-                        .disabled(sending || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding()
+                AgentSharedSessionComposerBar(projection: projection, draft: draft)
             }
+        }
+    }
+}
+
+/// Isolates draft typing from `AgentSharedSessionView` so keystrokes never re-evaluate
+/// the shared transcript stack.
+private struct AgentSharedSessionComposerBar: View {
+    let projection: AgentWindowSessionProjection
+    @ObservedObject var draft: AgentWindowSessionDraft
+    @State private var sending = false
+    @State private var notice: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let notice { Text(notice).foregroundStyle(.secondary).padding(.horizontal) }
+            HStack {
+                TextField("Message this session", text: $draft.text, axis: .vertical)
+                    .lineLimit(1 ... 8)
+                    .onSubmit { send() }
+                Button("Send") { send() }
+                    .disabled(sending || draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding()
         }
     }
 

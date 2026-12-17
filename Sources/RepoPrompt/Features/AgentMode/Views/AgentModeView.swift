@@ -13,24 +13,20 @@ extension EnvironmentValues {
 /// Agent Mode view - a chat-style interface for long-running agent interactions
 /// with per-tab session management, markdown message rendering, and tool call display
 struct AgentModeView: View {
-    @ObservedObject var windowState: WindowState
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+    let windowState: WindowState
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject private var workspaceManager: WorkspaceManagerViewModel
+    let promptManager: PromptViewModel
+    private let workspaceManager: WorkspaceManagerViewModel
 
     @ObservedObject private var sharedSession: AgentWindowSessionStore
     @StateObject private var navigationController: AgentModeNavigationController
     @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @State private var currentTabID: UUID?
+    @State private var hasNoActiveWorkspace: Bool
+    @State private var containerWidthBucket: CGFloat = 1200
     @State private var omittedHandoffImageCount = 0
-
-    private var currentTabID: UUID? {
-        promptManager.activeComposeTabID
-    }
-
-    private var hasNoActiveWorkspace: Bool {
-        workspaceManager.activeWorkspace == nil
-    }
 
     init(
         windowState: WindowState,
@@ -40,10 +36,12 @@ struct AgentModeView: View {
         self.windowState = windowState
         self.agentModeVM = agentModeVM
         self.promptManager = promptManager
-        _workspaceManager = ObservedObject(wrappedValue: windowState.workspaceManager)
+        workspaceManager = windowState.workspaceManager
 
         _sharedSession = ObservedObject(wrappedValue: agentModeVM.ui.sharedSession)
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
+        _currentTabID = State(initialValue: promptManager.activeComposeTabID)
+        _hasNoActiveWorkspace = State(initialValue: windowState.workspaceManager.activeWorkspace == nil)
         _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
             rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
             rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
@@ -66,6 +64,9 @@ struct AgentModeView: View {
     }
 
     var body: some View {
+        #if DEBUG
+            let _ = perfRecorder.increment("ui.body.agentModeRoot")
+        #endif
         content
             .environment(\.agentSessionLinkPresentationVM, agentModeVM)
             .environment(\.handoffOmittedImageCount, $omittedHandoffImageCount)
@@ -79,89 +80,122 @@ struct AgentModeView: View {
             }
     }
 
-    private var content: some View {
-        GeometryReader { proxy in
-            let fontPreset = fontScale.preset
-            let sidebarMinWidth = AgentSidebarSizing.minWidth(for: fontPreset)
-            let sidebarMaxWidth = AgentSidebarSizing.resolvedMaxWidth(for: proxy.size.width, preset: fontPreset)
-            let sidebarIdealWidth = AgentSidebarSizing.resolvedIdealWidth(for: proxy.size.width, preset: fontPreset)
+    private static func quantizedContainerWidth(_ width: CGFloat) -> CGFloat {
+        guard width.isFinite, width > 0 else { return 1200 }
+        return max(320, (width / 16).rounded(.down) * 16)
+    }
 
-            NavigationSplitView(
-                columnVisibility: $navigationController.columnVisibility,
-                preferredCompactColumn: $navigationController.preferredColumn
-            ) {
-                // Sidebar column: Sessions list
-                AgentModeSessionsSidebarView(
-                    rootsStore: rootsSidebarStore,
-                    agentModeVM: agentModeVM,
-                    sidebarUI: agentModeVM.ui.sessionSidebar,
-                    promptManager: promptManager,
-                    apiSettingsVM: windowState.apiSettingsViewModel,
-                    currentTabID: currentTabID,
-                    onManageWorkspaces: {
-                        NotificationCenter.default.post(
-                            name: .showManageWorkspacesTab,
-                            object: nil,
-                            userInfo: ["windowID": windowState.windowID]
-                        )
-                    },
-                    onNewSession: {
-                        navigationController.requestNewSession(agentModeVM: agentModeVM)
-                    }
-                )
-                .navigationSplitViewColumnWidth(
-                    min: sidebarMinWidth,
-                    ideal: sidebarIdealWidth,
-                    max: sidebarMaxWidth
-                )
-            } detail: {
-                if let projection = sharedSession.current, projection.tabID == currentTabID {
-                    AgentSharedSessionView(
-                        projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
+    private var content: some View {
+        let sidebarMinWidth = AgentSidebarSizing.minWidth(for: fontPreset)
+        let sidebarMaxWidth = AgentSidebarSizing.resolvedMaxWidth(for: containerWidthBucket, preset: fontPreset)
+        let sidebarIdealWidth = AgentSidebarSizing.resolvedIdealWidth(for: containerWidthBucket, preset: fontPreset)
+
+        return NavigationSplitView(
+            columnVisibility: $navigationController.columnVisibility,
+            preferredCompactColumn: $navigationController.preferredColumn
+        ) {
+            // Sidebar column: Sessions list
+            AgentModeSessionsSidebarView(
+                rootsStore: rootsSidebarStore,
+                agentModeVM: agentModeVM,
+                sidebarUI: agentModeVM.ui.sessionSidebar,
+                promptManager: promptManager,
+                apiSettingsVM: windowState.apiSettingsViewModel,
+                currentTabID: currentTabID,
+                onManageWorkspaces: {
+                    NotificationCenter.default.post(
+                        name: .showManageWorkspacesTab,
+                        object: nil,
+                        userInfo: ["windowID": windowState.windowID]
                     )
-                    .id(projection.id)
-                } else {
-                    #if DEBUG
-                        AgentModeDetailWithSidebarView(
-                            agentModeVM: agentModeVM,
-                            runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
-                            statusPillsUI: agentModeVM.ui.statusPills,
-                            contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
-                            oracleViewModel: windowState.oracleViewModel,
-                            promptManager: promptManager,
-                            workspaceSearchService: windowState.workspaceSearchService,
-                            selectionCoordinator: windowState.selectionCoordinator,
-                            stressHarness: windowState.agentChatStressHarness,
-                            windowID: windowState.windowID,
-                            currentTabID: currentTabID,
-                            codexManagedLoginAction: codexManagedLoginAction
-                        )
-                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    #else
-                        AgentModeDetailWithSidebarView(
-                            agentModeVM: agentModeVM,
-                            runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
-                            statusPillsUI: agentModeVM.ui.statusPills,
-                            contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
-                            oracleViewModel: windowState.oracleViewModel,
-                            promptManager: promptManager,
-                            workspaceSearchService: windowState.workspaceSearchService,
-                            selectionCoordinator: windowState.selectionCoordinator,
-                            windowID: windowState.windowID,
-                            currentTabID: currentTabID,
-                            codexManagedLoginAction: codexManagedLoginAction
-                        )
-                        .environment(\.agentWindowIsFocused, windowState.isCurrentlyFocused)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    #endif
+                },
+                onNewSession: {
+                    navigationController.requestNewSession(agentModeVM: agentModeVM)
                 }
+            )
+            .navigationSplitViewColumnWidth(
+                min: sidebarMinWidth,
+                ideal: sidebarIdealWidth,
+                max: sidebarMaxWidth
+            )
+        } detail: {
+            if let projection = sharedSession.current, projection.tabID == currentTabID {
+                AgentSharedSessionView(
+                    projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
+                )
+                .id(projection.id)
+            } else {
+                #if DEBUG
+                    AgentModeDetailWithSidebarView(
+                        agentModeVM: agentModeVM,
+                        runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
+                        statusPillsUI: agentModeVM.ui.statusPills,
+                        contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
+                        oracleViewModel: windowState.oracleViewModel,
+                        promptManager: promptManager,
+                        workspaceSearchService: windowState.workspaceSearchService,
+                        selectionCoordinator: windowState.selectionCoordinator,
+                        stressHarness: windowState.agentChatStressHarness,
+                        windowID: windowState.windowID,
+                        currentTabID: currentTabID,
+                        codexManagedLoginAction: codexManagedLoginAction
+                    )
+                    .modifier(AgentWindowFocusEnvironmentModifier(windowState: windowState))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #else
+                    AgentModeDetailWithSidebarView(
+                        agentModeVM: agentModeVM,
+                        runtimeVM: agentModeVM.ui.runtimeMetrics.runtimeVM,
+                        statusPillsUI: agentModeVM.ui.statusPills,
+                        contextBuilderAgentVM: windowState.contextBuilderAgentViewModel,
+                        oracleViewModel: windowState.oracleViewModel,
+                        promptManager: promptManager,
+                        workspaceSearchService: windowState.workspaceSearchService,
+                        selectionCoordinator: windowState.selectionCoordinator,
+                        windowID: windowState.windowID,
+                        currentTabID: currentTabID,
+                        codexManagedLoginAction: codexManagedLoginAction
+                    )
+                    .modifier(AgentWindowFocusEnvironmentModifier(windowState: windowState))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #endif
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            Self.quantizedContainerWidth(proxy.size.width)
+        } action: { bucket in
+            containerWidthBucket = bucket
+        }
+        .onReceive(promptManager.$activeComposeTabID.removeDuplicates()) { tabID in
+            if currentTabID != tabID {
+                currentTabID = tabID
+            }
+        }
+        .onReceive(
+            workspaceManager.$activeWorkspaceID
+                .combineLatest(workspaceManager.$workspaces)
+                .map { activeID, workspaces in
+                    guard let activeID else { return true }
+                    return !workspaces.contains { $0.id == activeID }
+                }
+                .removeDuplicates()
+        ) { isEmpty in
+            if hasNoActiveWorkspace != isEmpty {
+                hasNoActiveWorkspace = isEmpty
+            }
         }
         .onAppear {
+            let liveTabID = promptManager.activeComposeTabID
+            if currentTabID != liveTabID {
+                currentTabID = liveTabID
+            }
+            let liveEmpty = workspaceManager.activeWorkspace == nil
+            if hasNoActiveWorkspace != liveEmpty {
+                hasNoActiveWorkspace = liveEmpty
+            }
             navigationController.onAppear(
-                isEmptyWorkspace: hasNoActiveWorkspace,
+                isEmptyWorkspace: liveEmpty,
                 windowState: windowState,
                 agentModeVM: agentModeVM
             )
@@ -239,12 +273,7 @@ struct AgentModeChatDetailView: View {
     let currentTabID: UUID?
     let codexManagedLoginAction: CodexManagedLoginAction
     @Environment(\.agentWindowIsFocused) var agentWindowIsFocused
-    @ObservedObject var workflowToolSettings = ToolAvailabilityStore.shared
-    @ObservedObject var workflowStore: AgentWorkflowStore = .shared
-    @ObservedObject var fontScale = FontScaleManager.shared
-    var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) var fontPreset
 
     // MARK: - Consolidated Scroll State
 
@@ -762,7 +791,10 @@ struct AgentModeChatDetailView: View {
             if case .unavailable(_, .some) = transcriptSnapshot.panePresentation {
                 // The empty pane owns recovery actions when it has a qualified retry.
                 EmptyView()
-            } else if let currentTabID, let session = agentModeVM.sessions[currentTabID] {
+            } else if let currentTabID,
+                      let session = agentModeVM.sessions[currentTabID],
+                      !session.qualifiedRestorationReadiness.isAuthoritative
+            {
                 AgentSessionRestorationRecoveryView(
                     session: session, viewModel: agentModeVM, onRemove: { requestUnavailableTabRemoval(session) }
                 )
@@ -974,5 +1006,34 @@ private struct AgentIsolatedInputBar: View, @MainActor Equatable {
             transcriptBottomClearance: transcriptBottomClearance,
             isFocused: isFocused
         )
+    }
+}
+
+/// Keeps window focus observation scoped to the detail environment so focus/blur
+/// transitions do not invalidate `AgentModeView` or `NavigationSplitView`.
+@MainActor
+private struct AgentWindowFocusEnvironmentModifier: ViewModifier {
+    let windowState: WindowState
+    @State private var isFocused: Bool
+
+    init(windowState: WindowState) {
+        self.windowState = windowState
+        _isFocused = State(initialValue: windowState.isCurrentlyFocused)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.agentWindowIsFocused, isFocused)
+            .onAppear {
+                let live = windowState.isCurrentlyFocused
+                if isFocused != live {
+                    isFocused = live
+                }
+            }
+            .onReceive(windowState.$isCurrentlyFocused.removeDuplicates()) { focused in
+                if isFocused != focused {
+                    isFocused = focused
+                }
+            }
     }
 }
