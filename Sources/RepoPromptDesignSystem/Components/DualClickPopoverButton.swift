@@ -9,10 +9,7 @@ struct DualActionButton<Content: View>: View {
     @ViewBuilder let content: () -> Content
     let useNativeHitTesting: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Optional shortcut for the main button, e.g. ("c", [.command, .shift])
     let mainShortcut: (key: KeyEquivalent, modifiers: EventModifiers)?

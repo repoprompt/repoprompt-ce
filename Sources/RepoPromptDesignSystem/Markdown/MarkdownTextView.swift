@@ -626,10 +626,7 @@ package struct MarkdownTextView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var attributedText: NSAttributedString?
     @State private var compileTask: Task<Void, Never>?
@@ -674,7 +671,7 @@ package struct MarkdownTextView: View, Equatable {
             lhs.preservesTrailingParagraphBreak == rhs.preservesTrailingParagraphBreak &&
             lhs.renderCadence == rhs.renderCadence &&
             lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation &&
-            lhs.fontScale.preset.scaleFactor == rhs.fontScale.preset.scaleFactor
+            lhs.fontPreset.scaleFactor == rhs.fontPreset.scaleFactor
     }
 
     package var body: some View {

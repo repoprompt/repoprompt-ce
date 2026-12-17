@@ -108,10 +108,7 @@ struct GitContextBranchSwitchCapsule: View {
     @State private var loadGeneration = 0
     @State private var uiTask: Task<Void, Never>?
     @State private var switchTask: Task<Void, Never>?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var capsuleLabelText: String {
         context.branchDisplayText ?? "unknown branch"

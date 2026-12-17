@@ -15,7 +15,7 @@ struct ScrollableCodeTextView: NSViewRepresentable {
     let text: String
     let maxHeight: CGFloat
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @Environment(\.colorScheme) private var colorScheme
 
     init(text: String, maxHeight: CGFloat = 300) {
@@ -62,7 +62,7 @@ struct ScrollableCodeTextView: NSViewRepresentable {
         guard let textView = scrollView.documentView as? NSTextView else { return }
 
         // Update font
-        let fontSize = max(fontScale.preset.rawValue - 2, 9)
+        let fontSize = max(fontPreset.rawValue - 2, 9)
         let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
 
         // Update text color based on color scheme

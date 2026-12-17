@@ -288,6 +288,8 @@ struct ChatMessagesView: View {
         // Read the rendered messages and latest id once so both stay coherent.
         let messages = renderedMessages
         let latestMessageID = messages.last?.id
+        let isSessionStreaming = viewModel.isSessionStreaming(viewModel.currentSessionID)
+        let debugMode = viewModel.debugMode
         return VStack(alignment: .leading, spacing: 20) {
             LazyVStack(alignment: .leading, spacing: 20) {
                 topSentinel
@@ -297,8 +299,11 @@ struct ChatMessagesView: View {
                         viewModel: viewModel,
                         isLatestMessage: message.id == latestMessageID,
                         actionPolicy: actionPolicy,
-                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
+                        oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message),
+                        isSessionStreaming: isSessionStreaming,
+                        debugMode: debugMode
                     )
+                    .equatable()
                     .id(message.id)
                 }
             }

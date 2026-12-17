@@ -21,13 +21,9 @@ struct AgentContextPill: View {
     let activeAgentSessionID: UUID?
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @ObservedObject private var settings = GlobalSettingsStore.shared
     @State private var contextComposerShortcut = KeyboardShortcuts.getShortcut(for: .toggleContextComposer)
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var estimatedUsedTokens: Int? {
         runtimeVM.snapshot.displayUsedTokens

@@ -29,10 +29,7 @@ struct ManageWorkspacesView: View {
     @State private var showBulkDeleteConfirmation = false
     @State private var isRunningBulkDelete = false
     @State private var bulkDeleteResultMessage: String?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Computed property for workspace name placeholder
     private var workspaceNamePlaceholder: String {

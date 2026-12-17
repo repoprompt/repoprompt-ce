@@ -12,10 +12,7 @@ import SwiftUI
 
 struct WorkspaceSetupView: View {
     @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     let onClose: () -> Void
     let onWorkspaceCreated: (WorkspaceModel) -> Void

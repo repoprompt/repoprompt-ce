@@ -180,13 +180,10 @@ struct AgentComposerView: View, Equatable {
     @State var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
-    @ObservedObject var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) var fontPreset
     @ObservedObject var globalSettings = GlobalSettingsStore.shared
     @Environment(\.agentAttachmentDropController) var attachmentDropController
     @Environment(\.agentAttachmentDropHandler) var attachmentDropHandler
-    var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     let attachmentIntake = AgentAttachmentIntake()
     static let staleSubmitTargetMessage = "This composer changed before the message could be sent. Please try again."

@@ -650,10 +650,7 @@ struct ChatPresetSelectorButton: View {
     @ObservedObject var chatPresetManager: ChatPresetManager
     @ObservedObject var promptViewModel: PromptViewModel
     @State private var showPresetPicker = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var currentPreset: ChatPreset? {
         if let id = selection {

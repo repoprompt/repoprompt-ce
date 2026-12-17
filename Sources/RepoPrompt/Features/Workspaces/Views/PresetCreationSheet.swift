@@ -10,10 +10,7 @@ struct PresetCreationSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String = ""
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(spacing: 16) {

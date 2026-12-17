@@ -84,11 +84,7 @@ struct AgentSidebarGroupSectionHeader: View {
     var isFirst: Bool = false
     let onToggle: () -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var metrics: AgentSidebarMetrics {
         AgentSidebarMetrics(preset: fontPreset)

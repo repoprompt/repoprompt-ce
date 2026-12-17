@@ -18,10 +18,7 @@ struct AIModelDropdown: View {
 
     private let maxModelNameLength = 40
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var menuModelSnapshot: [AIModel]? = nil
     @State private var menuSnapshotReleaseTask: Task<Void, Never>? = nil

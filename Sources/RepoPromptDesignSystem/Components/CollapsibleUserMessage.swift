@@ -75,10 +75,7 @@ package struct CollapsibleUserMessage: View {
     @State private var isCollapsed = true
     @State private var lastKnownContentWidth: CGFloat?
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Computed with a bounded grapheme traversal and reused for rendering.
     private let preview: CollapsibleUserMessagePreview

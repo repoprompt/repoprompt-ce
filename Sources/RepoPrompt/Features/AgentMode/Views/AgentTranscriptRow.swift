@@ -37,10 +37,7 @@ struct MessageFooterStrip: View {
     @State private var showCopied = false
     @State private var isHoveringHandoff = false
     @State private var showHandoffPopover = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         HStack(spacing: 6) {

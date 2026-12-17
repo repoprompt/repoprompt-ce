@@ -11,7 +11,7 @@ private let automaticWakePauseMessage = "Automatic wakes are paused in Settings.
 struct AgentKeepAlivePill: View {
     let props: AgentKeepAlivePillProps?
     @ObservedObject private var settings = GlobalSettingsStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var showPopover = false
     @State private var refused = false
 
@@ -22,7 +22,7 @@ struct AgentKeepAlivePill: View {
         let enabled = !paused && props?.enabled == true
         Button { showPopover.toggle() } label: {
             Image(systemName: enabled ? "clock.fill" : "clock")
-                .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
                 .foregroundStyle(enabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                 .padding(.horizontal, AgentPillMetrics.horizontalPadding())
                 .frame(height: AgentPillMetrics.height())
@@ -91,7 +91,7 @@ struct AgentKeepAlivePill: View {
             .disabled(!props.enabled)
             .accessibilityLabel(Copy.intervalLabel)
         }
-        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 10))
+        .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
     }
 
     private func apply(_ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
@@ -109,10 +109,7 @@ struct AgentMonitorPill: View {
     @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
     @State private var showPopover = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var props: AgentMonitorPillProps {
         statusPillsUI.snapshot.monitor
@@ -201,10 +198,7 @@ struct AgentMonitorPopoverView: View {
         statusPillsUI.snapshot.monitor
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @StateObject private var sessionIDEditor = AgentMonitorSessionIDEditor(
         readinessChanges: NotificationCenter.default.publisher(for: .agentSessionLinkCandidatesDidChange)

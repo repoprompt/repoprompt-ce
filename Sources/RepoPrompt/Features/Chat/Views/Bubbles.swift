@@ -45,10 +45,7 @@ private struct TokenUsageIndicator: View {
     let inputTokens: Int?
     let outputTokens: Int?
     let modelName: String?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         HStack(spacing: 4) {
@@ -68,11 +65,8 @@ private struct TokenUsageIndicator: View {
 
 private struct FileSelectionIndicator: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    let viewModel: OracleViewModel
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var isHovering = false
     @State private var showPopover = false
@@ -127,11 +121,8 @@ private struct FileSelectionIndicator: View {
     /// ────────────────────────────────────────────────
     private struct FileSelectionPopover: View {
         let message: AIChatMessage
-        @ObservedObject var viewModel: OracleViewModel
-        @ObservedObject private var fontScale = FontScaleManager.shared
-        private var fontPreset: FontScalePreset {
-            fontScale.preset
-        }
+        let viewModel: OracleViewModel
+        @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
         /// Convenience
         private var paths: [String] {
@@ -304,13 +295,38 @@ private struct MiniProgressRing: View {
     }
 }
 
-struct MessageBubble: View {
+struct MessageBubble: View, Equatable {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
+    let viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
     var oracleElapsedSeconds: Double?
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    var isSessionStreaming: Bool = false
+    var debugMode: Bool = false
+    #if DEBUG
+        var onBodyEvaluatedForTesting: (() -> Void)?
+    #endif
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+
+    static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
+        lhs.message.id == rhs.message.id
+            && lhs.message.revisionCount == rhs.message.revisionCount
+            && lhs.message.isFinalized == rhs.message.isFinalized
+            && lhs.message.reasoningRevisionCount == rhs.message.reasoningRevisionCount
+            && lhs.message.promptTokens == rhs.message.promptTokens
+            && lhs.message.completionTokens == rhs.message.completionTokens
+            && lhs.message.modelName == rhs.message.modelName
+            && lhs.message.allowedFilePaths == rhs.message.allowedFilePaths
+            && lhs.message.fileAttachments.count == rhs.message.fileAttachments.count
+            && lhs.message.content == rhs.message.content
+            && lhs.message.reasoningContent == rhs.message.reasoningContent
+            && lhs.isLatestMessage == rhs.isLatestMessage
+            && lhs.actionPolicy == rhs.actionPolicy
+            && lhs.oracleElapsedSeconds == rhs.oracleElapsedSeconds
+            && lhs.isSessionStreaming == rhs.isSessionStreaming
+            && lhs.debugMode == rhs.debugMode
+            && ObjectIdentifier(lhs.viewModel) == ObjectIdentifier(rhs.viewModel)
+    }
 
     // Flags for hover states
     @State private var isHoveringDelete = false
@@ -326,11 +342,10 @@ struct MessageBubble: View {
     /// For adaptive colors
     @Environment(\.colorScheme) private var colorScheme
 
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
     var body: some View {
+        #if DEBUG
+            let _ = onBodyEvaluatedForTesting?()
+        #endif
         // Stack them vertically, letting each sub-bubble
         // handle alignment to trailing/leading
         VStack(spacing: 0) {
@@ -453,7 +468,7 @@ struct MessageBubble: View {
                             isEditingMessage: $isEditingMessage,
                             editedText: $editedText,
                             messageContent: message.content,
-                            isDisabled: viewModel.isSessionStreaming(viewModel.currentSessionID)
+                            isDisabled: isSessionStreaming
                         )
 
                         DeleteButtonOverlay(
@@ -481,7 +496,7 @@ struct MessageBubble: View {
             // main content - no background to avoid re-renders
             MessageBubbleContent(
                 message: message,
-                viewModel: viewModel,
+                debugMode: debugMode,
                 isLatestMessage: isLatestMessage
             )
             .padding(12)
@@ -745,10 +760,7 @@ private struct CopyButtonOverlay: View {
 private struct ReasoningPopover: View {
     @Binding var reasoningContent: String
     var externalUpdateTick: Int = 0
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -790,10 +802,7 @@ private struct ReasoningButton: View {
     @State private var showReasoningPopover = false
     @State private var isHovering = false
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         Button(action: {
@@ -835,13 +844,10 @@ private struct ReasoningButton: View {
 
 private struct MessageBubbleContent: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
+    let debugMode: Bool
     let isLatestMessage: Bool
     @State private var isCollapsed = true
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -849,7 +855,7 @@ private struct MessageBubbleContent: View {
 
             if message.content.isEmpty, !shouldShowReasoningButton, !message.isFinalized {
                 loadingView
-            } else if viewModel.debugMode {
+            } else if debugMode {
                 debugContent
             } else if message.isUser {
                 userContent
@@ -981,10 +987,7 @@ private extension String {
 /// A small bubble view for displaying errors (e.g. unloadable files).
 private struct ErrorMessagesBubbleView: View {
     let errors: [String]
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {

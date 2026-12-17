@@ -27,16 +27,13 @@ struct AgentMessageBubble: View {
     @Environment(\.colorScheme) private var colorScheme
     private let recentAssistantItemIDs: Set<UUID>
     private let runtimeFooter: AgentMessageRuntimeFooter?
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var activeCodexManagedLoginFlow: CodexManagedLoginFlow?
     @State private var codexManagedLoginOperationID: UUID?
     @State private var codexManagedLoginFeedback: String?
     @State private var codexManagedLoginCompleted = false
     @State private var codexManagedDeviceCode: CodexManagedChatgptDeviceCode?
     @State private var didCopyCodexManagedDeviceCode = false
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     init(
         item: AgentChatItem,

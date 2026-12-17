@@ -9,7 +9,7 @@ package struct CodeBlock: View {
     package var allowTextInteraction: Bool = true
     @State private var isCopyHovering = false
     @Environment(\.layoutDirection) private var layoutDirection
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     package init(content: String, allowTextInteraction: Bool = true) {
         self.content = content
@@ -18,7 +18,7 @@ package struct CodeBlock: View {
 
     private var scaledCodeFontSize: CGFloat {
         let baseFontSize: CGFloat = 13.0
-        return baseFontSize * fontScale.preset.scaleFactor
+        return baseFontSize * fontPreset.scaleFactor
     }
 
     package var body: some View {
@@ -68,11 +68,11 @@ package struct SyntaxHighlightedCodeBlock: View, Equatable {
     package let allowInteraction: Bool
 
     @State private var isCopyHovering = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var scaledCodeFontSize: CGFloat {
         let baseFontSize: CGFloat = 13.0
-        return baseFontSize * fontScale.preset.scaleFactor
+        return baseFontSize * fontPreset.scaleFactor
     }
 
     package init(code: String, language: String? = nil, allowInteraction: Bool = true) {
@@ -85,7 +85,7 @@ package struct SyntaxHighlightedCodeBlock: View, Equatable {
         lhs.code == rhs.code &&
             lhs.language == rhs.language &&
             lhs.allowInteraction == rhs.allowInteraction &&
-            lhs.fontScale.preset.scaleFactor == rhs.fontScale.preset.scaleFactor
+            lhs.fontPreset.scaleFactor == rhs.fontPreset.scaleFactor
     }
 
     package var body: some View {
@@ -150,11 +150,11 @@ package struct CollapsibleCodeBlock: View {
     }
 
     @State private var isCopyHovering = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var scaledCodeFontSize: CGFloat {
         let baseFontSize: CGFloat = 13.0
-        return baseFontSize * fontScale.preset.scaleFactor
+        return baseFontSize * fontPreset.scaleFactor
     }
 
     package init(content: String, language: String? = nil, previewLineCount: Int = 10, allowInteraction: Bool = true, expansion: Binding<Bool>? = nil) {

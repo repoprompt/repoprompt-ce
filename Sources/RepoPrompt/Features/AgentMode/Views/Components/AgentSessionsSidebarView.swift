@@ -247,10 +247,7 @@ private struct BulkActionChipLabel: View {
     var isDestructive = false
     var isHovered = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var cornerRadius: CGFloat {
         fontPreset.scaledClamped(8, max: 11)
@@ -433,10 +430,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var listRowSpacing: CGFloat {
         fontPreset.scaledClamped(2, max: 3)
@@ -1059,10 +1053,7 @@ struct AgentModeSessionsListView: View, Equatable {
 private struct AgentSidebarDateSectionHeader: View {
     let title: String
     var isFirst: Bool = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var metrics: AgentSidebarMetrics {
         AgentSidebarMetrics(preset: fontPreset)
@@ -1381,11 +1372,7 @@ struct ArchivedSessionsList: View {
     /// Day anchor for Today/Yesterday buckets; owned by the list and refreshed at midnight.
     let dateSectionNow: Date
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private func deleteArchived(_ stashed: StashedTab) {
         guard let workspaceID,

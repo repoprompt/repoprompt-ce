@@ -6,11 +6,7 @@ import SwiftUI
 struct ModelOverridesSettingsView: View {
     @ObservedObject var overrides = ModelOverridesSettings.shared
     @ObservedObject var apiSettingsViewModel: APISettingsViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     // 1️⃣  Add right after existing @ObservedObject declarations
     @State private var providerSections: [(provider: AIProviderType, models: [AIModel])] = []

@@ -58,10 +58,7 @@ struct AgentModelsPopoverView: View {
     /// `.recommendationsShouldRefresh` so the popover never shows stale
     /// effective selections while it is open.
     @State private var roleDefaultsRevision = 0
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var popoverWidth: CGFloat {
         fontPreset.scaledClamped(360, max: 520)

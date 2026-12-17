@@ -5,30 +5,22 @@ import SwiftUI
 
 struct ContentRootShellView: View {
     @ObservedObject var viewModel: ContentViewModel
-    @ObservedObject var workspaceApprovalManager: WorkspaceApprovalManager
     @Binding var showWorkspaceSwitchOverlay: Bool
     @StateObject private var agentNavigationHUD = AgentNavigationHUDViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var agentNavigationHUDCommands = AgentNavigationHUDCommandDeduplicator()
 
-    /// A workspace approval is only this window's business when it targets this
-    /// window (or targets none). The manager is a process-wide singleton, so every
-    /// consumer of its pending request must apply this same scope.
-    private var presentedWorkspaceApprovalRequest: WorkspaceApprovalRequest? {
-        guard let request = workspaceApprovalManager.pendingRequest,
-              workspaceApprovalManager.isApprovalOverlayVisible,
-              WorkspaceApprovalPresentationPolicy.shouldPresent(
-                  targetWindowID: workspaceApprovalManager.presentedTargetWindowID,
-                  inWindowID: viewModel.state.windowID
-              )
-        else { return nil }
-        return request
-    }
-
     private var isBlockingOverlayVisible: Bool {
-        showWorkspaceSwitchOverlay
+        let approvalManager = WorkspaceApprovalManager.shared
+        let isWorkspaceApprovalPresentedHere = approvalManager.pendingRequest != nil
+            && approvalManager.isApprovalOverlayVisible
+            && WorkspaceApprovalPresentationPolicy.shouldPresent(
+                targetWindowID: approvalManager.presentedTargetWindowID,
+                inWindowID: viewModel.state.windowID
+            )
+        return showWorkspaceSwitchOverlay
             || viewModel.isMCPApprovalPresentedHere
-            || presentedWorkspaceApprovalRequest != nil
+            || isWorkspaceApprovalPresentedHere
     }
 
     var body: some View {
@@ -77,17 +69,10 @@ struct ContentRootShellView: View {
                 .zIndex(1000)
             }
 
-            // Workspace Operation Approval Overlay
-            if let request = presentedWorkspaceApprovalRequest {
-                WorkspaceApprovalOverlayView(
-                    approvalManager: workspaceApprovalManager,
-                    request: request,
-                    respondingWindowID: viewModel.state.windowID
-                )
-                .id(request.id)
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            // Workspace Operation Approval Overlay (isolated leaf observer so approval
+            // ticks never invalidate the routed workspace or toolbar hierarchy).
+            WorkspaceApprovalOverlayPresenter(windowID: viewModel.state.windowID)
                 .zIndex(1001)
-            }
         }
         .modifier(AgentRunningSessionTranscriptSheet(
             store: viewModel.state.agentModeViewModel.ui.runningSessionTranscript,
@@ -237,6 +222,34 @@ private struct CodeStructureSettlementLimitNoticeBanner: View {
             )
             .accessibilityElement(children: .combine)
             .accessibilityLabel("\(notice.title). \(notice.message)")
+        }
+    }
+}
+
+private struct WorkspaceApprovalOverlayPresenter: View {
+    let windowID: Int
+    @ObservedObject private var approvalManager = WorkspaceApprovalManager.shared
+
+    private var presentedRequest: WorkspaceApprovalRequest? {
+        guard let request = approvalManager.pendingRequest,
+              approvalManager.isApprovalOverlayVisible,
+              WorkspaceApprovalPresentationPolicy.shouldPresent(
+                  targetWindowID: approvalManager.presentedTargetWindowID,
+                  inWindowID: windowID
+              )
+        else { return nil }
+        return request
+    }
+
+    var body: some View {
+        if let request = presentedRequest {
+            WorkspaceApprovalOverlayView(
+                approvalManager: approvalManager,
+                request: request,
+                respondingWindowID: windowID
+            )
+            .id(request.id)
+            .transition(.opacity.combined(with: .scale(scale: 0.95)))
         }
     }
 }

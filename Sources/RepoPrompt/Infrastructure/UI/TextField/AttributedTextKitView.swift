@@ -28,7 +28,7 @@ struct AttributedTextKitView: NSViewRepresentable {
     /// Needed for mention suggestions & toggling on commit.
     weak var fileManager: WorkspaceFilesViewModel?
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @ObservedObject private var globalSettings = GlobalSettingsStore.shared
 
     private var resolvedFontSize: CGFloat {
@@ -36,8 +36,8 @@ struct AttributedTextKitView: NSViewRepresentable {
             return CGFloat(fontSize)
         }
         return useMonospacedFont
-            ? CGFloat(max(fontScale.preset.rawValue - 2, 9))
-            : CGFloat(fontScale.preset.rawValue)
+            ? CGFloat(max(fontPreset.rawValue - 2, 9))
+            : CGFloat(fontPreset.rawValue)
     }
 
     private var resolvedFont: NSFont {

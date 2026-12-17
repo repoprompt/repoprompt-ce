@@ -20,10 +20,7 @@ struct AgentWorkflowPill: View {
     @State private var showPopover = false
     @State private var showConfigureSheet = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var selection: AgentWorkflowDefinition? {
         statusPillsUI.snapshot.selectedWorkflow

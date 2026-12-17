@@ -42,10 +42,7 @@ package struct ComposerChrome<Main: View, Strip: View>: View {
     /// The control strip area (below the divider)
     package let strip: () -> Strip
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     package init(
         bottomOcclusion: Binding<CGFloat>,
