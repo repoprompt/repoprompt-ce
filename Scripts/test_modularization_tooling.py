@@ -80,6 +80,26 @@ class CatalogTests(unittest.TestCase):
             }):
                 self.assertEqual(modules.check(root, package, catalog), [])
 
+    def test_frozen_directories_include_quoted_renames_and_untracked_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            git("init", "-q")
+            (root / "Old.swift").write_text("struct Old {}\n")
+            git("add", "Old.swift")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-m", "Fixture")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            directory = "Sources/RepoPrompt/Infrastructure/LegacyBridge"
+            (root / directory).mkdir(parents=True)
+            git("mv", "Old.swift", directory + "/移動.swift")
+            (root / directory / "追加.swift").write_text("struct New {}\n")
+            self.assertEqual(modules.added_swift_paths(root),
+                             {directory + "/移動.swift", directory + "/追加.swift"})
+
     def test_explicit_target_edges_and_actual_app_free_closure(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

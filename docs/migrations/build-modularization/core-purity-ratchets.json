@@ -21,7 +21,7 @@
       "main_actor": 2
     },
     "RepoPromptAgentRuntime": {
-      "closure_bag_struct": 6,
+      "closure_bag_struct": 7,
       "import_combine": 7,
       "import_core_graphics": 1,
       "main_actor": 386,
@@ -58,8 +58,7 @@
     },
     "RepoPromptSecureStorage": {
       "bundle_main": 3,
-      "import_security": 3,
-      "type_erased_storage": 6
+      "import_security": 3
     },
     "RepoPromptSettingsCore": {
       "bundle_main": 1,
@@ -72,7 +71,7 @@
     "RepoPromptWorkspaceContext": {
       "import_combine": 3,
       "main_actor": 12,
-      "type_erased_storage": 3
+      "type_erased_storage": 1
     }
   },
   "file_ceilings": {
@@ -208,6 +207,7 @@
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionDataServiceRuntimeHooks.swift": {
+      "closure_bag_struct": 1,
       "main_actor": 10
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentSessionDraftRuntime.swift": {
@@ -382,8 +382,7 @@
       "bundle_main": 1
     },
     "Sources/RepoPromptSecureStorage/KeychainService.swift": {
-      "import_security": 1,
-      "type_erased_storage": 6
+      "import_security": 1
     },
     "Sources/RepoPromptSecureStorage/OfficialApplicationValidation.swift": {
       "import_security": 1
@@ -431,9 +430,6 @@
     "Sources/RepoPromptWorkspaceContext/PromptPackaging/StoredPromptPersistenceService.swift": {
       "main_actor": 2
     },
-    "Sources/RepoPromptWorkspaceContext/Search/PathSearchIndex.swift": {
-      "type_erased_storage": 1
-    },
     "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift": {
       "main_actor": 1
     },
@@ -443,9 +439,6 @@
     },
     "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+InternalTypes.swift": {
       "import_combine": 1
-    },
-    "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+SearchCatalogAndIngressBarriers.swift": {
-      "type_erased_storage": 1
     },
     "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+WatchersAndSeededAuthority.swift": {
       "import_combine": 1

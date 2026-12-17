@@ -254,9 +254,9 @@ class RatchetCommandTests(unittest.TestCase):
                 root = Path(tmp)
                 make_fixture(root)
                 baseline = root / "ratchets.json"
-                metrics, _ = mm.collect(root)
+                metrics, details = mm.collect(root)
                 del metrics[name]
-                baseline.write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+                mm.write_baseline(baseline, metrics, details)
                 original = baseline.read_bytes()
                 result = self.run_cli(root, baseline)
                 self.assertEqual(result.returncode, 1)
@@ -353,6 +353,46 @@ class RatchetCommandTests(unittest.TestCase):
     def test_regressions_reports_missing_metric(self) -> None:
         problems = mm.regressions({name: 0 for name in mm.RATCHETED_METRICS}, {})
         self.assertEqual(len(problems), len(mm.RATCHETED_METRICS) + 1)
+
+    def test_masked_seams_include_interpolation_but_ignore_literal_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, "Sources/RepoPrompt/App/WindowState.swift", "final class WindowState {}\n")
+            path = "Sources/RepoPrompt/Features/AgentMode/Runtime/Run.swift"
+            pair = "Features/AgentMode/Runtime -> App"
+            write(root, path, 'let text = "WindowState"\n')
+            self.assertEqual(mm.collect(root)[1]["seam_pair_ceilings"][pair], 0)
+            write(root, path, 'let text = "\\(WindowState.self)"\n')
+            self.assertEqual(mm.collect(root)[1]["seam_pair_ceilings"][pair], 1)
+
+    def test_protocol_requirements_include_wrapped_headers_and_inline_members(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            body = "; ".join(f"func f{i}()" for i in range(16))
+            write(root, "Sources/RepoPrompt/App/Requests.swift",
+                  "protocol Requests: AnyObject,\n    Sendable {\n    " + body + "\n}\n")
+            self.assertEqual(mm.collect(root)[1]["mega_protocol_ceilings"]["Requests"], 16)
+
+    def test_missing_ceiling_sections_do_not_turn_off_checks_or_allow_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / "ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            doc = json.loads(baseline.read_text())
+            for key in ("declaration_type_family_ceilings", "seam_pair_ceilings", "mega_protocol_ceilings"):
+                partial = doc.copy()
+                del partial[key]
+                for incomplete in (partial, dict(partial, **{key: None})):
+                    original = json.dumps(incomplete)
+                    baseline.write_text(original)
+                    for cmd in ("check", "update"):
+                        result = self.run_cli(root, baseline, cmd)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(key, result.stderr)
+                        self.assertEqual(baseline.read_text(), original)
 
     def test_declaration_type_family_ceiling_catches_cross_filename_extension_growth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

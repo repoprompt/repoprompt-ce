@@ -218,6 +218,63 @@ class CoreModulePurityTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("Sources/RepoPromptCoreLegacy/NewPolluted.swift.main_actor: 1 > file ceiling 0", err)
 
+    def test_only_stored_properties_consume_escape_hatch_ceilings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            prefix = "Sources/RepoPromptCoreClean/"
+            write(root, prefix + "Local.swift", """final class Local {
+    var computed: AnyObject?
+    {
+        var result: AnyObject?
+        return result
+    }
+    func f() {
+        let local: [AnyObject] = []
+    }
+}
+""")
+            write(root, prefix + "Stored.swift", """final class Stored {
+    private(set) var owner: AnyObject?
+    static var cache: [AnyObject] = []
+    struct Nested { let ref: AnyObject }
+}
+""")
+            _, _, counts, _ = purity.collect_with_files(root)
+            self.assertNotIn(prefix + "Local.swift", counts)
+            self.assertEqual(counts[prefix + "Stored.swift"]["type_erased_storage"], 3)
+
+    def test_closure_counts_ignore_getters_and_detect_multiline_structs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            prefix = "Sources/RepoPromptCoreClean/"
+            hooks = "".join(f"    let f{i}: () -> Void\n" for i in range(8))
+            write(root, prefix + "Computed.swift",
+                  "struct Computed {\n" + hooks + "    var extra: () -> Void { {} }\n}\n")
+            write(root, prefix + "Stored.swift",
+                  "struct Stored\n{\n" + hooks + "    private(set) var extra: ((\n        Int\n    ) -> Void)?\n}\n")
+            _, _, counts, _ = purity.collect_with_files(root)
+            self.assertNotIn(prefix + "Computed.swift", counts)
+            self.assertEqual(counts[prefix + "Stored.swift"]["closure_bag_struct"], 1)
+
+    def test_missing_file_ceilings_cannot_disable_quarantine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / purity.DEFAULT_BASELINE
+            self.assertEqual(self.run_main("update", "--root", tmp)[0], 0)
+            doc = json.loads(baseline.read_text())
+            del doc["file_ceilings"]
+            for incomplete in (doc, dict(doc, file_ceilings=None)):
+                original = json.dumps(incomplete)
+                baseline.write_text(original)
+                for cmd in ("check", "update"):
+                    code, _, error = self.run_main(cmd, "--root", tmp)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("file_ceilings", error)
+                    self.assertEqual(baseline.read_text(), original)
+
     def test_type_erased_storage_catches_anyobject_slots_and_ignores_json_dicts_and_computed_props(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

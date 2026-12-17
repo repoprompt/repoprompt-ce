@@ -21,21 +21,17 @@ def added_swift_paths(root: Path) -> set[str]:
         ['git', 'merge-base', 'HEAD', 'origin/main'], cwd=root,
         capture_output=True, text=True, check=True,
     ).stdout.strip()
-    changed = subprocess.run(
-        ['git', 'diff', '--name-status', '-M', base], cwd=root,
-        capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    result = set()
-    for line in changed:
-        fields = line.split('\t')
-        if fields[0].startswith(('A', 'R', 'C')):
-            result.add(fields[-1])
+    # Keep exact paths, including names Git would quote. For renames --name-only
+    # returns the destination, which is the path subject to placement rules.
+    added = subprocess.run(
+        ['git', 'diff', '-z', '--name-only', '--diff-filter=ACR', '-M', base, '--'],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout.split('\0')
     untracked = subprocess.run(
-        ['git', 'ls-files', '--others', '--exclude-standard'], cwd=root,
+        ['git', 'ls-files', '-z', '--others', '--exclude-standard'], cwd=root,
         capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    result.update(untracked)
-    return {path for path in result if path.endswith('.swift')}
+    ).stdout.split('\0')
+    return {path for path in added + untracked if path.endswith('.swift')}
 
 
 def target_dependency_names(target: dict, errors: list[str]) -> set[str]:
