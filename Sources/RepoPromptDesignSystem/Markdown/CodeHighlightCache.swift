@@ -3,7 +3,7 @@ import Foundation
 
 /// Caches pre-highlighted code blocks as attributed strings.
 /// - Uses NSCache for automatic eviction.
-/// - Cache key format: "language|hash|fontSize".
+/// - Cache key format: "language|appearance|hash|fontSize".
 @MainActor
 class CodeHighlightCache {
     static let shared = CodeHighlightCache()
@@ -15,8 +15,10 @@ class CodeHighlightCache {
     ///   - code: Raw code text.
     ///   - language: Optional language hint.
     ///   - fontPointSize: Monospaced font size to render with.
-    func highlighted(_ code: String, language: String? = nil, fontPointSize: CGFloat) -> NSAttributedString {
-        let isDark = CodeHighlighter.currentMainThreadDarkAppearance()
+    func highlighted(
+        _ code: String, language: String? = nil, fontPointSize: CGFloat, darkAppearance: Bool? = nil
+    ) -> NSAttributedString {
+        let isDark = darkAppearance ?? CodeHighlighter.currentMainThreadDarkAppearance()
         let key = "\(language ?? "plain")|\(isDark ? 1 : 0)|\(code.hashValue)|\(Int(fontPointSize))" as NSString
         if let cached = cache.object(forKey: key) {
             return cached

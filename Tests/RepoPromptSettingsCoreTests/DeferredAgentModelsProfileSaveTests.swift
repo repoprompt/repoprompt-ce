@@ -180,6 +180,37 @@ final class DeferredAgentModelsProfileSaveTests: XCTestCase {
         XCTAssertEqual(raw["fixtureFutureField"] as? String, "keep me")
     }
 
+    func testModelOverrideReaderStartsWithDiskValuesAndTracksOnlyItsStore() async throws {
+        let url = try makeSettingsURL()
+        let seed = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        seed.updateModelOverrides {
+            $0.diffOverrides = ["old": true]
+            $0.streamOverrides = ["old": false]
+            $0.temperatureOverrides = ["old": 0.4]
+            $0.responsesOverrides = ["old": true]
+        }
+        let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        let reader = store.modelOverrideReader
+        let initial = reader.snapshot
+        XCTAssertEqual(initial.streamOverrides?["old"], false)
+        XCTAssertEqual(initial.temperatureOverrides?["old"], 0.4)
+        XCTAssertEqual(initial.responsesOverrides?["old"], true)
+
+        // No suspension or chance for a deferred load before this first edit.
+        store.updateModelOverrides { $0.streamOverrides?["new"] = true }
+        let current = await Task.detached { reader.snapshot }.value
+        XCTAssertEqual(current.streamOverrides, ["old": false, "new": true])
+        XCTAssertEqual(current.diffOverrides, ["old": true])
+        XCTAssertEqual(current.temperatureOverrides, initial.temperatureOverrides)
+        XCTAssertEqual(current.responsesOverrides, initial.responsesOverrides)
+        XCTAssertEqual(try GlobalSettingsFileStore(fileURL: url).load().scalarPreferences?.modelOverrides, current)
+
+        store.setModelTemperatureOverrides([:], commit: false)
+        XCTAssertNil(reader.snapshot.temperatureOverrides?["old"])
+        XCTAssertEqual(seed.modelOverrideReader.snapshot.temperatureOverrides?["old"], 0.4)
+        XCTAssertEqual(initial.streamOverrides, ["old": false])
+    }
+
     private func apply(_ guidance: String, to store: GlobalSettingsStore) -> Bool {
         var profile = store.globalAgentModelsProfile()
         profile.oracleReconciliationGuidance = guidance

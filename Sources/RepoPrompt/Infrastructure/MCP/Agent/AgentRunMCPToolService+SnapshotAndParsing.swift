@@ -602,16 +602,6 @@ extension AgentRunMCPToolService {
         return sessionID
     }
 
-    /// Parses and resolves in one step, which is all `agent_run` ever needs: it has no ledger to
-    /// consult between the two halves, so nothing here may observe them apart.
-    func resolveWorkflow(args: [String: Value]) throws -> AgentWorkflowDefinition? {
-        guard let reference = try AgentWorkflowReference.parse(args: args) else { return nil }
-        guard let workflow = reference.resolved() else {
-            throw MCPError.invalidParams(reference.notFoundMessage)
-        }
-        return workflow
-    }
-
     func resolveMessage(_ value: Value?, name: String) throws -> String {
         let message = normalizedString(value) ?? ""
         guard !message.isEmpty else {

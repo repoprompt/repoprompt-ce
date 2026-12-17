@@ -145,24 +145,16 @@ actor WorkspaceDocumentPreparation {
 
     /// Decodes an entire workspace catalog off the main thread, throwing the exact error of the
     /// first unreadable record so all-or-nothing reconciliation paths never decode on `@MainActor`.
-    func decodeAllOrThrow(_ records: [DomainWorkspaceSnapshot]) async throws -> [WorkspaceModel] {
-        guard !records.isEmpty else { return [] }
-        let catalog = try await decode(records)
-        if !catalog.failedIDs.isEmpty {
-            if let failedRecord = records.first(where: { catalog.failedIDs.contains($0.document.workspaceID) }) {
-                _ = try Self.decodeRecordBytes(failedRecord)
-            }
-            throw NSError(
-                domain: "WorkspaceChooserCatalog",
-                code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to decode authoritative workspace catalog."]
-            )
-        }
-        return try records.map { record in
-            guard let model = catalog.models[record.document.workspaceID] else {
+    func decodeAllOrThrow(_ records: [DomainWorkspaceSnapshot]) async throws -> (models: [WorkspaceModel], wasOnMainThread: Bool) {
+        try await decodeMutex.withLock {
+            // Preserve input order and error identity even for a repeated ID. The
+            // partial catalog path intentionally collapses records by ID.
+            let models = try records.map { record in
+                try Task.checkCancellation()
                 return try Self.decodeRecordBytes(record)
             }
-            return model
+            try Task.checkCancellation()
+            return (models, Self.currentIsMainThread())
         }
     }
 

@@ -317,6 +317,41 @@ extension WorkspaceManagerViewModel {
         #endif
     }
 
+    /// Decode every record before changing membership. Read local edits only
+    /// after preparation returns, and only for the exact canonical lineage.
+    func prepareAndApplyFullCatalog(
+        _ snapshot: DomainWorkspaceCatalogSnapshot, attempt: DomainCatalogAttempt, preserveLocalEdits: Bool
+    ) async -> DomainCatalogApplicationResult {
+        do {
+            try snapshot.workspaces.forEach(checkDomainWorkspaceCatalogRecordDecoding)
+            let decoded = try await WorkspaceFileDecodeCache.shared.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
+            #if DEBUG
+                await didPrepareFullCatalogForTesting?(decoded.wasOnMainThread)
+            #endif
+            if let rejection = catalogReadRejection(snapshot, attempt: attempt) { return .rejected(rejection) }
+            // A point read can advance a working or saved revision without
+            // moving the publication sequence or catalog revision.
+            if snapshot.workspaces.contains(where: { isOlderDomainRevision($0.revisions, workspaceID: $0.document.workspaceID) }) {
+                return .rejected(.superseded)
+            }
+            var models = decoded.models
+            if preserveLocalEdits {
+                for (index, record) in snapshot.workspaces.enumerated() {
+                    if let local = qualifiedDomainWorkspaceDescendant(record) { models[index] = local }
+                }
+            }
+            return applyDomainWorkspaceCatalog(
+                snapshot, projection: .full(models), preferredActiveWorkspaceID: activeWorkspaceID,
+                rootMapPolicy: preserveLocalEdits ? .snapshotMetadata : .decodedModels, attempt: attempt
+            )
+        } catch is CancellationError {
+            return .rejected(.cancelled)
+        } catch {
+            reportDomainCatalogFailure(.modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt)
+            return .rejected(.invalidCatalog(error.localizedDescription))
+        }
+    }
+
     /// Local provenance observed across CPU preparation. Even an equal-value setter or a point
     /// adoption can require a new cache reuse plan without invalidating decoded canonical bytes.
     struct CatalogPreparationWitness: Equatable {
@@ -1261,26 +1296,7 @@ extension WorkspaceManagerViewModel {
                 ), snapshot: snapshot, attempt: attempt)
                 return false
             }
-            let result: DomainCatalogApplicationResult
-            do {
-                try snapshot.workspaces.forEach(checkDomainWorkspaceCatalogRecordDecoding)
-                let projectedWorkspaces = try await WorkspaceFileDecodeCache.shared.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
-                guard !Task.isCancelled, !isPreparingForWindowClose else { return false }
-                result = applyDomainWorkspaceCatalog(
-                    snapshot,
-                    projection: .full(projectedWorkspaces),
-                    preferredActiveWorkspaceID: activeWorkspaceID,
-                    rootMapPolicy: .decodedModels,
-                    attempt: attempt
-                )
-            } catch is CancellationError {
-                return false
-            } catch {
-                reportDomainCatalogFailure(
-                    .modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt
-                )
-                return false
-            }
+            let result = await prepareAndApplyFullCatalog(snapshot, attempt: attempt, preserveLocalEdits: false)
             if result.receipt != nil { return true }
             guard let reason = result.rejection,
                   [.stalePublication, .staleCatalogRevision, .reentrant, .superseded].contains(reason),

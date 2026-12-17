@@ -41,15 +41,9 @@ enum CodeHighlighter {
         let ceiling = htmlDense ? htmlSoftMaxLength : softMaxLength
         guard length <= ceiling else { return }
 
-        let dark: Bool
-        if let darkAppearance {
-            dark = darkAppearance
-            cachedDarkAppearance.withLock { current in
-                if current == nil { current = darkAppearance }
-            }
-        } else {
-            dark = isDarkMode()
-        }
+        // Explicit colors belong to the view. Only a live app appearance
+        // observation can change the shared fallback used by background callers.
+        let dark = darkAppearance ?? isDarkMode()
         let chunks = chunkRanges(for: code)
         guard !chunks.isEmpty else { return }
 
@@ -321,8 +315,8 @@ enum CodeHighlighter {
 
     /// Queries the live `NSApp` effective appearance on the main thread and refreshes the
     /// thread-safe fallback cache used by background highlighters that omit `darkAppearance`.
+    @MainActor
     static func currentMainThreadDarkAppearance() -> Bool {
-        precondition(Thread.isMainThread, "currentMainThreadDarkAppearance must be called on the main thread")
         let isDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         cachedDarkAppearance.withLock { $0 = isDark }
         return isDark
@@ -333,11 +327,14 @@ enum CodeHighlighter {
         // highlighter with DispatchQueue.main.sync: read the cached value and warm it
         // asynchronously if this process has not queried appearance on main yet.
         if Thread.isMainThread {
-            return currentMainThreadDarkAppearance()
+            return MainActor.assumeIsolated { currentMainThreadDarkAppearance() }
         }
-        if let cached = cachedDarkAppearance.withLock({ $0 }) {
-            return cached
+        let cached = cachedDarkAppearance.withLock { value in
+            let previous = value
+            if previous == nil { value = false }
+            return previous
         }
+        if let cached { return cached }
         DispatchQueue.main.async {
             _ = currentMainThreadDarkAppearance()
         }

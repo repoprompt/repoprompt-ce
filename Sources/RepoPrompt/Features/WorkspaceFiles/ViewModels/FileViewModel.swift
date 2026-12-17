@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 import Foundation
-import os
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
@@ -344,17 +343,9 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         let lineCount: Int
     }
 
-    /// Reference to the file system service in charge of this file, retained for compatibility.
-    private weak var fileSystemService: FileSystemService?
-    private let contentProviderLock: OSAllocatedUnfairLock<(any FileViewModelContentProvider)?>
-
-    private func currentContentProvider() -> (any FileViewModelContentProvider)? {
-        contentProviderLock.withLock { $0 }
-    }
-
-    private func setStoredContentProvider(_ provider: (any FileViewModelContentProvider)?) {
-        contentProviderLock.withLock { $0 = provider }
-    }
+    /// Bound for the lifetime of the file. The Sendable provider retains its
+    /// own service policy, so a search needs neither a main actor hop nor a lock.
+    private let contentProvider: (any FileViewModelContentProvider)?
 
     /// Parent folder pointer for bubble-up state changes.
     weak var parentFolder: FolderViewModel?
@@ -432,7 +423,7 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
             return FileSearchContentSnapshot(content: nil, contentRevision: nil, modificationDate: mtime, isFresh: false)
         }
 
-        guard let provider = currentContentProvider() else {
+        guard let provider = contentProvider else {
             let (mtime, _, _) = await stateCache.snapshot()
             return FileSearchContentSnapshot(content: nil, contentRevision: nil, modificationDate: mtime, isFresh: false)
         }
@@ -568,17 +559,16 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         loadingState = .notLoaded
         cachedContent = nil
         self.hierarchyLevel = hierarchyLevel
-        self.fileSystemService = fileSystemService
         if let contentProvider {
-            contentProviderLock = OSAllocatedUnfairLock(initialState: contentProvider)
+            self.contentProvider = contentProvider
         } else if let fileSystemService {
-            contentProviderLock = OSAllocatedUnfairLock(initialState: FileSystemServiceFileViewModelContentProvider(
+            self.contentProvider = FileSystemServiceFileViewModelContentProvider(
                 service: fileSystemService,
                 relativePath: relativePath,
                 fallbackFullPath: standardizedFullPath
-            ))
+            )
         } else {
-            contentProviderLock = OSAllocatedUnfairLock(initialState: nil)
+            self.contentProvider = nil
         }
 
         // Preview
@@ -623,17 +613,16 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         loadingState = .notLoaded
         cachedContent = nil
         self.hierarchyLevel = hierarchyLevel
-        self.fileSystemService = fileSystemService
         if let contentProvider {
-            contentProviderLock = OSAllocatedUnfairLock(initialState: contentProvider)
+            self.contentProvider = contentProvider
         } else if let fileSystemService {
-            contentProviderLock = OSAllocatedUnfairLock(initialState: FileSystemServiceFileViewModelContentProvider(
+            self.contentProvider = FileSystemServiceFileViewModelContentProvider(
                 service: fileSystemService,
                 relativePath: relativePath,
                 fallbackFullPath: standardizedFullPath
-            ))
+            )
         } else {
-            contentProviderLock = OSAllocatedUnfairLock(initialState: nil)
+            self.contentProvider = nil
         }
 
         // Preview
@@ -721,23 +710,6 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
         error = newError
     }
 
-    @MainActor
-    func setFileSystemService(_ service: FileSystemService?) {
-        fileSystemService = service
-        setStoredContentProvider(service.map {
-            FileSystemServiceFileViewModelContentProvider(
-                service: $0,
-                relativePath: relativePath,
-                fallbackFullPath: standardizedFullPath
-            )
-        })
-    }
-
-    @MainActor
-    func setContentProvider(_ provider: (any FileViewModelContentProvider)?) {
-        setStoredContentProvider(provider)
-    }
-
     // MARK: - Primary content API (single-flight, retry-on-stale)
 
     /// Always returns the freshest content available.
@@ -789,7 +761,7 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
             let (startMTime, _, startVersion) = await stateCache.snapshot()
 
             // Resolve content provider off-main without hopping to MainActor
-            let provider = currentContentProvider()
+            let provider = contentProvider
             guard let provider else {
                 await MainActor.run {
                     self.loadingState = .error
@@ -1007,7 +979,7 @@ class FileViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, Eq
 
     func revealInFinder() {
         Task {
-            if let provider = currentContentProvider() {
+            if let provider = contentProvider {
                 let fullPath = await provider.fullPathForReveal()
                 let fileURL = URL(fileURLWithPath: fullPath)
                 NSWorkspace.shared.activateFileViewerSelecting([fileURL])

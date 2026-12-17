@@ -3,9 +3,10 @@ import os
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
+import RepoPromptSettingsCore
 import XCTest
 
-private final class StubFileViewModelContentProvider: FileViewModelContentProvider, @unchecked Sendable {
+private final class StubFileViewModelContentProvider: FileViewModelContentProvider {
     let text: String
     let date: Date
     let fullPath: String
@@ -40,6 +41,29 @@ private final class StubFileViewModelContentProvider: FileViewModelContentProvid
 }
 
 final class MainThreadOffloadSliceTests: XCTestCase {
+    @MainActor
+    func testFirstModelBindingEditKeepsOtherSavedKeysAndTemperatureRemoval() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("settings.json")
+        let saved = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        saved.setModelStreamOverrides(["A": false])
+        saved.setModelTemperatureOverrides(["A": 0.7, "B": 0.3])
+        saved.setModelResponsesOverrides(["A": true])
+        let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        store.setStreamOverride(for: "B", value: true)
+        store.setTemperatureOverride(for: "B", value: nil)
+        store.setDiffOverride(for: "B", value: false)
+        let reloaded = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        XCTAssertEqual(reloaded.modelStreamOverrides(), ["A": false, "B": true])
+        XCTAssertEqual(reloaded.modelTemperatureOverrides(), ["A": 0.7])
+        XCTAssertEqual(reloaded.modelResponsesOverrides(), ["A": true])
+        XCTAssertEqual(reloaded.modelDiffOverrides(), ["B": false])
+        XCTAssertEqual(reloaded.modelOverrideReader.snapshot, store.modelOverrideReader.snapshot)
+        XCTAssertNil(store.temperatureOverride(for: "B"))
+    }
+
     @MainActor
     func testFileViewModelDiskValidatedSearchReadsProviderWithoutMainActorHop() async {
         let now = Date(timeIntervalSince1970: 1_750_000_000)
@@ -115,7 +139,7 @@ final class MainThreadOffloadSliceTests: XCTestCase {
         )
 
         let store = AgentWorkflowStore(workflowsDirectoryURL: dir, userDefaults: defaults)
-        await store.refreshAsync()
+        await store.waitForRefresh()
         XCTAssertEqual(store.customWorkflows.map(\.customID), [existingID])
         XCTAssertEqual(store.customWorkflows.first?.displayName, "Existing Flow")
 
@@ -129,7 +153,54 @@ final class MainThreadOffloadSliceTests: XCTestCase {
         XCTAssertNil(store.fileURL(for: created))
     }
 
-    func testWorkspaceDocumentPreparationDecodeAllOrThrowDecodesOffMainAndThrowsOnCorruptRecord() async throws {
+    @MainActor
+    func testWorkflowMutationDuringInitialScanKeepsExistingFilesAndFavorites() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "WorkflowMutationTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let id = UUID()
+        let favorite = "custom-\(id.uuidString)"
+        let key = "AgentWorkflowStore.featuredWorkflowIDs"
+        defaults.set([favorite], forKey: key)
+        defaults.set(3, forKey: "AgentWorkflowStore.featuredDefaultsVersion")
+        let originalURL = dir.appendingPathComponent("original.md")
+        let original = AgentWorkflowStore.generateMarkdown(
+            id: id, name: "Original", icon: nil, accentColor: nil, tooltip: nil, description: nil, templateBody: "Keep me"
+        )
+        try original.write(to: originalURL, atomically: true, encoding: .utf8)
+        let store = AgentWorkflowStore(workflowsDirectoryURL: dir, userDefaults: defaults)
+        // Deliberately do not yield the main actor until all three changes finish.
+        let removed = try store.createWorkflow(name: "Temporary")
+        store.toggleFeatured(removed)
+        try store.deleteWorkflow(removed)
+        let created = try store.createWorkflow(name: "New")
+        XCTAssertEqual(defaults.stringArray(forKey: key), [favorite])
+        await store.waitForRefresh()
+        XCTAssertEqual(store.customWorkflows.map(\.id), [created.id, favorite])
+        let saved = try XCTUnwrap(store.resolveWorkflowReference("original"))
+        XCTAssertEqual(saved.id, favorite)
+        XCTAssertEqual(store.fileURL(for: saved), originalURL)
+        XCTAssertEqual(store.featuredWorkflows.map(\.id), [favorite])
+
+        // A temporarily unreadable file must not erase its saved favorite.
+        try Data([0xFF, 0xFE, 0xFF]).write(to: originalURL, options: .atomic)
+        store.refresh()
+        await store.waitForRefresh()
+        XCTAssertEqual(store.customWorkflows.map(\.id), [created.id])
+        XCTAssertEqual(defaults.stringArray(forKey: key), [favorite])
+        try original.write(to: originalURL, atomically: true, encoding: .utf8)
+        store.refresh()
+        await store.waitForRefresh()
+        XCTAssertEqual(store.featuredWorkflows.map(\.id), [favorite])
+        try store.deleteWorkflow(saved)
+        XCTAssertEqual(defaults.stringArray(forKey: key), [])
+    }
+
+    @MainActor
+    func testWorkspaceDocumentPreparationPreservesOrderAndThrowsTheOriginalDecodeError() async throws {
         let preparation = WorkspaceDocumentPreparation()
         let workspace = WorkspaceModel(name: "OffMain Workspace", repoPaths: [])
         let validURL = FileManager.default.temporaryDirectory.appendingPathComponent("valid-\(workspace.id.uuidString).json")
@@ -141,11 +212,19 @@ final class MainThreadOffloadSliceTests: XCTestCase {
             contexts: []
         )
 
-        let decoded: [WorkspaceModel] = try await preparation.decodeAllOrThrow([validSnapshot])
-        XCTAssertEqual(decoded.map(\.id), [workspace.id])
-        XCTAssertEqual(decoded.map(\.name), ["OffMain Workspace"])
+        var renamed = workspace
+        renamed.name = "New name"
+        let later = try DomainWorkspaceSnapshot(
+            document: DomainWorkspaceAuthorityClient.document(for: renamed, fileURL: validURL),
+            revisions: .init(workingRevision: 2, savedRevision: 2, dirtyRevision: nil),
+            health: .writable, contexts: []
+        )
+        let decoded = try await preparation.decodeAllOrThrow([validSnapshot, later])
+        XCTAssertFalse(decoded.wasOnMainThread)
+        XCTAssertEqual(decoded.models.map(\.id), [workspace.id, workspace.id])
+        XCTAssertEqual(decoded.models.map(\.name), ["OffMain Workspace", "New name"])
 
-        let badID = UUID()
+        let badID = workspace.id
         let badURL = FileManager.default.temporaryDirectory.appendingPathComponent("bad-\(badID.uuidString).json")
         let badDoc = DomainWorkspaceDocument(
             workspaceID: badID,
@@ -179,8 +258,8 @@ final class MainThreadOffloadSliceTests: XCTestCase {
         do {
             _ = try await preparation.decodeAllOrThrow([validSnapshot, badSnapshot])
             XCTFail("Expected corrupt workspace record to throw")
-        } catch {
-            // Expected all-or-nothing decode error.
+        } catch DecodingError.dataCorrupted {
+            // A generic lookup error would lose the failing record's diagnostic.
         }
     }
 }

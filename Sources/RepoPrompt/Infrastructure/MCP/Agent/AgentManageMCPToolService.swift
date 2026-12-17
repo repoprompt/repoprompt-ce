@@ -195,6 +195,7 @@ struct AgentManageMCPToolService {
         case "resume_session":
             return try await executeResumeSession(args: args)
         case "list_workflows":
+            try await AgentWorkflowReference.prepareCatalog()
             return Self.listWorkflows(AgentWorkflowStore.shared.allWorkflows, disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools)
         case "stop_session":
             return try await executeStopSession(args: args)

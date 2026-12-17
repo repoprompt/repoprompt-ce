@@ -418,7 +418,7 @@ extension AgentRunMCPToolService {
             metadata: metadata
         )
         let text = try resolveMessage(args["message"], name: "message")
-        let workflow = try resolveWorkflow(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
         if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
             sessionID: sessionID, agentModeVM: agentModeVM
         ) {
@@ -757,7 +757,7 @@ extension AgentRunMCPToolService {
             metadata: metadata
         )
         let interactionID = try requireUUID(args["interaction_id"], name: "interaction_id")
-        let workflow = try resolveWorkflow(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
         let payload = try Self.parseResponsePayload(args: args)
         if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
             sessionID: sessionID, agentModeVM: agentModeVM

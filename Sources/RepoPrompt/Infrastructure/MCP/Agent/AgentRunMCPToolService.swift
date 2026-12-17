@@ -259,7 +259,17 @@ struct AgentRunMCPToolService {
     }
 
     func execute(args: [String: Value]) async throws -> Value {
-        switch try resolveOperation(args) {
+        let operation = try resolveOperation(args)
+        if [.start, .steer, .respond].contains(operation), AgentWorkflowReference.isPresent(in: args) {
+            let window = try requireTargetWindow()
+            let workspaceID = window.workspaceManager.activeWorkspaceID
+            let tabID = window.promptManager.activeComposeTabID
+            try await AgentWorkflowReference.prepareCatalog()
+            guard try requireTargetWindow() === window, !window.isClosing,
+                  window.workspaceManager.activeWorkspaceID == workspaceID, window.promptManager.activeComposeTabID == tabID
+            else { throw MCPError.invalidRequest("The destination changed while loading workflows.") }
+        }
+        switch operation {
         case .start:
             return try await executeStart(args: args)
         case .poll:
@@ -318,7 +328,7 @@ struct AgentRunMCPToolService {
 
     func parseStartRequest(_ args: [String: Value]) throws -> StartRequest {
         let message = try resolveMessage(args["message"], name: "message")
-        let workflow = try resolveWorkflow(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
         let worktreeStartRequest = try startWorktreeCoordinator.parseRequest(args: args)
         // start always creates a new session — reject explicit session_id
         if normalizedString(args["session_id"]) != nil {
