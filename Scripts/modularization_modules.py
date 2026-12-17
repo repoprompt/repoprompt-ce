@@ -108,6 +108,14 @@ def check(root: Path, package: dict, catalog: dict) -> list[str]:
                 path.startswith(old.rstrip('/') + '/') for old in entry.get('former_app_roots', [])
             ):
                 errors.append(f"{family}: new Swift source belongs in {owner}, not {path}")
+    for frozen_dir, entry in catalog.get('frozen_app_directories', {}).items():
+        owner = entry['owner']
+        if owner not in modules:
+            errors.append(f"frozen_app_directory[{frozen_dir}]: unknown owner {owner}")
+        prefix = frozen_dir.rstrip('/') + '/'
+        for path in sorted(added):
+            if path.startswith(prefix):
+                errors.append(f"frozen_app_directory[{frozen_dir}]: new Swift source belongs in {owner}, not {path}")
     return errors
 
 

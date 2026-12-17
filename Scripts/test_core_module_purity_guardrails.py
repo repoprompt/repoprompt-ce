@@ -195,6 +195,99 @@ class CoreModulePurityTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("failed closed", err)
 
+    def test_per_file_quarantine_blocks_shifting_main_actor_budget_to_new_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / "core-purity-ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline))[0], 0)
+
+            # Remove @MainActor from Legacy.swift and add one to a brand-new file in the same module.
+            # Module total stays 1, but per-file quarantine must reject the new file (ceiling 0).
+            write(
+                root,
+                "Sources/RepoPromptCoreLegacy/Legacy.swift",
+                "import Foundation\nimport Combine\nstruct Legacy { let d = UserDefaults.standard }\n",
+            )
+            write(
+                root,
+                "Sources/RepoPromptCoreLegacy/NewPolluted.swift",
+                "@MainActor struct NewPolluted {}\n",
+            )
+            code, _, err = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
+            self.assertEqual(code, 1)
+            self.assertIn("Sources/RepoPromptCoreLegacy/NewPolluted.swift.main_actor: 1 > file ceiling 0", err)
+
+    def test_type_erased_storage_catches_anyobject_slots_and_ignores_json_dicts_and_computed_props(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / "core-purity-ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline))[0], 0)
+
+            # Allowed: JSON [String: Any] and computed getter returning AnyObject.
+            write(
+                root,
+                "Sources/RepoPromptCoreClean/Allowed.swift",
+                "struct JSONBox {\n"
+                "    let payload: [String: Any]\n"
+                "    var computedOwner: AnyObject { NSObject() }\n"
+                "}\n",
+            )
+            code, _, err = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
+            self.assertEqual(code, 0, err)
+
+            # Forbidden: stored AnyObject? property (with or without didSet).
+            write(
+                root,
+                "Sources/RepoPromptCoreClean/Backdoor.swift",
+                "final class Backdoor {\n"
+                "    package var appServicesStorage: AnyObject?\n"
+                "    package var controllerStorage: AnyObject? {\n"
+                "        didSet { _ = oldValue }\n"
+                "    }\n"
+                "}\n",
+            )
+            code, _, err = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
+            self.assertEqual(code, 1)
+            self.assertIn("RepoPromptCoreClean.type_erased_storage: 2 > ceiling 0", err)
+            self.assertIn("Sources/RepoPromptCoreClean/Backdoor.swift.type_erased_storage: 2 > file ceiling 0", err)
+
+    def test_closure_bag_struct_flags_over_eight_direct_closure_properties(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / "core-purity-ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline))[0], 0)
+
+            # 8 direct closure properties + 2 inside a method body must pass.
+            props_8 = "\n".join(f"    let f{i}: () -> Void" for i in range(8))
+            write(
+                root,
+                "Sources/RepoPromptCoreClean/SmallHooks.swift",
+                f"struct SmallHooks {{\n{props_8}\n"
+                "    func helper() {\n"
+                "        let local1: () -> Void = {}\n"
+                "        let local2: () -> Void = {}\n"
+                "        local1(); local2()\n"
+                "    }\n"
+                "}\n",
+            )
+            code, _, err = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
+            self.assertEqual(code, 0, err)
+
+            # 9 direct closure properties must fail.
+            props_9 = "\n".join(f"    let f{i}: () -> Void" for i in range(9))
+            write(
+                root,
+                "Sources/RepoPromptCoreClean/ScopeHooks.swift",
+                f"struct ScopeHooks {{\n{props_9}\n}}\n",
+            )
+            code, _, err = self.run_main("check", "--root", tmp, "--baseline", str(baseline))
+            self.assertEqual(code, 1)
+            self.assertIn("RepoPromptCoreClean.closure_bag_struct: 1 > ceiling 0", err)
+            self.assertIn("Sources/RepoPromptCoreClean/ScopeHooks.swift.closure_bag_struct: 1 > file ceiling 0", err)
+
 
 if __name__ == "__main__":
     unittest.main()

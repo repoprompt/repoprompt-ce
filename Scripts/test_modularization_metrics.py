@@ -354,6 +354,73 @@ class RatchetCommandTests(unittest.TestCase):
         problems = mm.regressions({name: 0 for name in mm.RATCHETED_METRICS}, {})
         self.assertEqual(len(problems), len(mm.RATCHETED_METRICS) + 1)
 
+    def test_declaration_type_family_ceiling_catches_cross_filename_extension_growth(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / "ratchets.json"
+            body = "    func f() {}\n" * 1300
+            write(root, "Sources/RepoPrompt/Features/Chat/BigThing.swift", f"final class BigThing {{\n{body}}}\n")
+            write(root, "Sources/RepoPrompt/Features/Chat/SneakyHelper.swift", f"extension BigThing {{\n{body}}}\n")
+            # Total declared lines for BigThing across two differently named files > 2500.
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            doc = json.loads(baseline.read_text(encoding="utf-8"))
+            self.assertIn("BigThing", doc["declaration_type_family_ceilings"])
+            before = doc["declaration_type_family_ceilings"]["BigThing"]
+            self.assertGreater(before, 2500)
+
+            # Adding lines to BigThing via a third unrelated filename must fail check.
+            write(root, "Sources/RepoPrompt/Features/Chat/AnotherUnrelatedName.swift", "extension BigThing {\n    func g() {}\n}\n")
+            result = self.run_cli(root, baseline)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("declaration_type_family[BigThing]:", result.stderr)
+
+            # A brand-new unlisted type family > 2500 LOC must also fail check.
+            (root / "Sources/RepoPrompt/Features/Chat/AnotherUnrelatedName.swift").unlink()
+            huge = "    func h() {}\n" * 2600
+            write(root, "Sources/RepoPrompt/Features/Chat/BrandNewGod.swift", f"struct BrandNewGod {{\n{huge}}}\n")
+            result2 = self.run_cli(root, baseline)
+            self.assertEqual(result2.returncode, 1)
+            self.assertIn("declaration_type_family[BrandNewGod]:", result2.stderr)
+
+    def test_seam_pair_ceiling_catches_new_watched_wrong_way_type_edge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, "Sources/RepoPrompt/App/WindowState.swift", "final class WindowState {}\n")
+            write(root, "Sources/RepoPrompt/Features/AgentMode/Runtime/Engine.swift", "final class AgentEngine {}\n")
+            baseline = root / "ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            doc = json.loads(baseline.read_text(encoding="utf-8"))
+            self.assertEqual(doc["seam_pair_ceilings"]["Features/AgentMode/Runtime -> App"], 0)
+
+            # Adding a wrong-way reference from Runtime -> App fails check immediately.
+            write(
+                root,
+                "Sources/RepoPrompt/Features/AgentMode/Runtime/Engine.swift",
+                "final class AgentEngine { var host: WindowState? }\n",
+            )
+            result = self.run_cli(root, baseline)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("seam_pair[Features/AgentMode/Runtime -> App]: 1 > ceiling 0", result.stderr)
+
+    def test_mega_protocol_ceiling_rejects_new_protocol_over_fifteen_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            baseline = root / "ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+
+            reqs_15 = "\n".join(f"    func m{i}()" for i in range(15))
+            write(root, "Sources/RepoPrompt/Features/Chat/OkProto.swift", f"protocol OkProto {{\n{reqs_15}\n}}\n")
+            self.assertEqual(self.run_cli(root, baseline).returncode, 0)
+
+            reqs_16 = "\n".join(f"    func m{i}()" for i in range(16))
+            write(root, "Sources/RepoPrompt/Features/Chat/TooBigProto.swift", f"protocol TooBigProto {{\n{reqs_16}\n}}\n")
+            result = self.run_cli(root, baseline)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("mega_protocol[TooBigProto]: 16 > ceiling 15", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

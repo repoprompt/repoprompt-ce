@@ -63,6 +63,22 @@ class CatalogTests(unittest.TestCase):
             }):
                 self.assertTrue(any('new Swift source belongs in Core' in error
                                     for error in modules.check(root, package, catalog)))
+            (root / 'Sources/Core/Core.swift').write_text('import Foundation\n')
+            catalog['frozen_app_directories'] = {
+                'Sources/RepoPrompt/Infrastructure/LegacyBridge': {'owner': 'Core'}
+            }
+            with mock.patch.object(modules, 'added_swift_paths', return_value={
+                'Sources/RepoPrompt/Infrastructure/LegacyBridge/MoreBridge.swift'
+            }):
+                self.assertTrue(any(
+                    'frozen_app_directory[Sources/RepoPrompt/Infrastructure/LegacyBridge]' in error
+                    and 'belongs in Core' in error
+                    for error in modules.check(root, package, catalog)
+                ))
+            with mock.patch.object(modules, 'added_swift_paths', return_value={
+                'Sources/RepoPrompt/Features/UI/AllowedView.swift'
+            }):
+                self.assertEqual(modules.check(root, package, catalog), [])
 
     def test_explicit_target_edges_and_actual_app_free_closure(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

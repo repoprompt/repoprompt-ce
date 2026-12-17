@@ -1346,5 +1346,23 @@
         "Sources/RepoPrompt/Infrastructure/MCP/ToolResultDTOs+GitAndWorktree.swift"
       ]
     }
+  },
+  "frozen_app_directories": {
+    "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks": {
+      "owner": "RepoPromptAgentRuntime",
+      "reason": "Session-link and oversight runtime logic belongs in RepoPromptAgentRuntime or RepoPromptDomainRuntime, not new RepoPromptApp bridge files."
+    },
+    "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex": {
+      "owner": "RepoPromptCodexProvider",
+      "reason": "New Codex provider runtime code belongs in RepoPromptCodexProvider, not legacy RepoPromptApp adapters."
+    },
+    "Sources/RepoPrompt/Infrastructure/MCP/Agent": {
+      "owner": "RepoPromptDomainRuntime",
+      "reason": "New MCP agent tool logic belongs in RepoPromptDomainRuntime or RepoPromptMCPToolOutput, not RepoPromptApp."
+    },
+    "Sources/RepoPrompt/Infrastructure/MCP/WindowTools": {
+      "owner": "RepoPromptDomainRuntime",
+      "reason": "New MCP tool logic belongs in RepoPromptDomainRuntime or RepoPromptMCPServer, not legacy WindowTools."
+    }
   }
 }
