@@ -1091,6 +1091,35 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertFalse(reopened.allowsWorkspaceVoiceDataSharing(deviceID: second.deviceID))
     }
 
+    func testPublishLiveStateChangesSkipsSnapshotWhenIdleFingerprintUnchanged() async throws {
+        let suiteName = "RemoteIrohSecurityTests.fingerprint.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempSessionURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-idle-fingerprint-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
+        let gateway = RemoteGatewayController(
+            pairingManager: makeManager(clock: TestClock(Date())),
+            defaults: defaults
+        )
+        gateway.configure(windowStatesManager: manager)
+
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+
+        // Second poll with identical state must skip rebuilding the full snapshot.
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+
+        // Mutating authorization invalidates the fingerprint and publishes the typed event.
+        gateway.defaultAuthority = .danger
+        await gateway.test_publishLiveStateChanges()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+        let events = await gateway.test_replayEvents(after: 0)
+        XCTAssertTrue(events.contains { $0.type == .authorizationChanged })
+    }
+
     func testVersionOneStoragePreservesPairingWhenAnotherAttemptIsCancelled() throws {
         struct Legacy: Encodable {
             let version = 1

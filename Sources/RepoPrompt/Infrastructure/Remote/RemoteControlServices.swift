@@ -555,26 +555,31 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
     private let contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)]
     private let windows: [WindowState]?
     private let revisionTracker: RemoteTranscriptRevisionTracker?
+    private let precomputedDiscoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]?
 
     init(
         agentMode: AgentModeViewModel,
         workspaceManager: WorkspaceManagerViewModel,
         windows: [WindowState]? = nil,
-        revisionTracker: RemoteTranscriptRevisionTracker? = nil
+        revisionTracker: RemoteTranscriptRevisionTracker? = nil,
+        precomputedDiscoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]? = nil
     ) {
         contexts = [(agentMode, workspaceManager)]
         self.windows = windows
         self.revisionTracker = revisionTracker
+        self.precomputedDiscoveryAgents = precomputedDiscoveryAgents
     }
 
     init(
         contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)],
         windows: [WindowState]? = nil,
-        revisionTracker: RemoteTranscriptRevisionTracker? = nil
+        revisionTracker: RemoteTranscriptRevisionTracker? = nil,
+        precomputedDiscoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]? = nil
     ) {
         self.contexts = contexts
         self.windows = windows
         self.revisionTracker = revisionTracker
+        self.precomputedDiscoveryAgents = precomputedDiscoveryAgents
     }
 
     func remoteSessions() async -> [RemoteSessionRecord] {
@@ -606,6 +611,11 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
 
     private func remoteSessions(bootstrapIDs: Set<UUID>?) async -> [RemoteSessionRecord] {
         var records: [UUID: RemoteSessionRecord] = [:]
+        var sharedDiscoveryAgents = precomputedDiscoveryAgents
+        var sharedDiscoveryLookups = sharedDiscoveryAgents.map(AgentModeViewModel.remoteDiscoveryModelLookups(from:))
+        let sharedSourceAvailability = contexts.first?.agentMode.agentAvailabilityContext
+        let sharedSourceAgents = contexts.first?.agentMode.availableAgents
+        let sharedSourceCodexModels = contexts.first?.agentMode.codexDynamicModels
         for context in contexts {
             let workspaceID = context.agentMode.sessionIndexOwner?.workspaceID
                 ?? context.workspaceManager.activeWorkspaceID
@@ -618,7 +628,24 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                 Array(index.values)
             }
             guard !entries.isEmpty else { continue }
-            let discoveryAgents = context.agentMode.remoteDiscoveryAgents()
+            let canReuseShared = context.agentMode.agentAvailabilityContext == sharedSourceAvailability
+                && context.agentMode.availableAgents == sharedSourceAgents
+                && context.agentMode.codexDynamicModels == sharedSourceCodexModels
+            let discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+            let discoveryLookups: [AgentProviderKind: AgentModeViewModel.RemoteDiscoveryModelLookup]
+            if canReuseShared, let existingAgents = sharedDiscoveryAgents, let existingLookups = sharedDiscoveryLookups {
+                discoveryAgents = existingAgents
+                discoveryLookups = existingLookups
+            } else {
+                let builtAgents = context.agentMode.remoteDiscoveryAgents()
+                let builtLookups = AgentModeViewModel.remoteDiscoveryModelLookups(from: builtAgents)
+                if canReuseShared {
+                    sharedDiscoveryAgents = builtAgents
+                    sharedDiscoveryLookups = builtLookups
+                }
+                discoveryAgents = builtAgents
+                discoveryLookups = builtLookups
+            }
             for entry in entries {
                 let live = Self.matchingLiveSession(
                     entryID: entry.id,
@@ -657,7 +684,8 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                     context.agentMode.mcpSessionSelectionCapabilities(
                         tabID: live.tabID,
                         sessionID: entry.id,
-                        discoveryAgents: discoveryAgents
+                        discoveryAgents: discoveryAgents,
+                        discoveryLookups: discoveryLookups
                     )
                 } else if bootstrapIDs == nil {
                     context.agentMode.mcpPersistedSessionSelectionCapabilities(
@@ -665,7 +693,8 @@ final class AgentModeRemoteSessionQueryService: SessionQueryService {
                         modelRaw: entry.agentModelRaw,
                         reasoningEffortRaw: entry.agentReasoningEffortRaw,
                         isMutable: Self.isConfigurationMutable(runState: runState),
-                        discoveryAgents: discoveryAgents
+                        discoveryAgents: discoveryAgents,
+                        discoveryLookups: discoveryLookups
                     )
                 } else {
                     nil
@@ -930,9 +959,14 @@ final class StaticRemoteCatalogService: WorkflowCatalogService {
 @MainActor
 final class DesktopRemoteCatalogService: WorkflowCatalogService {
     private let agentModes: [AgentModeViewModel]
+    private let precomputedDiscoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]?
 
-    init(agentModes: [AgentModeViewModel] = []) {
+    init(
+        agentModes: [AgentModeViewModel] = [],
+        precomputedDiscoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]? = nil
+    ) {
         self.agentModes = agentModes
+        self.precomputedDiscoveryAgents = precomputedDiscoveryAgents
     }
 
     static func workflowDescriptors(
@@ -966,7 +1000,8 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
         )
 
         if let source = agentModes.first {
-            let persistedDefault = source.remoteDefaultSelection()
+            let discoveryAgents = precomputedDiscoveryAgents ?? source.remoteDiscoveryAgents()
+            let persistedDefault = source.remoteDefaultSelection(discoveryAgents: discoveryAgents)
             let preferredDefault = RemoteAgentSelection(
                 agentID: persistedDefault.agentRaw,
                 modelID: persistedDefault.modelRaw,
@@ -974,7 +1009,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
             )
             let agents = Self.buildAgentDescriptors(
                 availableAgents: source.availableAgents,
-                discoveryForAgent: { source.remoteSelectableDiscoveryAgent(for: $0) }
+                discoveryForAgent: { discoveryAgents[$0] }
             )
             let resolvedDefault = Self.resolvedDefaultSelection(
                 preferredDefault,

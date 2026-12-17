@@ -140,6 +140,59 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
         )
     }
 
+    func testStandardDynamicModelStoreCacheInvalidatesOnDirectDefaultsMutation() throws {
+        let key = "CodexDynamicModelRecords"
+        let original = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(original, forKey: key) }
+
+        let first = remoteModel(id: "cache-probe-one", displayName: "One", isDefault: true)
+        CodexDynamicModelStore.save([first])
+        let revAfterSave = CodexDynamicModelStore.standardCacheRevision
+        XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-one"])
+        XCTAssertEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
+
+        let secondRecords = CodexDynamicModelStore.canonicalRecords(from: [
+            remoteModel(id: "cache-probe-two", displayName: "Two", isDefault: true)
+        ])
+        let encoded = try JSONEncoder().encode(secondRecords)
+        UserDefaults.standard.set(encoded, forKey: key)
+
+        XCTAssertNotEqual(CodexDynamicModelStore.standardCacheRevision, revAfterSave)
+        XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), ["cache-probe-two"])
+
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(CodexDynamicModelStore.load().isEmpty)
+    }
+
+    @MainActor
+    func testRemoteDiscoveryModelLookupMatchesDiscoveryModelEquivalently() {
+        let discoveryAgent = AgentModelCatalog.discoveryAgent(
+            .codexExec,
+            availability: .init(codexAvailable: true)
+        )
+        let lookup = AgentModeViewModel.RemoteDiscoveryModelLookup(
+            discoveryAgent: discoveryAgent,
+            codexCatalogRecords: CodexDynamicModelStore.load()
+        )
+
+        var queries = ["nonexistent-model", "default"]
+        if let first = discoveryAgent.models.first {
+            queries.append(first.id)
+            queries.append(first.id.uppercased())
+            queries.append("\(first.id)-high")
+            if let target = first.startTargets.first {
+                queries.append(target.modelRaw)
+            }
+        }
+        for query in queries {
+            XCTAssertEqual(
+                lookup.matching(query)?.id,
+                AgentModeViewModel.discoveryModel(matching: query, in: discoveryAgent)?.id,
+                "Mismatch for query \(query)"
+            )
+        }
+    }
+
     private func remoteModel(id: String, displayName: String, isDefault: Bool) -> CodexAppServerClient.RemoteModel {
         CodexAppServerClient.RemoteModel(
             id: id,

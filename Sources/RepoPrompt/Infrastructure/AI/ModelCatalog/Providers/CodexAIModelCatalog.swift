@@ -7,8 +7,40 @@ enum CodexDynamicModelStore {
     private static let cacheLock = NSLock()
     private static var cachedData: Data?
     private static var cachedRecords: [CodexDynamicModelRecord] = []
+    private static var standardDefaultsObserverInstalled = false
+    private static var standardCacheValid = false
+    private static var standardCachedData: Data?
+    private static var standardCachedRecords: [CodexDynamicModelRecord] = []
+    private static var standardCachedOptions: (locale: Locale, options: [CodexDynamicModelOption])?
+    private static var standardCacheRevisionValue: UInt64 = 0
     private static let optionsBudget = 1_048_576
     private static var cachedOptions: (data: Data, locale: Locale, options: [CodexDynamicModelOption])?
+
+    /// Monotonic revision bumped whenever `UserDefaults.standard` dynamic model records change.
+    static var standardCacheRevision: UInt64 {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        installStandardDefaultsObserverLocked()
+        return standardCacheRevisionValue
+    }
+
+    private static func installStandardDefaultsObserverLocked() {
+        guard !standardDefaultsObserverInstalled else { return }
+        standardDefaultsObserverInstalled = true
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: nil
+        ) { _ in
+            cacheLock.lock()
+            if standardCacheValid {
+                standardCacheValid = false
+                standardCachedOptions = nil
+                standardCacheRevisionValue &+= 1
+            }
+            cacheLock.unlock()
+        }
+    }
 
     static func canonicalRecords(from models: [CodexAppServerClient.RemoteModel]) -> [CodexDynamicModelRecord] {
         models
@@ -20,11 +52,35 @@ enum CodexDynamicModelStore {
         let records = canonicalRecords(from: models)
         guard let data = try? JSONEncoder().encode(records) else { return }
         defaults.set(data, forKey: storageKey)
+        if defaults === UserDefaults.standard {
+            cacheLock.lock()
+            installStandardDefaultsObserverLocked()
+            standardCachedData = data
+            standardCachedRecords = records
+            standardCachedOptions = nil
+            standardCacheValid = true
+            standardCacheRevisionValue &+= 1
+            cacheLock.unlock()
+        }
     }
 
     static func load(defaults: UserDefaults = .standard) -> [CodexDynamicModelRecord] {
         cacheLock.lock()
         defer { cacheLock.unlock() }
+        if defaults === UserDefaults.standard {
+            installStandardDefaultsObserverLocked()
+            if standardCacheValid {
+                return standardCachedRecords
+            }
+            let data = defaults.data(forKey: storageKey)
+            if data != standardCachedData {
+                standardCachedData = data
+                standardCachedOptions = nil
+                standardCachedRecords = data.flatMap { try? JSONDecoder().decode([CodexDynamicModelRecord].self, from: $0) } ?? []
+            }
+            standardCacheValid = true
+            return standardCachedRecords
+        }
         return records(for: defaults.data(forKey: storageKey))
     }
 
@@ -44,12 +100,34 @@ enum CodexDynamicModelStore {
 
     private static func modelOptions(defaults: UserDefaults, afterCapture: () -> Void) -> [CodexDynamicModelOption] {
         let locale = Locale.current
+        let isStandard = defaults === UserDefaults.standard
         cacheLock.lock()
-        let data = defaults.data(forKey: storageKey)
-        let input = records(for: data)
-        if let data, let cachedOptions, cachedOptions.data == data, cachedOptions.locale == locale {
-            cacheLock.unlock()
-            return cachedOptions.options
+        let data: Data?
+        let input: [CodexDynamicModelRecord]
+        if isStandard {
+            installStandardDefaultsObserverLocked()
+            if standardCacheValid, let cached = standardCachedOptions, cached.locale == locale {
+                cacheLock.unlock()
+                return cached.options
+            }
+            if !standardCacheValid {
+                let loadedData = defaults.data(forKey: storageKey)
+                if loadedData != standardCachedData {
+                    standardCachedData = loadedData
+                    standardCachedOptions = nil
+                    standardCachedRecords = loadedData.flatMap { try? JSONDecoder().decode([CodexDynamicModelRecord].self, from: $0) } ?? []
+                }
+                standardCacheValid = true
+            }
+            data = standardCachedData
+            input = standardCachedRecords
+        } else {
+            data = defaults.data(forKey: storageKey)
+            input = records(for: data)
+            if let data, let cachedOptions, cachedOptions.data == data, cachedOptions.locale == locale {
+                cacheLock.unlock()
+                return cachedOptions.options
+            }
         }
         cacheLock.unlock()
         afterCapture()
@@ -61,7 +139,11 @@ enum CodexDynamicModelStore {
         }
         guard estimatedBytes <= optionsBudget else { return result }
         cacheLock.lock()
-        if defaults.data(forKey: storageKey) == data, Locale.current == locale {
+        if isStandard {
+            if standardCacheValid, standardCachedData == data, Locale.current == locale {
+                standardCachedOptions = (locale, result)
+            }
+        } else if defaults.data(forKey: storageKey) == data, Locale.current == locale {
             cachedOptions = (data, locale, result)
         }
         cacheLock.unlock()
