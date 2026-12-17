@@ -2791,6 +2791,17 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let completedEvents = await gateway.test_replayEvents(after: waitingCursor)
         XCTAssertTrue(completedEvents.contains(where: { $0.type == .runCompleted }))
         XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+
+        let completedCursor = try XCTUnwrap(completedEvents.last?.sequence)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        session.originWorkflowDisplayName = "Workflow only"
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        await gateway.test_refreshBeforeRemoteRead()
+        let updates = await gateway.test_replayEvents(after: completedCursor)
+        XCTAssertTrue(updates.contains { event in
+            guard event.type == .sessionUpdated, case let .session(summary) = event.payload else { return false }
+            return summary.sessionID == sessionID && summary.workflow == "Workflow only"
+        })
     }
 
     @MainActor

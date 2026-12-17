@@ -140,6 +140,27 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
         )
     }
 
+    #if DEBUG
+        func testStandardOptionsCannotOverwriteANewerSaveDuringMapping() {
+            let key = "CodexDynamicModelRecords"
+            let original = UserDefaults.standard.object(forKey: key)
+            defer { UserDefaults.standard.set(original, forKey: key) }
+
+            let first = remoteModel(id: "cache-early", displayName: "Early", isDefault: true)
+            let newer = remoteModel(id: "cache-later", displayName: "Later", isDefault: true)
+            CodexDynamicModelStore.save([first])
+            let captured = CodexDynamicModelStore.test_modelOptions(defaults: .standard) {
+                CodexDynamicModelStore.save([newer])
+                _ = CodexDynamicModelStore.modelOptions()
+            }
+            XCTAssertTrue(captured.contains { $0.id == first.id })
+            XCTAssertEqual(CodexDynamicModelStore.load().map(\.id), [newer.id])
+            let current = CodexDynamicModelStore.modelOptions()
+            XCTAssertTrue(current.contains { $0.id == newer.id })
+            XCTAssertFalse(current.contains { $0.id == first.id })
+        }
+    #endif
+
     func testStandardDynamicModelStoreCacheInvalidatesOnDirectDefaultsMutation() throws {
         let key = "CodexDynamicModelRecords"
         let original = UserDefaults.standard.object(forKey: key)

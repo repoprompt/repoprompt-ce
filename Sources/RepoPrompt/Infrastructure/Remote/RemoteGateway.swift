@@ -3,9 +3,8 @@ import Combine
 import Foundation
 import OSLog
 import RepoPromptAgentRuntime
-import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
-import RepoPromptSettingsCore
 
 /// Opt-in Iroh gateway for the Remote control surface. The gateway is
 /// intentionally independent from the Unix-socket MCP server and talks to
@@ -94,12 +93,16 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var detachedObservationPublishTask: Task<Void, Never>?
     private var detachedSessionObservations: [ObjectIdentifier: AnyCancellable] = [:]
     private var liveStatePublisherGeneration: UInt64?
+    private var baselineReaders: [CheckedContinuation<Void, Never>] = []
     private var needsLiveStateRepublish = false
     private var pairingExpiryTask: Task<Void, Never>?
     private var lastPublishedSnapshot: RemoteSnapshot?
-    private var lastPublishedFingerprint: RemoteLiveStateFingerprint?
+    private var lastIdleInputs: IdlePollInputs?
+    private var deferredIdleRefresh = false
     #if DEBUG
         private(set) var test_snapshotBuildCount = 0
+        var test_beforeLiveSnapshot: (() async -> Void)?
+        var test_baselineReaderWaiting: (() -> Void)?
     #endif
 
     private lazy var requestRouter = RemoteGatewayRequestRouter(services: makeRoutingServices())
@@ -284,10 +287,11 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         detachedObservationPublishTask?.cancel()
         detachedObservationPublishTask = nil
         detachedSessionObservations.removeAll()
-        liveStatePublisherGeneration = nil
+        finishLivePublication()
         needsLiveStateRepublish = false
         lastPublishedSnapshot = nil
-        lastPublishedFingerprint = nil
+        lastIdleInputs = nil
+        deferredIdleRefresh = false
         irohGeneration &+= 1
         isStarting = false
         irohAdapter.stop()
@@ -422,7 +426,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 revokePairedDevice(id: deviceID)
             },
             snapshot: { [unowned self] in
-                await snapshot()
+                guard await refreshBeforeRemoteRead() else { return nil }
+                return await snapshot()
             },
             diagnostics: { [unowned self] deviceID in
                 await diagnostics(deviceID: deviceID)
@@ -469,7 +474,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 }
             },
             replay: { [unowned self] cursor in
-                await replayBuffer.replay(
+                guard await refreshBeforeRemoteRead() else { return .snapshotRequired }
+                return await replayBuffer.replay(
                     after: cursor,
                     desktopInstanceID: pairingManager.desktopInstanceID
                 )
@@ -529,6 +535,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
                 }
             },
             bootstrapSnapshot: { [unowned self] deviceID in
+                guard await refreshBeforeRemoteRead() else { return nil }
                 let result = await snapshot(bootstrap: true, deviceID: deviceID)
                 lastSnapshotAt = Date()
                 return result
@@ -655,217 +662,88 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         )
     }
 
-    private struct RemoteLiveStateFingerprint: Equatable {
-        struct WindowFingerprint: Equatable {
-            struct WorkspaceEntry: Equatable {
-                let id: UUID
-                let name: String
-                let lastUsed: Date?
-                let primaryRoot: String?
-                let isEphemeral: Bool
-                let activeAgentSessionIDs: [UUID]
-            }
+    /// Only a disconnected timer tick may defer the catalog and transcript work.
+    /// Preserve every input to run-state selection, including persisted owners
+    /// and the timestamps used to choose between multiple windows.
+    private struct IdlePollInputs: Equatable {
+        struct Run: Equatable {
+            let owner: ObjectIdentifier
+            let sessionID: UUID?
+            let state: AgentSessionRunState
+            let startedAt: Date?
 
-            struct SessionIndexEntry: Equatable {
-                let id: UUID
-                let tabID: UUID?
-                let parentSessionID: UUID?
-                let name: String
-                let savedAt: Date
-                let lastRunStateRaw: String?
-                let lastRunStartedAt: Date?
-                let agentKindRaw: String?
-                let agentModelRaw: String?
-                let agentReasoningEffortRaw: String?
-                let originWorkflowID: String?
-                let originWorkflowDisplayName: String?
-                let worktreeCount: Int
-                let mergeCount: Int
+            @MainActor
+            init(_ session: AgentTabSession) {
+                owner = ObjectIdentifier(session)
+                sessionID = session.activeAgentSessionID
+                state = session.runState
+                startedAt = session.activeAgentRunStartedAt
             }
-
-            struct LiveSessionEntry: Equatable {
-                let tabID: UUID
-                let activeAgentSessionID: UUID?
-                let runState: AgentSessionRunState
-                let activeAgentRunStartedAt: Date?
-                let runningStatusText: String?
-                let waitingPrompt: String?
-                let pendingInteraction: RemoteInteractionSummary?
-                let selectedAgent: AgentProviderKind
-                let selectedModelRaw: String
-                let selectedReasoningEffortRaw: String?
-                let selectedClaudeEffortRaw: String?
-                let originWorkflowID: String?
-                let originWorkflowDisplayName: String?
-                let lastRunStartedAt: Date?
-                let transcriptRevision: UInt64
-                let pendingHandoffProviderSwitchActive: Bool
-            }
-
-            let windowID: Int
-            let activeWorkspaceID: UUID?
-            let sessionIndexWorkspaceID: UUID?
-            let availableAgents: [AgentProviderKind]
-            let availability: AgentModelCatalog.AvailabilityContext
-            let codexDynamicModelIDs: [String]
-            let codexToolBindingRevision: Int
-            let workspaces: [WorkspaceEntry]
-            let sessionIndex: [SessionIndexEntry]
-            let liveSessions: [LiveSessionEntry]
         }
 
-        struct DetachedWriterFingerprint: Equatable {
-            let sessionID: UUID
-            let workspaceID: UUID
-            let tabID: UUID
-            let runState: AgentSessionRunState
-            let activeAgentRunStartedAt: Date?
-            let lastActivityAt: Date
-            let runningStatusText: String?
-            let waitingPrompt: String?
-            let pendingInteraction: RemoteInteractionSummary?
-            let selectedAgent: AgentProviderKind
-            let selectedModelRaw: String
-            let selectedReasoningEffortRaw: String?
-            let selectedClaudeEffortRaw: String?
-            let transcriptRevision: UInt64
-            let worktreeCount: Int
-            let mergeCount: Int
+        struct Window: Equatable {
+            let windowID: Int
+            let workspaceID: UUID?
+            let index: [UUID: AgentSessionIndexEntry]
+            let live: [UUID: Run]
         }
 
         let authorization: RemoteAuthorizationState
-        let workflows: [AgentWorkflowDefinition]
-        let featuredWorkflowIDs: [String]
-        let codexDynamicStoreRevision: UInt64
-        let modelRouterSettingsRevision: UInt64
-        let autoEffortSettingsRevision: UInt64
-        let autoWorkflowSettingsRevision: UInt64
-        let windows: [WindowFingerprint]
-        let detachedWriters: [DetachedWriterFingerprint]
-        let hasActiveRun: Bool
+        let windows: [Window]
+        let detached: [UUID: Run]
     }
 
-    private func captureLiveStateFingerprint(windows: [WindowState]) -> RemoteLiveStateFingerprint {
-        var hasActiveRun = false
-        let windowFingerprints: [RemoteLiveStateFingerprint.WindowFingerprint] = windows.map { window in
-            let wm = window.workspaceManager
-            let am = window.agentModeViewModel
-            let workspaceEntries = wm.workspaces.map { ws in
-                RemoteLiveStateFingerprint.WindowFingerprint.WorkspaceEntry(
-                    id: ws.id,
-                    name: ws.name,
-                    lastUsed: ws.lastUsed,
-                    primaryRoot: ws.repoPaths.first,
-                    isEphemeral: ws.isEphemeral,
-                    activeAgentSessionIDs: ws.composeTabs.compactMap(\.activeAgentSessionID)
-                )
-            }
-            let indexEntries = am.sessionIndex.values
-                .sorted { $0.id.uuidString < $1.id.uuidString }
-                .map { entry in
-                    RemoteLiveStateFingerprint.WindowFingerprint.SessionIndexEntry(
-                        id: entry.id,
-                        tabID: entry.tabID,
-                        parentSessionID: entry.parentSessionID,
-                        name: entry.name,
-                        savedAt: entry.savedAt,
-                        lastRunStateRaw: entry.lastRunStateRaw,
-                        lastRunStartedAt: entry.lastRunStartedAt,
-                        agentKindRaw: entry.agentKindRaw,
-                        agentModelRaw: entry.agentModelRaw,
-                        agentReasoningEffortRaw: entry.agentReasoningEffortRaw,
-                        originWorkflowID: entry.originWorkflowID,
-                        originWorkflowDisplayName: entry.originWorkflowDisplayName,
-                        worktreeCount: entry.worktreeBindingSummaries.count,
-                        mergeCount: entry.activeWorktreeMergeSummaries.count
-                    )
-                }
-            let liveEntries = am.sessions.values
-                .sorted { $0.tabID.uuidString < $1.tabID.uuidString }
-                .map { session in
-                    let runState = session.runState
-                    if RemoteAvailabilityController.requiresSleepAssertion(AgentModeRemoteSessionQueryService.mapRunState(runState)) {
-                        hasActiveRun = true
-                    }
-                    let rev = session.remoteTranscriptMutationRevision
-                        &+ UInt64(bitPattern: Int64(session.sourceItemsRevision))
-                    return RemoteLiveStateFingerprint.WindowFingerprint.LiveSessionEntry(
-                        tabID: session.tabID,
-                        activeAgentSessionID: session.activeAgentSessionID,
-                        runState: runState,
-                        activeAgentRunStartedAt: session.activeAgentRunStartedAt,
-                        runningStatusText: session.runningStatusText,
-                        waitingPrompt: session.waitingPrompt,
-                        pendingInteraction: AgentModeRemoteSessionQueryService.pendingInteraction(for: session, mcpRuntime: am.mcpRuntime),
-                        selectedAgent: session.selectedAgent,
-                        selectedModelRaw: session.selectedModelRaw,
-                        selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-                        selectedClaudeEffortRaw: session.selectedClaudeEffortRaw,
-                        originWorkflowID: session.originWorkflowID,
-                        originWorkflowDisplayName: session.originWorkflowDisplayName,
-                        lastRunStartedAt: session.lastRunStartedAt,
-                        transcriptRevision: rev,
-                        pendingHandoffProviderSwitchActive: session.pendingHandoff.providerSwitchDelivery != nil
-                    )
-                }
-            return RemoteLiveStateFingerprint.WindowFingerprint(
-                windowID: window.windowID,
-                activeWorkspaceID: wm.activeWorkspaceID,
-                sessionIndexWorkspaceID: am.sessionIndexOwner?.workspaceID,
-                availableAgents: am.availableAgents,
-                availability: am.agentAvailabilityContext,
-                codexDynamicModelIDs: am.codexDynamicModels.map(\.id),
-                codexToolBindingRevision: am.providerBindingService.topLevelSettingsControlsBinding(providerID: .codex).revision,
-                workspaces: workspaceEntries,
-                sessionIndex: indexEntries,
-                liveSessions: liveEntries
-            )
-        }
+    private var mayDeferIdlePoll: Bool {
+        irohDiagnostics.peers.isEmpty && pairingCode == nil && !availabilityController.preventsIdleSleepForActiveRun
+    }
 
-        let detached = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
-            .sorted { $0.sessionID.uuidString < $1.sessionID.uuidString }
-            .map { resolved in
-                let session = resolved.session
-                let runState = session.runState
-                if RemoteAvailabilityController.requiresSleepAssertion(AgentModeRemoteSessionQueryService.mapRunState(runState)) {
-                    hasActiveRun = true
-                }
-                let rev = session.remoteTranscriptMutationRevision
-                    &+ UInt64(bitPattern: Int64(session.sourceItemsRevision))
-                return RemoteLiveStateFingerprint.DetachedWriterFingerprint(
-                    sessionID: resolved.sessionID,
-                    workspaceID: resolved.workspaceID,
-                    tabID: session.tabID,
-                    runState: runState,
-                    activeAgentRunStartedAt: session.activeAgentRunStartedAt,
-                    lastActivityAt: session.lastActivityAt,
-                    runningStatusText: session.runningStatusText,
-                    waitingPrompt: session.waitingPrompt,
-                    pendingInteraction: AgentModeRemoteSessionQueryService.pendingInteraction(for: session, mcpRuntime: resolved.host.scope.mcp),
-                    selectedAgent: session.selectedAgent,
-                    selectedModelRaw: session.selectedModelRaw,
-                    selectedReasoningEffortRaw: session.selectedReasoningEffortRaw,
-                    selectedClaudeEffortRaw: session.selectedClaudeEffortRaw,
-                    transcriptRevision: rev,
-                    worktreeCount: session.worktreeBindings.count,
-                    mergeCount: session.worktreeMergeOperations.activeWorktreeMergeSummaries.count
-                )
-            }
-
-        let workflowStore = AgentWorkflowStore.shared
-        let settings = GlobalSettingsStore.shared
-        return RemoteLiveStateFingerprint(
+    private func idlePollInputs() -> IdlePollInputs {
+        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
+        let writers = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        return IdlePollInputs(
             authorization: authorizationState,
-            workflows: workflowStore.allWorkflows,
-            featuredWorkflowIDs: workflowStore.featuredWorkflowIDs,
-            codexDynamicStoreRevision: CodexDynamicModelStore.standardCacheRevision,
-            modelRouterSettingsRevision: settings.modelRouterSettingsRevision,
-            autoEffortSettingsRevision: settings.autoEffortSettingsRevision,
-            autoWorkflowSettingsRevision: settings.autoWorkflowSettingsRevision,
-            windows: windowFingerprints,
-            detachedWriters: detached,
-            hasActiveRun: hasActiveRun
+            windows: windows.map { window in
+                let agent = window.agentModeViewModel
+                return IdlePollInputs.Window(
+                    windowID: window.windowID,
+                    workspaceID: agent.sessionIndexOwner?.workspaceID ?? window.workspaceManager.activeWorkspaceID,
+                    index: agent.sessionIndex,
+                    live: agent.sessions.mapValues { IdlePollInputs.Run($0) }
+                )
+            },
+            detached: Dictionary(uniqueKeysWithValues: writers.map { ($0.sessionID, IdlePollInputs.Run($0.session)) })
         )
+    }
+
+    /// A peer can bootstrap or replay before the timer notices the connection.
+    /// Establish a full baseline first, and include changes deferred while offline.
+    private func refreshBeforeRemoteRead(bypassRunningCheck: Bool = false) async -> Bool {
+        let generation = irohGeneration
+        if lastPublishedSnapshot == nil || deferredIdleRefresh {
+            // A notification can coalesce behind an active publisher. A peer
+            // needs its baseline committed before returning a cursor.
+            if liveStatePublisherGeneration == generation {
+                await withCheckedContinuation { continuation in
+                    baselineReaders.append(continuation)
+                    #if DEBUG
+                        test_baselineReaderWaiting?()
+                    #endif
+                }
+            } else {
+                await publishLiveStateChanges(bypassRunningCheck: bypassRunningCheck)
+            }
+        }
+        return generation == irohGeneration && (bypassRunningCheck || isRunning)
+            && !Task.isCancelled && lastPublishedSnapshot != nil && !deferredIdleRefresh
+    }
+
+    private func finishLivePublication() {
+        liveStatePublisherGeneration = nil
+        let readers = baselineReaders
+        baselineReaders.removeAll()
+        for reader in readers {
+            reader.resume()
+        }
     }
 
     private func startEventPolling() {
@@ -873,14 +751,12 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         eventPollTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
-                let pollIntervalNanoseconds: UInt64 = (isPhoneConnected || availabilityController.preventsIdleSleepForActiveRun || pairingCode != nil)
-                    ? 1_000_000_000
-                    : 3_000_000_000
+                let pollIntervalNanoseconds: UInt64 = mayDeferIdlePoll ? 3_000_000_000 : 1_000_000_000
                 try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
                 guard !Task.isCancelled else { return }
                 refreshPairingStatus()
                 irohAdapter.refreshLiveness()
-                await publishLiveStateChanges()
+                await publishLiveStateChanges(timerPoll: true)
             }
         }
     }
@@ -889,7 +765,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     /// authoritative snapshot used by GET /snapshot. This keeps the gateway
     /// independent of individual Agent Mode runners while still making live
     /// state changes observable to a reconnecting phone.
-    private func publishLiveStateChanges(bypassRunningCheck: Bool = false) async {
+    private func publishLiveStateChanges(bypassRunningCheck: Bool = false, timerPoll: Bool = false) async {
         guard bypassRunningCheck || isRunning else { return }
         let generation = irohGeneration
         if liveStatePublisherGeneration == generation {
@@ -899,32 +775,40 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         liveStatePublisherGeneration = generation
         defer {
             if liveStatePublisherGeneration == generation {
-                liveStatePublisherGeneration = nil
+                finishLivePublication()
             }
         }
+        var mayDefer = timerPoll
         repeat {
             needsLiveStateRepublish = false
-            await publishLiveStateChangesPass(bypassRunningCheck: bypassRunningCheck)
+            await publishLiveStateChangesPass(bypassRunningCheck: bypassRunningCheck, timerPoll: mayDefer)
+            mayDefer = false
         } while generation == irohGeneration && needsLiveStateRepublish
             && (bypassRunningCheck || isRunning) && !Task.isCancelled
     }
 
-    private func publishLiveStateChangesPass(bypassRunningCheck: Bool) async {
+    private func publishLiveStateChangesPass(bypassRunningCheck: Bool, timerPoll: Bool) async {
         guard bypassRunningCheck || isRunning else { return }
         let generation = irohGeneration
         syncDetachedSessionObservations(bypassRunningCheck: bypassRunningCheck)
-        let windows = (windowStatesManager?.allWindows ?? []).filter { !$0.isClosing }
-        let currentFingerprint = captureLiveStateFingerprint(windows: windows)
-        if lastPublishedSnapshot != nil, lastPublishedFingerprint == currentFingerprint {
-            availabilityController.update(hasActiveRun: currentFingerprint.hasActiveRun)
+        let inputs = timerPoll && mayDeferIdlePoll ? idlePollInputs() : nil
+        if let inputs, inputs == lastIdleInputs, let previous = lastPublishedSnapshot {
+            // A live tab is not necessarily the indexed owner. Reuse the same
+            // authoritative sleep decision that the preceding projection made.
+            availabilityController.update(snapshot: previous)
+            deferredIdleRefresh = true
             return
         }
+        #if DEBUG
+            await test_beforeLiveSnapshot?()
+        #endif
         let current = await snapshot()
         guard generation == irohGeneration, !Task.isCancelled else { return }
         availabilityController.update(snapshot: current)
         guard let previous = lastPublishedSnapshot else {
             lastPublishedSnapshot = current
-            lastPublishedFingerprint = currentFingerprint
+            lastIdleInputs = inputs
+            deferredIdleRefresh = false
             return
         }
 
@@ -1041,7 +925,8 @@ final class RemoteGatewayController: NSObject, ObservableObject {
 
         guard generation == irohGeneration, !Task.isCancelled else { return }
         lastPublishedSnapshot = current
-        lastPublishedFingerprint = currentFingerprint
+        lastIdleInputs = inputs
+        deferredIdleRefresh = false
     }
 
     static func transcriptRevisionEvent(
@@ -1206,8 +1091,13 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             await snapshot(bootstrap: bootstrap)
         }
 
-        func test_publishLiveStateChanges() async {
-            await publishLiveStateChanges(bypassRunningCheck: true)
+        func test_publishLiveStateChanges(timerPoll: Bool = false) async {
+            await publishLiveStateChanges(bypassRunningCheck: true, timerPoll: timerPoll)
+        }
+
+        @discardableResult
+        func test_refreshBeforeRemoteRead() async -> Bool {
+            await refreshBeforeRemoteRead(bypassRunningCheck: true)
         }
 
         func test_replayEvents(after cursor: UInt64) async -> [RemoteEvent] {

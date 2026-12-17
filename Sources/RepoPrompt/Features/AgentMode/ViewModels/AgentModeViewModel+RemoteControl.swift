@@ -174,9 +174,9 @@ extension AgentModeViewModel {
     struct RemoteDiscoveryModelLookup {
         let discoveryAgent: AgentModelCatalog.DiscoveryAgent
         let allowedModelRawValues: [String]
-        private let byLowercasedID: [String: AgentModelCatalog.DiscoveryModel]
-        private let byLowercasedStartTarget: [String: AgentModelCatalog.DiscoveryModel]
-        private let byLowercasedCodexSlug: [String: AgentModelCatalog.DiscoveryModel]
+        private let byFoldedID: [String: AgentModelCatalog.DiscoveryModel]
+        private let byFoldedStartTarget: [String: AgentModelCatalog.DiscoveryModel]
+        private let byFoldedCodexSlug: [String: AgentModelCatalog.DiscoveryModel]
         private let codexCatalogRecords: [CodexDynamicModelRecord]
 
         init(
@@ -193,12 +193,12 @@ extension AgentModeViewModel {
                 : []
             self.codexCatalogRecords = records
             for model in discoveryAgent.models {
-                let idKey = model.id.lowercased()
+                let idKey = model.id.folding(options: .caseInsensitive, locale: nil)
                 if byID[idKey] == nil {
                     byID[idKey] = model
                 }
                 for target in model.startTargets {
-                    let targetKey = target.modelRaw.lowercased()
+                    let targetKey = target.modelRaw.folding(options: .caseInsensitive, locale: nil)
                     if byTarget[targetKey] == nil {
                         byTarget[targetKey] = model
                     }
@@ -210,37 +210,27 @@ extension AgentModeViewModel {
                     }
                 }
             }
-            byLowercasedID = byID
-            byLowercasedStartTarget = byTarget
-            byLowercasedCodexSlug = bySlug
+            byFoldedID = byID
+            byFoldedStartTarget = byTarget
+            byFoldedCodexSlug = bySlug
         }
 
         func matching(_ rawModel: String) -> AgentModelCatalog.DiscoveryModel? {
-            let lowered = rawModel.lowercased()
-            if let exact = byLowercasedID[lowered] {
+            let lowered = rawModel.folding(options: .caseInsensitive, locale: nil)
+            if let exact = byFoldedID[lowered] {
                 return exact
             }
-            if let targetMatch = byLowercasedStartTarget[lowered] {
+            if let targetMatch = byFoldedStartTarget[lowered] {
                 return targetMatch
             }
             guard discoveryAgent.agent == .codexExec else { return nil }
             let requestedSlug = Self.codexSlug(forModelRaw: rawModel, records: codexCatalogRecords)
-            return byLowercasedCodexSlug[requestedSlug]
+            return byFoldedCodexSlug[requestedSlug]
         }
 
         private static func codexSlug(forModelRaw rawModel: String, records: [CodexDynamicModelRecord]) -> String {
-            let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  trimmed.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
-            else {
-                return AgentModel.defaultModel.rawValue
-            }
-            let baseID = CodexServiceTierVariantCatalog.serviceTierAwareBaseID(
-                for: trimmed,
-                catalogRecords: { records }
-            )
-            let normalized = baseID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return normalized.isEmpty ? AgentModel.defaultModel.rawValue : normalized
+            CodexAgentToolPreferences.reasoningEffortPreferenceSlug(forModelRaw: rawModel, catalogRecords: { records })
+                .folding(options: .caseInsensitive, locale: nil)
         }
     }
 
@@ -335,7 +325,11 @@ extension AgentModeViewModel {
         isMutable: Bool
     ) -> AgentSessionSelectionCapabilities? {
         guard let discoveryAgent else { return nil }
-        let discoveryModel = discoveryLookup?.matching(modelRaw) ?? Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
+        let discoveryModel = if let discoveryLookup {
+            discoveryLookup.matching(modelRaw)
+        } else {
+            Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
+        }
         let efforts = discoveryModel?.remoteReasoningEfforts(for: discoveryAgent.agent).map(\.id) ?? []
         let selectionReason = isMutable ? nil : "Model and reasoning controls are locked in the current chat state."
         let allowedModels = discoveryLookup?.allowedModelRawValues ?? discoveryAgent.models.filter(\.available).map(\.id)
