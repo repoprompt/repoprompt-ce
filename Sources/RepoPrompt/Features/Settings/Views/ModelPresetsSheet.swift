@@ -686,7 +686,7 @@ struct ChatPresetSelectorButton: View {
                         .font(.system(size: 11))
                 }
                 Text(currentPresetName)
-                    .font(FontScalePreset.current.captionFont)
+                    .font(fontPreset.captionFont)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(minWidth: 45)

@@ -1,7 +1,8 @@
 import AppKit
 import Combine
 import Foundation
-import RepoPromptApp
+@testable import RepoPromptApp
+import SwiftUI
 import XCTest
 
 /// Pins the presentation scope of workspace approvals.
@@ -99,6 +100,51 @@ final class WorkspaceApprovalWindowScopeTests: XCTestCase {
         XCTAssertTrue(result.isApproved)
         XCTAssertNil(manager.pendingRequest)
         XCTAssertNil(manager.presentedTargetWindowID)
+    }
+
+    func testNewApprovalNotifiesThePresenterWhileNavigationIsOpen() async throws {
+        let manager = WorkspaceApprovalManager.shared
+        let clientID = "window-overlay-\(UUID().uuidString)"
+        try XCTSkipIf(manager.settings.shouldAutoApprove(operation: .addFolder, clientID: clientID))
+        let request = WorkspaceApprovalRequest(
+            clientID: clientID, operation: .addFolder, workspaceName: "Overlay",
+            workspaceID: UUID(), folderPath: "/tmp/workspace-approval-overlay", windowID: nil
+        )
+        let hud = AgentNavigationHUDViewModel()
+        hud.present(mode: .currentWindow) { mode, _ in
+            AgentNavigationHUDSnapshot(mode: mode, title: mode.title, items: [])
+        }
+        let notified = expectation(description: "The overlay displaced the HUD")
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: WorkspaceApprovalOverlayPresenter(windowID: unrelatedWindowID) {
+            hud.dismiss()
+            notified.fulfill()
+        })
+        window.contentView = host
+        defer {
+            manager.cancelPending(requestID: request.id)
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(hud.isPresented)
+        let pending = Task { await manager.requestApproval(for: request) }
+        try await waitUntilPresented(manager, requestID: request.id)
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [notified], timeout: 5)
+        XCTAssertFalse(hud.isPresented)
+        XCTAssertEqual(manager.presentedRequest(inWindowID: targetWindowID)?.id, request.id)
+        XCTAssertEqual(manager.presentedRequest(inWindowID: unrelatedWindowID)?.id, request.id)
+
+        manager.resolveApproval(requestID: request.id, respondingWindowID: unrelatedWindowID, allow: false)
+        let result = await pending.value
+        XCTAssertFalse(result.isApproved)
+        XCTAssertNil(manager.presentedRequest(inWindowID: unrelatedWindowID))
     }
 
     private func waitUntilPresented(_ manager: WorkspaceApprovalManager, requestID: UUID) async throws {

@@ -295,37 +295,47 @@ private struct MiniProgressRing: View {
     }
 }
 
+private extension AIChatMessage {
+    /// Restoring a transcript can reconstruct a message with the same ID and
+    /// revision. Preserve exact text for Markdown rendering and copying.
+    func matchesBubble(_ other: AIChatMessage) -> Bool {
+        self == other
+            && isUser == other.isUser
+            && isFinalized == other.isFinalized
+            && reasoningRevisionCount == other.reasoningRevisionCount
+            && promptTokens == other.promptTokens
+            && completionTokens == other.completionTokens
+            && modelName == other.modelName
+            && allowedFilePaths == other.allowedFilePaths
+            && fileAttachments == other.fileAttachments
+            && content.utf8.elementsEqual(other.content.utf8)
+            && reasoningContent.utf8.elementsEqual(other.reasoningContent.utf8)
+    }
+}
+
 struct MessageBubble: View, Equatable {
     let message: AIChatMessage
     let viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
     var oracleElapsedSeconds: Double?
-    var isSessionStreaming: Bool = false
-    var debugMode: Bool = false
+    let mutationSessionID: UUID?
+    let isSessionStreaming: Bool
+    let debugMode: Bool
     #if DEBUG
         var onBodyEvaluatedForTesting: (() -> Void)?
     #endif
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
-        lhs.message.id == rhs.message.id
-            && lhs.message.revisionCount == rhs.message.revisionCount
-            && lhs.message.isFinalized == rhs.message.isFinalized
-            && lhs.message.reasoningRevisionCount == rhs.message.reasoningRevisionCount
-            && lhs.message.promptTokens == rhs.message.promptTokens
-            && lhs.message.completionTokens == rhs.message.completionTokens
-            && lhs.message.modelName == rhs.message.modelName
-            && lhs.message.allowedFilePaths == rhs.message.allowedFilePaths
-            && lhs.message.fileAttachments.count == rhs.message.fileAttachments.count
-            && lhs.message.content == rhs.message.content
-            && lhs.message.reasoningContent == rhs.message.reasoningContent
+        lhs.viewModel === rhs.viewModel
+            && lhs.mutationSessionID == rhs.mutationSessionID
             && lhs.isLatestMessage == rhs.isLatestMessage
             && lhs.actionPolicy == rhs.actionPolicy
             && lhs.oracleElapsedSeconds == rhs.oracleElapsedSeconds
             && lhs.isSessionStreaming == rhs.isSessionStreaming
             && lhs.debugMode == rhs.debugMode
-            && ObjectIdentifier(lhs.viewModel) == ObjectIdentifier(rhs.viewModel)
+            && lhs.message.matchesBubble(rhs.message)
     }
 
     // Flags for hover states
@@ -358,11 +368,28 @@ struct MessageBubble: View, Equatable {
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
     }
 
+    private var canSubmitEdit: Bool {
+        mutationSessionID != nil && !isSessionStreaming
+            && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func submitEdit() {
+        guard canSubmitEdit, let mutationSessionID else { return }
+        let content = editedText
+        Task {
+            if await viewModel.editAndResendMessage(messageId: message.id, newContent: content, in: mutationSessionID),
+               editedText == content
+            {
+                isEditingMessage = false
+            }
+        }
+    }
+
     private var userBubble: some View {
         VStack(alignment: .trailing, spacing: 4) {
             // The user bubble content
             Group {
-                if isEditingMessage {
+                if isEditingMessage, mutationSessionID != nil {
                     // Edit mode: show text editor
                     VStack(alignment: .leading, spacing: 8) {
                         ZStack {
@@ -380,16 +407,10 @@ struct MessageBubble: View, Equatable {
                             .keyboardShortcut(.escape, modifiers: [])
                             .hidden()
 
-                            Button("") {
-                                if !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Task {
-                                        await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                        isEditingMessage = false
-                                    }
-                                }
-                            }
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .hidden()
+                            Button("", action: submitEdit)
+                                .disabled(!canSubmitEdit)
+                                .keyboardShortcut(.return, modifiers: .command)
+                                .hidden()
                         }
 
                         // Submit and Cancel buttons
@@ -406,12 +427,7 @@ struct MessageBubble: View, Equatable {
                             }
                             .buttonStyle(CustomButtonStyle())
 
-                            Button {
-                                Task {
-                                    await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                    isEditingMessage = false
-                                }
-                            } label: {
+                            Button(action: submitEdit) {
                                 HStack(spacing: 4) {
                                     Text("Submit")
                                     Text("⌘⏎")
@@ -419,7 +435,7 @@ struct MessageBubble: View, Equatable {
                                 }
                             }
                             .buttonStyle(CustomButtonStyle())
-                            .disabled(editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(!canSubmitEdit)
                         }
                     }
                 } else {
@@ -462,7 +478,7 @@ struct MessageBubble: View, Equatable {
                         showingDeleteConfirmation: $showingDeleteConfirmation
                     )
 
-                    if actionPolicy.allowsMutatingActions {
+                    if let mutationSessionID {
                         EditButtonOverlay(
                             isHoveringEdit: $isHoveringEdit,
                             isEditingMessage: $isEditingMessage,
@@ -473,6 +489,7 @@ struct MessageBubble: View, Equatable {
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: mutationSessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
@@ -528,23 +545,24 @@ struct MessageBubble: View, Equatable {
                         showingDeleteConfirmation: $showingDeleteConfirmation
                     )
 
-                    if actionPolicy.allowsMutatingActions {
+                    if let mutationSessionID {
                         ForkButtonOverlay(
                             message: message,
+                            sessionID: mutationSessionID,
                             viewModel: viewModel,
                             isHoveringFork: $isHoveringFork
                         )
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: mutationSessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
                         )
-
-                        if message.selectedFileCount > 0 {
-                            FileSelectionIndicator(message: message, viewModel: viewModel)
-                        }
+                    }
+                    if actionPolicy.allowsMutatingActions, message.selectedFileCount > 0 {
+                        FileSelectionIndicator(message: message, viewModel: viewModel)
                     }
 
                     if actionPolicy.showsTokenUsage {
@@ -583,13 +601,14 @@ struct MessageBubble: View, Equatable {
 /// Add the new ForkButtonOverlay struct
 private struct ForkButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID
     let viewModel: OracleViewModel
     @Binding var isHoveringFork: Bool
 
     var body: some View {
         Button(action: {
             Task {
-                await viewModel.forkChatSession(from: message.id)
+                await viewModel.forkChatSession(from: message.id, in: sessionID)
             }
         }) {
             Image(systemName: "arrow.triangle.branch") // Fork icon
@@ -667,6 +686,7 @@ private struct EditButtonOverlay: View {
 
 private struct DeleteButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID
     let viewModel: OracleViewModel
     @Binding var isHoveringDelete: Bool
     @Binding var showingConfirmation: Bool
@@ -679,7 +699,7 @@ private struct DeleteButtonOverlay: View {
                 Button(action: {
                     let id = message.id
                     Task {
-                        await viewModel.removeMessage(id)
+                        await viewModel.removeMessage(id, from: sessionID)
                     }
                 }) {
                     Image(systemName: "checkmark")

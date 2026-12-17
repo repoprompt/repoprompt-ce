@@ -10,7 +10,6 @@ import SwiftUI
 
 struct PermissionsSettingsView: View {
     @ObservedObject private var approvalManager = WorkspaceApprovalManager.shared
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var showResetConfirmation = false
 

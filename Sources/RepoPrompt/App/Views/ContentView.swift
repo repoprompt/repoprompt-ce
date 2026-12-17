@@ -29,7 +29,8 @@ struct ContentView: View {
     var body: some View {
         ContentRootShellView(
             viewModel: viewModel,
-            showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay
+            showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay,
+            onWorkspaceApproval: closeAllSheets
         )
         .toolbar {
             ContentViewToolbarContent(
@@ -104,50 +105,15 @@ struct ContentView: View {
                 closeAllSheets()
             }
         }
-        // Close all sheets when a workspace approval request comes in for this window.
-        // Isolated into a zero-layout observer so singleton approval updates never rebuild ContentView.
-        .background(
-            WorkspaceApprovalSheetDismissBridge(
-                windowID: viewModel.state.windowID,
-                onPresented: closeAllSheets
-            )
-        )
         .environmentObject(viewModel.workspaceManager)
     }
 
     private func closeAllSheets() {
+        guard showWorkspaceSetup || showCreatePresetSheet || showMCPStatusSheet else { return }
         withAnimation {
             showWorkspaceSetup = false
             showCreatePresetSheet = false
             showMCPStatusSheet = false
         }
-    }
-}
-
-private struct WorkspaceApprovalSheetDismissBridge: View {
-    let windowID: Int
-    let onPresented: () -> Void
-    @ObservedObject private var workspaceApprovalManager = WorkspaceApprovalManager.shared
-
-    /// Mirrors the shell's presentation scope so an approval targeted at another
-    /// window does not dismiss this window's sheets.
-    private var isWorkspaceApprovalPresentedHere: Bool {
-        workspaceApprovalManager.isApprovalOverlayVisible
-            && workspaceApprovalManager.pendingRequest != nil
-            && WorkspaceApprovalPresentationPolicy.shouldPresent(
-                targetWindowID: workspaceApprovalManager.presentedTargetWindowID,
-                inWindowID: windowID
-            )
-    }
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .onChange(of: isWorkspaceApprovalPresentedHere) { _, isPresented in
-                if isPresented {
-                    onPresented()
-                }
-            }
     }
 }

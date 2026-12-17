@@ -670,8 +670,7 @@ package struct MarkdownTextView: View, Equatable {
             lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
             lhs.preservesTrailingParagraphBreak == rhs.preservesTrailingParagraphBreak &&
             lhs.renderCadence == rhs.renderCadence &&
-            lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation &&
-            lhs.fontPreset.scaleFactor == rhs.fontPreset.scaleFactor
+            lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation
     }
 
     package var body: some View {

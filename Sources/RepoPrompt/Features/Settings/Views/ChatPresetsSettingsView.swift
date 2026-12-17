@@ -511,8 +511,6 @@ private struct StoredPromptChip: View {
     let onRemove: () -> Void
     let isReadOnly: Bool
 
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
     @State private var isHovering = false
     @State private var showPopover = false
     @State private var isPreviewHovering = false
@@ -598,7 +596,6 @@ private struct StoredPromptChip: View {
 /// Simple preview popover for stored prompts
 private struct StoredPromptPreview: View {
     let prompt: PromptViewModel.StoredPrompt
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

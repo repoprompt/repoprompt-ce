@@ -84,8 +84,7 @@ package struct SyntaxHighlightedCodeBlock: View, Equatable {
     package static func == (lhs: SyntaxHighlightedCodeBlock, rhs: SyntaxHighlightedCodeBlock) -> Bool {
         lhs.code == rhs.code &&
             lhs.language == rhs.language &&
-            lhs.allowInteraction == rhs.allowInteraction &&
-            lhs.fontPreset.scaleFactor == rhs.fontPreset.scaleFactor
+            lhs.allowInteraction == rhs.allowInteraction
     }
 
     package var body: some View {
