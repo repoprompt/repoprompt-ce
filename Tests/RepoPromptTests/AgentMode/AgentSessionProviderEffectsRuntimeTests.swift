@@ -386,6 +386,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
             testWorkspacePath: NSTemporaryDirectory(),
             codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
         )
+        viewModel.streamRuntime.claudeReasoningExtractionEnabled = true
         viewModel.streamRuntime.claudeReasoningStatusMinIntervalNanos = 0
         let session = AgentTabSession(tabID: UUID())
         session.selectedAgent = .claudeCode
@@ -393,20 +394,20 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         _ = session.setRunningStatus("Thinking", source: .reasoning)
         let deltas = ["First line\nInvest", "igating the ", "parser."]
         for delta in deltas {
-            XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(delta, session: session))
+            XCTAssertTrue(viewModel.streamRuntime.applyClaudeReasoningStatusDelta(delta, session: session))
         }
         let fullBlock = deltas.joined()
         XCTAssertEqual(session.claudeReasoningStatusBuffer, fullBlock)
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         // The translator can emit the complete multiline thinking block after its chunks.
-        XCTAssertFalse(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(fullBlock, session: session))
+        XCTAssertFalse(viewModel.streamRuntime.applyClaudeReasoningStatusDelta(fullBlock, session: session))
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         let oversizedDelta = String(repeating: "🧠", count: 4000) + "\nLatest "
-        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
+        XCTAssertTrue(viewModel.streamRuntime.applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
-        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta("bounded line", session: session))
+        XCTAssertTrue(viewModel.streamRuntime.applyClaudeReasoningStatusDelta("bounded line", session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer, String((oversizedDelta + "bounded line").suffix(4000)))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
         XCTAssertEqual(session.runningStatusText, "Latest bounded line")
@@ -436,19 +437,27 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         runtime.claudeReasoningStatusNowNanos = { nowNanos }
         let gate = TestReleaseFence(name: "claude reasoning throttle")
         defer { gate.release() }
-        runtime.claudeReasoningStatusFlushDelay = { await gate.enterAndWait() }
+        runtime.claudeReasoningStatusFlushDelay = { delay in
+            XCTAssertEqual(delay, 115_000_000)
+            await gate.enterAndWait()
+        }
+        runtime.claudeReasoningExtractionEnabled = true
+        let owner = try XCTUnwrap(session.activeRunOwnership)
+        let runID = try XCTUnwrap(session.runID)
+        func dispatch(_ text: String) async {
+            await runtime.handleStreamResult(
+                .init(type: "reasoning", text: text), session: session, runID: runID, runAttemptID: owner.attemptID
+            )
+        }
 
-        XCTAssertTrue(runtime.test_applyClaudeReasoningStatusDelta("Step 0", session: session))
+        await dispatch("Step 0")
         XCTAssertEqual(refreshes, 1)
         XCTAssertEqual(session.runningStatusText, "Step 0")
         XCTAssertNil(session.claudeReasoningStatusFlushTask)
 
         for i in 1 ..< 20 {
             nowNanos += 5_000_000
-            XCTAssertFalse(
-                runtime.test_applyClaudeReasoningStatusDelta("\nStep \(i)", session: session),
-                "Rapid reasoning deltas within the 120ms window must coalesce instead of refreshing per token"
-            )
+            await dispatch("\nStep \(i)")
         }
         XCTAssertEqual(refreshes, 1)
         let flushTask = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
@@ -462,6 +471,53 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
 
         XCTAssertEqual(refreshes, 2)
         XCTAssertEqual(session.runningStatusText, "Step 19")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testClearingReasoningDuringThrottleCannotPublishOrSuppressTheNextPreview() async throws {
+        let f = Fixture()
+        let runtime = f.scope.stream
+        let session = f.session
+        session.selectedAgent = .claudeCode
+        runtime.claudeReasoningExtractionEnabled = true
+        runtime.claudeReasoningStatusNowNanos = { 123 }
+        let gate = TestReleaseFence(name: "cancel pending preview")
+        defer { gate.release() }
+        runtime.claudeReasoningStatusFlushDelay = { _ in await gate.enterAndWait() }
+        _ = session.setRunningStatus("Thinking", source: .reasoning)
+        XCTAssertTrue(runtime.applyClaudeReasoningStatusDelta("First", session: session))
+        XCTAssertFalse(runtime.applyClaudeReasoningStatusDelta("\nStale", session: session))
+        let stale = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
+        guard await gate.waitUntilEntered() else { return XCTFail("Preview was never scheduled") }
+        session.clearClaudeReasoningStatus()
+        _ = session.setRunningStatus("Thinking", source: .reasoning)
+        XCTAssertTrue(runtime.applyClaudeReasoningStatusDelta("Next", session: session))
+        gate.release()
+        await stale.value
+        XCTAssertEqual(session.runningStatusText, "Next")
+        XCTAssertEqual(session.claudeReasoningStatusBuffer, "Next")
+        XCTAssertNil(session.claudeReasoningStatusFlushTask)
+    }
+
+    func testReasoningPreviewCannotCrossAnInPlaceBindingTransition() async throws {
+        let f = Fixture()
+        let session = f.session
+        let runtime = f.scope.stream
+        session.selectedAgent = .claudeCode
+        runtime.claudeReasoningExtractionEnabled = true
+        let gate = TestReleaseFence(name: "retired preview")
+        defer { gate.release() }
+        runtime.claudeReasoningStatusFlushDelay = { _ in await gate.enterAndWait() }
+        _ = session.setRunningStatus("Working", source: .transport)
+        XCTAssertFalse(runtime.applyClaudeReasoningStatusDelta("Retired", session: session))
+        let pending = try XCTUnwrap(session.claudeReasoningStatusFlushTask)
+        guard await gate.waitUntilEntered() else { return XCTFail("Preview was never scheduled") }
+        let generation = session.beginPersistentBindingTransition()
+        session.finishPersistentBindingTransition(generation: generation)
+        gate.release()
+        await pending.value
+        XCTAssertEqual(session.runningStatusText, "Working")
+        XCTAssertTrue(session.claudeReasoningStatusBuffer.isEmpty)
         XCTAssertNil(session.claudeReasoningStatusFlushTask)
     }
 

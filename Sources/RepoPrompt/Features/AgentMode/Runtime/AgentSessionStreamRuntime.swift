@@ -18,13 +18,15 @@ final class AgentSessionStreamRuntime {
     weak var codexCoordinator: CodexAgentModeCoordinator?
     var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 25_000_000) }
     var backgroundAssistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
-    var claudeReasoningStatusFlushDelay: () async throws -> Void = {
-        try await Task.sleep(nanoseconds: AgentSessionStreamRuntime.claudeReasoningStatusUpdateIntervalNanos)
-    }
+    var claudeReasoningStatusFlushDelay: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
 
     var claudeReasoningStatusNowNanos: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
     var claudeReasoningStatusMinIntervalNanos: UInt64 = AgentSessionStreamRuntime.claudeReasoningStatusUpdateIntervalNanos
-    private var claudeReasoningLastPublishUptimeNanos: [ObjectIdentifier: UInt64] = [:]
+    #if DEBUG
+        var claudeReasoningExtractionEnabled = ClaudeReasoningExtractionFeature.isEnabled
+    #else
+        private let claudeReasoningExtractionEnabled = ClaudeReasoningExtractionFeature.isEnabled
+    #endif
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -167,7 +169,6 @@ final class AgentSessionStreamRuntime {
             return false
         }
         if allowOverrideReasoning {
-            claudeReasoningLastPublishUptimeNanos.removeValue(forKey: ObjectIdentifier(session))
             session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         }
         return session.setRunningStatus(text, source: .transport)
@@ -175,18 +176,7 @@ final class AgentSessionStreamRuntime {
 
     @discardableResult
     func applyClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
-        guard ClaudeReasoningExtractionFeature.isEnabled else { return false }
-        return applyEnabledClaudeReasoningStatusDelta(delta, session: session)
-    }
-
-    #if DEBUG
-        /// Exercise the enabled path without changing the production feature flag.
-        func test_applyClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
-            applyEnabledClaudeReasoningStatusDelta(delta, session: session)
-        }
-    #endif
-
-    private func applyEnabledClaudeReasoningStatusDelta(_ delta: String, session: AgentTabSession) -> Bool {
+        guard claudeReasoningExtractionEnabled else { return false }
         guard session.selectedAgent.usesClaudeNativeRuntime else {
             Self.claudeReasoningDebug("drop delta for non-Claude-native agent tab=\(session.tabID.uuidString) selectedAgent=\(session.selectedAgent.rawValue)")
             return false
@@ -202,86 +192,65 @@ final class AgentSessionStreamRuntime {
             session.claudeReasoningStatusBuffer = String(session.claudeReasoningStatusBuffer.suffix(Self.claudeReasoningStatusBufferCharacterLimit))
             Self.claudeReasoningDebug("trimmed reasoning buffer tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count)")
         }
-        let sessionKey = ObjectIdentifier(session)
-        let nowNanos = claudeReasoningStatusNowNanos()
-        if session.runningStatusSource == .reasoning, session.claudeReasoningStatusFlushTask == nil {
-            let lastPublishNanos = claudeReasoningLastPublishUptimeNanos[sessionKey]
-            let elapsedEnough = lastPublishNanos.map {
-                nowNanos >= $0 && (nowNanos - $0) >= claudeReasoningStatusMinIntervalNanos
-            } ?? true
-            if elapsedEnough {
-                guard let preview = Self.claudeReasoningStatusPreview(from: session.claudeReasoningStatusBuffer) else {
-                    Self.claudeReasoningDebug("no displayable preview tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count)")
-                    return false
-                }
-                session.claudeReasoningStatusPendingText = nil
-                let changed = session.setRunningStatus(preview, source: .reasoning)
-                Self.claudeReasoningDebug("replace visible preview tab=\(session.tabID.uuidString) changed=\(changed) preview=\(Self.claudeReasoningDebugSnippet(preview))")
-                if changed {
-                    claudeReasoningLastPublishUptimeNanos[sessionKey] = nowNanos
-                    presentation.makeRunHooks().requestUIRefresh(session, false)
-                }
-                return changed
-            }
-        }
-        // Defer preview parsing until the coalesced flush fires so rapid token bursts do not
-        // re-parse the 4,000-character rolling buffer or force SwiftUI refreshes per token.
-        session.claudeReasoningStatusPendingText = ""
+        // A single pending task reads the latest bounded buffer. Do not build a second
+        // preview per token, even if the previous display string did not change.
         guard session.claudeReasoningStatusFlushTask == nil else { return false }
-        let binding = session.persistentSessionBindingIdentity
+        let now = claudeReasoningStatusNowNanos()
+        let interval = claudeReasoningStatusMinIntervalNanos
+        var delay = interval
+        if session.runningStatusSource == .reasoning {
+            if let last = session.claudeReasoningLastPreviewNanos {
+                let elapsed = now - min(last, now)
+                delay = interval - min(interval, elapsed)
+            } else {
+                delay = 0
+            }
+            if delay == 0 { return publishClaudeReasoningStatus(session) }
+        }
+
+        let binding = session.currentRestorationBindingToken
+        let attempt = session.activeRunAttemptID
         let capturedScope = scope
-        session.claudeReasoningStatusFlushTask = Task { [self, session, capturedScope] in
+        session.claudeReasoningStatusFlushTask = Task { [self, session, capturedScope, delay] in
             do {
-                try await claudeReasoningStatusFlushDelay()
+                try await claudeReasoningStatusFlushDelay(delay)
             } catch {
+                if !Task.isCancelled { session.claudeReasoningStatusFlushTask = nil }
                 return
             }
+            // A cancelled task no longer owns this slot. A new preview may already be queued.
             guard !Task.isCancelled else { return }
-            guard capturedScope?.sessions[session.tabID] === session,
-                  session.persistentSessionBindingIdentity == binding
-            else {
-                // This uncancelled task still owns the pending slot. Do not leave a completed
-                // task there to suppress every later preview after a binding transition.
-                session.claudeReasoningStatusPendingText = nil
-                session.claudeReasoningStatusFlushTask = nil
-                claudeReasoningLastPublishUptimeNanos.removeValue(forKey: sessionKey)
-                return
-            }
             session.claudeReasoningStatusFlushTask = nil
-            guard session.selectedAgent.usesClaudeNativeRuntime else {
-                session.claudeReasoningStatusPendingText = nil
-                Self.claudeReasoningDebug("flush dropped for non-Claude-native agent tab=\(session.tabID.uuidString) selectedAgent=\(session.selectedAgent.rawValue)")
+            guard capturedScope?.sessions[session.tabID] === session,
+                  session.currentRestorationBindingToken == binding,
+                  session.activeRunAttemptID == attempt,
+                  session.selectedAgent.usesClaudeNativeRuntime
+            else {
+                session.clearClaudeReasoningStatus(clearDisplayedStatus: false)
                 return
             }
-            guard session.claudeReasoningStatusPendingText != nil else {
-                Self.claudeReasoningDebug("flush found no pending text tab=\(session.tabID.uuidString)")
-                return
-            }
-            session.claudeReasoningStatusPendingText = nil
-            guard let preview = Self.claudeReasoningStatusPreview(from: session.claudeReasoningStatusBuffer) else {
-                Self.claudeReasoningDebug("flush found no displayable preview tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count)")
-                return
-            }
-            let changed = session.setRunningStatus(preview, source: .reasoning)
-            Self.claudeReasoningDebug("flush preview tab=\(session.tabID.uuidString) changed=\(changed) pending=\(Self.claudeReasoningDebugSnippet(preview)) statusAfter=\(session.runningStatusText ?? "nil") sourceAfter=\(String(describing: session.runningStatusSource))")
-            if changed {
-                claudeReasoningLastPublishUptimeNanos[sessionKey] = claudeReasoningStatusNowNanos()
-                presentation.makeRunHooks().requestUIRefresh(session, false)
-            }
+            _ = publishClaudeReasoningStatus(session)
         }
         return false
+    }
+
+    private func publishClaudeReasoningStatus(_ session: AgentTabSession) -> Bool {
+        session.claudeReasoningLastPreviewNanos = claudeReasoningStatusNowNanos()
+        guard let preview = Self.claudeReasoningStatusPreview(from: session.claudeReasoningStatusBuffer),
+              session.setRunningStatus(preview, source: .reasoning)
+        else { return false }
+        presentation.makeRunHooks().requestUIRefresh(session, false)
+        return true
     }
 
     @discardableResult
     func clearClaudeReasoningStatus(_ session: AgentTabSession) -> Bool {
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
-        claudeReasoningLastPublishUptimeNanos.removeValue(forKey: ObjectIdentifier(session))
         let shouldLog = !session.claudeReasoningStatusBuffer.isEmpty
-            || session.claudeReasoningStatusPendingText != nil
             || session.claudeReasoningStatusFlushTask != nil
             || session.runningStatusSource == .reasoning
         if shouldLog {
-            Self.claudeReasoningDebug("clear status tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count) pending=\(session.claudeReasoningStatusPendingText ?? "nil") source=\(String(describing: session.runningStatusSource))")
+            Self.claudeReasoningDebug("clear status tab=\(session.tabID.uuidString) bufferLen=\(session.claudeReasoningStatusBuffer.count) pending=\(session.claudeReasoningStatusFlushTask != nil) source=\(String(describing: session.runningStatusSource))")
         }
         let changed = session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         if shouldLog {
@@ -381,7 +350,7 @@ final class AgentSessionStreamRuntime {
             shouldUpdateBindings = true
 
         case "reasoning":
-            guard ClaudeReasoningExtractionFeature.isEnabled else { break }
+            guard claudeReasoningExtractionEnabled else { break }
             // Claude provider-internal reasoning/thinking traces update only the
             // transient running-status row. They are intentionally never added to
             // the persisted chat transcript.
@@ -389,7 +358,7 @@ final class AgentSessionStreamRuntime {
             if session.selectedAgent.usesClaudeNativeRuntime,
                let reasoning = result.reasoning ?? result.text
             {
-                shouldUpdateBindings = applyClaudeReasoningStatusDelta(reasoning, session: session) || shouldUpdateBindings
+                applyClaudeReasoningStatusDelta(reasoning, session: session)
             } else {
                 Self.claudeReasoningDebug("reasoning result ignored tab=\(session.tabID.uuidString) usesClaudeNative=\(session.selectedAgent.usesClaudeNativeRuntime)")
             }

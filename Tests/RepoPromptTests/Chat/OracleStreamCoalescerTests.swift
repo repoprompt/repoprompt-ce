@@ -60,6 +60,17 @@ final class OracleStreamCoalescerTests: XCTestCase {
         XCTAssertEqual(backgroundFlushes, 2, "Background session should only flush on first text token and final flush within 250ms")
     }
 
+    func testTrailingFlushUsesTheRemainingIntervalAfterSwitchingToTheForeground() {
+        var coalescer = OracleStreamCoalescer(activeIntervalNanos: 33, backgroundIntervalNanos: 250)
+        coalescer.append(delta: "one", reasoningDelta: nil)
+        _ = coalescer.takeFlushSnapshot(nowNanos: 100)
+        coalescer.append(delta: "two", reasoningDelta: nil)
+        XCTAssertEqual(coalescer.remainingDelayNanos(nowNanos: 130, isActiveSession: false), 220)
+        XCTAssertEqual(coalescer.remainingDelayNanos(nowNanos: 130, isActiveSession: true), 3)
+        XCTAssertEqual(coalescer.remainingDelayNanos(nowNanos: 134, isActiveSession: true), 0)
+        XCTAssertEqual(coalescer.takeFlushSnapshot(nowNanos: 134)?.content, "onetwo")
+    }
+
     func testReasoningNormalizationRunsOnlyWhenReasoningDeltaArrives() {
         var coalescer = OracleStreamCoalescer(
             activeIntervalNanos: 33_000_000,

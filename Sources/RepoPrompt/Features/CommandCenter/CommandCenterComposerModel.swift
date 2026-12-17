@@ -3,6 +3,7 @@ import Combine
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// CC owns presentation/drafts only. The selected canonical runtime remains the sole writer.
@@ -19,16 +20,43 @@ final class CommandCenterComposerModel: ObservableObject {
         var workflow: AgentWorkflowDefinition?
     }
 
+    /// The pane retains action closures. A reload can replace their writer without
+    /// changing either the selected session UUID or the tab.
+    private struct ActionIdentity: Hashable {
+        let target: CommandCenterTarget
+        let chosenWindowID: Int?
+        let destination: ObjectIdentifier?
+        let catalog: ObjectIdentifier?
+        let session: ObjectIdentifier?
+        let incarnation: UUID?
+        let binding: AgentSessionRestorationBindingToken?
+    }
+
+    private var actionIdentity: ActionIdentity {
+        ActionIdentity(
+            target: target,
+            chosenWindowID: chosenWindowID,
+            destination: window.map(ObjectIdentifier.init),
+            catalog: catalogDonor.map(ObjectIdentifier.init),
+            session: runtimeOwner.map { ObjectIdentifier($0.session) },
+            incarnation: runtimeOwner?.writer.identity.incarnationID,
+            binding: runtimeOwner?.binding
+        )
+    }
+
     private struct ChromeState: Equatable {
         var hasWorkspaceResources = false
         var isUnavailableSession = false
-        var chosenWindowID: Int?
-        var catalogDonorWindowID: Int?
+        var presentationID: UUID?
+        var actions: ActionIdentity?
     }
 
     @Published private(set) var target: CommandCenterTarget
     private(set) var props = AgentComposerProps.empty
-    @Published private(set) var presentationID: UUID?
+    var presentationID: UUID? {
+        props.currentTabID
+    }
+
     @Published private(set) var notice: String?
     private(set) var draftText = ""
     @Published private(set) var destinations: [Int] = []
@@ -81,15 +109,11 @@ final class CommandCenterComposerModel: ObservableObject {
     }
 
     private func syncPublishedPresentationState() {
-        let nextPresentationID = props.currentTabID
-        if presentationID != nextPresentationID {
-            presentationID = nextPresentationID
-        }
         let nextChromeState = ChromeState(
             hasWorkspaceResources: hasWorkspaceResources,
             isUnavailableSession: isUnavailableSession,
-            chosenWindowID: chosenWindowID,
-            catalogDonorWindowID: catalogDonor?.windowID
+            presentationID: presentationID,
+            actions: actionIdentity
         )
         if chromeState != nextChromeState {
             chromeState = nextChromeState
@@ -132,6 +156,8 @@ final class CommandCenterComposerModel: ObservableObject {
         runtimeOwner = nil
         window = nil
         props = .empty
+        composerUI.update(.empty)
+        statusPillsUI.update(.empty)
         syncPublishedPresentationState()
     }
 
@@ -145,7 +171,6 @@ final class CommandCenterComposerModel: ObservableObject {
         }
         bindOwner()
         refresh()
-        syncPublishedPresentationState()
     }
 
     /// A user-selected saved row may finish loading later. A created session already holds its
@@ -267,7 +292,6 @@ final class CommandCenterComposerModel: ObservableObject {
         guard !isSending, case let .draft(_, draftID) = target else { return }
         drafts[draftID]?.windowID = id
         refresh()
-        syncPublishedPresentationState()
     }
 
     private func bindOwner() {
@@ -380,7 +404,7 @@ final class CommandCenterComposerModel: ObservableObject {
         let receipt = await coordinator.send(
             target: captured,
             text: text,
-            windowID: draft?.windowID,
+            windowID: draft.flatMap { $0.windowID ?? window?.windowID },
             selection: draft?.selection,
             attachments: urls,
             openIfNeeded: true, draftConfiguration: draft.map(draftState)
@@ -456,10 +480,13 @@ final class CommandCenterComposerModel: ObservableObject {
 
     func actions() -> AgentComposerActions {
         let captured = target
-        let localCurrent: () -> Bool = { [weak self] in self?.target == captured && GlobalSettingsStore.shared.experimentalCommandCenter() }
+        let identity = actionIdentity
+        let localCurrent: () -> Bool = { [weak self] in
+            self?.isActive == true && self?.target == captured && GlobalSettingsStore.shared.experimentalCommandCenter()
+        }
         if let owner = runtimeOwner {
             let source = CommandCenterConversationHost.source(for: owner)
-            return .make(
+            var actions = AgentComposerActions.make(
                 vm: owner.location.window.agentModeViewModel,
                 subject: .tab(owner.session.tabID),
                 composerUI: composerUI,
@@ -468,9 +495,11 @@ final class CommandCenterComposerModel: ObservableObject {
                 openInWorkspace: { [weak self] in self?.openInWorkspace?() },
                 reportFailure: { [weak self] in self?.notice = $0 }
             )
+            actions.presentationIdentity = AnyHashable(identity)
+            return actions
         }
         return .draft(
-            props: props, donor: catalogDonor?.agentModeViewModel,
+            composerUI: composerUI, donor: catalogDonor?.agentModeViewModel,
             isCurrent: localCurrent,
             store: { [weak self] text in self?.storeLocalDraftText(text) },
             load: { [weak self] in self?.draftText ?? "" },
@@ -489,10 +518,13 @@ final class CommandCenterComposerModel: ObservableObject {
             },
             notify: { [weak self] in self?.notice = $0 },
             open: { [weak self] in self?.openInWorkspace?() },
-            send: { [weak self] in guard let self else { return .blocked(message: "Composer closed") }
+            send: { [weak self] in
+                guard let self, case .draft = captured, localCurrent(), actionIdentity == identity else {
+                    return .blocked(message: "The selected composer changed. Try again.")
+                }
                 return await send($0)
             },
-            sendTitle: destinations.isEmpty ? "Open & Send" : "Send Message (Return)", presentationIdentity: AnyHashable(captured)
+            sendTitle: destinations.isEmpty ? "Open & Send" : "Send Message (Return)", presentationIdentity: AnyHashable(identity)
         )
     }
 

@@ -457,18 +457,21 @@ extension OracleViewModel {
                     self.setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: streamID)
                 }
 
-                let streamSession = OracleStreamCoalescerSession { snapshot, coalescer in
+                let streamSession = OracleStreamCoalescerSession { snapshot, stream in
                     guard canPublish() else { return }
                     self.ephemeralState.setReasoningContent(snapshot.reasoning, for: aiResponseId)
                     self.withSessionMessages(targetSessionID) { msgs in
-                        if let idx = coalescer.resolveMessageIndex(in: msgs, id: aiResponseId) {
+                        if let idx = stream.coalescer.resolveMessageIndex(in: msgs, id: aiResponseId) {
                             msgs[idx].updateContent(snapshot.content)
                             msgs[idx].updateReasoningContent(snapshot.reasoning)
                         }
                     }
                     onProgress?(snapshot.content, snapshot.reasoning.isEmpty ? nil : snapshot.reasoning)
                 }
-                defer { streamSession.cancel() }
+                self.physicalOracleWork[aiResponseId]?.bufferedOutput = streamSession
+                // A throwing stream never reaches the normal end-of-stream flush. Publish
+                // accepted deltas before error handling reads the transcript, while still owned.
+                defer { streamSession.flushNow() }
 
                 var latestTokenInfo = ChatTokenInfo()
                 var incompleteProviderReason: String?
@@ -510,8 +513,6 @@ extension OracleViewModel {
                         providerCleanupHandle = cleanupHandle
                     }
 
-                    streamSession.coalescer.append(delta: delta, reasoningDelta: reasoningDelta)
-
                     if canPublish() {
                         let sawText = !delta.isEmpty
                         let now = self.streamWatchdogNow
@@ -522,15 +523,13 @@ extension OracleViewModel {
                                 self.hasSeenNonReasoningText.insert(aiResponseId)
                                 self.lastTextStreamActivityAt[aiResponseId] = now
                             }
-                            #if DEBUG
-                                let hasTestObserver = self.streamOutputObservedForTesting != nil
-                            #else
-                                let hasTestObserver = false
-                            #endif
+                            streamSession.coalescer.append(delta: delta, reasoningDelta: reasoningDelta)
+                            // Supervised lanes revoke publication synchronously at their deadline.
+                            // Their last admitted output must already be in the saved transcript.
                             streamSession.flushOrSchedule(
                                 isActiveSession: self.currentSessionID == targetSessionID,
                                 sawText: sawText,
-                                forceImmediate: isStreamFinalized || hasTestObserver
+                                forceImmediate: isStreamFinalized || contextBuilderScope != nil
                             )
                             #if DEBUG
                                 self.streamOutputObservedForTesting?(aiResponseId, output)
@@ -540,7 +539,6 @@ extension OracleViewModel {
 
                     if isStreamFinalized {
                         didFinalize = true
-                        latestTokenInfo = tokenInfo
                         break
                     }
                 }
@@ -740,6 +738,8 @@ extension OracleViewModel {
         if messageStore[sessionID]?.first(where: { $0.id == aiResponseId })?.isFinalized == true {
             return
         }
+        // A watchdog can begin finalization before the producer exits.
+        physicalOracleWork[aiResponseId]?.bufferedOutput?.flushNow()
         finalizingAIResponses.insert(aiResponseId)
         emitMessageLifecycleActivity(.finalizationStarted, for: aiResponseId)
         defer { finalizingAIResponses.remove(aiResponseId) }
@@ -1150,7 +1150,11 @@ extension OracleViewModel {
         }
         if let qid, !ownsPhysicalOracleTurn(queryID: qid, sessionID: sessionID) { return }
 
-        if let qid { physicalOracleWork[qid]?.producer.cancel() }
+        if let qid, let work = physicalOracleWork[qid] {
+            // Group callers also retain onProgress when they skip parsing and saving.
+            work.bufferedOutput?.flushNow()
+            work.producer.cancel()
+        }
         if cleanupOwnerIsCurrent?() != false {
             clearSessionStreaming(sessionID)
             clearMCPSessionUIState(for: sessionID)
@@ -1541,8 +1545,11 @@ struct OracleStreamCoalescer {
         }
     }
 
-    func flushIntervalNanos(isActiveSession: Bool) -> UInt64 {
-        isActiveSession ? activeIntervalNanos : backgroundIntervalNanos
+    func remainingDelayNanos(nowNanos: UInt64, isActiveSession: Bool) -> UInt64 {
+        guard let lastFlushUptimeNanos else { return 0 }
+        let interval = isActiveSession ? activeIntervalNanos : backgroundIntervalNanos
+        let elapsed = nowNanos - min(nowNanos, lastFlushUptimeNanos)
+        return interval - min(interval, elapsed)
     }
 
     func shouldFlushNow(
@@ -1554,9 +1561,7 @@ struct OracleStreamCoalescer {
         guard hasPendingChanges else { return false }
         if forceImmediate { return true }
         if sawText, !hasPublishedFirstText { return true }
-        guard let lastFlushUptimeNanos else { return true }
-        let interval = flushIntervalNanos(isActiveSession: isActiveSession)
-        return nowNanos >= lastFlushUptimeNanos && (nowNanos - lastFlushUptimeNanos) >= interval
+        return remainingDelayNanos(nowNanos: nowNanos, isActiveSession: isActiveSession) == 0
     }
 
     mutating func takeFlushSnapshot(nowNanos: UInt64) -> FlushSnapshot? {
@@ -1588,24 +1593,20 @@ struct OracleStreamCoalescer {
 }
 
 @MainActor
-private final class OracleStreamCoalescerSession {
+final class OracleStreamCoalescerSession {
     var coalescer = OracleStreamCoalescer()
-    private var trailingFlushTask: Task<Void, Never>?
-    private let publish: @MainActor (OracleStreamCoalescer.FlushSnapshot, inout OracleStreamCoalescer) -> Void
+    private var trailingFlush: (deadline: UInt64, task: Task<Void, Never>)?
+    private let publish: @MainActor (OracleStreamCoalescer.FlushSnapshot, OracleStreamCoalescerSession) -> Void
 
-    init(publish: @escaping @MainActor (OracleStreamCoalescer.FlushSnapshot, inout OracleStreamCoalescer) -> Void) {
+    init(publish: @escaping @MainActor (OracleStreamCoalescer.FlushSnapshot, OracleStreamCoalescerSession) -> Void) {
         self.publish = publish
     }
 
-    func cancel() {
-        trailingFlushTask?.cancel()
-        trailingFlushTask = nil
-    }
-
     func flushNow(nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) {
-        cancel()
+        trailingFlush?.task.cancel()
+        trailingFlush = nil
         guard let snapshot = coalescer.takeFlushSnapshot(nowNanos: nowNanos) else { return }
-        publish(snapshot, &coalescer)
+        publish(snapshot, self)
     }
 
     func flushOrSchedule(isActiveSession: Bool, sawText: Bool, forceImmediate: Bool) {
@@ -1617,17 +1618,23 @@ private final class OracleStreamCoalescerSession {
             forceImmediate: forceImmediate
         ) {
             flushNow(nowNanos: nowNanos)
-        } else if coalescer.hasPendingFlush, trailingFlushTask == nil {
-            let delayNanos = coalescer.flushIntervalNanos(isActiveSession: isActiveSession)
-            trailingFlushTask = Task { [weak self] in
-                do {
-                    try await Task.sleep(nanoseconds: delayNanos)
-                } catch {
-                    return
+        } else if coalescer.hasPendingFlush {
+            let deadline = nowNanos + coalescer.remainingDelayNanos(nowNanos: nowNanos, isActiveSession: isActiveSession)
+            if let trailingFlush, trailingFlush.deadline <= deadline { return }
+            trailingFlush?.task.cancel()
+            let task = Task { [weak self] in
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now < deadline {
+                    do {
+                        try await Task.sleep(nanoseconds: deadline - now)
+                    } catch {
+                        return
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 self?.flushNow()
             }
+            trailingFlush = (deadline, task)
         }
     }
 }

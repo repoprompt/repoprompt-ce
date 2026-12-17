@@ -339,6 +339,7 @@ private struct CommandCenterSidebarColumn: View {
             .contextMenu {
                 Button("Open in workspace") { onNavigate(row.workspaceID, row) }
                 Button("Reload conversation") {
+                    selected = row.id
                     conversation.select(row)
                     composer.selectSession(row.id)
                 }
