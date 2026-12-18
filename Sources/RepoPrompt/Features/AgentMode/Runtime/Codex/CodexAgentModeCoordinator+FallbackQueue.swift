@@ -45,6 +45,11 @@ extension CodexAgentModeCoordinator {
         {
             return .queuedFallback(queueID: submission.queueID, reason: reason)
         }
+        if case let .mcp(attemptID) = submission.origin,
+           !session.codexSteerAckTracker.canDispatch(attemptID: attemptID)
+        {
+            return .cancelled
+        }
         if var attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching
         {

@@ -1771,10 +1771,18 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(followUp.didSend, "Plain local input must steer an active Computer Use operation")
         XCTAssertEqual(controller.startedTurnCount, 1)
         XCTAssertEqual(controller.steeredTexts, ["continue locally"])
-        for nonLocal in [nil, context(false), context(true, origin: .mcp(attemptID: UUID()))] {
+        // This direct coordinator call bypasses the producer that normally claims MCP dispatch.
+        let tracker = session.codexSteerAckTracker
+        let attempt = tracker.beginAttempt()
+        tracker.authorizeDispatch(attemptID: attempt)
+        let authorized = await tracker.awaitDispatchAuthorization(attemptID: attempt)
+        XCTAssertTrue(authorized)
+        for nonLocal in [nil, context(false), context(true, origin: .mcp(attemptID: attempt))] {
             let result = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "untrusted input", attachments: [], fallbackContext: nonLocal)
             XCTAssertTrue(result.didSend, "Local consent authorizes remote turns in the armed chat")
         }
+        let receipt = await tracker.awaitTerminalState(attemptID: attempt)
+        XCTAssertEqual(receipt, .steerAccepted)
         XCTAssertEqual(controller.steeredTexts, ["continue locally", "untrusted input", "untrusted input", "untrusted input"])
         XCTAssertEqual(controller.startedTurnCount, 1)
         XCTAssertEqual(session.codexControllerFeatureState?.computerUseEnabled, true)

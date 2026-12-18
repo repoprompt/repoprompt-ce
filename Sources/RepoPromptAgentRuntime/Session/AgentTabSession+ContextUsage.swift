@@ -1,7 +1,6 @@
 import Foundation
 import RepoPromptDomainRuntime
 
-@MainActor
 package extension AgentTabSession {
     typealias ProviderSwitchContextSnapshot = AgentProviderSwitchContextSnapshot
     typealias WithdrawnContextCountVouch = AgentWithdrawnContextCountVouch

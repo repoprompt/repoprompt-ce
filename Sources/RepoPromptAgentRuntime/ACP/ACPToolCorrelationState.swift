@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -12,23 +13,26 @@ package enum ACPToolObservationSource: Equatable {
 /// Tracks tracker vs. provider invocation IDs, tracker-to-provider aliases, sparse provider placeholders,
 /// and Antigravity `self_noop` qualification/accounting so duplicate tool cards are avoided without
 /// coupling correlation logic to `AgentModeViewModel` or UI presentation state.
-@MainActor
-package final class ACPToolCorrelationState {
-    private var trackerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-    private var providerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-    private var providerInvocationByTrackerInvocationIDByTabID: [UUID: [UUID: UUID]] = [:]
-    private var providerPlaceholderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-    private var qualifiedAntigravitySelfNoopIDsByTabID: [UUID: Set<UUID>] = [:]
-    private var accountedAntigravitySelfNoopRowIDsByTabID: [UUID: Set<UUID>] = [:]
+package final class ACPToolCorrelationState: Sendable {
+    private struct State {
+        var trackerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
+        var providerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
+        var providerInvocationByTrackerInvocationIDByTabID: [UUID: [UUID: UUID]] = [:]
+        var providerPlaceholderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
+        var qualifiedAntigravitySelfNoopIDsByTabID: [UUID: Set<UUID>] = [:]
+        var accountedAntigravitySelfNoopRowIDsByTabID: [UUID: Set<UUID>] = [:]
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
 
     package func recordTrackerInvocation(_ invocationID: UUID, tabID: UUID) {
-        trackerInvocationIDsByTabID[tabID, default: []].insert(invocationID)
+        state.withLock { _ = $0.trackerInvocationIDsByTabID[tabID, default: []].insert(invocationID) }
     }
 
     package func recordProviderInvocationSeen(_ invocationID: UUID, tabID: UUID) {
-        providerInvocationIDsByTabID[tabID, default: []].insert(invocationID)
+        state.withLock { _ = $0.providerInvocationIDsByTabID[tabID, default: []].insert(invocationID) }
     }
 
     package func recordProviderInvocation(
@@ -36,16 +40,18 @@ package final class ACPToolCorrelationState {
         forTrackerInvocationID trackerInvocationID: UUID,
         tabID: UUID
     ) {
-        var mappings = providerInvocationByTrackerInvocationIDByTabID[tabID, default: [:]]
-        mappings[trackerInvocationID] = providerInvocationID
-        providerInvocationByTrackerInvocationIDByTabID[tabID] = mappings
+        state.withLock { state in
+            var mappings = state.providerInvocationByTrackerInvocationIDByTabID[tabID, default: [:]]
+            mappings[trackerInvocationID] = providerInvocationID
+            state.providerInvocationByTrackerInvocationIDByTabID[tabID] = mappings
+        }
     }
 
     package func providerInvocation(
         forTrackerInvocationID trackerInvocationID: UUID,
         tabID: UUID
     ) -> UUID? {
-        providerInvocationByTrackerInvocationIDByTabID[tabID]?[trackerInvocationID]
+        state.withLock { $0.providerInvocationByTrackerInvocationIDByTabID[tabID]?[trackerInvocationID] }
     }
 
     package func recordProviderPlaceholderInvocationIfNeeded(
@@ -54,35 +60,39 @@ package final class ACPToolCorrelationState {
         tabID: UUID
     ) {
         guard let invocationID, Self.isPlaceholderToolArgs(argsJSON) else { return }
-        var placeholders = providerPlaceholderInvocationIDsByTabID[tabID, default: []]
-        placeholders.insert(invocationID)
-        providerPlaceholderInvocationIDsByTabID[tabID] = placeholders
+        state.withLock { state in
+            var placeholders = state.providerPlaceholderInvocationIDsByTabID[tabID, default: []]
+            placeholders.insert(invocationID)
+            state.providerPlaceholderInvocationIDsByTabID[tabID] = placeholders
+        }
     }
 
     package func removeProviderPlaceholderInvocation(_ invocationID: UUID?, tabID: UUID) {
-        guard let invocationID,
-              var placeholders = providerPlaceholderInvocationIDsByTabID[tabID] else { return }
-        placeholders.remove(invocationID)
-        providerPlaceholderInvocationIDsByTabID[tabID] = placeholders.isEmpty ? nil : placeholders
+        guard let invocationID else { return }
+        state.withLock { state in
+            guard var placeholders = state.providerPlaceholderInvocationIDsByTabID[tabID] else { return }
+            placeholders.remove(invocationID)
+            state.providerPlaceholderInvocationIDsByTabID[tabID] = placeholders.isEmpty ? nil : placeholders
+        }
     }
 
     package func isProviderPlaceholderInvocation(_ invocationID: UUID?, tabID: UUID) -> Bool {
         guard let invocationID else { return false }
-        return providerPlaceholderInvocationIDsByTabID[tabID]?.contains(invocationID) == true
+        return state.withLock { $0.providerPlaceholderInvocationIDsByTabID[tabID]?.contains(invocationID) == true }
     }
 
     package func qualifiedAntigravitySelfNoopIDs(for tabID: UUID) -> Set<UUID> {
-        qualifiedAntigravitySelfNoopIDsByTabID[tabID] ?? []
+        state.withLock { $0.qualifiedAntigravitySelfNoopIDsByTabID[tabID] ?? [] }
     }
 
     package func recordQualifiedAntigravitySelfNoop(_ invocationID: UUID, tabID: UUID) {
-        qualifiedAntigravitySelfNoopIDsByTabID[tabID, default: []].insert(invocationID)
+        state.withLock { _ = $0.qualifiedAntigravitySelfNoopIDsByTabID[tabID, default: []].insert(invocationID) }
     }
 
     /// Marks an Antigravity `self_noop` row as accounted for token usage, returning `true` only on the first call.
     @discardableResult
     package func claimAccountedAntigravitySelfNoopRow(_ rowID: UUID, tabID: UUID) -> Bool {
-        accountedAntigravitySelfNoopRowIDsByTabID[tabID, default: []].insert(rowID).inserted
+        state.withLock { $0.accountedAntigravitySelfNoopRowIDsByTabID[tabID, default: []].insert(rowID).inserted }
     }
 
     /// Signatures pair observations, not invocations: two identical calls from
@@ -93,26 +103,30 @@ package final class ACPToolCorrelationState {
         tabID: UUID
     ) -> Bool {
         guard let id = itemInvocationID else { return true }
-        let mappings = providerInvocationByTrackerInvocationIDByTabID[tabID, default: [:]]
-        switch source {
-        case .tracker:
-            return providerInvocationIDsByTabID[tabID]?.contains(id) == true
-                && trackerInvocationIDsByTabID[tabID]?.contains(id) != true
-                && !mappings.values.contains(id)
-        case .provider:
-            return trackerInvocationIDsByTabID[tabID]?.contains(id) == true
-                && providerInvocationIDsByTabID[tabID]?.contains(id) != true
-                && mappings[id] == nil
+        return state.withLock { state in
+            let mappings = state.providerInvocationByTrackerInvocationIDByTabID[tabID, default: [:]]
+            switch source {
+            case .tracker:
+                return state.providerInvocationIDsByTabID[tabID]?.contains(id) == true
+                    && state.trackerInvocationIDsByTabID[tabID]?.contains(id) != true
+                    && !mappings.values.contains(id)
+            case .provider:
+                return state.trackerInvocationIDsByTabID[tabID]?.contains(id) == true
+                    && state.providerInvocationIDsByTabID[tabID]?.contains(id) != true
+                    && mappings[id] == nil
+            }
         }
     }
 
     package func reset(for tabID: UUID) {
-        providerInvocationByTrackerInvocationIDByTabID[tabID] = nil
-        providerPlaceholderInvocationIDsByTabID[tabID] = nil
-        qualifiedAntigravitySelfNoopIDsByTabID[tabID] = nil
-        accountedAntigravitySelfNoopRowIDsByTabID[tabID] = nil
-        trackerInvocationIDsByTabID[tabID] = nil
-        providerInvocationIDsByTabID[tabID] = nil
+        state.withLock { state in
+            state.providerInvocationByTrackerInvocationIDByTabID[tabID] = nil
+            state.providerPlaceholderInvocationIDsByTabID[tabID] = nil
+            state.qualifiedAntigravitySelfNoopIDsByTabID[tabID] = nil
+            state.accountedAntigravitySelfNoopRowIDsByTabID[tabID] = nil
+            state.trackerInvocationIDsByTabID[tabID] = nil
+            state.providerInvocationIDsByTabID[tabID] = nil
+        }
     }
 
     // MARK: - Pure Payload & Tool Name Predicates

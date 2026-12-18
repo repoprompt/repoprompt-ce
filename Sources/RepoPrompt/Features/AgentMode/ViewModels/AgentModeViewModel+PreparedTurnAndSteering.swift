@@ -827,6 +827,10 @@ extension AgentModeViewModel {
                 defer {
                     session.codexDispatchSerialGate.finish(dispatchTicket)
                 }
+                if let codexAttemptID, !session.codexSteerAckTracker.canDispatch(attemptID: codexAttemptID) {
+                    removeOptimisticCodexRow(reason: "dispatch authorization expired while queued")
+                    return
+                }
                 // A managed steer additionally re-proves its exact endpoint and the exact active run
                 // at dispatch: this task runs after the serial gate, an in-place rebind in between
                 // must not receive direction the grant never covered, and a run that settled in
@@ -1207,49 +1211,47 @@ extension AgentModeViewModel {
     }
 
     func submitNativeSlashCommandAfterHydration(
-        tabID: UUID,
+        session: TabSession,
+        bindingToken: AgentSessionRestorationBindingToken?,
+        codexAttemptID: UUID?,
         invocation: ResolvedNativeSlashCommand,
         selectedWorkflowForGoal: AgentWorkflowDefinition?,
         progressRestoreState: NativeControlProgressRestoreState?
     ) async -> CodexAgentModeCoordinator.NativeSlashCommandExecutionResult? {
-        guard let session = sessions[tabID] else { return nil }
-        let bindingToken = session.currentRestorationBindingToken
+        let tabID = session.tabID
+        defer { finishNativeSlashControlProgress(progressRestoreState, session: sessions[tabID]) }
+        if let codexAttemptID {
+            guard await session.codexSteerAckTracker.awaitDispatchAuthorization(attemptID: codexAttemptID) else { return nil }
+        }
+        guard sessions[tabID] === session, session.currentRestorationBindingToken == bindingToken else { return nil }
         let semanticRunState = progressRestoreState?.previousRunState ?? session.runState
         if !semanticRunState.isActive || (session.activeAgentSessionID != nil && !session.hasLoadedPersistedState) {
             await prepareSessionForRunStart(tabID: tabID, session: session)
         }
-        guard let hydratedSession = sessions[tabID], hydratedSession === session,
-              hydratedSession.currentRestorationBindingToken == bindingToken
-        else {
-            finishNativeSlashControlProgress(progressRestoreState, session: sessions[tabID])
-            return nil
-        }
-        if let message = hydratedSession.operationAdmissionFailureMessage {
-            finishNativeSlashControlProgress(progressRestoreState, session: hydratedSession)
-            return .failed(message)
-        }
+        guard sessions[tabID] === session, session.currentRestorationBindingToken == bindingToken else { return nil }
+        if let codexAttemptID, !session.codexSteerAckTracker.canDispatch(attemptID: codexAttemptID) { return nil }
+        if let message = session.operationAdmissionFailureMessage { return .failed(message) }
         if invocation.command == .compact { _ = runService }
         let result = await codexCoordinator.executeNativeSlashCommand(
             invocation.command,
             argumentsText: invocation.argumentsText,
-            session: hydratedSession,
+            session: session,
             selectedWorkflowForGoal: selectedWorkflowForGoal,
             semanticRunStateForControlCommand: progressRestoreState?.previousRunState
         )
-        guard sessions[tabID] === hydratedSession,
-              hydratedSession.currentRestorationBindingToken == bindingToken,
-              hydratedSession.operationAdmissionFailureMessage == nil else { return nil }
+        guard sessions[tabID] === session,
+              session.currentRestorationBindingToken == bindingToken,
+              session.operationAdmissionFailureMessage == nil else { return nil }
         switch result {
         case let .succeeded(message):
-            let item = AgentChatItem.system(message, sequenceIndex: hydratedSession.nextSequenceIndex)
-            hydratedSession.appendItem(item)
+            let item = AgentChatItem.system(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
         case let .failed(message):
-            let item = AgentChatItem.error(message, sequenceIndex: hydratedSession.nextSequenceIndex)
-            hydratedSession.appendItem(item)
+            let item = AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
         }
-        updateBindingsFromSession(hydratedSession)
+        updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: tabID)
-        finishNativeSlashControlProgress(progressRestoreState, session: hydratedSession)
         return result
     }
 
