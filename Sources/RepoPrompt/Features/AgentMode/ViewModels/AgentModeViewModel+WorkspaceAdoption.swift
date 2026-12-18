@@ -176,9 +176,8 @@ extension AgentModeViewModel {
     /// The workspace document names the carrier, but only the store can resolve its writer.
     /// Conflict or incomplete ownership never authorizes a second writer.
     private func workspaceExecutionDestination(_ workspace: WorkspaceModel) -> WorkspaceExecutionDestination {
-        // Check the active tab first (preserving exact active-tab writer precedence and
-        // pinned saved/child adoption semantics), then scan remaining tabs for any
-        // unpinned visible workspace host retained from an earlier visit to this workspace.
+        // Prefer the active tab's workspace host, then look for a reusable host
+        // retained by another tab from an earlier visit to this workspace.
         var orderedTabs: [(tabID: UUID, sessionID: UUID, isActiveTab: Bool)] = []
         if let activeTabID = workspace.activeComposeTabID,
            let activeSessionID = workspace.composeTabs.first(where: { $0.id == activeTabID })?.activeAgentSessionID
@@ -212,11 +211,8 @@ extension AgentModeViewModel {
                     if candidate.isActiveTab { return .blocked }
                     continue
                 }
-                // Pinned saved/child hosts serve only their own session; an inactive tab's
-                // pinned host must not hijack or block visible adoption of a different active tab.
-                if !candidate.isActiveTab, activation.retainedCarrierSessionID != nil {
-                    continue
-                }
+                let pinnedSessionID = activation.retainedCarrierSessionID
+                if !candidate.isActiveTab, pinnedSessionID != nil { continue }
                 let session = writer.session
                 let readiness = session.qualifiedRestorationReadiness
                 // The exact retained writer can present its recovery UI. Command and save
@@ -225,6 +221,7 @@ extension AgentModeViewModel {
                     && !session.runState.isActive && session.activeRunOwnership == nil
                     && (readiness.isInterrupted || readiness.terminalFailure != nil)
                 guard writer.binding.tabID == candidate.tabID, writer.isCurrent,
+                      pinnedSessionID == nil || pinnedSessionID == candidate.sessionID,
                       !host.scope.isRetiring, activation.owns(scope: host.scope, route: host.route),
                       host.route.hasCurrentModelCatalogRoute
                 else { return .blocked }
@@ -235,6 +232,10 @@ extension AgentModeViewModel {
                 }
                 guard (session.hasLoadedPersistedState && session.permitsBoundOperationAndSave) || canPresentRecovery
                 else { return .blocked }
+                // A saved or child host owns one session, even when its tab is selected on entry.
+                // Let onTabChanged project it from the window's own host. Only recovery needs
+                // the original writer's local presentation.
+                if pinnedSessionID != nil, !canPresentRecovery { continue }
                 if candidate.isActiveTab { return .retained(writer, host) }
                 if let existing = uniqueRetained {
                     // Distinct inactive chats can have distinct detached hosts.

@@ -1150,8 +1150,8 @@ import XCTest
         }
 
         func testSharedSubagentQuestionOpensAcrossWorkspacesAndDraftFollowsTheExactSuccessor() async throws {
-            try await verifySharedSessionHandoff(lateCleanup: false)
-            try await verifySharedSessionHandoff(lateCleanup: true)
+            try await verifySharedSessionHandoff(childSelectedOnEntry: false, lateCleanup: false)
+            try await verifySharedSessionHandoff(childSelectedOnEntry: true, lateCleanup: true)
         }
 
         /// Deliver the real release notification while the visit is suspended, then simulate
@@ -1214,13 +1214,13 @@ import XCTest
             }
         }
 
-        private func verifySharedSessionHandoff(lateCleanup: Bool) async throws {
+        private func verifySharedSessionHandoff(childSelectedOnEntry: Bool, lateCleanup: Bool) async throws {
             let foreground = ComposeTabState(name: "Foreground")
             let sessionID = UUID()
             let lane = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
             var workspace = Fixture.model(id: Fixture.requestedID, name: "Child workspace")
             workspace.composeTabs = [foreground, lane]
-            workspace.activeComposeTabID = foreground.id
+            workspace.activeComposeTabID = childSelectedOnEntry ? lane.id : foreground.id
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
                 try await fixture.withScopedRuntime {
                     let first = fixture.makeWindow()
@@ -1229,9 +1229,14 @@ import XCTest
                         await window.workspaceManager.awaitInitialized()
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                     }
-                    let switched = await first.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
-                    XCTAssertTrue(switched.didSwitch)
-                    let active = try XCTUnwrap(first.workspaceManager.activeWorkspace)
+                    // Cover both a local tab visit and opening the workspace with the live child
+                    // already selected. In the latter case its writer must predate both windows' visits.
+                    if !childSelectedOnEntry {
+                        let switched = await first.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                        XCTAssertTrue(switched.didSwitch)
+                    }
+                    let active = try XCTUnwrap(first.workspaceManager.workspace(withID: workspace.id))
+                    XCTAssertEqual(active.activeComposeTabID, workspace.activeComposeTabID)
                     XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, workspace.id)
                     let original = AgentChatItem(kind: .user, text: "Question from a saved agent", sequenceIndex: 0)
                     _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
@@ -1272,6 +1277,9 @@ import XCTest
                         model.setAgentModeActive(true)
                         let routed = await window.routeToAgentSession(route, validatedWorkspace: active)
                         fixture.ownAgentHostForCleanup(model.runtimeHost)
+                        XCTAssertFalse(model.runtimeHost === writer.scope.executableHost, "A child host cannot own the entire window")
+                        XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
+                        XCTAssertTrue(writer.isCurrent)
                         XCTAssertEqual(routed, .routed)
                         XCTAssertTrue(model.isAgentSessionDisplayed(tabID: lane.id, sessionID: sessionID))
                         XCTAssertNil(model.sessions[lane.id])
