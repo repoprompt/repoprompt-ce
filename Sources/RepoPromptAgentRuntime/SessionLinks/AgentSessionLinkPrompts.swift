@@ -199,12 +199,12 @@ package enum AgentSessionLinkPrompts {
     /// Fixed to UTC and to `.withInternetDateTime` rather than a locale-aware format: the value is
     /// parsed by a model, not read by a person, and a locale-shifted rendering would make two
     /// observers disagree about when the same edge happened.
-    private static let observedAtFormatter: ISO8601DateFormatter = {
+    private static let observedAtFormatter = SynchronizedISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter
-    }()
+    }
 
     /// Model-visible name of the oversight tool for one provider.
     ///

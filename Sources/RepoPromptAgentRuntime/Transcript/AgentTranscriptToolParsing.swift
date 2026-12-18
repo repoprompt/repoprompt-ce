@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import OSLog
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -342,20 +343,21 @@ package enum BashToolResultParser {
         let argsJSON: String
     }
 
-    private enum CacheEntry<Value> {
+    private enum CacheEntry<Value: Sendable> {
         case value(Value)
         case missing
     }
 
-    private final class Cache {
-        private let lock = NSLock()
-        private var metadataByRaw: [String: CacheEntry<Metadata>] = [:]
-        private var parsedByKey: [ParsedCacheKey: CacheEntry<ParsedResult>] = [:]
+    private final class Cache: Sendable {
+        private struct Storage {
+            var metadataByRaw: [String: CacheEntry<Metadata>] = [:]
+            var parsedByKey: [ParsedCacheKey: CacheEntry<ParsedResult>] = [:]
+        }
+
+        private let storage = OSAllocatedUnfairLock(initialState: Storage())
 
         func metadata(raw: String, compute: () -> Metadata) -> Metadata {
-            lock.lock()
-            if let cached = metadataByRaw[raw] {
-                lock.unlock()
+            if let cached = storage.withLock({ $0.metadataByRaw[raw] }) {
                 switch cached {
                 case let .value(value):
                     return value
@@ -363,24 +365,21 @@ package enum BashToolResultParser {
                     return compute()
                 }
             }
-            lock.unlock()
 
             let value = compute()
 
-            lock.lock()
-            if metadataByRaw.count > 255 {
-                metadataByRaw.removeAll(keepingCapacity: true)
+            storage.withLock { state in
+                if state.metadataByRaw.count > 255 {
+                    state.metadataByRaw.removeAll(keepingCapacity: true)
+                }
+                state.metadataByRaw[raw] = .value(value)
             }
-            metadataByRaw[raw] = .value(value)
-            lock.unlock()
             return value
         }
 
         func parsed(raw: String, argsJSON: String, compute: () -> ParsedResult) -> ParsedResult {
             let key = ParsedCacheKey(raw: raw, argsJSON: argsJSON)
-            lock.lock()
-            if let cached = parsedByKey[key] {
-                lock.unlock()
+            if let cached = storage.withLock({ $0.parsedByKey[key] }) {
                 switch cached {
                 case let .value(value):
                     return value
@@ -388,16 +387,15 @@ package enum BashToolResultParser {
                     return compute()
                 }
             }
-            lock.unlock()
 
             let value = compute()
 
-            lock.lock()
-            if parsedByKey.count > 255 {
-                parsedByKey.removeAll(keepingCapacity: true)
+            storage.withLock { state in
+                if state.parsedByKey.count > 255 {
+                    state.parsedByKey.removeAll(keepingCapacity: true)
+                }
+                state.parsedByKey[key] = .value(value)
             }
-            parsedByKey[key] = .value(value)
-            lock.unlock()
             return value
         }
     }

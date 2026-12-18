@@ -1,5 +1,22 @@
 import Foundation
+import os
 import RepoPromptSettingsCore
+
+struct SynchronizedISO8601DateFormatter {
+    private let lock: OSAllocatedUnfairLock<ISO8601DateFormatter>
+
+    init(_ make: () -> ISO8601DateFormatter) {
+        lock = OSAllocatedUnfairLock(uncheckedState: make())
+    }
+
+    func string(from date: Date) -> String {
+        lock.withLockUnchecked { $0.string(from: date) }
+    }
+
+    func date(from string: String) -> Date? {
+        lock.withLockUnchecked { $0.date(from: string) }
+    }
+}
 
 package extension HistoryMCPToolService {
     // MARK: - Scoped Session Resolution
@@ -1036,21 +1053,23 @@ package extension HistoryMCPToolService {
     // MARK: - Shared Formatters
 
     /// ISO 8601 datetime with fractional seconds (for parsing inputs that include them).
-    /// `ISO8601DateFormatter` is thread-safe, so these are safe to share across
-    /// concurrent tool invocations (unlike `DateFormatter`).
-    static let iso8601WithFractionalSeconds: ISO8601DateFormatter = {
+    internal static let iso8601WithFractionalSeconds = SynchronizedISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }()
+    }
 
     /// ISO 8601 datetime without fractional seconds — used both to parse inputs and to
     /// render response timestamps (`first_activity_at`, `last_activity_at`, `timestamp`).
-    static let iso8601DateTime = ISO8601DateFormatter()
+    internal static let iso8601DateTime = SynchronizedISO8601DateFormatter {
+        ISO8601DateFormatter()
+    }
 
     /// ISO 8601 full date (`yyyy-MM-dd`) — used to parse date-only bounds and to render
     /// day/week group keys.
-    static let iso8601DateOnly = makeDateOnlyFormatter(timeZone: .gmt)
+    internal static let iso8601DateOnly = SynchronizedISO8601DateFormatter {
+        makeDateOnlyFormatter(timeZone: .gmt)
+    }
 
     static func makeDateOnlyFormatter(timeZone: TimeZone) -> ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()

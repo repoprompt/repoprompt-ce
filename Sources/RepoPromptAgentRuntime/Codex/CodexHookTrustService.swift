@@ -22,9 +22,9 @@ package struct CodexHookTrustService {
     }
 
     private enum ShieldedWriteOutcome {
-        case response([String: Any])
+        case response(statusOK: Bool)
         case recovered(CodexHookInventory)
-        case failure(Error)
+        case failure(any Error)
         case recoveryFailed
     }
 
@@ -56,22 +56,15 @@ package struct CodexHookTrustService {
         try Task.checkCancellation()
         let writeOutcome = await performCancellationShieldedWrite(
             method: "config/batchWrite",
-            params: [
-                "edits": [[
-                    "keyPath": "hooks.state",
-                    "value": trustValues,
-                    "mergeStrategy": "upsert"
-                ]],
-                "reloadUserConfig": true
-            ]
+            trustValues: trustValues
         )
         guard !Task.isCancelled else {
             throw CodexHookTrustError.cancelled
         }
 
         switch writeOutcome {
-        case let .response(writeResult):
-            guard writeResult["status"] as? String == "ok" else {
+        case let .response(statusOK):
+            guard statusOK else {
                 throw CodexHookTrustError.batchWriteFailed
             }
             return try await verifyCandidates(expectedCandidates)
@@ -96,12 +89,12 @@ package struct CodexHookTrustService {
     private func validatedTrustValues(
         for candidates: [CodexHookTrustCandidate],
         in inventory: CodexHookInventory
-    ) throws -> [String: Any] {
+    ) throws -> [String: [String: String]] {
         guard inventory.validatesUnresolvedProjectHooks(for: candidates) else {
             throw CodexHookTrustError.inventoryChanged(replacement: inventory)
         }
 
-        var trustValues: [String: Any] = [:]
+        var trustValues: [String: [String: String]] = [:]
         for candidate in candidates {
             trustValues[candidate.key] = ["trusted_hash": candidate.currentHash]
         }
@@ -162,13 +155,21 @@ package struct CodexHookTrustService {
 
     private func performCancellationShieldedWrite(
         method: String,
-        params: [String: Any]?
+        trustValues: [String: [String: String]]
     ) async -> ShieldedWriteOutcome {
         let requestTask = Task<ShieldedWriteOutcome, Never> {
+            let params: [String: Any] = [
+                "edits": [[
+                    "keyPath": "hooks.state",
+                    "value": trustValues,
+                    "mergeStrategy": "upsert"
+                ]],
+                "reloadUserConfig": true
+            ]
             do {
                 switch try await mutationExecutor(method, params, writeSettlementDeadline) {
                 case let .response(response):
-                    return ShieldedWriteOutcome.response(response)
+                    return ShieldedWriteOutcome.response(statusOK: response["status"] as? String == "ok")
                 case .unsettled:
                     do {
                         return try await ShieldedWriteOutcome.recovered(

@@ -291,7 +291,8 @@ final class DecisionServiceContractTests: XCTestCase {
         let service = FakeDecisionService(id: .init(rawValue: "third"), pause: .readiness(2))
         let registry = try DecisionServiceRegistry(registrations: [.init(service: service)])
         let coordinator = DecisionCoordinator(registry: registry)
-        let task = Task { await coordinator.decide(serviceID: service.id, request: request()) }
+        let req = request()
+        let task = Task { await coordinator.decide(serviceID: service.id, request: req) }
         await service.waitUntilPaused()
         await service.setReadiness(.ready(generation: 2, policyVersion: "v1"))
         await service.release()
@@ -335,7 +336,8 @@ final class DecisionServiceContractTests: XCTestCase {
         let service = FakeDecisionService(id: .init(rawValue: "third"), pause: .decision(1))
         let registry = try DecisionServiceRegistry(registrations: [.init(service: service)])
         let coordinator = DecisionCoordinator(registry: registry)
-        let old = Task { await coordinator.decide(serviceID: service.id, request: request(), consumerRevision: 1) }
+        let oldRequest = request()
+        let old = Task { await coordinator.decide(serviceID: service.id, request: oldRequest, consumerRevision: 1) }
         await service.waitUntilPaused()
         await coordinator.advanceConsumerRevision(consumerID: .modelRouter, revision: 2)
         let oldOutcome = await old.value
@@ -353,7 +355,8 @@ final class DecisionServiceContractTests: XCTestCase {
         let service = FakeDecisionService(id: .init(rawValue: "third"), pause: .decision(1))
         let registry = try DecisionServiceRegistry(registrations: [.init(service: service)])
         let coordinator = DecisionCoordinator(registry: registry)
-        let current = Task { await coordinator.decide(serviceID: service.id, request: request(), consumerRevision: 3) }
+        let currentRequest = request()
+        let current = Task { await coordinator.decide(serviceID: service.id, request: currentRequest, consumerRevision: 3) }
         await service.waitUntilPaused()
         await coordinator.advanceConsumerRevision(consumerID: .modelRouter, revision: 2)
         await coordinator.advanceConsumerRevision(consumerID: .modelRouter, revision: 3)
@@ -366,7 +369,8 @@ final class DecisionServiceContractTests: XCTestCase {
         let service = FakeDecisionService(id: .init(rawValue: "third"), pause: .decision(1))
         let registry = try DecisionServiceRegistry(registrations: [.init(service: service)])
         let coordinator = DecisionCoordinator(registry: registry)
-        let first = Task { await coordinator.decide(serviceID: service.id, request: request(), consumerRevision: 3) }
+        let firstRequest = request()
+        let first = Task { await coordinator.decide(serviceID: service.id, request: firstRequest, consumerRevision: 3) }
         await service.waitUntilPaused()
         let second = await coordinator.decide(serviceID: service.id, request: request(), consumerRevision: 3)
         XCTAssertEqual(second, .selected(opaqueKey: "a", evidence: nil))
@@ -379,8 +383,9 @@ final class DecisionServiceContractTests: XCTestCase {
         let service = FakeDecisionService(id: .init(rawValue: "third"), pause: .decision(1))
         let registry = try DecisionServiceRegistry(registrations: [.init(service: service)])
         let coordinator = DecisionCoordinator(registry: registry)
+        let modelRequest = request()
         let modelRoute = Task {
-            await coordinator.decide(serviceID: service.id, request: request(), consumerRevision: 1)
+            await coordinator.decide(serviceID: service.id, request: modelRequest, consumerRevision: 1)
         }
         await service.waitUntilPaused()
         await coordinator.advanceConsumerRevision(consumerID: .autoEffort, revision: 2)
@@ -393,7 +398,8 @@ final class DecisionServiceContractTests: XCTestCase {
         let service = FakeDecisionService(id: .init(rawValue: "third"), pause: .decision(1))
         let registry = try DecisionServiceRegistry(registrations: [.init(service: service)])
         let coordinator = DecisionCoordinator(registry: registry)
-        let task = Task { await coordinator.decide(serviceID: service.id, request: request()) }
+        let req = request()
+        let task = Task { await coordinator.decide(serviceID: service.id, request: req) }
         await service.waitUntilPaused()
         task.cancel()
         let outcome = await task.value
