@@ -265,7 +265,8 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
             }
         }
 
-        let defaultService = AgentSessionDataService()
+        // App tests in the same process can install a live model catalog.
+        let defaultService = AgentSessionDataService(runtimeDelegate: DefaultAgentSessionDataServiceRuntimeDelegate())
         let defaultSelection = await defaultService.resolvedRuntimeDelegate.normalizePersistedSelection(
             agentRaw: nil,
             modelRaw: nil
