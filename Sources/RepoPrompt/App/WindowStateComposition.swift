@@ -69,7 +69,9 @@ final class DeferredRouterSettingsPresentation {
         return viewModel
     }
 
-    var projectedValue: DeferredRouterSettingsPresentation { self }
+    var projectedValue: DeferredRouterSettingsPresentation {
+        self
+    }
 }
 
 @MainActor
