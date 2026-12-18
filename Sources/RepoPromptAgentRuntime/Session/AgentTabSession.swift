@@ -727,6 +727,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
+    // Nonisolated deinit can cancel these Sendable handles without reading the
+    // actor-bound observation state. Only oversight.didSet updates them.
     private var oversightSnoozeDeadlineTask: Task<Void, Never>?
     private var oversightPeriodicDeadlineTask: Task<Void, Never>?
 

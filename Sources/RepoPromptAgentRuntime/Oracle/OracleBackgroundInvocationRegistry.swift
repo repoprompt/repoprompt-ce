@@ -920,6 +920,13 @@ package final class OracleBackgroundInvocationRegistry {
         }
         if job.handoff.isCommitted { await entry.drainSaves?() }
         entry.drainSaves = nil
+        // Stop may have arrived while joining another lane or draining saves. It installs
+        // every cleanup in one actor turn. Keep the reservation until those tasks finish.
+        if job.isCancellationRequested {
+            for query in entry.queries.values {
+                await query.cleanup?.value
+            }
+        }
         entry.queries.removeAll()
         entry.task = nil
         job.handoff.releaseWorker()

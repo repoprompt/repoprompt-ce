@@ -2,11 +2,17 @@ import Foundation
 import os
 import RepoPromptSettingsCore
 
+/// ISO8601DateFormatter is non-Sendable. Each instance is created here, never escapes
+/// and is used only under its lock. Retire the wrapper when a Sendable formatter
+/// matches the existing date parsing and wire format on every supported OS.
 struct SynchronizedISO8601DateFormatter {
     private let lock: OSAllocatedUnfairLock<ISO8601DateFormatter>
 
-    init(_ make: () -> ISO8601DateFormatter) {
-        lock = OSAllocatedUnfairLock(uncheckedState: make())
+    init(_ options: ISO8601DateFormatter.Options) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = options
+        formatter.timeZone = .gmt
+        lock = OSAllocatedUnfairLock(uncheckedState: formatter)
     }
 
     func string(from date: Date) -> String {
@@ -1053,23 +1059,15 @@ package extension HistoryMCPToolService {
     // MARK: - Shared Formatters
 
     /// ISO 8601 datetime with fractional seconds (for parsing inputs that include them).
-    internal static let iso8601WithFractionalSeconds = SynchronizedISO8601DateFormatter {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }
+    internal static let iso8601WithFractionalSeconds = SynchronizedISO8601DateFormatter([.withInternetDateTime, .withFractionalSeconds])
 
     /// ISO 8601 datetime without fractional seconds — used both to parse inputs and to
     /// render response timestamps (`first_activity_at`, `last_activity_at`, `timestamp`).
-    internal static let iso8601DateTime = SynchronizedISO8601DateFormatter {
-        ISO8601DateFormatter()
-    }
+    internal static let iso8601DateTime = SynchronizedISO8601DateFormatter(.withInternetDateTime)
 
     /// ISO 8601 full date (`yyyy-MM-dd`) — used to parse date-only bounds and to render
     /// day/week group keys.
-    internal static let iso8601DateOnly = SynchronizedISO8601DateFormatter {
-        makeDateOnlyFormatter(timeZone: .gmt)
-    }
+    internal static let iso8601DateOnly = SynchronizedISO8601DateFormatter(.withFullDate)
 
     static func makeDateOnlyFormatter(timeZone: TimeZone) -> ISO8601DateFormatter {
         let formatter = ISO8601DateFormatter()
