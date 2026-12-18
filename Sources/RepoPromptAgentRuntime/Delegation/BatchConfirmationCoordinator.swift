@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 
 /// One row on a batch confirmation card.
@@ -124,7 +124,8 @@ package enum BatchConfirmationRequestResult: Equatable {
 
 /// Owns pending batch confirmation cards. Process-local; cards do not survive relaunch.
 @MainActor
-package final class BatchConfirmationCoordinator: ObservableObject {
+@Observable
+package final class BatchConfirmationCoordinator {
     private struct Key: Hashable {
         let granteeSessionID: UUID
         let idempotencyKey: String
@@ -135,11 +136,11 @@ package final class BatchConfirmationCoordinator: ObservableObject {
     /// Undecided cards per grantee. Keeps an agent minting new keys from flooding the user.
     package static let maxPendingPerGrantee = 8
 
-    @Published package private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
-    private var confirmationIDByKey: [Key: UUID] = [:]
-    private var order: [UUID] = []
-    private let now: () -> Date
-    private let makeUUID: () -> UUID
+    package private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
+    @ObservationIgnored private var confirmationIDByKey: [Key: UUID] = [:]
+    @ObservationIgnored private var order: [UUID] = []
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let makeUUID: () -> UUID
 
     package init(now: @escaping () -> Date = Date.init, makeUUID: @escaping () -> UUID = UUID.init) {
         self.now = now
@@ -262,7 +263,9 @@ package final class BatchConfirmationCoordinator: ObservableObject {
     }
 
     package func pendingConfirmations(forTab tabID: UUID, sessionID: UUID) -> [PendingBatchConfirmation] {
-        order.compactMap { confirmations[$0] }
+        // Observe the collection even when order is empty so the first card appears.
+        let cards = confirmations
+        return order.compactMap { cards[$0] }
             .filter { $0.granteeTabID == tabID && $0.granteeSessionID == sessionID && $0.state == .pending }
     }
 

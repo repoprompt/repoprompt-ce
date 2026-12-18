@@ -22,9 +22,8 @@
     },
     "RepoPromptAgentRuntime": {
       "closure_bag_struct": 7,
-      "import_combine": 7,
-      "import_core_graphics": 1,
-      "main_actor": 386,
+      "import_combine": 6,
+      "main_actor": 365,
       "type_erased_storage": 5,
       "userdefaults_standard": 3
     },
@@ -87,9 +86,6 @@
     "Sources/RepoPromptAgentRuntime/ACP/ACPExecutionPolicy.swift": {
       "main_actor": 2
     },
-    "Sources/RepoPromptAgentRuntime/ACP/ACPToolCorrelationState.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/ACP/AgentACPSteeringAttemptLedger.swift": {
       "main_actor": 3
     },
@@ -121,12 +117,6 @@
     "Sources/RepoPromptAgentRuntime/Codex/CodexPreferences.swift": {
       "main_actor": 1
     },
-    "Sources/RepoPromptAgentRuntime/Codex/CodexSteerAckTracker.swift": {
-      "main_actor": 4
-    },
-    "Sources/RepoPromptAgentRuntime/Codex/CodexTurnPrimitives.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/Codex/CodexTurnRuntimeState.swift": {
       "main_actor": 1
     },
@@ -134,7 +124,6 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Delegation/BatchConfirmationCoordinator.swift": {
-      "import_combine": 1,
       "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/Delegation/WorktreeOwnershipStore.swift": {
@@ -147,7 +136,7 @@
       "main_actor": 11
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentRunStartOutcome.swift": {
-      "main_actor": 6
+      "main_actor": 5
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentSessionComposerSubmitRuntime.swift": {
       "main_actor": 3
@@ -166,9 +155,6 @@
     "Sources/RepoPromptAgentRuntime/History/HistoryMCPToolService+GroupingAndRendering.swift": {
       "userdefaults_standard": 1
     },
-    "Sources/RepoPromptAgentRuntime/Models/AgentTranscriptModels.swift": {
-      "import_core_graphics": 1
-    },
     "Sources/RepoPromptAgentRuntime/Oracle/OracleBackgroundAwareness.swift": {
       "main_actor": 1
     },
@@ -176,19 +162,10 @@
       "import_combine": 1,
       "main_actor": 34
     },
-    "Sources/RepoPromptAgentRuntime/Primitives/AgentSessionSaveQueue.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/Primitives/ListenerRegistry.swift": {
       "main_actor": 5
     },
-    "Sources/RepoPromptAgentRuntime/Primitives/PerKeyTaskStore.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/Routing/AgentTaskRouterDemandSource.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptAgentRuntime/Routing/Profiles/RoutingProfileStore.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactNativeCompletionCoordinator.swift": {
@@ -259,16 +236,10 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+ContextUsage.swift": {
-      "main_actor": 2
+      "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+RestorationAndCreation.swift": {
       "import_combine": 1,
-      "main_actor": 2
-    },
-    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+RunAttempts.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptAgentRuntime/Session/AgentTabSession+TranscriptAndTools.swift": {
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
@@ -276,20 +247,8 @@
       "main_actor": 12,
       "type_erased_storage": 1
     },
-    "Sources/RepoPromptAgentRuntime/Session/AgentTabSessionComposerState.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPromptAgentRuntime/Session/AgentTabSessionUIState.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentRunQuietLedger.swift": {
-      "main_actor": 1
-    },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
       "main_actor": 6
-    },
-    "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkManagedSteer.swift": {
-      "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPromptContext.swift": {
       "main_actor": 1
