@@ -12,39 +12,44 @@ import SwiftUI
 final class ToolAvailabilityStore: ObservableObject {
     // MARK: - Lock-backed off-main snapshot
 
-    private nonisolated static let sharedEffectiveDisabledLock = OSAllocatedUnfairLock<Set<String>?>(initialState: nil)
-    private let effectiveDisabledLock: OSAllocatedUnfairLock<Set<String>>
-    private let isSharedInstance: Bool
+    private typealias DisabledToolsSnapshot = OSAllocatedUnfairLock<Set<String>?>
+    private nonisolated static let sharedEffectiveDisabledLock = DisabledToolsSnapshot(initialState: nil)
+    private let effectiveDisabledLock: DisabledToolsSnapshot
 
-    /// Thread-safe snapshot of `effectiveDisabledTools` for off-main MCP catalog/policy reads.
     nonisolated var effectiveDisabledToolsSnapshot: Set<String> {
-        effectiveDisabledLock.withLock { $0 }
+        Self.readSnapshot(effectiveDisabledLock)
     }
 
-    /// Thread-safe check of whether a tool is enabled, without hopping to `@MainActor`.
     nonisolated func isEnabledSnapshot(_ name: String) -> Bool {
         !effectiveDisabledToolsSnapshot.contains(name)
     }
 
-    /// Thread-safe snapshot of `ToolAvailabilityStore.shared.effectiveDisabledTools` that
-    /// never hops to `@MainActor` and works even before `shared` has initialized on MainActor.
     nonisolated static func sharedEffectiveDisabledToolsSnapshot() -> Set<String> {
-        if let cached = sharedEffectiveDisabledLock.withLock({ $0 }) {
-            return cached
-        }
-        let saved = Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
-        return Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
+        readSnapshot(sharedEffectiveDisabledLock)
     }
 
-    /// Thread-safe check of `ToolAvailabilityStore.shared.isEnabled(_:)`.
     nonisolated static func isSharedToolEnabledSnapshot(_ name: String) -> Bool {
         !sharedEffectiveDisabledToolsSnapshot().contains(name)
     }
 
+    private nonisolated static func canonicalNames(_ names: Set<String>) -> Set<String> {
+        Set(names.map { $0 == "agent_self" ? "self_compact" : $0 })
+    }
+
+    private nonisolated static func readSnapshot(_ snapshot: DisabledToolsSnapshot) -> Set<String> {
+        if let cached = snapshot.withLock({ $0 }) { return cached }
+        // Only the singleton is readable before initialization. Defaults can be slow,
+        // so yield to a newer in-memory value if the store loaded during that read.
+        let saved = canonicalNames(Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []))
+        return snapshot.withLock { $0 ?? saved }
+    }
+
     private func publishEffectiveDisabledSnapshot(_ snapshot: Set<String>) {
-        effectiveDisabledLock.withLock { $0 = snapshot }
-        if isSharedInstance {
-            Self.sharedEffectiveDisabledLock.withLock { $0 = snapshot }
+        effectiveDisabledLock.withLock { value in
+            // Invalidate first. A reader observing the new catalog revision must wait
+            // for its matching availability value. The clock never calls back here.
+            ServerNetworkManager.catalogAdvertisementDidChange()
+            value = snapshot
         }
     }
 
@@ -54,7 +59,6 @@ final class ToolAvailabilityStore: ObservableObject {
         willSet {
             if disabledTools != newValue {
                 publishEffectiveDisabledSnapshot(newValue.union(globallySuppressedTools))
-                ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
     }
@@ -63,7 +67,6 @@ final class ToolAvailabilityStore: ObservableObject {
         willSet {
             if globallySuppressedTools != newValue {
                 publishEffectiveDisabledSnapshot(disabledTools.union(newValue))
-                ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
     }
@@ -95,25 +98,25 @@ final class ToolAvailabilityStore: ObservableObject {
 
     // MARK: - Singleton
 
-    static let shared = ToolAvailabilityStore(isSharedInstance: true)
+    static let shared = ToolAvailabilityStore(defaults: .standard, snapshot: sharedEffectiveDisabledLock)
     private var cancellables = Set<AnyCancellable>()
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard, isSharedInstance: Bool = false) {
+    convenience init(defaults: UserDefaults = .standard) {
+        self.init(defaults: defaults, snapshot: DisabledToolsSnapshot(initialState: nil))
+    }
+
+    private init(defaults: UserDefaults, snapshot: DisabledToolsSnapshot) {
         self.defaults = defaults
-        self.isSharedInstance = isSharedInstance
+        effectiveDisabledLock = snapshot
         let saved = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
-        let initialDisabled = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
+        let initialDisabled = Self.canonicalNames(saved)
         let initialSuppressed = Self.suppressedToolNames(
             codeMapsGloballyDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
         )
-        let initialEffective = initialDisabled.union(initialSuppressed)
-        effectiveDisabledLock = OSAllocatedUnfairLock(initialState: initialEffective)
         disabledTools = initialDisabled
         globallySuppressedTools = initialSuppressed
-        if isSharedInstance {
-            Self.sharedEffectiveDisabledLock.withLock { $0 = initialEffective }
-        }
+        snapshot.withLock { $0 = initialDisabled.union(initialSuppressed) }
         if disabledTools != saved {
             save()
         }

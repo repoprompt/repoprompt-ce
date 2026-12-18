@@ -44,6 +44,84 @@ extension WindowRoutingService {
         }
     }
 
+    private func managedWorkspaceIsCurrent(_ window: WindowState, workspaceID: UUID) -> Bool {
+        !window.isClosing && windowStates.window(withID: window.windowID) === window
+            && window.workspaceManager.activeWorkspace?.id == workspaceID
+    }
+
+    private func createManagedTab(
+        in window: WindowState, workspaceID: UUID, sourceTabID: UUID?, name: String?
+    ) async throws -> ComposeTabState {
+        let isCurrent: @MainActor () -> Bool = { [self] in
+            guard managedWorkspaceIsCurrent(window, workspaceID: workspaceID) else { return false }
+            guard let sourceTabID else { return true }
+            return window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == sourceTabID } == true
+        }
+        guard isCurrent() else { throw MCPError.invalidParams("The workspace or source tab changed before creation.") }
+        guard let created = await window.promptManager.createBackgroundComposeTab(
+            strategy: sourceTabID.map { .forkDuplicate(sourceTabID: $0) } ?? .blank,
+            name: name, isMutationContextCurrent: isCurrent
+        ) else {
+            throw MCPError.invalidParams("The compose tab could not be created in the requested workspace.")
+        }
+        return created
+    }
+
+    private func selectManagedTab(
+        in window: WindowState, workspaceID: UUID, tabID: UUID,
+        connectionID: UUID, clientName: String?, bind: Bool, focus: Bool
+    ) async throws {
+        let isCurrent: @MainActor @Sendable () -> Bool = { [self] in
+            managedWorkspaceIsCurrent(window, workspaceID: workspaceID)
+                && window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tabID } == true
+        }
+        // Commit tab replacement and window affinity in the same per-connection transaction.
+        _ = try await networkMgr.withValidatedWindowBinding(
+            windowID: window.windowID, connectionID: connectionID
+        ) { [self] in
+            guard isCurrent() else { throw MCPError.invalidParams("The workspace or tab changed before selection.") }
+            guard bind else { return false }
+            try window.mcpServer.bindTabForConnection(
+                route: window.mcpServer.routeResources,
+                connectionID: connectionID, clientName: clientName, tabID: tabID,
+                workspaceID: workspaceID, windowID: window.windowID
+            )
+            clearNonRunScopedBindingsAcrossWindows(for: connectionID, excludingWindowID: window.windowID)
+            return true
+        }
+        guard focus else { return }
+        guard isCurrent() else { throw MCPError.invalidParams("The selected tab is no longer available to focus.") }
+        await window.promptManager.switchComposeTab(tabID, focusIntent: .preservesLiveText)
+        guard isCurrent(), window.workspaceManager.activeWorkspace?.activeComposeTabID == tabID else {
+            throw MCPError.invalidParams("The selected tab could not be focused.")
+        }
+    }
+
+    private func closeManagedTab(
+        in window: WindowState, workspaceID: UUID, tabID: UUID, allowActive: Bool,
+        deletionOrigin: AgentSessionDeletionOrigin
+    ) async throws {
+        // Tab eligibility applies only before removal. The workspace guard must also remain
+        // valid during the owner's post-removal cleanup, when the tab has already disappeared.
+        let canClose: @MainActor () -> Bool = {
+            guard let workspace = window.workspaceManager.activeWorkspace,
+                  workspace.composeTabs.count > 1, workspace.composeTabs.contains(where: { $0.id == tabID }),
+                  allowActive || workspace.activeComposeTabID != tabID
+            else { return false }
+            return window.mcpServer.runRouteBindings.liveRunIDsBound(toTabID: tabID).isEmpty
+        }
+        guard managedWorkspaceIsCurrent(window, workspaceID: workspaceID), canClose() else {
+            throw MCPError.invalidParams("The requested tab is no longer eligible to close.")
+        }
+        let report = await window.promptManager.closeComposeTab(
+            tabID, deletionOrigin: deletionOrigin, postPreflightValidation: canClose,
+            isMutationContextCurrent: { [self] in managedWorkspaceIsCurrent(window, workspaceID: workspaceID) }
+        )
+        guard report.removedComposeTabIDs.contains(tabID) else {
+            throw MCPError.invalidParams("The tab could not be closed. Check its current selection, active runs and save status.")
+        }
+    }
+
     private func bindTarget(
         _ target: ResolvedBindTarget,
         connectionID: UUID,
@@ -1112,22 +1190,10 @@ extension WindowRoutingService {
 
                     let tab = try routingService.resolveComposeTab(rawTabParam: rawTabParam, tabs: tabs)
 
-                    try await routingService.networkMgr.setActiveWindowForCurrentConnection(targetWindow.windowID)
-                    try await MainActor.run {
-                        try targetWindow.mcpServer.bindTabForConnection(
-                            route: targetWindow.mcpServer.routeResources,
-                            connectionID: connectionID,
-                            clientName: clientName,
-                            tabID: tab.id,
-                            workspaceID: workspace.id,
-                            windowID: targetWindow.windowID
-                        )
-                    }
-
-                    if shouldFocus {
-                        await targetWindow.promptManager.switchComposeTab(tab.id, focusIntent: .preservesLiveText)
-                    }
-
+                    try await routingService.selectManagedTab(
+                        in: targetWindow, workspaceID: workspace.id, tabID: tab.id,
+                        connectionID: connectionID, clientName: clientName, bind: true, focus: shouldFocus
+                    )
                     return ManageWorkspacesResponse(action: "select_tab", workspaces: nil, status: "ok")
 
                 case "create_tab":
@@ -1155,13 +1221,11 @@ extension WindowRoutingService {
                         throw MCPError.invalidParams("No active workspace loaded in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
                     }
 
-                    let newTab: ComposeTabState
+                    guard let connectionID else { throw MCPError.internalError("No active connection context") }
+                    let sourceTabID: UUID?
                     switch mode {
                     case "blank":
-                        guard let created = await targetWindow.promptManager.createBackgroundComposeTab(strategy: .blank, name: requestedName) else {
-                            throw MCPError.internalError("Failed to create compose tab")
-                        }
-                        newTab = created
+                        sourceTabID = nil
                     case "fork":
                         let sourceRaw = args["source_tab"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let sourceTab: ComposeTabState
@@ -1174,31 +1238,26 @@ extension WindowRoutingService {
                         } else {
                             throw MCPError.invalidParams("create_tab mode='fork' requires a source tab or an active/bound tab")
                         }
-                        guard let created = await targetWindow.promptManager.createBackgroundForkComposeTab(sourceTabID: sourceTab.id, named: requestedName) else {
-                            throw MCPError.internalError("Failed to fork compose tab")
-                        }
-                        newTab = created
+                        sourceTabID = sourceTab.id
                     default:
                         throw MCPError.invalidParams("Unsupported create_tab mode '\(mode)'. Use 'blank' or 'fork'.")
                     }
 
-                    try await routingService.networkMgr.setActiveWindowForCurrentConnection(targetWindow.windowID)
-
-                    if shouldBind, let connectionID {
-                        try await MainActor.run {
-                            try targetWindow.mcpServer.bindTabForConnection(
-                                route: targetWindow.mcpServer.routeResources,
-                                connectionID: connectionID,
-                                clientName: clientName,
-                                tabID: newTab.id,
-                                workspaceID: workspace.id,
-                                windowID: targetWindow.windowID
-                            )
-                        }
-                    }
-
-                    if shouldFocus {
-                        await targetWindow.promptManager.switchComposeTab(newTab.id, focusIntent: .preservesLiveText)
+                    let newTab = try await routingService.createManagedTab(
+                        in: targetWindow, workspaceID: workspace.id, sourceTabID: sourceTabID, name: requestedName
+                    )
+                    do {
+                        try await routingService.selectManagedTab(
+                            in: targetWindow, workspaceID: workspace.id, tabID: newTab.id,
+                            connectionID: connectionID, clientName: clientName, bind: shouldBind, focus: shouldFocus
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        throw MCPError.invalidRequest(
+                            "Tab \(newTab.id) was created in window \(targetWindow.windowID), but selection failed. " +
+                                "Use select_tab with that ID to retry selection. \(error.localizedDescription)"
+                        )
                     }
 
                     let summary = routingService.makeComposeTabSummary(
@@ -1260,7 +1319,10 @@ extension WindowRoutingService {
                         metadata: invocationContext.metadata,
                         targetWindow: targetWindow
                     )
-                    await targetWindow.promptManager.closeComposeTab(tab.id, deletionOrigin: .mcpClient(callerID))
+                    try await routingService.closeManagedTab(
+                        in: targetWindow, workspaceID: workspace.id, tabID: tab.id,
+                        allowActive: allowActive, deletionOrigin: .mcpClient(callerID)
+                    )
 
                     return ManageWorkspacesResponse(action: "close_tab", workspaces: nil, tabs: [summary], status: "ok")
 

@@ -111,15 +111,19 @@ struct WindowRoutingSnapshot: Equatable {
     func hasWindow(id: Int) -> Bool {
         openWindowIDs.contains(id)
     }
+
+    func permitsActiveWindowSelection(connectedWindowCount: Int?) -> Bool {
+        windowCount == 1 || (isMultiWindowModeEffectivelyActive && connectedWindowCount == 1)
+    }
 }
 
 /// Lock-backed holder for window topology snapshots readable off `@MainActor`.
-final class WindowRoutingSnapshotStore: @unchecked Sendable {
-    private static let sharedLock = OSAllocatedUnfairLock<WindowRoutingSnapshot>(initialState: .empty)
+final class WindowRoutingSnapshotStore: Sendable {
+    fileprivate static let processWindows = WindowRoutingSnapshotStore()
     private let lock = OSAllocatedUnfairLock<WindowRoutingSnapshot>(initialState: .empty)
 
     static func sharedSnapshot() -> WindowRoutingSnapshot {
-        sharedLock.withLock { $0 }
+        processWindows.snapshot
     }
 
     var snapshot: WindowRoutingSnapshot {
@@ -127,15 +131,9 @@ final class WindowRoutingSnapshotStore: @unchecked Sendable {
     }
 
     @MainActor
-    func update(windows: [WindowState], publishShared: Bool) {
-        let next = WindowRoutingSnapshot(
-            windowCount: windows.count,
-            openWindowIDs: Set(windows.map(\.windowID))
-        )
+    fileprivate func update(windows: [WindowState]) {
+        let next = WindowRoutingSnapshot(windowCount: windows.count, openWindowIDs: Set(windows.map(\.windowID)))
         lock.withLock { $0 = next }
-        if publishShared {
-            Self.sharedLock.withLock { $0 = next }
-        }
     }
 }
 
@@ -345,6 +343,7 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        routingSnapshotStore = touchesProcessWideState ? .processWindows : WindowRoutingSnapshotStore()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
         customIsOpenerAvailable = isOpenerAvailable
@@ -398,12 +397,15 @@ class WindowStatesManager: ObservableObject {
     // Existing stored properties follow (unchanged)
     // ──────────────────────────────────────────────────────────────
 
-    nonisolated let routingSnapshotStore = WindowRoutingSnapshotStore()
+    nonisolated let routingSnapshotStore: WindowRoutingSnapshotStore
     /// All active windows in the order they were created
     @Published var allWindows: [WindowState] = [] {
         didSet {
-            routingSnapshotStore.update(windows: allWindows, publishShared: touchesProcessWideState)
-            modelRoutingWindowIndexes = Dictionary(allWindows.enumerated().map { ($1.windowID, $0) }, uniquingKeysWith: { _, _ in -1 })
+            routingSnapshotStore.update(windows: allWindows)
+            modelRoutingWindowIndexes = Dictionary(
+                allWindows.enumerated().map { ($1.windowID, $0) },
+                uniquingKeysWith: { _, _ in -1 }
+            )
             scheduleMCPApprovalHostUpdate()
         }
     }
@@ -1436,19 +1438,9 @@ class WindowStatesManager: ObservableObject {
         allWindows.first { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
     }
 
-    /// Get the first window that has MCP tools enabled.
-    func firstMCPEnabledWindow() -> WindowState? {
-        allWindows.first { $0.mcpServer.windowToolsEnabled }
-    }
-
     /// Get all window IDs that have MCP tools enabled.
     func mcpEnabledWindowIDs() -> [Int] {
         allWindows.filter(\.mcpServer.windowToolsEnabled).map(\.windowID)
-    }
-
-    /// Returns window count and multi-window mode status in a single call.
-    func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
-        (allWindows.count, allWindows.count > 1)
     }
 
     // MARK: - App Termination

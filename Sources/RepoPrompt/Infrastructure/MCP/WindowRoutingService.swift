@@ -515,12 +515,6 @@ final class WindowRoutingService: Service {
         return (targetWindow, activeWorkspace)
     }
 
-    func resolveTargetWindow(windowID: Int?) async throws -> WindowState {
-        try await MainActor.run {
-            try self.resolveTargetWindowSync(windowID: windowID)
-        }
-    }
-
     nonisolated func resolveComposeTab(rawTabParam: String, tabs: [ComposeTabState]) throws -> ComposeTabState {
         if let tabID = UUID(uuidString: rawTabParam),
            let exactIDMatch = tabs.first(where: { $0.id == tabID })

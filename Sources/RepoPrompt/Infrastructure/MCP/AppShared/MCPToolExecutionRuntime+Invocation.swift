@@ -50,6 +50,7 @@ extension MCPToolExecutionRuntime {
         presentation: Presentation? = nil,
         body: @escaping @Sendable () async throws -> T
     ) async throws -> T {
+        try Task.checkCancellation()
         let name = invocation.toolName
         let invocationContext = invocation.context
         let routeID = invocation.windowID
@@ -58,6 +59,7 @@ extension MCPToolExecutionRuntime {
         guard await validateInvocation(invocationContext, routeID, ownerIdentity) else {
             throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
         }
+        try Task.checkCancellation()
         let registrationState = EditFlowPerf.begin(
             EditFlowPerf.Stage.MCPToolCall.runToolRegistration,
             EditFlowPerf.Dimensions(toolName: name)
@@ -77,6 +79,9 @@ extension MCPToolExecutionRuntime {
             guard await validateInvocation(invocationContext, routeID, ownerIdentity) else {
                 throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
             }
+            // A disconnect can retire the registration while the admission check suspends.
+            try Task.checkCancellation()
+            guard self.containsExecution(toolToken) else { throw CancellationError() }
             return try await ServerNetworkManager.withConnectionID(capturedConnectionID) {
                 EditFlowPerf.lifecycleEvent(
                     EditFlowPerf.Lifecycle.MCPRunTool.providerBegan,
@@ -91,7 +96,8 @@ extension MCPToolExecutionRuntime {
                         try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(selfCallOrigin) {
                             try await MCPInvocationContextBridge.withInvocation(invocationContext) {
                                 try await AgentSessionLinkWaitCallOrigin.currentTaskLocal.withValue(waitCallOrigin) {
-                                    try await body()
+                                    try Task.checkCancellation()
+                                    return try await body()
                                 }
                             }
                         }
@@ -130,7 +136,7 @@ extension MCPToolExecutionRuntime {
             runRoutingRegistrationID: invocationContext.dispatchAuthorization?.runRoutingRegistrationID,
             cancel: { task.cancel() }
         )
-        if await !validateInvocation(invocationContext, routeID, ownerIdentity) {
+        if await !validateInvocation(invocationContext, routeID, ownerIdentity) || Task.isCancelled {
             task.cancel()
             await startGate.open()
             unregisterToolExecution(executionID: toolToken, countAsEnded: false)
@@ -139,19 +145,20 @@ extension MCPToolExecutionRuntime {
                     presentation.finished(toolToken)
                 }
             }
+            EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.runToolRegistration, registrationState)
+            try Task.checkCancellation()
             throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
         }
-        await startGate.open()
         EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.runToolRegistration, registrationState)
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.MCPRunTool.registrationEnded,
             correlation: lifecycleCorrelation,
             EditFlowPerf.Dimensions(toolName: name)
         )
-        let didFinishPresentation: (@MainActor @Sendable () -> Void)? = presentation.map { presentation in
-            { @MainActor in
-                presentation.finished(toolToken)
-            }
+        let didFinishPresentation: (@MainActor @Sendable () -> Void)? = if let presentation {
+            { presentation.finished(toolToken) }
+        } else {
+            nil
         }
         let cleanupExecution = makeCompletionHandler(
             executionID: toolToken, toolName: name, lifecycleCorrelation: lifecycleCorrelation,
@@ -163,7 +170,9 @@ extension MCPToolExecutionRuntime {
         )
         do {
             let result = try await withTaskCancellationHandler {
-                try await task.value
+                // Link parent cancellation before the worker is allowed to start.
+                await startGate.open()
+                return try await task.value
             } onCancel: {
                 task.cancel()
                 Task { await cleanupExecution("cancelled") }

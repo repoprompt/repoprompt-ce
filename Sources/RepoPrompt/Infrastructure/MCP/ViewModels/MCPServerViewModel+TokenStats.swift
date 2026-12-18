@@ -4,12 +4,13 @@ import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
 enum MCPTokenBreakdownOffMain {
+    @concurrent
     static func calculate(
         promptText: String,
-        selectedInstructionsText: String,
+        instructions: [String],
         duplicateUserInstructionsAtTop: Bool
     ) async -> TokenComponentBreakdown {
-        guard !promptText.isEmpty || !selectedInstructionsText.isEmpty else {
+        guard !promptText.isEmpty || !instructions.isEmpty else {
             return TokenComponentBreakdown(
                 prompt: 0,
                 duplicatePrompt: 0,
@@ -19,16 +20,14 @@ enum MCPTokenBreakdownOffMain {
                 metadata: 0
             )
         }
-        return await Task.detached(priority: .userInitiated) {
-            TokenCalculationService.calculateComponentBreakdown(
-                promptText: promptText,
-                selectedInstructionsText: selectedInstructionsText,
-                fileTreeText: "",
-                gitDiffText: nil,
-                metadataText: nil,
-                duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
-            )
-        }.value
+        return TokenCalculationService.calculateComponentBreakdown(
+            promptText: promptText,
+            selectedInstructionsText: instructions.joined(separator: "\n\n"),
+            fileTreeText: "",
+            gitDiffText: nil,
+            metadataText: nil,
+            duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
+        )
     }
 }
 
@@ -258,19 +257,18 @@ extension MCPServerViewModel {
                 lookupContext: lookupContext
             )
         }
-        let selectedInstructionsText = promptVM.metaInstructions(
+        let instructions = promptVM.metaInstructions(
             for: resolvedContext,
             selectedPromptIDsOverride: context.selectedMetaPromptIDs
         )
         .map(\.content)
-        .joined(separator: "\n\n")
         let promptText = resolvedContext.includeUserPrompt ? context.promptText : ""
         let duplicatePrompt = resolvedContext.includeUserPrompt
             ? promptVM.duplicateUserInstructionsAtTop
             : false
         let breakdown = await MCPTokenBreakdownOffMain.calculate(
             promptText: promptText,
-            selectedInstructionsText: selectedInstructionsText,
+            instructions: instructions,
             duplicateUserInstructionsAtTop: duplicatePrompt
         )
         return MCPPreparedTokenAccounting(

@@ -7,7 +7,7 @@ import RepoPromptShared
 /// Execution registration, cancellation, and idle waits are lock-backed and run off `@MainActor`;
 /// only `agent_run` wait-scope publication bridges remain `@MainActor`-isolated.
 /// Cancellation unregisters tracking immediately, as before; idle is not a durable side-effect drain.
-final class MCPToolExecutionRuntime: @unchecked Sendable {
+final class MCPToolExecutionRuntime: Sendable {
     private struct ExecutionBookkeepingState {
         var didChange: (@MainActor @Sendable () -> Void)?
         var activeToolExecutionsByID: [UUID: ActiveToolExecution] = [:]
@@ -23,6 +23,14 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
     }
 
     private let executionLock = OSAllocatedUnfairLock(initialState: ExecutionBookkeepingState())
+
+    #if DEBUG
+        private let idleWaiterParkedForTesting: (@Sendable () -> Void)?
+
+        init(idleWaiterParkedForTesting: (@Sendable () -> Void)? = nil) {
+            self.idleWaiterParkedForTesting = idleWaiterParkedForTesting
+        }
+    #endif
 
     var didChange: (@MainActor @Sendable () -> Void)? {
         get { executionLock.withLock(\.didChange) }
@@ -78,7 +86,7 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
 
     /// Token-primary active tool execution tracking. Run ID is a secondary index;
     /// executions remain connection-owned and cancellable even when no run resolves.
-    private struct ActiveToolExecution: @unchecked Sendable {
+    private struct ActiveToolExecution {
         let executionID: UUID
         let runID: UUID?
         let owningRunID: UUID?
@@ -87,7 +95,7 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
         let toolName: String
         let lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation?
         let startedAt: Date
-        let cancel: () -> Void
+        let cancel: @Sendable () -> Void
     }
 
     typealias WaitPublication = (snapshot: AgentRunMCPSnapshot, cursor: AgentRunSessionStore.WaitCursor)
@@ -125,30 +133,21 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
 
     @discardableResult
     func cancelActiveToolsForRun(runID: UUID, reason: String? = nil) -> Int {
-        let (executionIDs, drainedWaiters) = executionLock.withLock { state -> ([UUID], [UUID: CheckedContinuation<Void, Never>]?) in
-            let ids = Array(state.activeToolExecutionIDsByRunID[runID] ?? [])
-            if ids.isEmpty {
-                let waiters = state.toolIdleWaitersByRunID.removeValue(forKey: runID)
-                state.toolEndedCountByRunID.removeValue(forKey: runID)
-                return ([], waiters)
-            }
-            return (ids, nil)
+        // Claim exactly this generation of work and clear its count before callbacks can
+        // register or complete more work for the same run.
+        let removals = executionLock.withLock { state in
+            let ids = state.activeToolExecutionIDsByRunID[runID] ?? []
+            let claimed = ids.compactMap { Self.takeExecution($0, from: &state, countAsEnded: false) }
+            state.toolEndedCountByRunID.removeValue(forKey: runID)
+            return claimed
         }
-        guard !executionIDs.isEmpty else {
-            resumeToolIdleWaiters(drainedWaiters, forRunID: runID)
-            return 0
+        for removal in removals {
+            removal.execution.cancel()
         }
-
-        var cancelledCount = 0
-        for executionID in executionIDs {
-            if cancelToolExecution(executionID: executionID, reason: reason) {
-                cancelledCount += 1
-            }
+        for removal in removals {
+            publishRemoval(removal)
         }
-        executionLock.withLock { state in
-            _ = state.toolEndedCountByRunID.removeValue(forKey: runID)
-        }
-        return cancelledCount
+        return removals.count
     }
 
     /// Retiring a policy may cancel only executions dispatched by that original registration.
@@ -178,7 +177,7 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
         runRoutingRegistrationID: UUID? = nil,
-        cancel: @escaping () -> Void
+        cancel: @escaping @Sendable () -> Void
     ) {
         let execution = ActiveToolExecution(
             executionID: executionID,
@@ -210,90 +209,78 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
         notifyDidChange()
     }
 
-    func unregisterToolExecution(
-        executionID: UUID,
-        countAsEnded: Bool = true
-    ) {
-        struct UnregisterOutcome {
-            let execution: ActiveToolExecution
-            let drainedRunID: UUID?
-            let drainedWaiters: [UUID: CheckedContinuation<Void, Never>]?
-            let endedCount: Int
-            let remainingSummary: String?
-        }
+    private struct Removal {
+        let execution: ActiveToolExecution
+        let waiters: [UUID: CheckedContinuation<Void, Never>]?
+    }
 
-        let outcome: UnregisterOutcome? = executionLock.withLock { state in
-            guard let execution = state.activeToolExecutionsByID.removeValue(forKey: executionID) else {
-                return nil
+    /// Claim cancellation or completion once. Only the winner owns the callbacks, which
+    /// may synchronously reenter the runtime and must never run inside executionLock.
+    private static func takeExecution(
+        _ id: UUID, from state: inout ExecutionBookkeepingState, countAsEnded: Bool
+    ) -> Removal? {
+        guard let execution = state.activeToolExecutionsByID.removeValue(forKey: id) else { return nil }
+        if let connection = execution.connectionID {
+            state.activeToolExecutionIDsByConnectionID[connection]?.remove(id)
+            if state.activeToolExecutionIDsByConnectionID[connection]?.isEmpty == true {
+                state.activeToolExecutionIDsByConnectionID.removeValue(forKey: connection)
             }
-
-            if let connectionID = execution.connectionID {
-                state.activeToolExecutionIDsByConnectionID[connectionID]?.remove(executionID)
-                if state.activeToolExecutionIDsByConnectionID[connectionID]?.isEmpty == true {
-                    state.activeToolExecutionIDsByConnectionID.removeValue(forKey: connectionID)
-                }
-            }
-
-            var drainedRunID: UUID?
-            var drainedWaiters: [UUID: CheckedContinuation<Void, Never>]?
-            var endedCount = 0
-            var remainingSummary: String?
-            if let runID = execution.runID {
-                state.activeToolExecutionIDsByRunID[runID]?.remove(executionID)
-                if countAsEnded {
-                    state.toolEndedCountByRunID[runID, default: 0] += 1
-                }
-                endedCount = state.toolEndedCountByRunID[runID] ?? 0
-                if state.activeToolExecutionIDsByRunID[runID]?.isEmpty == true {
-                    state.activeToolExecutionIDsByRunID.removeValue(forKey: runID)
-                    drainedRunID = runID
-                    drainedWaiters = state.toolIdleWaitersByRunID.removeValue(forKey: runID)
-                } else if Self.enableSteeringDebugLogging {
-                    remainingSummary = Self.debugActiveTools(for: runID, in: state)
-                }
-            }
-
-            return UnregisterOutcome(
-                execution: execution,
-                drainedRunID: drainedRunID,
-                drainedWaiters: drainedWaiters,
-                endedCount: endedCount,
-                remainingSummary: remainingSummary
-            )
         }
-
-        guard let outcome else {
-            steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister ignored missing executionID=\(executionID)")
-            return
+        var waiters: [UUID: CheckedContinuation<Void, Never>]?
+        if let run = execution.runID {
+            state.activeToolExecutionIDsByRunID[run]?.remove(id)
+            if countAsEnded { state.toolEndedCountByRunID[run, default: 0] += 1 }
+            if state.activeToolExecutionIDsByRunID[run]?.isEmpty == true {
+                state.activeToolExecutionIDsByRunID.removeValue(forKey: run)
+                waiters = state.toolIdleWaitersByRunID.removeValue(forKey: run) ?? [:]
+            }
         }
+        return Removal(execution: execution, waiters: waiters)
+    }
 
-        let execution = outcome.execution
+    private func publishRemoval(_ removal: Removal) {
+        let execution = removal.execution
         EditFlowPerf.lifecycleEvent(
             EditFlowPerf.Lifecycle.MCPRunTool.unregister,
             correlation: execution.lifecycleCorrelation,
             EditFlowPerf.Dimensions(toolName: execution.toolName)
         )
-
-        if let drainedRunID = outcome.drainedRunID {
-            steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister drained runID=\(drainedRunID) executionID=\(executionID) tool=\(execution.toolName) endedCount=\(outcome.endedCount)")
-            resumeToolIdleWaiters(
-                outcome.drainedWaiters,
-                forRunID: drainedRunID,
-                lifecycleCorrelation: execution.lifecycleCorrelation
-            )
-        } else if let runID = execution.runID, let remainingSummary = outcome.remainingSummary {
-            steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister runID=\(runID) executionID=\(executionID) tool=\(execution.toolName) remaining=\(remainingSummary) endedCount=\(outcome.endedCount)")
+        if let runID = execution.runID {
+            steeringDebugLog("[AgentRunSteeringWake] MCP tool unregister runID=\(runID) executionID=\(execution.executionID) tool=\(execution.toolName) remaining=\(debugActiveTools(for: runID))")
+            if let waiters = removal.waiters {
+                resumeToolIdleWaiters(waiters, forRunID: runID, lifecycleCorrelation: execution.lifecycleCorrelation)
+            }
         }
-
         notifyDidChange()
     }
 
+    func unregisterToolExecution(executionID: UUID, countAsEnded: Bool = true) {
+        let removal = executionLock.withLock { Self.takeExecution(executionID, from: &$0, countAsEnded: countAsEnded) }
+        if let removal { publishRemoval(removal) }
+    }
+
+    struct RunActivity: Equatable {
+        let endedCount: Int
+        let hasActiveTools: Bool
+    }
+
+    /// A worker can finish a tool between two main-actor reads. Steering must see its
+    /// result count and active status from the same instant.
+    func runActivity(runID: UUID) -> RunActivity {
+        executionLock.withLock { state in
+            RunActivity(
+                endedCount: state.toolEndedCountByRunID[runID] ?? 0,
+                hasActiveTools: state.activeToolExecutionIDsByRunID[runID]?.isEmpty == false
+            )
+        }
+    }
+
     func toolEndedCount(runID: UUID) -> Int {
-        executionLock.withLock { $0.toolEndedCountByRunID[runID] ?? 0 }
+        runActivity(runID: runID).endedCount
     }
 
     func hasActiveToolExecutions(runID: UUID) -> Bool {
-        executionLock.withLock { !($0.activeToolExecutionIDsByRunID[runID]?.isEmpty ?? true) }
+        runActivity(runID: runID).hasActiveTools
     }
 
     @MainActor
@@ -325,7 +312,7 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 let (resumeImmediately, waiterCount) = executionLock.withLock { state -> (Bool, Int) in
                     let stillActive = state.activeToolExecutionIDsByRunID[runID]
-                    if Task.isCancelled || stillActive == nil || stillActive!.isEmpty {
+                    if Task.isCancelled || stillActive?.isEmpty != false {
                         return (true, state.toolIdleWaitersByRunID[runID]?.count ?? 0)
                     }
                     state.toolIdleWaitersByRunID[runID, default: [:]][waiterID] = continuation
@@ -336,6 +323,9 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
                     continuation.resume()
                     return
                 }
+                #if DEBUG
+                    idleWaiterParkedForTesting?()
+                #endif
                 steeringDebugLog("[AgentRunSteeringWake] MCP idle wait parked runID=\(runID) waiterID=\(waiterID) active=\(debugActiveTools(for: runID)) waiters=\(waiterCount)")
             }
         } onCancel: {
@@ -376,11 +366,10 @@ final class MCPToolExecutionRuntime: @unchecked Sendable {
 
     @discardableResult
     func cancelToolExecution(executionID: UUID, reason: String?) -> Bool {
-        guard let execution = executionLock.withLock({ $0.activeToolExecutionsByID[executionID] }) else {
-            return false
-        }
-        execution.cancel()
-        unregisterToolExecution(executionID: executionID)
+        let removal = executionLock.withLock { Self.takeExecution(executionID, from: &$0, countAsEnded: true) }
+        guard let removal else { return false }
+        removal.execution.cancel()
+        publishRemoval(removal)
         return true
     }
 

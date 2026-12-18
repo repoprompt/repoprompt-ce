@@ -401,7 +401,7 @@ extension WindowState {
             isLastAppWindow: allWindows.count == 1 && allWindows.first === self,
             isLastMCPEnabledWindow: mcpEnabledWindowIDs.count == 1 && mcpEnabledWindowIDs.contains(windowID),
             activeItems: activityItems,
-            mcp: mcpServer.closeSafetyState
+            mcp: mcpServer.currentCloseSafetyState
         )
     }
 

@@ -111,7 +111,7 @@ extension MCPServerViewModel {
         connectionID: UUID?,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
-        cancel: @escaping () -> Void
+        cancel: @escaping @Sendable () -> Void
     ) {
         toolExecutionRuntime.registerToolExecution(executionID: executionID, runID: runID, connectionID: connectionID, toolName: toolName, lifecycleCorrelation: lifecycleCorrelation, cancel: cancel)
     }
@@ -293,7 +293,7 @@ extension MCPServerViewModel {
             metadata: RequestMetadata,
             resolvedContext: ResolvedTabContextSnapshot?,
             toolName: String = "test_tool",
-            cancel: @escaping () -> Void = {}
+            cancel: @escaping @Sendable () -> Void = {}
         ) async -> (executionID: UUID, runID: UUID?)? {
             guard let connectionID = metadata.connectionID else {
                 return nil

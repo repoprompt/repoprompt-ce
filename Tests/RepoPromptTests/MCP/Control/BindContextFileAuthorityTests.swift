@@ -498,6 +498,205 @@ import XCTest
         }
 
         @MainActor
+        func testInferredWindowBindingRequiresCurrentEnabledWindowsAndTopology() async throws {
+            let first = try await makeFixture(rootPaths: [])
+            let second = try await makeFixture(rootPaths: [])
+            let windows = WindowStatesManager.shared
+            let original = windows.allWindows
+            let id = first.connectionID
+            let network = ServerNetworkManager.shared
+            addTeardownBlock { @MainActor in
+                windows.allWindows = original
+                await network.debugRemoveConnection(id)
+                for window in [first.window, second.window] {
+                    window.mcpServer.updateWindowToolsEnabled(false)
+                    window.beginClose()
+                    await window.tearDown()
+                }
+            }
+            windows.allWindows = [first.window]
+            first.window.mcpServer.updateWindowToolsEnabled(true)
+            let single = windows.routingSnapshotStore.snapshot
+            let enabled = windows.mcpEnabledWindowIDs()
+            XCTAssertEqual(enabled, [first.window.windowID])
+            windows.allWindows.append(second.window)
+            let stale = await network.setAutomaticConnectionWindowMapping(
+                id, windowID: first.window.windowID, expectedTopology: single, expectedEnabledWindowIDs: enabled
+            )
+            XCTAssertFalse(stale)
+            let both = windows.routingSnapshotStore.snapshot
+            second.window.mcpServer.updateWindowToolsEnabled(true)
+            let ambiguous = await network.setAutomaticConnectionWindowMapping(
+                id, windowID: first.window.windowID, expectedTopology: both, expectedEnabledWindowIDs: enabled
+            )
+            XCTAssertFalse(ambiguous)
+            let unbound = await network.selectedWindow(for: id)
+            XCTAssertNil(unbound)
+            second.window.mcpServer.updateWindowToolsEnabled(false)
+            let valid = await network.setAutomaticConnectionWindowMapping(
+                id, windowID: first.window.windowID, expectedTopology: both, expectedEnabledWindowIDs: enabled
+            )
+            XCTAssertTrue(valid)
+            let selected = await network.selectedWindow(for: id)
+            XCTAssertEqual(selected, first.window.windowID)
+        }
+
+        @MainActor
+        func testManagedTabSelectionRetainsPriorAffinityWhenQueuedWindowDisappears() async throws {
+            try await checkQueuedSelectionAfterWindowRemoval(create: false)
+        }
+
+        @MainActor
+        func testManagedCreationReportsCommittedTabWhenQueuedWindowDisappears() async throws {
+            try await checkQueuedSelectionAfterWindowRemoval(create: true)
+        }
+
+        @MainActor
+        private func checkQueuedSelectionAfterWindowRemoval(create: Bool) async throws {
+            let prior = try await makeFixture(rootPaths: [])
+            let next = try await makeFixture(rootPaths: [])
+            let windows = try WindowStatesManager.makeForTesting(
+                windowSessionFileURL: makeTemporaryRoot().appendingPathComponent("windows.json")
+            )
+            windows.registerWindowState(prior.window)
+            windows.registerWindowState(next.window)
+            let id = prior.connectionID
+            let network = ServerNetworkManager.shared
+            let gate = RootHydrationSuspensionGate()
+            addTeardownBlock { @MainActor in
+                await gate.release()
+                await network.debugRemoveConnection(id)
+                for window in [prior.window, next.window] {
+                    windows.unregisterWindowState(window)
+                    window.beginClose()
+                    await window.tearDown()
+                }
+            }
+            let service = WindowRoutingService(windowStates: windows, networkMgr: network)
+            await service.prepareDomainTools()
+            let tools = await service.tools
+            let tool = try XCTUnwrap(tools.first { $0.name == "manage_workspaces" })
+            let context = ToolInvocationContext.trustedLocal(
+                toolName: "manage_workspaces", metadata: .init(connectionID: id, clientName: "selection-test", windowID: next.window.windowID)
+            )
+            let first = Task { @MainActor in
+                try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(id) {
+                    try await network.withValidatedWindowBinding(windowID: prior.window.windowID, connectionID: id) {
+                        await gate.hold()
+                        return true
+                    }
+                }
+            }
+            await gate.waitUntilHeld()
+            let lock = await network.debugWindowBindingMutexForTesting(connectionID: id)
+            let mutex = try XCTUnwrap(lock)
+            let enqueued = expectation(description: "target resolved and waiting to bind")
+            var arguments: [String: Value] = [
+                "action": .string(create ? "create_tab" : "select_tab"),
+                "window_id": .int(next.window.windowID)
+            ]
+            if !create { arguments["tab"] = .string(next.contextID.uuidString) }
+            let request = arguments
+            await mutex.setDidEnqueueWaiterForTesting { enqueued.fulfill() }
+            let select = Task { @MainActor in
+                try await ServerNetworkManager.currentConnectionIDTaskLocal.withValue(id) {
+                    try await MCPInvocationContextBridge.withInvocation(context) {
+                        try await tool(request)
+                    }
+                }
+            }
+            await fulfillment(of: [enqueued], timeout: 5)
+            await mutex.setDidEnqueueWaiterForTesting(nil)
+            let created = next.window.workspaceManager.activeWorkspace?.composeTabs.map(\.id).filter { $0 != next.contextID } ?? []
+            XCTAssertEqual(created.count, create ? 1 : 0)
+            windows.unregisterWindowState(next.window)
+            await gate.release()
+            _ = try await first.value
+            do {
+                _ = try await select.value
+                XCTFail("Removed window accepted a pending selection")
+            } catch {
+                let detail = String(describing: error)
+                if create {
+                    let tabID = try XCTUnwrap(created.first)
+                    XCTAssertTrue(detail.contains(tabID.uuidString), detail)
+                    XCTAssertTrue(detail.contains("window \(next.window.windowID)"), detail)
+                } else {
+                    XCTAssertTrue(detail.contains("changed before selection"), detail)
+                }
+            }
+            let selected = await network.selectedWindow(for: id)
+            XCTAssertEqual(selected, prior.window.windowID)
+            XCTAssertNil(next.window.mcpServer.boundTabID(route: next.window.mcpServer.routeResources, forConnection: id))
+        }
+
+        @MainActor
+        func testManagedCloseRefusesTabThatBecameActiveDuringSave() async throws {
+            let tabID = UUID()
+            let fixture = try await makeFixture(rootPaths: [], extraTabIDs: [tabID])
+            let window = fixture.window
+            let windows = try WindowStatesManager.makeForTesting(
+                windowSessionFileURL: makeTemporaryRoot().appendingPathComponent("windows.json")
+            )
+            windows.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                windows.unregisterWindowState(window)
+                window.beginClose()
+                await window.tearDown()
+            }
+            let service = WindowRoutingService(windowStates: windows, networkMgr: .shared)
+            await service.prepareDomainTools()
+            let tools = await service.tools
+            let tool = try XCTUnwrap(tools.first { $0.name == "manage_workspaces" })
+            let context = ToolInvocationContext.trustedLocal(
+                toolName: "manage_workspaces", metadata: .init(connectionID: fixture.connectionID, clientName: "close-test", windowID: window.windowID)
+            )
+            let preflight = window.promptManager.setComposeTabsRemovalPreflight { _, _, _ in
+                XCTAssertTrue(window.workspaceManager.updateActiveComposeTabSelection(
+                    workspaceID: fixture.workspace.id, activeComposeTabID: tabID
+                ))
+                return .proceed
+            }
+            defer { window.promptManager.removeComposeTabsRemovalPreflight(preflight) }
+            do {
+                _ = try await MCPInvocationContextBridge.withInvocation(context) {
+                    try await tool([
+                        "action": .string("close_tab"), "window_id": .int(window.windowID),
+                        "tab": .string(tabID.uuidString)
+                    ])
+                }
+                XCTFail("A refused close must not report success")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("could not be closed"), "\(error)")
+            }
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, tabID)
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.map(\.id), [fixture.contextID, tabID])
+        }
+
+        @MainActor
+        func testCloseImpactReadsToolRegistrationBeforeDashboardPublication() async throws {
+            let fixture = try await makeFixture(rootPaths: [])
+            let window = fixture.window
+            let server = window.mcpServer
+            let runtime = server.toolExecutionRuntime
+            let changed = runtime.didChange
+            addTeardownBlock { @MainActor in
+                runtime.didChange = changed
+                server.updateWindowToolsEnabled(false)
+                window.beginClose()
+                await window.tearDown()
+            }
+            server.updateWindowToolsEnabled(true)
+            runtime.didChange = nil
+            let id = UUID()
+            runtime.registerToolExecution(executionID: id, runID: UUID(), connectionID: nil, toolName: "file_search", cancel: {})
+            XCTAssertEqual(server.closeSafetyState.activeExecutionCount, 0)
+            XCTAssertEqual(window.makeCloseImpactSnapshot().mcp.activeExecutionCount, 1)
+            runtime.unregisterToolExecution(executionID: id)
+            XCTAssertEqual(window.makeCloseImpactSnapshot().mcp.activeExecutionCount, 0)
+        }
+
+        @MainActor
         func testCancelledAffinityTransactionDoesNotStrandQueuedSelectionOrClear() async throws {
             let network = ServerNetworkManager.shared
             let connectionID = UUID()

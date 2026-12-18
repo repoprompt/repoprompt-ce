@@ -803,11 +803,13 @@ final class MCPServerViewModel: ObservableObject {
 
     @MainActor
     private func recomputeCloseSafetyState() {
-        guard windowToolsEnabled else {
-            closeSafetyState = .inactive
-            return
-        }
+        closeSafetyState = currentCloseSafetyState
+    }
 
+    /// A worker may have registered a tool before the next dashboard publication.
+    @MainActor
+    var currentCloseSafetyState: WindowMCPCloseSafetyState {
+        guard windowToolsEnabled else { return .inactive }
         let liveConnectionCount = dashboardLiveWindowConnections
             + (isMultiWindowModeEffectivelyActive ? 0 : dashboardLiveUnboundConnections)
         var activeExecutionCount = max(toolExecutionRuntime.activeExecutionCount, dashboardWindowExecutionCount)
@@ -816,7 +818,7 @@ final class MCPServerViewModel: ObservableObject {
             activeExecutionCount = 1
         }
 
-        closeSafetyState = WindowMCPCloseSafetyState(
+        return WindowMCPCloseSafetyState(
             toolsEnabled: windowToolsEnabled,
             liveConnectionCount: liveConnectionCount,
             activeExecutionCount: activeExecutionCount,

@@ -896,7 +896,6 @@ extension ServerNetworkManager {
                             // Hidden params like `_windowID` can explicitly redirect a call even
                             // when the connection already has a preferred window binding.
 
-                            let (windowCount, multiWindowModeEffective) = routingSnapshot
                             var chosenID: Int?
                             var singleWindowFallbackResolvedTool: MCPDomainHostResolution?
                             let windowStr: String
@@ -1018,54 +1017,36 @@ extension ServerNetworkManager {
                                     )
                                 }
 
-                                // PRIORITY 3: Auto-route to active window when:
-                                // - Currently in single-window mode, OR
-                                // - Connection was established during single-window mode (stays bound even when more windows open)
-                                let connectedDuringSingleWindow: Bool
-                                if let recordedWindowCount = await self.windowCountAtConnectionTime[connectionID] {
-                                    connectedDuringSingleWindow = recordedWindowCount == 1
-                                } else if multiWindowModeEffective {
-                                    mcpRoutingLog("Auto-routing conn=\(connectionID): connect-time window count unavailable; treating as multi-window")
-                                    connectedDuringSingleWindow = false
-                                } else {
-                                    connectedDuringSingleWindow = windowCount == 1
-                                }
-                                let shouldAutoRouteToActiveWindow = !bypassWindowRouting
-                                    && chosenID == nil
-                                    && (!multiWindowModeEffective || connectedDuringSingleWindow)
-                                if shouldAutoRouteToActiveWindow {
-                                    // Find the window with active MCP tools
-                                    let activeWindowID = await WindowStatesManager.shared.firstMCPEnabledWindow()?.windowID
-                                    if let activeID = activeWindowID {
-                                        let reason = connectedDuringSingleWindow && multiWindowModeEffective
-                                            ? "single-window-at-connect"
-                                            : "no policy"
-                                        mcpRoutingLog("Auto-routing conn=\(connectionID) to active window=\(activeID) (\(reason))")
-                                        if await self.setAutomaticConnectionWindowMapping(connectionID, windowID: activeID) {
+                                // PRIORITY 3: Admission can suspend. The pre-admission snapshot is
+                                // diagnostic only. Infer from the current windows, and validate again
+                                // at publication after either lookup and persisted-affinity resolution.
+                                if !bypassWindowRouting, chosenID == nil {
+                                    let connectedCount = await self.windowCountAtConnectionTime[connectionID]
+                                    let topology = WindowRoutingSnapshotStore.sharedSnapshot()
+                                    let enabled = topology.permitsActiveWindowSelection(connectedWindowCount: connectedCount)
+                                        ? await WindowStatesManager.shared.mcpEnabledWindowIDs() : []
+                                    if let activeID = enabled.first {
+                                        if await self.setAutomaticConnectionWindowMapping(
+                                            connectionID, windowID: activeID, expectedTopology: topology, expectedEnabledWindowIDs: enabled
+                                        ) {
                                             chosenID = activeID
+                                            mcpRoutingLog("Auto-routing conn=\(connectionID) to active window=\(activeID)")
                                         } else {
                                             persistedRoutingAffinityBlocked = true
                                         }
-                                    }
-                                }
-
-                                // Preserve the legacy single-window fallback even when app routing has
-                                // not published a chosen window yet. The registry succeeds only when one
-                                // exact window scope owns this tool, so multi-window ambiguity still fails closed.
-                                if !bypassWindowRouting,
-                                   windowCount == 1,
-                                   chosenID == nil,
-                                   let fallback = try? await self.domainHost.resolveUniqueWindowTool(toolName: toolName),
-                                   case let .window(fallbackWindowID) = fallback.scope
-                                {
-                                    if await self.setAutomaticConnectionWindowMapping(connectionID, windowID: fallbackWindowID) {
-                                        singleWindowFallbackResolvedTool = fallback
-                                        chosenID = fallbackWindowID
-                                        mcpRoutingLog(
-                                            "Auto-routing conn=\(connectionID) to unique registered window=\(fallbackWindowID)"
-                                        )
-                                    } else {
-                                        persistedRoutingAffinityBlocked = true
+                                    } else if topology.windowCount == 1,
+                                              let fallback = try? await self.domainHost.resolveUniqueWindowTool(toolName: toolName),
+                                              case let .window(fallbackWindowID) = fallback.scope
+                                    {
+                                        if await self.setAutomaticConnectionWindowMapping(
+                                            connectionID, windowID: fallbackWindowID, expectedTopology: topology
+                                        ) {
+                                            singleWindowFallbackResolvedTool = fallback
+                                            chosenID = fallbackWindowID
+                                            mcpRoutingLog("Auto-routing conn=\(connectionID) to unique registered window=\(fallbackWindowID)")
+                                        } else {
+                                            persistedRoutingAffinityBlocked = true
+                                        }
                                     }
                                 }
 
@@ -1082,8 +1063,8 @@ extension ServerNetworkManager {
                                 // Only require explicit window selection when multi-window mode is effectively active.
                                 // bind_context is exempt because it is the public routing/binding entry point.
                                 if !bypassWindowRouting,
-                                   multiWindowModeEffective,
                                    chosenID == nil,
+                                   WindowRoutingSnapshotStore.sharedSnapshot().isMultiWindowModeEffectivelyActive,
                                    !Self.isWindowSelectionExempt(toolName: toolName, args: capturedArguments)
                                 {
                                     return Self.toolErrorResult(
