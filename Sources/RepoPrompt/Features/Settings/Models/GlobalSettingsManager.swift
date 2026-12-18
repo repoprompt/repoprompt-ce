@@ -62,6 +62,7 @@ enum AgentModelsSettingsNotification {
     static let scopeKey = "scope"
     static let workspaceIDKey = "workspaceID"
     static let sourceWorkspaceIDKey = "sourceWorkspaceID"
+    static let deliveredStoreKey = "agentModelsSettingsDeliveredStore"
 
     enum Scope: String {
         case global

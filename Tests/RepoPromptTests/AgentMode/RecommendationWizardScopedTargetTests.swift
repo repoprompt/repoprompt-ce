@@ -94,6 +94,144 @@ final class RecommendationWizardScopedTargetTests: XCTestCase {
         XCTAssertEqual(globalRecipients, Set(wizards.indices))
     }
 
+    func testLateProfileCompanionOnlyRefreshesWhenStoreDeliveryWasMissing() async throws {
+        let (store, engine) = try autoreleasepool {
+            let fixture = try makeFixture()
+            return (fixture.store, fixture.engine)
+        }
+        XCTAssertNil(engine.apiSettingsViewModel)
+        let workspace = WorkspaceModel(name: "Source", repoPaths: [])
+        let api = makeOfflineAPISettings()
+        let manager = makeWorkspaceManager(workspaces: [workspace], store: store, api: api)
+        let editor = AgentModelsSettingsViewModel(apiSettingsVM: api, workspaceID: workspace.id, settingsStore: store)
+        func drainCompanion() async {
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        }
+        func expectRefreshes(
+            _ expectedCount: Int,
+            on wizard: RecommendationWizardViewModel,
+            description: String,
+            action: () -> Void
+        ) async {
+            let expected = expectation(description: description)
+            expected.expectedFulfillmentCount = expectedCount
+            let unexpected = expectation(description: "No extra refresh: \(description)")
+            unexpected.isInverted = true
+            var observed = 0
+            let observation = wizard.$recommendations.dropFirst().sink { _ in
+                observed += 1
+                if observed <= expectedCount {
+                    expected.fulfill()
+                } else if observed == expectedCount + 1 {
+                    unexpected.fulfill()
+                }
+            }
+            defer { observation.cancel() }
+            action()
+            await fulfillment(of: [expected], timeout: 3)
+            // Observe the rest of the 100 ms debounce wave in case a duplicate companion refresh fires.
+            await fulfillment(of: [unexpected], timeout: 0.25)
+            XCTAssertEqual(observed, expectedCount, description)
+        }
+        defer {
+            api.prepareForWindowClose()
+            withExtendedLifetime((editor, manager)) {}
+        }
+
+        // Verify both global and workspace-override edits refresh once when the store bridge delivers.
+        var activeWizard: RecommendationWizardViewModel?
+        for mode in [AgentModelsInheritanceMode.useGlobalSettings, .useWorkspaceOverrides] {
+            editor.setInheritanceMode(mode)
+            await drainCompanion()
+            let wizard = RecommendationWizardViewModel(
+                engine: engine,
+                settingsStore: store,
+                workspaceManager: manager,
+                windowID: 7
+            )
+            activeWizard = wizard
+            await expectRefreshes(
+                1,
+                on: wizard,
+                description: "Delivered \(mode) edit refreshes once"
+            ) {
+                editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+            }
+        }
+
+        let wizard = try XCTUnwrap(activeWizard)
+        defer { withExtendedLifetime(wizard) {} }
+
+        // Without the application bridge, the companion notification still triggers a fallback refresh.
+        store.eventHandler = { _, _ in }
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Missing store delivery falls back to companion refresh"
+        ) {
+            editor.setOracleModel(raw: AIModel.gpt61SolHigh.rawValue)
+        }
+
+        // Direct companion refreshes without a delivered store marker remain accepted.
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Direct companion refresh without delivered store marker"
+        ) {
+            NotificationCenter.default.post(
+                name: .recommendationsShouldRefresh,
+                object: nil,
+                userInfo: AgentModelsSettingsNotification.userInfo(scope: .global)
+            )
+        }
+
+        // An unrelated scope posted during the write cannot cover this workspace.
+        store.eventHandler = { _, source in
+            NotificationCenter.default.post(
+                name: .agentModelsSettingsDidChange,
+                object: source,
+                userInfo: AgentModelsSettingsNotification.userInfo(scope: .workspace(UUID()))
+            )
+        }
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Unrelated scope during write does not suppress companion refresh"
+        ) {
+            editor.setOracleModel(raw: AIModel.gpt4o.rawValue)
+        }
+
+        // The same scope on another store is an independent notification and must not suppress ours.
+        let other = try autoreleasepool { try makeFixture().store }
+        store.eventHandler = { _, _ in
+            other.postAgentModelsSettingsDidChange(scope: .workspace(workspace.id))
+        }
+        await expectRefreshes(
+            2,
+            on: wizard,
+            description: "Different store notification does not suppress companion refresh"
+        ) {
+            editor.setOracleModel(raw: AIModel.gpt61SolHigh.rawValue)
+        }
+
+        // A companion refresh tagged with another store's identity must still be accepted by this wizard.
+        await expectRefreshes(
+            1,
+            on: wizard,
+            description: "Companion refresh tagged with another store identity is accepted"
+        ) {
+            var userInfo = AgentModelsSettingsNotification.userInfo(scope: .workspace(workspace.id))
+            userInfo[AgentModelsSettingsNotification.deliveredStoreKey] = ObjectIdentifier(other)
+            NotificationCenter.default.post(
+                name: .recommendationsShouldRefresh,
+                object: nil,
+                userInfo: userInfo
+            )
+        }
+
+        await store.settleDeferredProfileSavesForTermination()
+    }
+
     func testCompanionEventsRespectWorkspaceAndGlobalDestinations() async throws {
         let (store, engine) = try autoreleasepool {
             let fixture = try makeFixture()
