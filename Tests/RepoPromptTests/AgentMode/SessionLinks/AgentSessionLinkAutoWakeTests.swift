@@ -928,6 +928,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                     || didRefresh
             }
         ))
+        defer { scope.presentation.detach(presentation) }
 
         let row = AgentChatItem.user(brief, dispatchedProviderText: message)
         let admission = submissions.acceptCanonicalInput(.init(
