@@ -119,7 +119,7 @@ package final class AgentSessionHostDrainRuntime {
     /// Exact acknowledgements returned by Scope.releaseWriterClaim, not elected writers.
     private var releasedParticipants: Set<ObjectIdentifier> = []
     private var acknowledgedDeletions: Set<UUID> = []
-    private var retainedOwner: AnyObject?
+    private var retainedOwner: (any AgentSessionDrainOwner)?
     private var adapters: Adapters?
     private var releaseResources: (@MainActor () async -> Void)?
     private var task: Task<Void, Never>?
@@ -155,7 +155,7 @@ package final class AgentSessionHostDrainRuntime {
     /// Repeated shutdown/recovery requests reuse the original owner and its adapters. They
     /// cannot construct competing coordinators or replace resources of a retained obligation.
     package static func begin(
-        scope: AgentSessionRuntimeStore.Scope, owner: AnyObject, adapters: Adapters,
+        scope: AgentSessionRuntimeStore.Scope, owner: any AgentSessionDrainOwner, adapters: Adapters,
         releaseResources: @escaping @MainActor () async -> Void = {}
     ) -> AgentSessionHostDrainRuntime {
         if let retained = scope.retainedDrain { return retained }
@@ -164,7 +164,7 @@ package final class AgentSessionHostDrainRuntime {
 
     /// Fences admission and installs strong retention synchronously, before any await.
     private init(
-        scope: AgentSessionRuntimeStore.Scope, owner: AnyObject, adapters: Adapters,
+        scope: AgentSessionRuntimeStore.Scope, owner: any AgentSessionDrainOwner, adapters: Adapters,
         releaseResources: @escaping @MainActor () async -> Void,
         removed: (AgentTabSession, SessionRemoval)? = nil
     ) {
@@ -195,7 +195,7 @@ package final class AgentSessionHostDrainRuntime {
     /// withdrawing admission or releasing the shared route/root/settings leases.
     package static func beginSessionRemoval(
         _ operation: SessionRemoval, scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
-        owner: AnyObject, adapters: Adapters
+        owner: any AgentSessionDrainOwner, adapters: Adapters
     ) -> AgentSessionHostDrainRuntime {
         if let existing = scope.sessionRemovalDrains[ObjectIdentifier(session)] { return existing }
         return AgentSessionHostDrainRuntime(scope: scope, owner: owner, adapters: adapters, releaseResources: {}, removed: (session, operation))
@@ -416,12 +416,12 @@ package final class AgentSessionHostDrainRuntime {
             return .retained("Scope effect-join capabilities are unavailable.")
         }
         await scope.continuation.drainPendingStarts()
-        await scope.appHooks.drainAttachmentRetention()
-        await scope.appHooks.drainInteractionEffects()
-        await scope.appHooks.drainLinkSendAndStopEffects()
+        await scope.appDelegate?.drainAttachmentRetention()
+        await scope.appDelegate?.drainInteractionEffects()
+        await scope.appDelegate?.drainLinkSendAndStopEffects()
         await managedInput.drainScope()
         await selfCompact.drainScope()
-        await scope.appHooks.drainWorktreeTransitions()
+        await scope.appDelegate?.drainWorktreeTransitions()
         // Queue completion only joins storage access. It is not a durable-save receipt for a
         // removed object, and cannot substitute for a participant's required final save.
         while let sessionID = scope.saveQueue.inFlightSessionIDs.first {
@@ -450,11 +450,11 @@ package final class AgentSessionHostDrainRuntime {
         let binding = session.currentRestorationBindingToken
         let ownership = session.activeRunOwnership
         let runID = session.runID, attemptID = session.activeRunAttemptID
-        let claude = session.claudeController, acp = session.acpController, codex = session.codexControllerStorage
+        let claude = session.claudeController, acp = session.acpController, codex = session.codexControllerHandle
         let current: @MainActor () -> Bool = {
             membership.isCurrent && session.currentRestorationBindingToken == binding
                 && session.activeRunOwnership == ownership && session.runID == runID && session.activeRunAttemptID == attemptID
-                && session.claudeController === claude && session.acpController === acp && session.codexControllerStorage === codex
+                && session.claudeController === claude && session.acpController === acp && session.codexControllerHandle === codex
         }
         let provider: Adapters.Provider
         do {
@@ -470,13 +470,13 @@ package final class AgentSessionHostDrainRuntime {
         }
         await scope.continuation.drainPendingStarts(for: session)
         guard current() else { return .retained("Execution changed while joining starts.") }
-        await scope.appHooks.drainAttachmentRetentionForSession(session)
+        await scope.appDelegate?.drainAttachmentRetention(for: session)
         guard current() else { return .retained("Execution changed while joining attachments.") }
-        await scope.appHooks.drainInteractionEffectsForSession(session)
+        await scope.appDelegate?.drainInteractionEffects(for: session)
         guard current() else { return .retained("Execution changed while joining interactions.") }
-        await scope.appHooks.drainLinkSendEffectsForSession(session)
+        await scope.appDelegate?.drainLinkSendEffects(for: session)
         guard current() else { return .retained("Execution changed while joining sends.") }
-        await scope.appHooks.drainLinkStopEffectsForSession(session)
+        await scope.appDelegate?.drainLinkStopEffects(for: session)
         guard current() else { return .retained("Execution changed while joining Stops.") }
         // Separate from Send/Stop and terminal publication: these producers can themselves
         // await terminal settlement. Cancellation/state disappearance is not their exit.
@@ -484,7 +484,7 @@ package final class AgentSessionHostDrainRuntime {
         guard current() else { return .retained("Execution changed while joining managed input.") }
         await selfCompact.drain(session)
         guard current() else { return .retained("Execution changed while joining self-compaction.") }
-        await scope.appHooks.drainWorktreeTransitions()
+        await scope.appDelegate?.drainWorktreeTransitions()
         guard current() else { return .retained("Execution changed while joining worktrees.") }
         if let id = session.activeAgentSessionID {
             await scope.persistence.waitForInFlightSave(sessionID: id)

@@ -281,7 +281,7 @@ package final class AgentSessionPersistenceRuntime {
     /// A passive settlement signal may transfer a known failure, but never starts a save.
     package func retainDetachedFinalSaveFailureIfReady() {
         guard !detachedFinalSaveFailures.isEmpty, let retainDetachedFinalSaveFailure, let scope,
-              scope.executableHostStorage != nil, !scope.isRetiring, scope.saveQueue.inFlightSessionIDs.isEmpty,
+              scope.executableHostHandle != nil, !scope.isRetiring, scope.saveQueue.inFlightSessionIDs.isEmpty,
               scope.sessions.values.allSatisfy({ !scope.presentation.hasPresenter(for: $0) && scope.settlement(for: $0).canJoinHostDrain })
         else { return }
         for session in scope.sessions.values {
@@ -434,7 +434,7 @@ package final class AgentSessionPersistenceRuntime {
             {
                 return .deferred("The saved target is being deleted or has been deleted; its retired runtime cannot write it back.")
             }
-            if scope?.appHooks.providerSwitchBlocksSave(session) == true {
+            if scope?.appDelegate?.providerSwitchBlocksSave(for: session) == true {
                 return .deferred(AgentSessionLinkSendFailure.targetBusy.rawValue)
             }
             if let refusal = composition?.saveAdmission(session) { return .deferred(refusal) }

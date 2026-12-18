@@ -934,7 +934,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         f.scope.replaceSessions([:])
         sibling = nil
         XCTAssertNotNil(retainedSibling(), "The actual producer must retain its exact object, not only its address")
-        let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: f.scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: join, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in XCTFail("Removed objects are not current provider participants") },
             probe: { _, _ in XCTFail("No census cannot prove orphan producer exit")

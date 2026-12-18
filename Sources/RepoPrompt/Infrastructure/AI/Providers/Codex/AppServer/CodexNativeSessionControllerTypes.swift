@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
@@ -135,7 +136,7 @@ enum CodexTurnInterruptError: Error, LocalizedError, Equatable {
     }
 }
 
-protocol CodexSessionControlling: AnyObject {
+protocol CodexSessionControlling: AgentCodexControllerHandle {
     var hasActiveThread: Bool { get }
     var currentSessionReference: CodexNativeSessionController.SessionRef? { get }
     func routingProcessID() async -> pid_t?

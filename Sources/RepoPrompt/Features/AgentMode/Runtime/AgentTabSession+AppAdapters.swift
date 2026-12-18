@@ -26,8 +26,8 @@ extension AgentTabSession {
     }
 
     var codexController: (any CodexSessionControlling)? {
-        get { codexControllerStorage as? (any CodexSessionControlling) }
-        set { codexControllerStorage = newValue }
+        get { codexControllerHandle as? (any CodexSessionControlling) }
+        set { codexControllerHandle = newValue }
     }
 
     var permissionProfile: AgentProviderPermissionProfile {

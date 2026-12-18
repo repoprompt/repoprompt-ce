@@ -3,11 +3,11 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-/// App-owned runtime services box held behind `AgentSessionRuntimeStore.Scope.appServicesStorage`.
+/// App-owned runtime services box conforming directly to `AgentSessionScopeAppDelegate`.
 /// Keeps app-layer sub-runtimes attached to each scope without pulling `RepoPromptApp` types
-/// into `RepoPromptAgentRuntime`.
+/// into `RepoPromptAgentRuntime` or maintaining a closure bag.
 @MainActor
-final class AgentSessionAppScopeServices {
+final class AgentSessionAppScopeServices: AgentSessionScopeAppDelegate {
     private unowned let scope: AgentSessionRuntimeStore.Scope
 
     let usage = AgentSessionUsageRuntime()
@@ -26,11 +26,123 @@ final class AgentSessionAppScopeServices {
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
     }
+
+    func applyPermissionProfileChange(to session: AgentTabSession) {
+        scope.executableHost?.applyPermissionProfileChange(to: session)
+    }
+
+    func installSessionStateObservation(for session: AgentTabSession) {
+        mcp.installStateObservation(for: session)
+    }
+
+    func adoptReadyApprovalPayload(for session: AgentTabSession) {
+        interactionRuntime?.adoptReadyApprovalPayload(for: session)
+    }
+
+    func providerSwitchBlocksSave(for session: AgentTabSession) -> Bool {
+        handoff.providerSwitchBlocksSave(for: session)
+    }
+
+    func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) {
+        attachments.sweepProtection
+    }
+
+    func hasPendingAttachmentRetention() -> Bool {
+        attachments.hasPendingRetention
+    }
+
+    func hasPendingAttachmentRetention(for session: AgentTabSession) -> Bool {
+        attachments.hasPendingRetention(for: session)
+    }
+
+    func hasPendingWorktreeTransitions() -> Bool {
+        worktrees.pendingTransitions != 0
+    }
+
+    func hasPendingInteractionEffects() -> Bool {
+        interactionRuntime?.hasPendingEffects == true
+    }
+
+    func hasPendingInteractionEffects(for session: AgentTabSession) -> Bool {
+        interactionRuntime?.hasPendingEffects(for: session) == true
+    }
+
+    func hasPendingLinkSendOrStopEffects() -> Bool {
+        linkExecution?.pendingSendEffects.isEmpty == false
+            || linkExecution?.pendingStopEffects.isEmpty == false
+    }
+
+    func hasPendingLinkSelfCompactEffects() -> Bool {
+        linkExecution?.pendingSelfCompactEffects.isEmpty == false
+    }
+
+    func hasPendingLinkEffects(forSessionIdentity identity: ObjectIdentifier) -> Bool {
+        linkExecution?.pendingSendEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
+            || linkExecution?.pendingStopEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
+    }
+
+    func hasInstalledLinkOrExecutionOwner() -> Bool {
+        linkExecution != nil || execution != nil
+    }
+
+    func providerSwitchTerminalIsSettled(for session: AgentTabSession) -> Bool {
+        execution?.providerSwitchTerminalIsSettled(session) == true
+    }
+
+    func hasBlockingContextBuilderRun(forSessionIdentity identity: ObjectIdentifier) -> Bool {
+        scope.executableHost?.route.contextBuilderRuns.values.contains(where: { $0.blocksSettlement(of: identity) }) == true
+    }
+
+    func shouldCheckDetachedFinalSaveFailureOnSettlement() -> Bool {
+        guard let activation = scope.executableHost?.workspaceActivation else { return false }
+        return activation.savedCarrierSessionID == nil
+    }
+
+    func onObservedMCPStateChange(for session: AgentTabSession) {
+        mcp.handleObservedMCPStateChange(for: session)
+    }
+
+    func onSignalMCPInstructionDelivered(for session: AgentTabSession) async {
+        await mcp.signalMCPInstructionDelivered(for: session)
+    }
+
+    func drainAttachmentRetention() async {
+        await attachments.waitForRetention()
+    }
+
+    func drainAttachmentRetention(for session: AgentTabSession) async {
+        await attachments.waitForRetention(for: session)
+    }
+
+    func drainInteractionEffects() async {
+        await interactionRuntime?.drainPendingEffects()
+    }
+
+    func drainInteractionEffects(for session: AgentTabSession) async {
+        await interactionRuntime?.drainPendingEffects(for: session)
+    }
+
+    func drainLinkSendAndStopEffects() async {
+        await linkExecution?.drainPendingSendEffects()
+        await linkExecution?.drainPendingStopEffects()
+    }
+
+    func drainLinkSendEffects(for session: AgentTabSession) async {
+        await linkExecution?.drainPendingSendEffects(for: session)
+    }
+
+    func drainLinkStopEffects(for session: AgentTabSession) async {
+        await linkExecution?.drainPendingStopEffects(for: session)
+    }
+
+    func drainWorktreeTransitions() async {
+        await worktrees.waitForTransitions()
+    }
 }
 
 extension AgentSessionRuntimeStore.WriterReceipt {
     func currentExecutableHost(for session: AgentTabSession) -> AgentSessionRuntimeHost? {
-        currentExecutableHostStorage(for: session) as? AgentSessionRuntimeHost
+        currentExecutableHostHandle(for: session) as? AgentSessionRuntimeHost
     }
 }
 
@@ -43,135 +155,35 @@ extension AgentSessionRuntimeStore {
         self.init(
             deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
             reconcileContextWindow: AgentTabSession.reconcileAppContextWindow,
-            configureScope: { $0.installAppHooksIfNeeded() }
+            configureScope: { _ = $0.appServices }
         )
     }
 
     var retainedExecutionHosts: [AgentSessionRuntimeHost] {
-        retainedExecutionHostStorage.compactMap { $0 as? AgentSessionRuntimeHost }
+        retainedExecutableHosts.compactMap { $0 as? AgentSessionRuntimeHost }
     }
 }
 
 @MainActor
 extension AgentSessionRuntimeStore.Scope {
     var appServices: AgentSessionAppScopeServices {
-        if let existing = appServicesStorage as? AgentSessionAppScopeServices {
+        if let existing = appDelegate as? AgentSessionAppScopeServices {
             return existing
         }
         AgentSessionDataServiceAppIntegration.installHooks()
         let services = AgentSessionAppScopeServices(scope: self)
-        appServicesStorage = services
-        installAppHooksIfNeeded(using: services)
+        appDelegate = services
         return services
     }
 
-    func installAppHooksIfNeeded(using services: AgentSessionAppScopeServices? = nil) {
-        let resolved: AgentSessionAppScopeServices
-        if let services {
-            resolved = services
-        } else if let existing = appServicesStorage as? AgentSessionAppScopeServices {
-            resolved = existing
-        } else {
-            let created = AgentSessionAppScopeServices(scope: self)
-            appServicesStorage = created
-            resolved = created
-        }
-        appHooks = AgentSessionRuntimeStore.ScopeAppHooks()
-        appHooks.applyPermissionProfileChange = { [weak self] session in
-            self?.executableHost?.applyPermissionProfileChange(to: session)
-        }
-        appHooks.installSessionStateObservation = { [weak resolved] session in
-            resolved?.mcp.installStateObservation(for: session)
-        }
-        appHooks.adoptReadyApprovalPayload = { [weak resolved] session in
-            resolved?.interactionRuntime?.adoptReadyApprovalPayload(for: session)
-        }
-        appHooks.providerSwitchBlocksSave = { [weak resolved] session in
-            resolved?.handoff.providerSwitchBlocksSave(for: session) == true
-        }
-        appHooks.pendingAttachmentSweepProtection = { [weak resolved] in
-            resolved?.attachments.sweepProtection ?? ([], [])
-        }
-        appHooks.hasPendingAttachmentRetention = { [weak resolved] in
-            resolved?.attachments.hasPendingRetention == true
-        }
-        appHooks.hasPendingAttachmentRetentionForSession = { [weak resolved] session in
-            resolved?.attachments.hasPendingRetention(for: session) == true
-        }
-        appHooks.hasPendingWorktreeTransitions = { [weak resolved] in
-            (resolved?.worktrees.pendingTransitions ?? 0) != 0
-        }
-        appHooks.hasPendingInteractionEffects = { [weak resolved] in
-            resolved?.interactionRuntime?.hasPendingEffects == true
-        }
-        appHooks.hasPendingInteractionEffectsForSession = { [weak resolved] session in
-            resolved?.interactionRuntime?.hasPendingEffects(for: session) == true
-        }
-        appHooks.hasPendingLinkSendOrStopEffects = { [weak resolved] in
-            resolved?.linkExecution?.pendingSendEffects.isEmpty == false
-                || resolved?.linkExecution?.pendingStopEffects.isEmpty == false
-        }
-        appHooks.hasPendingLinkSelfCompactEffects = { [weak resolved] in
-            resolved?.linkExecution?.pendingSelfCompactEffects.isEmpty == false
-        }
-        appHooks.hasPendingLinkEffectsForSession = { [weak resolved] identity in
-            resolved?.linkExecution?.pendingSendEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
-                || resolved?.linkExecution?.pendingStopEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
-        }
-        appHooks.hasInstalledLinkOrExecutionOwner = { [weak resolved] in
-            resolved?.linkExecution != nil || resolved?.execution != nil
-        }
-        appHooks.providerSwitchTerminalIsSettled = { [weak resolved] session in
-            resolved?.execution?.providerSwitchTerminalIsSettled(session) == true
-        }
-        appHooks.hasBlockingContextBuilderRun = { [weak self] identity in
-            self?.executableHost?.route.contextBuilderRuns.values.contains(where: { $0.blocksSettlement(of: identity) }) == true
-        }
-        appHooks.shouldCheckDetachedFinalSaveFailureOnSettlement = { [weak self] in
-            guard let activation = self?.executableHost?.workspaceActivation else { return false }
-            return activation.savedCarrierSessionID == nil
-        }
-        appHooks.onObservedMCPStateChange = { [weak resolved] session in
-            resolved?.mcp.handleObservedMCPStateChange(for: session)
-        }
-        appHooks.onSignalMCPInstructionDelivered = { [weak resolved] session in
-            await resolved?.mcp.signalMCPInstructionDelivered(for: session)
-        }
-        appHooks.drainAttachmentRetention = { [weak resolved] in
-            await resolved?.attachments.waitForRetention()
-        }
-        appHooks.drainAttachmentRetentionForSession = { [weak resolved] session in
-            await resolved?.attachments.waitForRetention(for: session)
-        }
-        appHooks.drainInteractionEffects = { [weak resolved] in
-            await resolved?.interactionRuntime?.drainPendingEffects()
-        }
-        appHooks.drainInteractionEffectsForSession = { [weak resolved] session in
-            await resolved?.interactionRuntime?.drainPendingEffects(for: session)
-        }
-        appHooks.drainLinkSendAndStopEffects = { [weak resolved] in
-            await resolved?.linkExecution?.drainPendingSendEffects()
-            await resolved?.linkExecution?.drainPendingStopEffects()
-        }
-        appHooks.drainLinkSendEffectsForSession = { [weak resolved] session in
-            await resolved?.linkExecution?.drainPendingSendEffects(for: session)
-        }
-        appHooks.drainLinkStopEffectsForSession = { [weak resolved] session in
-            await resolved?.linkExecution?.drainPendingStopEffects(for: session)
-        }
-        appHooks.drainWorktreeTransitions = { [weak resolved] in
-            await resolved?.worktrees.waitForTransitions()
-        }
-    }
-
     var executableHost: AgentSessionRuntimeHost? {
-        executableHostStorage as? AgentSessionRuntimeHost
+        executableHostHandle as? AgentSessionRuntimeHost
     }
 
     func installExecutableHost(_ host: AgentSessionRuntimeHost) {
-        precondition(host.scope === self && executableHostStorage == nil)
+        precondition(host.scope === self && executableHostHandle == nil)
         _ = appServices
-        installExecutableHostStorage(host)
+        installExecutableHostHandle(host)
     }
 
     var usage: AgentSessionUsageRuntime {

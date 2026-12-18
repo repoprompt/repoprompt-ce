@@ -36,6 +36,9 @@ package enum NativeAgentRuntimePermissionAdmission {
     case automatic
 }
 
+/// Typed identity handle for a live Codex native session controller retained by `AgentTabSession`.
+package protocol AgentCodexControllerHandle: AnyObject {}
+
 package protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
