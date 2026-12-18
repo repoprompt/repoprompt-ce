@@ -1,4 +1,6 @@
 import Combine
+import Observation
+import os
 @testable import RepoPromptApp
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -56,24 +58,37 @@ final class AgentContextDrawerUIStoreTests: XCTestCase {
 
         let publicationStore = AgentContextDrawerUIStore()
         var cancellables = Set<AnyCancellable>()
-        var presentationPublicationCount = 0
+        let presentationPublicationCount = OSAllocatedUnfairLock(initialState: 0)
         var detailPublicationCount = 0
-        publicationStore.presentation.objectWillChange
-            .sink { presentationPublicationCount += 1 }
-            .store(in: &cancellables)
+        withObservationTracking {
+            _ = publicationStore.presentation.isPresented
+        } onChange: {
+            presentationPublicationCount.withLock { $0 += 1 }
+        }
         publicationStore.detail.objectWillChange
             .sink { detailPublicationCount += 1 }
             .store(in: &cancellables)
 
+        publicationStore.close()
         publicationStore.detail.fileFilterText = "Sources"
         publicationStore.detail.filesSubtab = .codemaps
         publicationStore.detail.selectionSort = .nameDescending
-        XCTAssertEqual(presentationPublicationCount, 0)
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 0)
         XCTAssertEqual(detailPublicationCount, 3)
 
         publicationStore.open()
-        XCTAssertEqual(presentationPublicationCount, 1)
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 1)
         XCTAssertEqual(detailPublicationCount, 3)
+
+        withObservationTracking {
+            _ = publicationStore.presentation.isPresented
+        } onChange: {
+            presentationPublicationCount.withLock { $0 += 1 }
+        }
+        publicationStore.open()
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 1)
+        publicationStore.close()
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 2)
     }
 
     func testSelectionSortOrdersRowsDeterministically() throws {

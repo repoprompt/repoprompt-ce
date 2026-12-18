@@ -1,38 +1,40 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// App-catalog projection whose subscriptions and disk work exist only while Lookout is visible.
 /// Events invalidate snapshots, including sequence gaps; no event is replayed into local truth.
 @MainActor
-final class CommandCenterReadModel: ObservableObject {
-    @Published private(set) var snapshot = CommandCenterSnapshot()
-    private let subscribe: () async -> DomainWorkspaceSnapshotSubscription
-    private let readCatalog: () async -> DomainWorkspaceCatalogSnapshot
-    private let census: AgentSessionStatusCensus
-    private let isEnabled: @MainActor () -> Bool
-    private var featureObservation: AnyCancellable?
+@Observable
+final class CommandCenterReadModel {
+    private(set) var snapshot = CommandCenterSnapshot()
+    @ObservationIgnored private let subscribe: () async -> DomainWorkspaceSnapshotSubscription
+    @ObservationIgnored private let readCatalog: () async -> DomainWorkspaceCatalogSnapshot
+    @ObservationIgnored private let census: AgentSessionStatusCensus
+    @ObservationIgnored private let isEnabled: @MainActor () -> Bool
+    @ObservationIgnored private var featureObservation: AnyCancellable?
     private var mayObserve: Bool {
         isActive && isEnabled()
     }
 
-    private let loadInventory: @Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory
-    private var catalog: DomainWorkspaceCatalogSnapshot?
-    private var live: [AgentSessionStatusCensus.Row] = []
-    private var unwitnessed: [CommandCenterSessionRow.ID: AgentSessionStatusCensus.Row] = [:]
-    private var saved: [UUID: CommandCenterProjection.SavedInventory] = [:]
-    private var limits: [UUID: Int] = [:]
-    private var inventoryReloads: Set<UUID> = []
-    private var retiredRetry: Task<Void, Never>?
-    private var inventoryTasks: [UUID: Task<Void, Never>] = [:]
-    private var catalogTask: Task<Void, Never>?
-    private var publishTask: Task<Void, Never>?
-    private var catalogRefreshTask: Task<Void, Never>?
-    private var subscriptionEnded = false
-    private var catalogNeedsRefetch = false
-    private var generation = UUID()
-    private(set) var isActive = false
+    @ObservationIgnored private let loadInventory: @Sendable (UUID, URL, Int) async -> CommandCenterProjection.SavedInventory
+    @ObservationIgnored private var catalog: DomainWorkspaceCatalogSnapshot?
+    @ObservationIgnored private var live: [AgentSessionStatusCensus.Row] = []
+    @ObservationIgnored private var unwitnessed: [CommandCenterSessionRow.ID: AgentSessionStatusCensus.Row] = [:]
+    @ObservationIgnored private var saved: [UUID: CommandCenterProjection.SavedInventory] = [:]
+    @ObservationIgnored private var limits: [UUID: Int] = [:]
+    @ObservationIgnored private var inventoryReloads: Set<UUID> = []
+    @ObservationIgnored private var retiredRetry: Task<Void, Never>?
+    @ObservationIgnored private var inventoryTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var catalogTask: Task<Void, Never>?
+    @ObservationIgnored private var publishTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var subscriptionEnded = false
+    @ObservationIgnored private var catalogNeedsRefetch = false
+    @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private(set) var isActive = false
 
     init(
         subscribe: @escaping () async -> DomainWorkspaceSnapshotSubscription,

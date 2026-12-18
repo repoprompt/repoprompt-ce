@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -8,14 +9,15 @@ package extension EnvironmentValues {
 }
 
 @MainActor
-package final class MessageTimestampBoundaryClock: ObservableObject {
+@Observable
+package final class MessageTimestampBoundaryClock {
     package static let shared = MessageTimestampBoundaryClock()
 
-    @Published package private(set) var now: Date
+    package private(set) var now: Date
 
-    private let notificationCenter: NotificationCenter
-    private var notificationTokens: [NSObjectProtocol] = []
-    private var timer: Timer?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var timer: Timer?
 
     package init(now: Date = .now, notificationCenter: NotificationCenter = .default) {
         self.now = now
@@ -70,14 +72,14 @@ package final class MessageTimestampBoundaryClock: ObservableObject {
 }
 
 private struct MessageTimestampEnvironmentModifier: ViewModifier {
-    @ObservedObject private var clock = MessageTimestampBoundaryClock.shared
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let clock = MessageTimestampBoundaryClock.shared
+    let settings: GlobalSettingsStore
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
 
     func body(content: Content) -> some View {
         content
-            .environment(\.showDatesInMessageTimestamps, globalSettings.showDatesInMessageTimestamps())
+            .environment(\.showDatesInMessageTimestamps, settings.showDatesInMessageTimestamps())
             .environment(\.messageTimestampNow, clock.now)
             .environment(\.calendar, calendar)
             .environment(\.locale, locale)
@@ -85,8 +87,9 @@ private struct MessageTimestampEnvironmentModifier: ViewModifier {
 }
 
 package extension View {
-    func messageTimestampEnvironment() -> some View {
-        modifier(MessageTimestampEnvironmentModifier())
+    @MainActor
+    func messageTimestampEnvironment(settings: GlobalSettingsStore? = nil) -> some View {
+        modifier(MessageTimestampEnvironmentModifier(settings: settings ?? .shared))
     }
 }
 

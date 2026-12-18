@@ -204,7 +204,7 @@ private struct CommandCenterSendingDisabledModifier: ViewModifier {
 }
 
 private struct CommandCenterNavigationTitleModifier: ViewModifier {
-    @ObservedObject var model: CommandCenterReadModel
+    let model: CommandCenterReadModel
     @ObservedObject var conversation: CommandCenterConversationModel
     @ObservedObject var composer: CommandCenterComposerModel
     let selected: CommandCenterSessionRow.ID?
@@ -250,7 +250,7 @@ private struct CommandCenterOpenInWorkspaceToolbarButton: View {
 
 private struct CommandCenterSidebarColumn: View {
     @Environment(\.repoPromptFontScalePreset) private var fontScalePreset
-    @ObservedObject var model: CommandCenterReadModel
+    let model: CommandCenterReadModel
     let conversation: CommandCenterConversationModel
     let composer: CommandCenterComposerModel
     @Binding var sidebarTab: String
@@ -501,7 +501,7 @@ private struct CommandCenterComposerPane: View {
 
 private struct CommandCenterProjectChipView: View {
     @Environment(\.repoPromptFontScalePreset) private var fontScalePreset
-    @ObservedObject var model: CommandCenterReadModel
+    let model: CommandCenterReadModel
     @ObservedObject var composer: CommandCenterComposerModel
     let onOpenInWorkspace: (UUID) -> Void
 

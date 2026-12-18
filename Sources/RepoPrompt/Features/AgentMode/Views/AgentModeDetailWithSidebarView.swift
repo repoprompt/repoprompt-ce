@@ -192,7 +192,7 @@ enum AgentContextInspectorColumnSizing {
 private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     let drawerStore: AgentContextDrawerUIStore
     let statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject var presentationStore: AgentContextDrawerPresentationStore
+    let presentationStore: AgentContextDrawerPresentationStore
     let promptManager: PromptViewModel
     let runtimeVM: AgentRuntimeSidebarViewModel
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
@@ -222,7 +222,7 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     ) {
         self.drawerStore = drawerStore
         self.statusPillsUI = statusPillsUI
-        _presentationStore = ObservedObject(wrappedValue: drawerStore.presentation)
+        presentationStore = drawerStore.presentation
         self.promptManager = promptManager
         self.runtimeVM = runtimeVM
         self.contextBuilderAgentVM = contextBuilderAgentVM

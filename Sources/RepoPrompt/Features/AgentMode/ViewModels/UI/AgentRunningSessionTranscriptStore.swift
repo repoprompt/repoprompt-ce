@@ -1,9 +1,10 @@
-import Combine
 import Foundation
+import Observation
 
 @MainActor
-final class AgentRunningSessionTranscriptStore: ObservableObject {
-    @Published var transcript: AgentRunningSessionTranscript?
+@Observable
+final class AgentRunningSessionTranscriptStore {
+    var transcript: AgentRunningSessionTranscript?
 }
 
 extension AgentModeViewModel {

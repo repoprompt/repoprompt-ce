@@ -4,6 +4,8 @@ import Combine
 import Foundation
 import KeyboardShortcuts
 import MCP
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -18,6 +20,23 @@ import XCTest
 
 @MainActor
 final class AgentChatTitlebarSafetyTests: XCTestCase {
+    func testTitleClusterOnlyInvalidatesWhenTheDisplayedStateChanges() {
+        let titleCluster = AgentChatTitleClusterModel(title: "Initial")
+        let titleChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = titleCluster.state
+        } onChange: {
+            titleChanges.withLock { $0 += 1 }
+        }
+
+        titleCluster.update(title: "Initial", showsChatOptions: false)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 0)
+        titleCluster.update(title: "Renamed", showsChatOptions: true)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 1)
+        XCTAssertEqual(titleCluster.state.title, "Renamed")
+        XCTAssertTrue(titleCluster.state.showsChatOptions)
+    }
+
     func testButtonPointerStandardAndAccessibilityActivationUseTargetAction() throws {
         let probe = ButtonActionProbe()
         let button = AgentChatOptionsButton()
@@ -1500,9 +1519,12 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         var windowPublishes = 0
         let subscription = window.objectWillChange.sink { windowPublishes += 1 }
         defer { subscription.cancel() }
-        var titlePublishes = 0
-        let titleSubscription = window.agentChatTitleCluster.objectWillChange.sink { titlePublishes += 1 }
-        defer { titleSubscription.cancel() }
+        let titlePublishes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.agentChatTitleCluster.state
+        } onChange: {
+            titlePublishes.withLock { $0 += 1 }
+        }
         let repainted = expectation(description: "title re-resolved for the colour change")
         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
             guard window.workspaceAccent.state.color == .violet else { return }
@@ -1514,7 +1536,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await fulfillment(of: [repainted], timeout: 5)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .violet))
         XCTAssertEqual(windowPublishes, 0)
-        XCTAssertEqual(titlePublishes, 0, "the title cluster carries no colour")
+        XCTAssertEqual(titlePublishes.withLock { $0 }, 0, "the title cluster carries no colour")
     }
 
     func testTitleWorkspaceColorWithStaleExpectedWorkspaceWritesNothing() async throws {

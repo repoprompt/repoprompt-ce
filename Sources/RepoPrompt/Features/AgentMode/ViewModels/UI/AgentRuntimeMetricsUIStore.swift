@@ -1,14 +1,16 @@
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 @MainActor
-final class AgentRuntimeMetricsUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+@Observable
+final class AgentRuntimeMetricsUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     let runtimeVM = AgentRuntimeSidebarViewModel()
-    @Published private(set) var revision: Int = 0
+    private(set) var revision: Int = 0
 
     func update(
         transcriptSnapshot: AgentTranscriptAnalyticsSnapshot,

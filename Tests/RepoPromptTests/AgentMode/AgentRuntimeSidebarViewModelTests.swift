@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -12,6 +14,26 @@ import XCTest
 
 @MainActor
 final class AgentRuntimeSidebarViewModelTests: XCTestCase {
+    func testRuntimeMetricsPublishTheNewSelectionRevision() {
+        let store = AgentRuntimeMetricsUIStore()
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = store.revision
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+        store.update(
+            transcriptSnapshot: AgentTranscriptAnalyticsSnapshot(),
+            codexUsage: nil,
+            liveSelectedFileCount: 3,
+            selectedAgent: .codexExec,
+            selectedModelRaw: "gpt-5.1-codex"
+        )
+        XCTAssertEqual(store.runtimeVM.snapshot.selectionFileCount, 3)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(store.revision, 1)
+    }
+
     func testStaleLiveZeroDoesNotMaskNewerManageSelectionCount() throws {
         let store = AgentRuntimeMetricsUIStore()
         store.update(

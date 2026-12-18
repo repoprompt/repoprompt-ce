@@ -1,8 +1,25 @@
 import Foundation
+import Observation
 import RepoPromptDesignSystem
 import XCTest
 
 final class MessageTimestampFormatterTests: XCTestCase {
+    @MainActor
+    func testDayChangeInvalidatesTheObservedClockBeforeTheNextTimer() async {
+        let center = NotificationCenter()
+        let future = Date().addingTimeInterval(3 * 86400)
+        let clock = MessageTimestampBoundaryClock(now: future, notificationCenter: center)
+        let changed = expectation(description: "Clock responded to a calendar day change")
+        withObservationTracking {
+            _ = clock.now
+        } onChange: {
+            changed.fulfill()
+        }
+        center.post(name: .NSCalendarDayChanged, object: nil)
+        await fulfillment(of: [changed], timeout: 5)
+        XCTAssertLessThan(clock.now, future)
+    }
+
     func testIncludeDateContextDistinguishesEarlierDeliveryFromSameDay() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
