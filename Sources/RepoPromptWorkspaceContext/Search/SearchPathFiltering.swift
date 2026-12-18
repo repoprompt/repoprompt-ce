@@ -244,6 +244,8 @@ package struct SearchFolderSuffixIndexEntry<T> {
     let normalizedRelativePath: String
 }
 
+extension SearchFolderSuffixIndexEntry: Sendable where T: Sendable {}
+
 package typealias SearchFolderSuffixIndex<T> = [String: [SearchFolderSuffixIndexEntry<T>]]
 
 package func buildFolderSuffixIndex<T>(
@@ -312,4 +314,29 @@ package func resolveFoldersBySuffixFragment<T>(
         using: index,
         caseInsensitive: caseInsensitive
     )
+}
+
+package struct SearchFolderPathSnapshot {
+    package let fullPath: String
+    package let relativePath: String
+
+    package init(fullPath: String, relativePath: String) {
+        self.fullPath = fullPath
+        self.relativePath = relativePath
+    }
+}
+
+package enum SearchFolderSuffixIndexOffMain {
+    package static func build(
+        foldersByFullPath: [String: SearchFolderPathSnapshot],
+        caseInsensitive: Bool = true
+    ) async -> SearchFolderSuffixIndex<SearchFolderPathSnapshot> {
+        await Task.detached(priority: .userInitiated) {
+            buildFolderSuffixIndex(
+                in: foldersByFullPath,
+                relativePath: \.relativePath,
+                caseInsensitive: caseInsensitive
+            )
+        }.value
+    }
 }

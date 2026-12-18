@@ -223,6 +223,75 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertFalse(queue.finish(sessionID: id))
     }
 
+    func testCreationConfigurationStampOffMainAndPrepareAsyncAcknowledgeFirstSave() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+
+        let syncStamp = try AgentSessionPayloadBuilder.creationConfigurationStamp(for: f.payload)
+        let offMainStamp = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: f.payload)
+        XCTAssertEqual(offMainStamp, syncStamp)
+
+        let prepared = try await AgentSessionSaveRuntime.prepareAsync(
+            payload: f.payload,
+            session: f.session,
+            creation: .configured(f.creation)
+        )
+        let service = AgentSessionDataService()
+        let result = try await f.commit(prepared) { payload, workspace, count in
+            try await service.saveAgentSession(
+                payload,
+                for: AgentSessionWorkspaceDescriptor(workspace),
+                preparation: .alreadyCanonicalTranscript,
+                trustedCanonicalItemCount: count
+            )
+        }
+        guard case let .committed(receipt) = result else {
+            return XCTFail("Expected configured first save via prepareAsync to commit")
+        }
+        XCTAssertTrue(receipt.acknowledgedCreation)
+        XCTAssertTrue(f.session.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertFalse(f.session.isDirty)
+    }
+
+    func testPrepareSaveAsyncMatchesSyncSnapshotForInactiveAndActiveSessions() async throws {
+        let inactive = try Fixture()
+        defer { inactive.cleanUp() }
+        let syncInactive = AgentSessionTranscriptRefreshRuntime.prepareSave(
+            for: inactive.session,
+            isActiveOwnedForSave: false,
+            perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: "none"
+        )
+        let asyncInactive = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: inactive.session,
+            isActiveOwnedForSave: false,
+            perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "none" }
+        )
+        XCTAssertEqual(asyncInactive.snapshot.transcript, syncInactive.snapshot.transcript)
+        XCTAssertEqual(asyncInactive.snapshot.canonicalVisibleRowCount, syncInactive.snapshot.canonicalVisibleRowCount)
+        XCTAssertEqual(asyncInactive.shouldRefreshPresentation, syncInactive.shouldRefreshPresentation)
+
+        let active = try Fixture()
+        defer { active.cleanUp() }
+        let asyncActive = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: active.session,
+            isActiveOwnedForSave: true,
+            perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { active.session.tabID.uuidString }
+        )
+        XCTAssertEqual(asyncActive.snapshot.canonicalVisibleRowCount, 2)
+        XCTAssertEqual(active.session.transcript, asyncActive.snapshot.transcript)
+    }
+
+    func testOracleBackgroundInvocationRegistryAwaitDrainRunsNonisolated() async {
+        let completed = await Task.detached(priority: .userInitiated) {
+            let drain = Task<Void, Never> {}
+            return await OracleBackgroundInvocationRegistry.awaitDrain(drain, timeout: 1)
+        }.value
+        XCTAssertTrue(completed)
+    }
+
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")

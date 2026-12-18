@@ -96,6 +96,42 @@ package enum AgentSessionSaveRuntime {
         )
     }
 
+    /// Async counterpart to `prepare(payload:session:creation:)` that computes the configured
+    /// creation stamp off `@MainActor` while re-validating binding and revision currency afterward.
+    package static func prepareAsync(
+        payload: AgentSession, session: AgentTabSession,
+        creation: AgentSessionCreationSave?
+    ) async throws -> PreparedWrite {
+        guard case let .configured(handle) = creation else {
+            return try prepare(payload: payload, session: session, creation: creation)
+        }
+        guard let binding = session.currentRestorationBindingToken,
+              payload.id == binding.bindingIdentity.sessionID,
+              payload.composeTabID == session.tabID,
+              payload.workspaceID == binding.bindingIdentity.workspaceID,
+              payload.workspaceID != nil
+        else { throw PreparationFailure(message: "The payload does not match the session's exact storage binding.") }
+        let capturedSourceItemsRevision = session.sourceItemsRevision
+        let capturedPersistenceMutationGeneration = session.persistenceMutationGeneration
+        let capturedSaveRequestGeneration = session.saveRequestGeneration
+        let candidate = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: payload)
+        guard session.currentRestorationBindingToken == binding,
+              session.sourceItemsRevision == capturedSourceItemsRevision,
+              session.persistenceMutationGeneration == capturedPersistenceMutationGeneration,
+              session.saveRequestGeneration == capturedSaveRequestGeneration
+        else { throw PreparationFailure(message: "The session changed while its initial configuration stamp was being prepared.") }
+        guard session.markCreationReady(handle, configurationStamp: candidate) else {
+            throw PreparationFailure(message: "Initial session configuration changed after it was prepared. Create a new session instead of retrying this save.")
+        }
+        return PreparedWrite(
+            payload: payload, creation: creation, configurationStamp: candidate,
+            sessionIdentity: ObjectIdentifier(session), binding: binding,
+            sourceItemsRevision: capturedSourceItemsRevision,
+            persistenceMutationGeneration: capturedPersistenceMutationGeneration,
+            saveRequestGeneration: capturedSaveRequestGeneration
+        )
+    }
+
     package static func commit(
         _ prepared: PreparedWrite,
         workspace: any AgentSessionWorkspaceTarget,
@@ -130,21 +166,26 @@ package enum AgentSessionSaveRuntime {
         case let .written(fileURL):
             payload.fileURL = fileURL
         }
+        let binding = AgentSessionRestorationBindingToken(
+            bindingIdentity: token.binding,
+            bindingTransitionGeneration: token.bindingTransitionGeneration
+        )
         var acknowledgedCreation = false
         if case let .configured(handle) = prepared.creation, let stamp = prepared.configurationStamp {
             var current = payload
             AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: currentName(), payload: &current)
-            guard try AgentSessionPayloadBuilder.creationConfigurationStamp(for: current) == stamp,
+            let refreshedStamp = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: current)
+            guard session.currentRestorationBindingToken == binding,
+                  session.sourceItemsRevision == token.sourceItemsRevision,
+                  session.persistenceMutationGeneration == token.persistenceMutationGeneration,
+                  session.saveRequestGeneration == token.saveRequestGeneration,
+                  refreshedStamp == stamp,
                   session.acknowledgeConfiguredCreationSave(handle, configurationStamp: stamp)
             else {
                 return .deferred("The prepared session configuration changed while its initial payload was saving.", requestFreshSave: false)
             }
             acknowledgedCreation = true
         }
-        let binding = AgentSessionRestorationBindingToken(
-            bindingIdentity: token.binding,
-            bindingTransitionGeneration: token.bindingTransitionGeneration
-        )
         guard session.currentRestorationBindingToken == binding else {
             return .deferred("The session binding changed after persistence committed.", requestFreshSave: true)
         }

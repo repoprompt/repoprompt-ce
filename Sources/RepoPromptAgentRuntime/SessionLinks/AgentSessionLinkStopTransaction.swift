@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 /// Immutable identity and attribution captured from the authorized link before routing.
@@ -77,25 +78,45 @@ package enum AgentSessionLinkStopAdmission: Equatable {
 }
 
 /// App-owned completion signal. A timed-out MCP waiter never cancels the cleanup task.
-@MainActor
-package final class AgentSessionLinkStopSignal<Value> {
-    private var result: Value?
-    private var continuations: [CheckedContinuation<Value, Never>] = []
+/// Lock-backed so callers and timeout timers can finish or await off `@MainActor`.
+package final class AgentSessionLinkStopSignal<Value>: @unchecked Sendable {
+    private struct State {
+        var result: Value?
+        var continuations: [CheckedContinuation<Value, Never>] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
 
     package func finish(_ value: Value) {
-        guard result == nil else { return }
-        result = value
-        let waiting = continuations
-        continuations.removeAll()
+        let waiting: [CheckedContinuation<Value, Never>] = state.withLock { state in
+            guard state.result == nil else { return [] }
+            state.result = value
+            let pending = state.continuations
+            state.continuations.removeAll()
+            return pending
+        }
         for continuation in waiting {
             continuation.resume(returning: value)
         }
     }
 
     package func value() async -> Value {
-        if let result { return result }
-        return await withCheckedContinuation { continuations.append($0) }
+        if let existing = state.withLock({ $0.result }) {
+            return existing
+        }
+        return await withCheckedContinuation { continuation in
+            let immediate: Value? = state.withLock { state in
+                if let existing = state.result {
+                    return existing
+                }
+                state.continuations.append(continuation)
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+            }
+        }
     }
 }

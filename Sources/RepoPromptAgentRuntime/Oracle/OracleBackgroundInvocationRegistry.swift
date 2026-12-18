@@ -703,13 +703,14 @@ package final class OracleBackgroundInvocationRegistry {
 
     /// Uses the existing bounded-stop completion signal. Timeout abandons only the waiter;
     /// registry ownership of the worker, exact-query cleanup and composition remains intact.
-    package static func awaitDrain(_ drain: Task<Void, Never>, timeout: TimeInterval) async -> Bool {
+    package nonisolated static func awaitDrain(_ drain: Task<Void, Never>, timeout: TimeInterval) async -> Bool {
         let signal = AgentSessionLinkStopSignal<Bool>()
-        let timer = Task { @MainActor in
+        let timer = Task.detached(priority: .utility) {
             do { try await Task.sleep(for: .seconds(max(0, timeout))) } catch { return }
             signal.finish(false)
         }
-        Task { @MainActor in await drain.value
+        Task.detached(priority: .utility) {
+            await drain.value
             signal.finish(true)
         }
         let result = await signal.value()

@@ -1161,7 +1161,7 @@ class WorkspaceFilesViewModel: ObservableObject {
     /// Place this property along with other publishers near the top of the class
     var onRequestRefresh: (() -> Void)?
 
-    @MainActor var cachedSearchFolderSuffixIndexByScope: [LookupRootScope: (generation: UInt64, index: SearchFolderSuffixIndex<FolderViewModel>)] = [:]
+    @MainActor var cachedSearchFolderSuffixIndexByScope: [LookupRootScope: (generation: UInt64, index: SearchFolderSuffixIndex<SearchFolderPathSnapshot>)] = [:]
 
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
 

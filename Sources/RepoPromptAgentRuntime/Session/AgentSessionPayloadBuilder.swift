@@ -101,7 +101,7 @@ package enum AgentSessionPayloadBuilder {
     /// Freeze the actual initial payload. Write bookkeeping is excluded; unordered UUID targets
     /// are normalized. The receipt pins this payload; post-write checks separately cover runtime
     /// configuration and the existing transcript/persistence source revisions.
-    package static func creationConfigurationStamp(for payload: AgentSession) throws -> Data {
+    package nonisolated static func creationConfigurationStamp(for payload: AgentSession) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard var object = try JSONSerialization.jsonObject(with: encoder.encode(payload)) as? [String: Any] else {
@@ -114,6 +114,14 @@ package enum AgentSessionPayloadBuilder {
         }
         let canonical = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         return Data(SHA256.hash(data: canonical))
+    }
+
+    /// Computes `creationConfigurationStamp(for:)` off `@MainActor` so large session payloads
+    /// do not run JSON encoding and SHA256 hashing synchronously on the main thread.
+    package nonisolated static func creationConfigurationStampOffMain(for payload: AgentSession) async throws -> Data {
+        try await Task.detached(priority: .userInitiated) {
+            try creationConfigurationStamp(for: payload)
+        }.value
     }
 
     /// Source revision fences protect the transcript. Explicitly reread persisted configuration

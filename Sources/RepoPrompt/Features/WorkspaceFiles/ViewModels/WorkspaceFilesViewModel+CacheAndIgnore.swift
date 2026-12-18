@@ -169,7 +169,10 @@ extension WorkspaceFilesViewModel {
         }
 
         guard trimmed.hasPrefix("/") else { return nil }
-        return resolveAlwaysReadableExternalFile(atAbsolutePath: trimmed).map { .external($0) }
+        return await WorkspaceExternalReadableFileOffMain.resolveFile(
+            atAbsolutePath: trimmed,
+            homeDirectoryURL: alwaysReadableHomeDirectoryURL
+        ).map { .external(ExternalReadableFile(absolutePath: $0.absolutePath, displayPath: $0.displayPath)) }
     }
 
     @MainActor
@@ -226,24 +229,6 @@ extension WorkspaceFilesViewModel {
             }
             return String(decoding: data, as: UTF8.self)
         }.value
-    }
-
-    @MainActor
-    private func resolveAlwaysReadableExternalFile(atAbsolutePath path: String) -> ExternalReadableFile? {
-        guard isAlwaysReadableExternalPath(path) else { return nil }
-        let absolutePath = normalizedAlwaysReadableAbsolutePath(for: path)
-        guard isAlwaysReadableExternalPath(absolutePath) else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: absolutePath, isDirectory: &isDirectory), !isDirectory.boolValue else {
-            return nil
-        }
-        return ExternalReadableFile(
-            absolutePath: absolutePath,
-            displayPath: AgentSupportDirectoryCatalog.displayPath(
-                for: absolutePath,
-                homeDirectoryURL: alwaysReadableHomeDirectoryURL
-            )
-        )
     }
 
     @MainActor

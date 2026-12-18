@@ -37,26 +37,32 @@ extension WorkspaceFilesViewModel {
     @MainActor
     private func searchFolderSuffixIndex(
         for scope: LookupRootScope
-    ) -> SearchFolderSuffixIndex<FolderViewModel> {
+    ) async -> SearchFolderSuffixIndex<SearchFolderPathSnapshot> {
         let generation = currentHierarchyGenerationSignature()
         if let cached = cachedSearchFolderSuffixIndexByScope[scope], cached.generation == generation {
             return cached.index
         }
-        let roots = roots(in: scope)
-        let allowedRootPaths = Set(roots.map(\.standardizedFullPath))
-        let folders: [String: FolderViewModel] = if scope == .allLoaded {
-            fileHierarchyIndex.foldersByFullPath
-        } else {
-            fileHierarchyIndex.foldersByFullPath.filter {
-                allowedRootPaths.contains(StandardizedPath.absolute($0.value.rootPath))
+        let allowedRootPaths: Set<String>? = scope == .allLoaded
+            ? nil
+            : Set(roots(in: scope).map(\.standardizedFullPath))
+        var snapshotsByFullPath: [String: SearchFolderPathSnapshot] = [:]
+        snapshotsByFullPath.reserveCapacity(fileHierarchyIndex.foldersByFullPath.count)
+        for (fullPath, folder) in fileHierarchyIndex.foldersByFullPath {
+            if let allowedRootPaths, !allowedRootPaths.contains(StandardizedPath.absolute(folder.rootPath)) {
+                continue
             }
+            snapshotsByFullPath[fullPath] = SearchFolderPathSnapshot(
+                fullPath: folder.standardizedFullPath,
+                relativePath: folder.relativePath
+            )
         }
-        let index = buildFolderSuffixIndex(
-            in: folders,
-            relativePath: { $0.relativePath },
+        let index = await SearchFolderSuffixIndexOffMain.build(
+            foldersByFullPath: snapshotsByFullPath,
             caseInsensitive: true
         )
-        cachedSearchFolderSuffixIndexByScope[scope] = (generation, index)
+        if currentHierarchyGenerationSignature() == generation {
+            cachedSearchFolderSuffixIndexByScope[scope] = (generation, index)
+        }
         return index
     }
 
@@ -141,7 +147,7 @@ extension WorkspaceFilesViewModel {
         var clauses: [SearchPathClause] = []
         var issues: [PathResolutionIssue] = []
         var seenClauses = Set<String>()
-        let suffixIndex = searchFolderSuffixIndex(for: rootScope)
+        var cachedSuffixIndex: SearchFolderSuffixIndex<SearchFolderPathSnapshot>?
 
         func appendClause(_ clause: SearchPathClause) {
             let key = String(describing: clause)
@@ -260,16 +266,25 @@ extension WorkspaceFilesViewModel {
             }
 
             if !standardized.hasPrefix("/") {
+                let suffixIndex: SearchFolderSuffixIndex<SearchFolderPathSnapshot> = if let existing = cachedSuffixIndex {
+                    existing
+                } else {
+                    await searchFolderSuffixIndex(for: rootScope)
+                }
+                cachedSuffixIndex = suffixIndex
                 let suffixMatches = resolveFoldersBySuffixFragment(standardized, using: suffixIndex, caseInsensitive: true)
                 if !suffixMatches.isEmpty {
-                    for folder in suffixMatches {
+                    var matchedAny = false
+                    for match in suffixMatches {
+                        guard let folder = findFolderByFullPath(match.fullPath) else { continue }
+                        matchedAny = true
                         appendClause(.exactFolder(
                             absLower: folder.standardizedFullPath.lowercased(),
                             relLower: (folder.relativePath as NSString).standardizingPath.lowercased(),
                             restrictedRootPath: (folder.rootPath as NSString).standardizingPath
                         ))
                     }
-                    continue
+                    if matchedAny { continue }
                 }
             }
 

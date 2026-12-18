@@ -502,14 +502,18 @@ package final class AgentSessionPersistenceRuntime {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
         let isActiveOwnedForSave = presentation?.isActivelyPresenting(session) == true
-        let preparation = AgentSessionTranscriptRefreshRuntime.prepareSave(
+        let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
             for: session, isActiveOwnedForSave: isActiveOwnedForSave,
-            perfRecorder: perfRecorder, diagnosticPresentationID: perfRecorder.shortID(presentation?.currentTabID()),
+            perfRecorder: perfRecorder, diagnosticPresentationID: { [self] in perfRecorder.shortID(presentation?.currentTabID()) },
             didRefreshDerivedState: { [self] session in
                 presentation?.didRefreshDerivedState(session)
                 scope?.presentation.transcriptSnapshotChanged(session)
             }
         )
+        guard membership.isCurrent else {
+            return .deferred("The originating writer changed before persistence.")
+        }
+        if let failure = admissionFailure() { return failure }
         let persistableSnapshot = preparation.snapshot
         let shouldRefreshAfterPreparation = preparation.shouldRefreshPresentation
         if shouldRefreshAfterPreparation {
@@ -578,7 +582,7 @@ package final class AgentSessionPersistenceRuntime {
         let terminalAtSave = session.runState.isActive ? nil : session.lastTerminalCommitRevision
         let preparedWrite: AgentSessionSaveRuntime.PreparedWrite
         do {
-            preparedWrite = try AgentSessionSaveRuntime.prepare(
+            preparedWrite = try await AgentSessionSaveRuntime.prepareAsync(
                 payload: agentSession, session: session, creation: effectiveCreationSave
             )
         } catch {
