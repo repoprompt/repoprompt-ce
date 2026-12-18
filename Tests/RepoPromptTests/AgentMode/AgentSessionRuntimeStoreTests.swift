@@ -34,6 +34,7 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         @Bindable var store = AgentRunningSessionTranscriptStore()
         let selection = $store.transcript
         let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        @MainActor
         func observeSelection() {
             withObservationTracking {
                 _ = store.transcript

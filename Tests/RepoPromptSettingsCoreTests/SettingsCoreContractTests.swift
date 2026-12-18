@@ -160,6 +160,7 @@ final class SettingsCoreContractTests: XCTestCase {
     func testTimestampPreferenceTracksOnlyEffectiveChangesIncludingDiskReloads() throws {
         try withStore { store, fileStore in
             let changes = OSAllocatedUnfairLock(initialState: 0)
+            @MainActor
             func observeDateSetting() {
                 withObservationTracking {
                     _ = store.showDatesInMessageTimestamps()
