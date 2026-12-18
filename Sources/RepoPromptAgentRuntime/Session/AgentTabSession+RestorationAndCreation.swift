@@ -2,7 +2,6 @@ import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
-@MainActor
 package extension AgentTabSession {
     var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? {
         bindingRestoration.persistentSessionBindingIdentity

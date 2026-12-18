@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package enum CodexTurnKind: String, Equatable {
     case user
@@ -84,55 +85,72 @@ package enum CodexFallbackOrigin: Equatable {
     }
 }
 
-/// MainActor-serialized FIFO ticket gate for Codex turn dispatches.
-@MainActor
-package final class CodexDispatchSerialGate {
-    private var nextTicket: UInt64 = 0
-    private var servingTicket: UInt64 = 0
-    private var cancelledTickets: Set<UInt64> = []
-    private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+/// Lock-serialized FIFO ticket gate for Codex turn dispatches.
+package final class CodexDispatchSerialGate: Sendable {
+    private struct State {
+        var nextTicket: UInt64 = 0
+        var servingTicket: UInt64 = 0
+        var cancelledTickets: Set<UInt64> = []
+        var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+
+        mutating func advancePastCancelledTickets() {
+            while cancelledTickets.remove(servingTicket) != nil {
+                servingTicket &+= 1
+            }
+        }
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
 
     package func issueTicket() -> UInt64 {
-        defer { nextTicket &+= 1 }
-        return nextTicket
+        state.withLock { state in
+            defer { state.nextTicket &+= 1 }
+            return state.nextTicket
+        }
     }
 
     package func awaitTurn(_ ticket: UInt64) async -> Bool {
-        if cancelledTickets.remove(ticket) != nil {
-            advancePastCancelledTickets()
-            return false
-        }
-        if ticket == servingTicket {
-            return true
-        }
-        return await withCheckedContinuation { continuation in
-            waiters[ticket] = continuation
+        await withCheckedContinuation { continuation in
+            let immediateResult = state.withLock { state -> Bool? in
+                if state.cancelledTickets.remove(ticket) != nil {
+                    state.advancePastCancelledTickets()
+                    return false
+                }
+                if ticket == state.servingTicket {
+                    return true
+                }
+                state.waiters[ticket] = continuation
+                return nil
+            }
+            if let immediateResult {
+                continuation.resume(returning: immediateResult)
+            }
         }
     }
 
     package func finish(_ ticket: UInt64) {
-        guard ticket == servingTicket else { return }
-        servingTicket &+= 1
-        advancePastCancelledTickets()
-        waiters.removeValue(forKey: servingTicket)?.resume(returning: true)
+        let nextWaiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
+            guard ticket == state.servingTicket else { return nil }
+            state.servingTicket &+= 1
+            state.advancePastCancelledTickets()
+            return state.waiters.removeValue(forKey: state.servingTicket)
+        }
+        nextWaiter?.resume(returning: true)
     }
 
     package func cancel(_ ticket: UInt64) {
-        if let waiter = waiters.removeValue(forKey: ticket) {
-            waiter.resume(returning: false)
+        let (cancelledWaiter, nextWaiter) = state.withLock { state -> (CheckedContinuation<Bool, Never>?, CheckedContinuation<Bool, Never>?) in
+            let cancelled = state.waiters.removeValue(forKey: ticket)
+            state.cancelledTickets.insert(ticket)
+            guard ticket == state.servingTicket else { return (cancelled, nil) }
+            state.advancePastCancelledTickets()
+            let next = state.waiters.removeValue(forKey: state.servingTicket)
+            return (cancelled, next)
         }
-        cancelledTickets.insert(ticket)
-        guard ticket == servingTicket else { return }
-        advancePastCancelledTickets()
-        waiters.removeValue(forKey: servingTicket)?.resume(returning: true)
-    }
-
-    private func advancePastCancelledTickets() {
-        while cancelledTickets.remove(servingTicket) != nil {
-            servingTicket &+= 1
-        }
+        cancelledWaiter?.resume(returning: false)
+        nextWaiter?.resume(returning: true)
     }
 }
 

@@ -23,7 +23,7 @@ struct DelegationApprovalSlot: View {
     /// The tab's currently bound Agent session.
     let sessionID: UUID?
     @ObservedObject var runtime: DelegationScopeRuntime
-    @ObservedObject var confirmations: BatchConfirmationCoordinator
+    let confirmations: BatchConfirmationCoordinator
 
     init(windowID: Int, tabID: UUID?, sessionID: UUID?, runtime: DelegationScopeRuntime) {
         self.windowID = windowID
