@@ -469,14 +469,14 @@ final class WindowRoutingService: Service {
         )
     }
 
-    func resolveTargetWindow(windowID: Int?) async throws -> WindowState {
-        let windows = await MainActor.run { self.windowStates.allWindows }
-        let targetWindow: WindowState? = {
-            if let windowID {
-                return windows.first(where: { $0.windowID == windowID })
-            }
-            return windows.only
-        }()
+    @MainActor
+    func resolveTargetWindowSync(windowID: Int?) throws -> WindowState {
+        let windows = windowStates.allWindows
+        let targetWindow: WindowState? = if let windowID {
+            windows.first(where: { $0.windowID == windowID })
+        } else {
+            windows.only
+        }
 
         if let windowID, targetWindow == nil {
             let validIDs = windows.map { String($0.windowID) }.joined(separator: ", ")
@@ -491,7 +491,31 @@ final class WindowRoutingService: Service {
         return targetWindow
     }
 
-    func resolveComposeTab(rawTabParam: String, tabs: [ComposeTabState]) throws -> ComposeTabState {
+    @MainActor
+    func resolveTargetWindowAndWorkspace(
+        windowID: Int?,
+        rawWorkspaceParam: String?
+    ) throws -> (window: WindowState, workspace: WorkspaceModel) {
+        let targetWindow = try resolveTargetWindowSync(windowID: windowID)
+        let targetWorkspace: WorkspaceModel?
+        if let param = rawWorkspaceParam, !param.isEmpty {
+            if let targetID = UUID(uuidString: param) {
+                targetWorkspace = targetWindow.workspaceManager.workspace(withID: targetID)
+            } else {
+                targetWorkspace = targetWindow.workspaceManager.workspaces.first(where: { $0.name == param })
+            }
+            guard let targetWorkspace else {
+                throw MCPError.invalidParams("Unknown workspace '\(param)'")
+            }
+            return (targetWindow, targetWorkspace)
+        }
+        guard let activeWorkspace = targetWindow.workspaceManager.activeWorkspace else {
+            throw MCPError.invalidParams("No active workspace in this window. Use manage_workspaces action='list' to see available workspaces, then action='switch' to load one.")
+        }
+        return (targetWindow, activeWorkspace)
+    }
+
+    nonisolated func resolveComposeTab(rawTabParam: String, tabs: [ComposeTabState]) throws -> ComposeTabState {
         if let tabID = UUID(uuidString: rawTabParam),
            let exactIDMatch = tabs.first(where: { $0.id == tabID })
         {
@@ -527,7 +551,7 @@ final class WindowRoutingService: Service {
         return contextID
     }
 
-    func resolveComposeTab(
+    nonisolated func resolveComposeTab(
         rawTabParam: String?,
         contextID: UUID?,
         tabs: [ComposeTabState],
@@ -557,7 +581,7 @@ final class WindowRoutingService: Service {
         return try resolveComposeTab(rawTabParam: rawTabParam, tabs: tabs)
     }
 
-    func makeComposeTabSummary(
+    nonisolated func makeComposeTabSummary(
         tab: ComposeTabState,
         workspace: WorkspaceModel,
         windowID: Int,

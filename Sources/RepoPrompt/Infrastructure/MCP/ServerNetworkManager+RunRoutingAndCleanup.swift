@@ -977,7 +977,7 @@ extension ServerNetworkManager {
             runCatalogCausalWatermarkByRunID.removeValue(forKey: runID)
             await terminateRunCatalogObservation(runID: runID)
         }
-        await routeOwner.toolExecutionRuntime.cancelActiveTools(ownedBy: receipt, reason: "originating_registration_cleanup")
+        routeOwner.toolExecutionRuntime.cancelActiveTools(ownedBy: receipt, reason: "originating_registration_cleanup")
         await routeOwner.consumeCleanup(receipt)
         // Owned bootstrap registrations supply their original waiter generation. Absence is not
         // permission to resolve today's generation or invoke the legacy run-ID-only cleanup.
