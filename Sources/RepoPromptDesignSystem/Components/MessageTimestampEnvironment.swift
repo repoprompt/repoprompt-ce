@@ -73,28 +73,23 @@ package final class MessageTimestampBoundaryClock {
 
 private struct MessageTimestampEnvironmentModifier: ViewModifier {
     private let clock = MessageTimestampBoundaryClock.shared
-    @State private var showDatesInMessageTimestamps = GlobalSettingsStore.shared.showDatesInMessageTimestamps()
+    let settings: GlobalSettingsStore
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
 
     func body(content: Content) -> some View {
         content
-            .environment(\.showDatesInMessageTimestamps, showDatesInMessageTimestamps)
+            .environment(\.showDatesInMessageTimestamps, settings.showDatesInMessageTimestamps())
             .environment(\.messageTimestampNow, clock.now)
             .environment(\.calendar, calendar)
             .environment(\.locale, locale)
-            .onReceive(GlobalSettingsStore.shared.objectWillChange) { _ in
-                let next = GlobalSettingsStore.shared.showDatesInMessageTimestamps()
-                if showDatesInMessageTimestamps != next {
-                    showDatesInMessageTimestamps = next
-                }
-            }
     }
 }
 
 package extension View {
-    func messageTimestampEnvironment() -> some View {
-        modifier(MessageTimestampEnvironmentModifier())
+    @MainActor
+    func messageTimestampEnvironment(settings: GlobalSettingsStore? = nil) -> some View {
+        modifier(MessageTimestampEnvironmentModifier(settings: settings ?? .shared))
     }
 }
 

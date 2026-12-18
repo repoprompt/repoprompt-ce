@@ -20,6 +20,23 @@ import XCTest
 
 @MainActor
 final class AgentChatTitlebarSafetyTests: XCTestCase {
+    func testTitleClusterOnlyInvalidatesWhenTheDisplayedStateChanges() {
+        let titleCluster = AgentChatTitleClusterModel(title: "Initial")
+        let titleChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = titleCluster.state
+        } onChange: {
+            titleChanges.withLock { $0 += 1 }
+        }
+
+        titleCluster.update(title: "Initial", showsChatOptions: false)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 0)
+        titleCluster.update(title: "Renamed", showsChatOptions: true)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 1)
+        XCTAssertEqual(titleCluster.state.title, "Renamed")
+        XCTAssertTrue(titleCluster.state.showsChatOptions)
+    }
+
     func testButtonPointerStandardAndAccessibilityActivationUseTargetAction() throws {
         let probe = ButtonActionProbe()
         let button = AgentChatOptionsButton()

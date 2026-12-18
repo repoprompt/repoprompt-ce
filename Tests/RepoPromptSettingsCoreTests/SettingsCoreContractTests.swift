@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import os
 @testable import RepoPromptSettingsCore
 import XCTest
@@ -142,6 +143,46 @@ final class SettingsCoreContractTests: XCTestCase {
             store.updateNotificationSettings(commit: false) { $0.enabled = true }
             XCTAssertEqual(processEvents, [.notificationPreferencesChanged])
             XCTAssertEqual(instanceEvents, [.notificationPreferencesChanged])
+        }
+    }
+
+    func testTimestampPreferenceStartsWithThePersistedValue() throws {
+        try withStore { store, fileStore in
+            var ui = GlobalScalarPreferences.UISettings()
+            ui.showDatesInMessageTimestamps = true
+            fileStore.document.scalarPreferences?.ui = ui
+            let loaded = GlobalSettingsStore(defaults: store.defaults, fileStore: fileStore)
+            XCTAssertTrue(loaded.showDatesInMessageTimestamps())
+            XCTAssertEqual(fileStore.saveAttempts, 0)
+        }
+    }
+
+    func testTimestampPreferenceTracksOnlyEffectiveChangesIncludingDiskReloads() throws {
+        try withStore { store, fileStore in
+            let changes = OSAllocatedUnfairLock(initialState: 0)
+            func observeDateSetting() {
+                withObservationTracking {
+                    _ = store.showDatesInMessageTimestamps()
+                } onChange: {
+                    changes.withLock { $0 += 1 }
+                }
+            }
+
+            observeDateSetting()
+            store.setShowTooltips(false, commit: false)
+            store.setShowDatesInMessageTimestamps(false, commit: false)
+            XCTAssertEqual(changes.withLock { $0 }, 0)
+            store.setShowDatesInMessageTimestamps(true, commit: false)
+            XCTAssertTrue(store.showDatesInMessageTimestamps())
+            XCTAssertEqual(changes.withLock { $0 }, 1)
+
+            observeDateSetting()
+            store.setShowDatesInMessageTimestamps(true, commit: false)
+            XCTAssertEqual(changes.withLock { $0 }, 1)
+            XCTAssertTrue(store.reloadFromDisk())
+            XCTAssertFalse(store.showDatesInMessageTimestamps())
+            XCTAssertEqual(changes.withLock { $0 }, 2)
+            XCTAssertEqual(fileStore.saveAttempts, 0)
         }
     }
 

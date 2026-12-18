@@ -1,7 +1,19 @@
+import AppKit
 import Foundation
-@testable import RepoPromptApp
 import RepoPromptDesignSystem
+import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
+
+private struct TimestampEnvironmentProbeView: View {
+    @Environment(\.showDatesInMessageTimestamps) private var showDates
+    let onRender: (Bool) -> Void
+
+    var body: some View {
+        let _ = onRender(showDates)
+        Text(showDates ? "dates" : "time")
+    }
+}
 
 @MainActor
 final class MessageTimestampFormatterTests: XCTestCase {
@@ -16,6 +28,55 @@ final class MessageTimestampFormatterTests: XCTestCase {
         calendar.firstWeekday = 2
         calendar.minimumDaysInFirstWeek = 4
         self.calendar = calendar
+    }
+
+    func testTimestampEnvironmentReadsTheCurrentPreferenceOnMountAndWhileVisible() async throws {
+        _ = NSApplication.shared
+        let suite = "MessageTimestampEnvironment.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let settings = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        )
+        settings.setShowDatesInMessageTimestamps(false, commit: false)
+        var values: [Bool] = []
+        let mounted = expectation(description: "First render uses the latest date preference")
+        let updated = expectation(description: "A visible timestamp responds to a date preference change")
+        let root = TimestampEnvironmentProbeView { showDates in
+            guard values.last != showDates else { return }
+            values.append(showDates)
+            if values.count == 1 { mounted.fulfill() }
+            if values.count == 2 { updated.fulfill() }
+        }
+        .messageTimestampEnvironment(settings: settings)
+
+        // This change precedes the hosting view and any subscriptions it can establish.
+        settings.setShowDatesInMessageTimestamps(true, commit: false)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 80),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: root)
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        window.layoutIfNeeded()
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [mounted], timeout: 5)
+        XCTAssertEqual(values, [true])
+        settings.setShowDatesInMessageTimestamps(false, commit: false)
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [updated], timeout: 5)
+        XCTAssertEqual(values, [true, false])
     }
 
     func testDateContextFormattingMatrix() throws {

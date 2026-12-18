@@ -69,6 +69,7 @@ final class AgentContextDrawerUIStoreTests: XCTestCase {
             .sink { detailPublicationCount += 1 }
             .store(in: &cancellables)
 
+        publicationStore.close()
         publicationStore.detail.fileFilterText = "Sources"
         publicationStore.detail.filesSubtab = .codemaps
         publicationStore.detail.selectionSort = .nameDescending
@@ -78,6 +79,16 @@ final class AgentContextDrawerUIStoreTests: XCTestCase {
         publicationStore.open()
         XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 1)
         XCTAssertEqual(detailPublicationCount, 3)
+
+        withObservationTracking {
+            _ = publicationStore.presentation.isPresented
+        } onChange: {
+            presentationPublicationCount.withLock { $0 += 1 }
+        }
+        publicationStore.open()
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 1)
+        publicationStore.close()
+        XCTAssertEqual(presentationPublicationCount.withLock { $0 }, 2)
     }
 
     func testSelectionSortOrdersRowsDeterministically() throws {

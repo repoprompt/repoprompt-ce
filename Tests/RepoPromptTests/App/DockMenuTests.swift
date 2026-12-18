@@ -857,7 +857,7 @@ final class CommandCenterTests: XCTestCase {
             }
         }
         model.start()
-        await fulfillment(of: [first], timeout: 3)
+        await fulfillment(of: [first, inventory], timeout: 3)
         let unloaded = await reads.values
         XCTAssertEqual(unloaded, [100], "Cold model installation starts bounded inventory, without a UI onChange or later stream event")
         // Intentionally skip hundreds of sequence values, as a bounded stream may do.
@@ -866,7 +866,6 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertGreaterThan(refetches, 0)
         model.loadSaved(workspaceID: workspaceID)
         model.loadSaved(workspaceID: workspaceID)
-        await fulfillment(of: [inventory], timeout: 3)
         let loaded = await reads.values
         XCTAssertEqual(loaded, [100])
         XCTAssertTrue(latest.sessions.isEmpty)
@@ -882,10 +881,12 @@ final class CommandCenterTests: XCTestCase {
 
 @MainActor
 private final class SnapshotObservationToken {
-    private var cancelled = false
+    private weak var model: CommandCenterReadModel?
+    private var handler: (@MainActor (CommandCenterSnapshot) -> Void)?
 
     func cancel() {
-        cancelled = true
+        handler = nil
+        model = nil
     }
 
     static func observe(
@@ -893,19 +894,21 @@ private final class SnapshotObservationToken {
         handler: @escaping @MainActor (CommandCenterSnapshot) -> Void
     ) -> SnapshotObservationToken {
         let token = SnapshotObservationToken()
-        @MainActor func track() {
-            guard !token.cancelled else { return }
-            let value = withObservationTracking {
-                model.snapshot
-            } onChange: {
-                Task { @MainActor in
-                    track()
-                }
-            }
-            handler(value)
-        }
-        track()
+        token.model = model
+        token.handler = handler
+        token.track()
         return token
+    }
+
+    private func track() {
+        guard let model, let handler else { return }
+        let value = withObservationTracking {
+            model.snapshot
+        } onChange: { [weak self] in
+            // Observation calls back before the mutation. Read the committed snapshot on the next turn.
+            Task { @MainActor [weak self] in self?.track() }
+        }
+        handler(value)
     }
 }
 

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -14,6 +15,12 @@ package protocol CodexHookApprovalSettingsProviding {
 }
 
 // MARK: - Global Settings Store (Persistent)
+
+/// The store keeps this private so timestamp views observe only the date preference.
+@Observable
+private final class MessageTimestampPreferences {
+    var showDates = false
+}
 
 /// This is the single source of truth for workspace default settings.
 /// Primary persistence is the Application Support JSON document at
@@ -130,12 +137,18 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         automaticWakePauseSubject.eraseToAnyPublisher()
     }
 
+    private let timestampPreferences = MessageTimestampPreferences()
+
     private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
 
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
             let paused = automaticWakesPaused()
+            let showDates = scalarPreferences.ui?.showDatesInMessageTimestamps ?? false
+            if showDates != (oldValue.ui?.showDatesInMessageTimestamps ?? false) {
+                timestampPreferences.showDates = showDates
+            }
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
             }
@@ -697,7 +710,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package func showDatesInMessageTimestamps() -> Bool {
-        scalarPreferences.ui?.showDatesInMessageTimestamps ?? false
+        timestampPreferences.showDates
     }
 
     package func setShowDatesInMessageTimestamps(_ enabled: Bool, commit: Bool = true) {
