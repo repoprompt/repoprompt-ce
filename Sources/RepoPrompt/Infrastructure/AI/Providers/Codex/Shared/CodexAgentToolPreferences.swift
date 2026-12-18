@@ -322,12 +322,15 @@ enum CodexAgentToolPreferences {
         defaults.set(effort.rawValue, forKey: lastUsedReasoningEffortKey)
     }
 
-    static func reasoningEffortPreferenceSlug(forModelRaw rawModel: String?) -> String {
+    static func reasoningEffortPreferenceSlug(
+        forModelRaw rawModel: String?,
+        catalogRecords: () -> [CodexDynamicModelRecord] = { CodexDynamicModelStore.load() }
+    ) -> String {
         let trimmed = rawModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmed, !trimmed.isEmpty, trimmed.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame else {
             return AgentModel.defaultModel.rawValue
         }
-        let serviceTierAwareBaseID = CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: trimmed)
+        let serviceTierAwareBaseID = CodexServiceTierVariantCatalog.serviceTierAwareBaseID(for: trimmed, catalogRecords: catalogRecords)
         let normalized = serviceTierAwareBaseID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return normalized.isEmpty ? AgentModel.defaultModel.rawValue : normalized
     }

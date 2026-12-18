@@ -41,15 +41,15 @@ struct ConstrainedTextKitView: NSViewRepresentable {
     var fontSize: Double?
     var useMonospacedFont: Bool = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var resolvedFontSize: CGFloat {
         if let fontSize {
             return CGFloat(fontSize)
         }
         return useMonospacedFont
-            ? CGFloat(max(fontScale.preset.rawValue - 2, 9))
-            : CGFloat(fontScale.preset.rawValue)
+            ? CGFloat(max(fontPreset.rawValue - 2, 9))
+            : CGFloat(fontPreset.rawValue)
     }
 
     private var resolvedFont: NSFont {

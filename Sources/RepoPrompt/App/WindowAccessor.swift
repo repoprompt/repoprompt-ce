@@ -49,9 +49,10 @@ struct WindowAccessor: NSViewRepresentable {
 
         func schedule(window: NSWindow?) {
             guard lastWindow !== window else { return }
+            let isInitialAttach = lastWindow == nil && window != nil
             lastWindow = window
             installObservers(for: window)
-            fireCallbackDebounced(for: window)
+            fireCallbackDebounced(for: window, delay: isInitialAttach ? 0 : 0.05)
         }
 
         private func fireCallbackDebounced(for window: NSWindow?, delay: TimeInterval = 0.05) {

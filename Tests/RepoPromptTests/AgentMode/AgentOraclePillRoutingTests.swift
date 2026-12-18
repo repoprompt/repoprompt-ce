@@ -140,6 +140,28 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, AIChatMessage(content: "next", isUser: true)], activeQueryID: nil, isStreaming: false))
     }
 
+    func testForkPersistsOnlyTheRequestedPrefixBeforeBecomingCurrent() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let question = AIChatMessage(content: "Question", isUser: true, isFinalized: true)
+        let reply = AIChatMessage(content: "Answer", isUser: false, isFinalized: true, sequenceIndex: 1)
+        let source = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Source")
+        oracle.sessions = [source]
+        oracle.currentSessionID = source.id
+        oracle.withSessionMessages(source.id) { $0 = [question, reply] }
+
+        let created = await oracle.forkChatSession(from: question.id, in: source.id)
+        let forkID = try XCTUnwrap(created)
+        XCTAssertNotEqual(forkID, source.id)
+        XCTAssertEqual(oracle.currentSessionID, forkID)
+        XCTAssertNotNil(oracle.currentSession?.fileURL)
+        let stored = try await oracle.chatData.oracleSession(id: forkID, workspace: fixture.workspace)
+        XCTAssertEqual(stored?.messages.map(\.id), [question.id])
+        XCTAssertEqual(stored?.messages.map(\.rawText), ["Question"])
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+    }
+
     func testSingleOracleModelLabelSurvivesReloadAndSelectionChange() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }

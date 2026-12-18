@@ -238,6 +238,7 @@ class OracleViewModel: ObservableObject {
     struct PhysicalOracleWork {
         let producer: Task<Void, Never>
         var streamID: ChatStreamID?
+        weak var bufferedOutput: OracleStreamCoalescerSession?
     }
 
     var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
@@ -321,10 +322,19 @@ class OracleViewModel: ObservableObject {
     /// saved, draft, or in-flight conversation associated with this carrier.
     @MainActor
     func confirmsNoResidentChat(for carrier: ComposeTabState, workspaceID: UUID) -> Bool {
+        canDetachChatTab(carrier, workspaceID: workspaceID, archiving: false)
+    }
+
+    /// Archiving keeps the tab ID and its saved chats accessible. Only unloaded history
+    /// may accompany an empty placeholder. Drafts, loaded messages and live work still block.
+    @MainActor
+    func canDetachChatTab(_ carrier: ComposeTabState, workspaceID: UUID, archiving: Bool) -> Bool {
         guard !hasTabChatWork(for: carrier.id) else { return false }
         let associatedSessions = sessions.filter { $0.composeTabID == carrier.id || $0.id == carrier.activeChatSessionID }
-        guard associatedSessions.allSatisfy({
-            $0.composeTabID == carrier.id && $0.workspaceID == workspaceID && $0.fileURL == nil && $0.effectiveMessageCount == 0
+        guard associatedSessions.allSatisfy({ session in
+            guard session.composeTabID == carrier.id, session.workspaceID == workspaceID else { return false }
+            if session.fileURL == nil { return session.effectiveMessageCount == 0 }
+            return archiving && session.isListStub
         }) else { return false }
         var ids = Set(associatedSessions.map(\.id))
         if let id = carrier.activeChatSessionID {

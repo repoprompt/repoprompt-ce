@@ -27,10 +27,7 @@ struct ContextBuilderSettingsView: View {
     let windowID: Int
     var onNavigate: ((SettingsTab) -> Void)?
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var showPromptsOverlay = false
     @State private var selectedPromptIDsForSettings: Set<UUID> = [] // Dummy binding for settings view

@@ -307,7 +307,7 @@ extension WorkspaceManagerViewModel {
     /// Shared identity-checked record decode for catalog projection and scoped restore classification.
     func decodeDomainWorkspaceCatalogRecord(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
         try checkDomainWorkspaceCatalogRecordDecoding(record)
-        return try Self.decodeDomainWorkspaceCatalogRecordBytes(record)
+        return try WorkspaceDocumentPreparation.decodeRecordBytes(record)
     }
 
     /// Fault injection stays on the manager's actor; immutable bytes are decoded separately.
@@ -317,17 +317,39 @@ extension WorkspaceManagerViewModel {
         #endif
     }
 
-    nonisolated static func decodeDomainWorkspaceCatalogRecordBytes(_ record: DomainWorkspaceSnapshot) throws -> WorkspaceModel {
-        let model = try Self.decodeDomainWorkspaceProjection(
-            documentBytes: record.document.documentBytes,
-            fileURL: record.document.fileURL
-        )
-        guard model.id == record.document.workspaceID else {
-            throw NSError(domain: "WorkspaceChooserCatalog", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Decoded workspace identity does not match authoritative record identity."
-            ])
+    /// Decode every record before changing membership. Read local edits only
+    /// after preparation returns, and only for the exact canonical lineage.
+    func prepareAndApplyFullCatalog(
+        _ snapshot: DomainWorkspaceCatalogSnapshot, attempt: DomainCatalogAttempt, preserveLocalEdits: Bool
+    ) async -> DomainCatalogApplicationResult {
+        do {
+            try snapshot.workspaces.forEach(checkDomainWorkspaceCatalogRecordDecoding)
+            let decoded = try await WorkspaceFileDecodeCache.shared.documentPreparation.decodeAllOrThrow(snapshot.workspaces)
+            #if DEBUG
+                await didPrepareFullCatalogForTesting?(decoded.wasOnMainThread)
+            #endif
+            if let rejection = catalogReadRejection(snapshot, attempt: attempt) { return .rejected(rejection) }
+            // A point read can advance a working or saved revision without
+            // moving the publication sequence or catalog revision.
+            if snapshot.workspaces.contains(where: { isOlderDomainRevision($0.revisions, workspaceID: $0.document.workspaceID) }) {
+                return .rejected(.superseded)
+            }
+            var models = decoded.models
+            if preserveLocalEdits {
+                for (index, record) in snapshot.workspaces.enumerated() {
+                    if let local = qualifiedDomainWorkspaceDescendant(record) { models[index] = local }
+                }
+            }
+            return applyDomainWorkspaceCatalog(
+                snapshot, projection: .full(models), preferredActiveWorkspaceID: activeWorkspaceID,
+                rootMapPolicy: preserveLocalEdits ? .snapshotMetadata : .decodedModels, attempt: attempt
+            )
+        } catch is CancellationError {
+            return .rejected(.cancelled)
+        } catch {
+            reportDomainCatalogFailure(.modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt)
+            return .rejected(.invalidCatalog(error.localizedDescription))
         }
-        return model
     }
 
     /// Local provenance observed across CPU preparation. Even an equal-value setter or a point
@@ -1274,22 +1296,7 @@ extension WorkspaceManagerViewModel {
                 ), snapshot: snapshot, attempt: attempt)
                 return false
             }
-            let result: DomainCatalogApplicationResult
-            do {
-                let projectedWorkspaces = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
-                result = applyDomainWorkspaceCatalog(
-                    snapshot,
-                    projection: .full(projectedWorkspaces),
-                    preferredActiveWorkspaceID: activeWorkspaceID,
-                    rootMapPolicy: .decodedModels,
-                    attempt: attempt
-                )
-            } catch {
-                reportDomainCatalogFailure(
-                    .modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt
-                )
-                return false
-            }
+            let result = await prepareAndApplyFullCatalog(snapshot, attempt: attempt, preserveLocalEdits: false)
             if result.receipt != nil { return true }
             guard let reason = result.rejection,
                   [.stalePublication, .staleCatalogRevision, .reentrant, .superseded].contains(reason),

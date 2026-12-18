@@ -1577,7 +1577,7 @@ import SwiftUI
             }
 
             func debugSeedRoutingAffinityPayload(connectionID: UUID, windowID: Int) async -> [String: Any] {
-                let exists = await MainActor.run { WindowStatesManager.shared.hasWindow(id: windowID) }
+                let exists = WindowRoutingSnapshotStore.sharedSnapshot().hasWindow(id: windowID)
                 guard exists else {
                     return ["ok": false, "op": "seed_routing_affinity", "code": "invalid_params", "error": "No window found for window_id \(windowID)."]
                 }

@@ -421,6 +421,33 @@ final class DomainWorkspaceActivationTests: XCTestCase {
         XCTAssertGreaterThan(edited.executionRevision, saved.executionRevision)
     }
 
+    func testActiveAndStashedTabColorsDoNotChangeExecutionContent() throws {
+        let url = URL(fileURLWithPath: "/tmp/session-colors.json")
+        let workspaceID = UUID()
+        let tabID = UUID()
+        let stashID = UUID()
+        let archivedID = UUID()
+        func document(active: String? = nil, stashed: String? = nil, prompt: String = "Saved") throws -> DomainWorkspaceDocument {
+            var tab: [String: Any] = ["id": tabID.uuidString, "promptText": "Active"]
+            var archived: [String: Any] = ["id": archivedID.uuidString, "promptText": prompt]
+            if let active { tab["color"] = active }
+            if let stashed { archived["color"] = stashed }
+            let object: [String: Any] = [
+                "id": workspaceID.uuidString, "name": "Colors", "repoPaths": [],
+                "composeTabs": [tab], "stashedTabs": [["id": stashID.uuidString, "tab": archived]]
+            ]
+            let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: url)
+        }
+
+        let baseline = try document()
+        for colored in try [document(active: "blue"), document(stashed: "future-id")] {
+            XCTAssertNotEqual(colored.contentDigest, baseline.contentDigest)
+            XCTAssertEqual(colored.executionContentDigest, baseline.executionContentDigest)
+        }
+        XCTAssertNotEqual(try document(stashed: "teal", prompt: "Changed").executionContentDigest, baseline.executionContentDigest)
+    }
+
     func testMetadataDecodeUsesDeterministicLegacyRecencyAndPreservesDocumentBytes() throws {
         let workspaceID = UUID()
         let fileURL = URL(fileURLWithPath: "/tmp/legacy-workspace.json")

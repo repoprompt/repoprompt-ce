@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptHTTPProviders
+import RepoPromptSettingsCore
 import SwiftAnthropic
 import SwiftOpenAI
 #if DEBUG
@@ -869,7 +870,7 @@ extension AIModel {
     // MARK: - Responses-API flag
 
     /// Returns **true** for built-in `o3-pro` variants.
-    /// For *custom-provider* models it defers to `ModelOverridesSettings`.
+    /// For *custom-provider* models it reads the global model overrides.
     /// All other models return `false`.
     var usesResponsesAPI: Bool {
         // Delegate to base for tier variants
@@ -955,7 +956,7 @@ extension AIModel {
 
         // 2. Custom provider override
         if isCustomProviderModel,
-           let override = ModelOverridesSettings.shared.responsesOverride(for: rawValue)
+           let override = GlobalSettingsStore.sharedModelOverrides.snapshot.responsesOverrides?[rawValue]
         {
             return override
         }
@@ -1094,7 +1095,7 @@ extension AIModel {
         // Mode-based Pro responses use terminal-only background polling even if
         // an older saved override requests incremental streaming.
         if openAIReasoningMode != nil { return false }
-        if let override = ModelOverridesSettings.shared.streamOverride(for: rawValue) {
+        if let override = GlobalSettingsStore.sharedModelOverrides.snapshot.streamOverrides?[rawValue] {
             return override
         }
         // Explicitly disable streaming for legacy Pro variants

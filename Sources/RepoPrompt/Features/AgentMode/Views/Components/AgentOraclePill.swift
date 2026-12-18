@@ -231,11 +231,8 @@ struct AgentOraclePill: View {
     @State private var copyAllFeedback: CopyAllFeedback?
     @State private var autoScrollEnabled = false
     @State private var openRequestGeneration: UInt64 = 0
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @ObservedObject private var settingsStore = GlobalSettingsStore.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var eligibleTabSessions: [ChatSession] {
         guard let tabID = currentTabID else { return [] }

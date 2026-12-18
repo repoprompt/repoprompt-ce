@@ -1,3 +1,5 @@
+import Foundation
+import os
 import SwiftUI
 
 @MainActor
@@ -15,6 +17,16 @@ private func notificationTargetsWindow(_ note: Notification, windowState: Window
 
 // MARK: - Content View Notification Handler
 
+/// Routes window-scoped `NotificationCenter` events through a single flat observer registry
+/// instead of stacking dozens of `.onReceive` view modifiers around the root `ContentView`.
+///
+/// Keeping the observer table out of SwiftUI's generic `ModifiedContent` chain avoids deep
+/// recursive `AttributeGraph` layout-descriptor walks during cold launch and makes adding
+/// future settings deep links O(1) without stressing the Swift type-checker.
+///
+/// SEARCH-HELPER: ContentViewNotificationHandler, SettingsNotificationHandler,
+/// AgentModeDeepLinkNotificationHandler, Agent Mode deep link,
+/// Models settings tab handler, Permissions settings tab handler
 struct ContentViewNotificationHandler: ViewModifier {
     let windowState: WindowState
     let onShowWizard: () -> Void
@@ -24,171 +36,186 @@ struct ContentViewNotificationHandler: ViewModifier {
     let onShowRecommendationWizard: () -> Void
     let onAppWillRestartForUpdate: () -> Void
 
+    @StateObject private var router = WindowNotificationRouter()
+
     func body(content: Content) -> some View {
         content
-            .onReceive(NotificationCenter.default.publisher(for: .showAgentOnboardingWizard)) { _ in
-                onShowWizard()
+            .onAppear {
+                router.install(
+                    windowState: windowState,
+                    onShowWizard: onShowWizard,
+                    onShowMCPPopover: onShowMCPPopover,
+                    onShowCreatePresetSheet: onShowCreatePresetSheet,
+                    onShowMCPStatusSheet: onShowMCPStatusSheet,
+                    onShowRecommendationWizard: onShowRecommendationWizard,
+                    onAppWillRestartForUpdate: onAppWillRestartForUpdate
+                )
             }
-            .onReceive(NotificationCenter.default.publisher(for: .showMCPServerPopover)) { note in
-                if let id = note.userInfo?["windowID"] as? Int,
-                   id != windowState.windowID
-                {
-                    return
-                }
-                onShowMCPPopover()
-            }
-            .modifier(SettingsNotificationHandler(windowState: windowState))
-            .onReceive(NotificationCenter.default.publisher(for: .showCreatePresetSheet)) { note in
-                // Only react if the notification's windowID matches this window
-                if let id = note.userInfo?["windowID"] as? Int,
-                   id == windowState.windowID
-                {
-                    onShowCreatePresetSheet()
-                }
-            }
-            // Listen for notifications to show MCP status
-            .onReceive(NotificationCenter.default.publisher(for: .showMCPStatusWindow)) { note in
-                if let id = note.userInfo?["windowID"] as? Int,
-                   id == windowState.windowID
-                {
-                    onShowMCPStatusSheet()
-                }
-            }
-            // Listen for notifications to open recommendation wizard
-            .onReceive(NotificationCenter.default.publisher(for: .showRecommendationWizard)) { note in
-                if let id = note.userInfo?["windowID"] as? Int,
-                   id == windowState.windowID
-                {
-                    onShowRecommendationWizard()
-                }
-            }
-            // Listen for app restart notifications and close all sheets
-            .onReceive(NotificationCenter.default.publisher(for: .appWillRestartForUpdate)) { _ in
-                onAppWillRestartForUpdate()
+            .onDisappear {
+                router.uninstall()
             }
     }
 }
 
-// MARK: - Settings Notification Handler
+@MainActor
+final class WindowNotificationRouter: ObservableObject {
+    private final class TokenBox: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock(initialState: [NSObjectProtocol]())
 
-/// Extracted to reduce type-checker load on ContentView.body
-private struct SettingsNotificationHandler: ViewModifier {
-    let windowState: WindowState
+        func replace(with next: [NSObjectProtocol]) {
+            let previous = lock.withLock { tokens -> [NSObjectProtocol] in
+                let old = tokens
+                tokens = next
+                return old
+            }
+            for token in previous {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
 
-    func body(content: Content) -> some View {
-        presetNotifications(modelNotifications(generalNotifications(content)))
+        func clear() {
+            replace(with: [])
+        }
+
+        deinit {
+            clear()
+        }
     }
 
-    /// Opaque results bound each notification chain without changing modifier order.
-    private func generalNotifications(_ content: some View) -> some View {
-        content
-            .onReceive(NotificationCenter.default.publisher(for: .showSettingsPopover)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: nil)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showAPISettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .apiGeneral)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showManageWorkspacesTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .manageWorkspaces)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showManagePresetsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .managePresets)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showMCPSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .mcp)
-            }
+    private struct Handlers {
+        var onShowWizard: () -> Void
+        var onShowMCPPopover: () -> Void
+        var onShowCreatePresetSheet: () -> Void
+        var onShowMCPStatusSheet: () -> Void
+        var onShowRecommendationWizard: () -> Void
+        var onAppWillRestartForUpdate: () -> Void
     }
 
-    private func modelNotifications(_ content: some View) -> some View {
-        content
-            .onReceive(NotificationCenter.default.publisher(for: .showCLIProvidersTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .cliProviders)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showAgentModeSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .agentMode)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showModelRouterSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                if let section = note.userInfo?["agentDecisionsSection"]
-                    as? SettingsWindowCoordinator.AgentDecisionsSection
-                {
-                    SettingsWindowCoordinator.shared.openAgentDecisions(
-                        windowState: windowState,
-                        section: section
-                    )
-                } else {
-                    SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .modelRouter)
+    private static let settingsTabRoutes: [(Notification.Name, SettingsTab?)] = [
+        (.showSettingsPopover, nil),
+        (.showAPISettingsTab, .apiGeneral),
+        (.showManageWorkspacesTab, .manageWorkspaces),
+        (.showManagePresetsTab, .managePresets),
+        (.showMCPSettingsTab, .mcp),
+        (.showCLIProvidersTab, .cliProviders),
+        (.showAgentModeSettingsTab, .agentMode),
+        (.showNotificationSettingsTab, .notifications),
+        (.showAgentModelsSettingsTab, .agentModels),
+        (.showAgentPermissionsSettingsTab, .agentPermissions),
+        (.showWorkspaceApprovalsSettingsTab, .permissions),
+        (.showModelPresetsTab, .modelPresets),
+        (.showCopyPresetsTab, .copyPresets),
+        (.showChatPresetsTab, .chatPresets),
+        (.showContextBuilderSettingsTab, .contextBuilder),
+        (.showLicenseUpdatesTab, .licenseUpdates),
+        (.showKeyboardShortcutsSettingsTab, .keyboardShortcuts)
+    ]
+
+    private let tokenBox = TokenBox()
+    private weak var installedWindowState: WindowState?
+    private var handlers: Handlers?
+
+    func install(
+        windowState: WindowState,
+        onShowWizard: @escaping () -> Void,
+        onShowMCPPopover: @escaping () -> Void,
+        onShowCreatePresetSheet: @escaping () -> Void,
+        onShowMCPStatusSheet: @escaping () -> Void,
+        onShowRecommendationWizard: @escaping () -> Void,
+        onAppWillRestartForUpdate: @escaping () -> Void
+    ) {
+        handlers = Handlers(
+            onShowWizard: onShowWizard,
+            onShowMCPPopover: onShowMCPPopover,
+            onShowCreatePresetSheet: onShowCreatePresetSheet,
+            onShowMCPStatusSheet: onShowMCPStatusSheet,
+            onShowRecommendationWizard: onShowRecommendationWizard,
+            onAppWillRestartForUpdate: onAppWillRestartForUpdate
+        )
+        guard installedWindowState !== windowState else { return }
+        installedWindowState = windowState
+
+        let center = NotificationCenter.default
+        var tokens: [NSObjectProtocol] = []
+        tokens.reserveCapacity(Self.settingsTabRoutes.count + 7)
+
+        func addObserver(_ name: Notification.Name, handler: @escaping @MainActor (Notification) -> Void) {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak windowState] note in
+                MainActor.assumeIsolated {
+                    guard let router = self, let windowState, router.installedWindowState === windowState else { return }
+                    handler(note)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .showNotificationSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .notifications)
+            tokens.append(token)
+        }
+
+        addObserver(.showAgentOnboardingWizard) { [weak self] _ in
+            self?.handlers?.onShowWizard()
+        }
+
+        addObserver(.showMCPServerPopover) { [weak self, weak windowState] note in
+            guard let windowState else { return }
+            if let id = note.userInfo?["windowID"] as? Int, id != windowState.windowID {
+                return
             }
-            .modifier(AgentModeDeepLinkNotificationHandler(windowState: windowState))
+            self?.handlers?.onShowMCPPopover()
+        }
+
+        addObserver(.showCreatePresetSheet) { [weak self, weak windowState] note in
+            guard let windowState,
+                  let id = note.userInfo?["windowID"] as? Int,
+                  id == windowState.windowID
+            else { return }
+            self?.handlers?.onShowCreatePresetSheet()
+        }
+
+        addObserver(.showMCPStatusWindow) { [weak self, weak windowState] note in
+            guard let windowState,
+                  let id = note.userInfo?["windowID"] as? Int,
+                  id == windowState.windowID
+            else { return }
+            self?.handlers?.onShowMCPStatusSheet()
+        }
+
+        addObserver(.showRecommendationWizard) { [weak self, weak windowState] note in
+            guard let windowState,
+                  let id = note.userInfo?["windowID"] as? Int,
+                  id == windowState.windowID
+            else { return }
+            self?.handlers?.onShowRecommendationWizard()
+        }
+
+        addObserver(.appWillRestartForUpdate) { [weak self] _ in
+            self?.handlers?.onAppWillRestartForUpdate()
+        }
+
+        addObserver(.showModelRouterSettingsTab) { [weak windowState] note in
+            guard let windowState, notificationTargetsWindow(note, windowState: windowState) else { return }
+            if let section = note.userInfo?["agentDecisionsSection"]
+                as? SettingsWindowCoordinator.AgentDecisionsSection
+            {
+                SettingsWindowCoordinator.shared.openAgentDecisions(
+                    windowState: windowState,
+                    section: section
+                )
+            } else {
+                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .modelRouter)
+            }
+        }
+
+        for (name, tab) in Self.settingsTabRoutes {
+            addObserver(name) { [weak windowState] note in
+                guard let windowState, notificationTargetsWindow(note, windowState: windowState) else { return }
+                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: tab)
+            }
+        }
+
+        tokenBox.replace(with: tokens)
     }
 
-    private func presetNotifications(_ content: some View) -> some View {
-        content
-            .onReceive(NotificationCenter.default.publisher(for: .showModelPresetsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .modelPresets)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showCopyPresetsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .copyPresets)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showChatPresetsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .chatPresets)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showContextBuilderSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .contextBuilder)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showLicenseUpdatesTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .licenseUpdates)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showKeyboardShortcutsSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .keyboardShortcuts)
-            }
-    }
-}
-
-// MARK: - Agent Mode Deep Link Notification Handler
-
-/// Handles the newer Agent-Mode sidebar deep-link notifications
-/// (Agent Models / Agent Permissions / Workspace Approvals) as a separate
-/// modifier so the parent `SettingsNotificationHandler` stays small enough
-/// for the Swift type-checker. Keeps the window-scoping identical to the
-/// parent handler — only routes to a different settings tab.
-///
-/// SEARCH-HELPER: AgentModeDeepLinkNotificationHandler, Agent Mode deep link,
-/// Models settings tab handler, Permissions settings tab handler
-private struct AgentModeDeepLinkNotificationHandler: ViewModifier {
-    let windowState: WindowState
-
-    func body(content: Content) -> some View {
-        content
-            .onReceive(NotificationCenter.default.publisher(for: .showAgentModelsSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .agentModels)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showAgentPermissionsSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .agentPermissions)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showWorkspaceApprovalsSettingsTab)) { note in
-                guard notificationTargetsWindow(note, windowState: windowState) else { return }
-                SettingsWindowCoordinator.shared.open(windowState: windowState, selectedTab: .permissions)
-            }
+    func uninstall() {
+        installedWindowState = nil
+        handlers = nil
+        tokenBox.clear()
     }
 }

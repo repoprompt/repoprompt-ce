@@ -10,6 +10,7 @@
 
 import AppKit
 import Foundation
+import os
 
 /// Centralised, lightweight regex-based syntax highlighter.
 /// The rules are **language-agnostic** and cover the 80 % case for most
@@ -21,6 +22,7 @@ enum CodeHighlighter {
     private static let chunkSizeUTF16 = 4096
     private static let chunkOverlapUTF16 = 256
     private static let maxMatchesPerChunkPerRule = 12000
+    private static let cachedDarkAppearance = OSAllocatedUnfairLock<Bool?>(initialState: nil)
 
     /// Apply colour attributes to `attributed` according to the rules below.
     ///
@@ -39,6 +41,8 @@ enum CodeHighlighter {
         let ceiling = htmlDense ? htmlSoftMaxLength : softMaxLength
         guard length <= ceiling else { return }
 
+        // Explicit colors belong to the view. Only a live app appearance
+        // observation can change the shared fallback used by background callers.
         let dark = darkAppearance ?? isDarkMode()
         let chunks = chunkRanges(for: code)
         guard !chunks.isEmpty else { return }
@@ -309,18 +313,31 @@ enum CodeHighlighter {
         }
     }
 
+    /// Queries the live `NSApp` effective appearance on the main thread and refreshes the
+    /// thread-safe fallback cache used by background highlighters that omit `darkAppearance`.
+    @MainActor
+    static func currentMainThreadDarkAppearance() -> Bool {
+        let isDark = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        cachedDarkAppearance.withLock { $0 = isDark }
+        return isDark
+    }
+
     private static func isDarkMode() -> Bool {
-        // NSApp appearance must be queried on main thread. Unit-test processes
-        // can exercise the highlighter without creating NSApp; default to the
-        // light palette there rather than crashing while rendering a code block.
+        // NSApp appearance must be queried on main thread. Never block a background
+        // highlighter with DispatchQueue.main.sync: read the cached value and warm it
+        // asynchronously if this process has not queried appearance on main yet.
         if Thread.isMainThread {
-            guard let app = NSApp else { return false }
-            return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        } else {
-            return DispatchQueue.main.sync {
-                guard let app = NSApp else { return false }
-                return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            }
+            return MainActor.assumeIsolated { currentMainThreadDarkAppearance() }
         }
+        let cached = cachedDarkAppearance.withLock { value in
+            let previous = value
+            if previous == nil { value = false }
+            return previous
+        }
+        if let cached { return cached }
+        DispatchQueue.main.async {
+            _ = currentMainThreadDarkAppearance()
+        }
+        return false
     }
 }

@@ -16,10 +16,7 @@ struct AgentHandoffPopover: View {
     @State private var isCopying = false
     @State private var showCopied = false
     @State private var errorMessage: String?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var popoverWidth: CGFloat {
         fontPreset.scaledClamped(340, max: 460)

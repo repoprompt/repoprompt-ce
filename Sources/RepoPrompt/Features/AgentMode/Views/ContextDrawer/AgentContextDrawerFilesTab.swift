@@ -63,13 +63,9 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
     let isSwitchBlankingRows: Bool
 
     @ObservedObject var browseModel: AgentContextFileBrowseModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @StateObject private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
     @State private var browseEntryTask: Task<Void, Never>?
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var currentModel: AgentContextExportModel? {
         modelCoordinator.model

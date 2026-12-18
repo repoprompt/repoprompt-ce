@@ -297,10 +297,7 @@ enum AgentAssistantLineDerivation {
 struct CollapsibleAssistantTranscriptContent: View {
     let text: String
     var bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @AgentTranscriptDisclosure("CollapsibleAssistantTranscriptContent") private var isExpanded = false
     private let previewLineCount = 10
@@ -390,10 +387,7 @@ struct CollapsibleAssistantTranscriptContent: View {
 
 struct AskUserQuestionResultView: View {
     let summary: AskUserQuestionSummary
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -472,10 +466,7 @@ struct ToolResultContentView: View {
     let previewLineCount: Int
 
     @AgentTranscriptDisclosure("ToolResultContentView") private var isExpanded = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     init(content: String, toolName: String? = nil, previewLineCount: Int = 10) {
         self.content = content
@@ -635,10 +626,7 @@ private struct DiffContentView: View {
     let content: String
     @AgentTranscriptDisclosure("DiffContentView") private var isExpanded = false
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private let previewLineCount = 20
 
@@ -752,10 +740,7 @@ private struct DiffContentView: View {
 /// Shows the file name for a single file, or "+N files attached" for multiple.
 struct TaggedFilesBadge: View {
     let attachments: [AgentTaggedFileAttachment]
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         HStack(spacing: 4) {

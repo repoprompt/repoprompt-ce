@@ -693,9 +693,7 @@ import SwiftUI
                 )
             }
 
-            let disabled = await MainActor.run {
-                ToolAvailabilityStore.shared.effectiveDisabledTools
-            }
+            let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
             let policy = effectivePolicyState(for: connectionID)
             let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
             let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(

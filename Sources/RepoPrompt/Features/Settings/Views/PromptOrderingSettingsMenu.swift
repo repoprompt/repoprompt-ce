@@ -19,10 +19,7 @@ struct PromptOrderSettingsView: View {
     // persists the value through the JSON-backed GlobalSettingsStore. Binding
     // through the view model preserves packaging-invalidation side effects.
     @ObservedObject var promptViewModel: PromptViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     // MARK: - Hover state
 

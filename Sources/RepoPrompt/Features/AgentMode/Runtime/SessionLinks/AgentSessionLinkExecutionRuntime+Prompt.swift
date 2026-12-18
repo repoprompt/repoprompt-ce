@@ -800,7 +800,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
         if let periodicAttempt {
             guard periodicAttempt.phase != .cancelledBeforeDispatch,
-                  agentSessionLinkPeriodicWakeIsEligible(session, endpoint: periodicAttempt.observerEndpoint)
+                  agentSessionLinkPeriodicWakeIsEligible(
+                      session, endpoint: periodicAttempt.observerEndpoint,
+                      ignoresAutomaticWakePause: periodicAttempt.phase == .dispatching
+                  )
             else { return .requiredLaneBatchUnavailable }
         }
         guard let context = agentSessionLinkPromptContext(for: session) else {
@@ -1287,7 +1290,9 @@ extension AgentSessionLinkExecutionRuntime {
         if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic, attempt.wakeID == claim.dispatchID.autoWakeID {
             guard attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID,
                   attempt.observerEndpoint == claim.observerEndpoint,
-                  agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint)
+                  agentSessionLinkPeriodicWakeIsEligible(
+                      session, endpoint: attempt.observerEndpoint, ignoresAutomaticWakePause: true
+                  )
             else { throw CancellationError() }
             requiresLaneBatch = false
         }

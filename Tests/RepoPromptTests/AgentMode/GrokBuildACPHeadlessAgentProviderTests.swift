@@ -217,6 +217,212 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         XCTAssertTrue(harness.recordedMethods("session/prompt").isEmpty)
     }
 
+    /// Unified grok agent-host 2.0.x (the Grok Build + Cursor CLI merge) acknowledges
+    /// `session/set_model` with `_meta.modelState` instead of `_meta.model.Ok`. Regression
+    /// coverage for "did not confirm model … acknowledgement nil" on every explicit model.
+    func testUnifiedModelStateAcknowledgementAppliesModelAndEffortBeforePrompt() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "modelState")
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.after?.currentModelRaw, "grok-4.6")
+        XCTAssertEqual(outcome.after?.currentEffortRaw, "low")
+        XCTAssertEqual(outcome.harness.recordedMethods("session/set_model").count, 1)
+        XCTAssertEqual(outcome.harness.recordedMethods("session/prompt").count, 1)
+    }
+
+    func testUnifiedModelStateWithDifferentEffortInvalidatesDirectAuthority() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "modelStateWrongEffort")
+        XCTAssertTrue(
+            outcome.failure?.contains("Grok Build did not confirm model 'grok-4.6-low'") == true,
+            "unexpected failure: \(outcome.failure ?? "none")"
+        )
+        XCTAssertNil(outcome.after?.currentModelRaw)
+        XCTAssertNil(outcome.after?.currentEffortRaw)
+        XCTAssertTrue(outcome.harness.recordedMethods("session/prompt").isEmpty)
+    }
+
+    func testAmbiguousUnifiedSelectionsNeverDispatchAPrompt() async throws {
+        for shape in ["modelStateDuplicate", "modelStateMalformed", "modelStateMixedReply", "invalidParamsQuoted", "invalidParamsNested"] {
+            let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: shape)
+            XCTAssertEqual(outcome.harness.recordedMethods("session/set_model").count, 1, shape)
+            XCTAssertNotNil(outcome.failure, shape)
+            let after = try XCTUnwrap(outcome.after, shape)
+            XCTAssertNil(after.currentModelRaw, shape)
+            XCTAssertNil(after.currentEffortRaw, shape)
+            XCTAssertTrue(outcome.harness.recordedMethods("session/prompt").isEmpty, shape)
+        }
+    }
+
+    /// Only the verified "Cannot use this model" refusal preserves authority; any other
+    /// `-32602` (grok 2.0.21 also uses it for an unknown session) is ambiguous.
+    func testUnifiedInvalidParamsWithoutModelRefusalInvalidatesDirectAuthority() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "invalidParamsUnknownSession")
+        XCTAssertTrue(
+            outcome.failure?.contains("unknown session id") == true,
+            "unexpected failure: \(outcome.failure ?? "none")"
+        )
+        XCTAssertNil(outcome.after?.currentModelRaw)
+        XCTAssertNil(outcome.after?.currentEffortRaw)
+        XCTAssertTrue(outcome.harness.recordedMethods("session/prompt").isEmpty)
+    }
+
+    /// A same-base effort report that arrives after a modelState acknowledgement is newer
+    /// server state, so it wins over the acknowledgement's effort echo.
+    func testNewerSameBaseEffortReportAfterModelStateAcknowledgementWins() async throws {
+        let outcome = try await selectAlongsideReport(.apply)
+        XCTAssertNil(outcome.failure)
+        XCTAssertEqual(outcome.reported?.currentModelRaw, "grok-4.6")
+        XCTAssertEqual(outcome.reported?.currentEffortRaw, "medium")
+    }
+
+    func testShutdownAfterModelStateAcknowledgementCannotCompleteSelection() async throws {
+        let outcome = try await selectAlongsideReport(.shutdownAfterReply)
+        XCTAssertEqual(outcome.failure, "ACP transport closed unexpectedly.")
+        XCTAssertNil(outcome.reported)
+    }
+
+    func testShutdownWithPendingSelectionPreservesLastPublishedReport() async throws {
+        let outcome = try await selectAlongsideReport(.shutdownBeforeReply)
+        XCTAssertEqual(outcome.failure, "ACP transport closed unexpectedly.")
+        XCTAssertNil(outcome.reported)
+        let published = try XCTUnwrap(AgentModelCatalogRuntime.shared.acpRegistry.resolvedSnapshot(for: .grokBuild))
+        XCTAssertEqual(published.currentModelRaw, "grok-4.6")
+        XCTAssertEqual(published.currentEffortRaw, "medium")
+    }
+
+    private enum SelectionFinish {
+        case apply, shutdownBeforeReply, shutdownAfterReply
+    }
+
+    private func selectAlongsideReport(
+        _ finish: SelectionFinish
+    ) async throws -> (failure: String?, reported: ACPDiscoveredSessionModels?) {
+        let harness = try makeHarness(advertiseConfigOptions: true)
+        let provider = EnvForwardingGrokProvider(
+            config: GrokBuildAgentConfig(
+                commandName: harness.scriptPath,
+                additionalPathHints: [],
+                includeRepoPromptMCPServer: false
+            ),
+            extraEnvironment: [
+                "ACP_RECORD_PATH": harness.recordURL.path,
+                "ACP_SET_MODEL_ACK_SHAPE": finish == .shutdownBeforeReply ? "reportWithoutReply" : "modelState",
+                "ACP_POST_ACK_SAME_BASE_EFFORT_ID": "eff-medium"
+            ]
+        )
+        let request = ACPRunRequest(
+            agentKind: .grokBuild,
+            modelString: "grok-4.6-low",
+            workspacePath: harness.workspace.path,
+            resumeSessionID: nil,
+            attachments: [],
+            taskLabelKind: nil
+        )
+        let reportProcessed = expectation(description: "same-base effort report processed")
+        let controller = try ACPAgentSessionController(
+            provider: provider,
+            runRequest: request,
+            diagnosticSink: { event in
+                if case .info("Processed authoritative config_option_update snapshot.") = event {
+                    reportProcessed.fulfill()
+                }
+            },
+            allowsProviderProcessLaunchForTesting: true
+        )
+        do {
+            _ = try await controller.bootstrap()
+            let initial = await controller.currentDiscoveredSessionModels()
+            XCTAssertEqual(initial?.currentModelRaw, "grok-4.6")
+            XCTAssertEqual(initial?.currentEffortRaw, "xhigh")
+        } catch {
+            await controller.debugResumeConfigurationMutationPostcheck()
+            await controller.shutdown()
+            throw error
+        }
+
+        await controller.debugSuspendNextConfigurationMutationPostcheck()
+        let selectionTask = Task { () -> String? in
+            do {
+                try await controller.setSessionModel("grok-4.6-low")
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        // The report fences the server receiving the selection. Shutdown fails
+        // a pending RPC or resumes a suspended postcheck with the session closing.
+        await fulfillment(of: [reportProcessed], timeout: 5)
+        if finish != .apply {
+            await controller.shutdown()
+        } else {
+            await controller.debugResumeConfigurationMutationPostcheck()
+        }
+        let failure = await selectionTask.value
+        let reported = await controller.currentDiscoveredSessionModels()
+        await controller.shutdown()
+
+        let setModelCalls = harness.recordedMethods("session/set_model")
+        XCTAssertEqual(setModelCalls.count, 1)
+        XCTAssertEqual((setModelCalls.first?["_meta"] as? [String: Any])?["reasoningEffort"] as? String, "low")
+        return (failure, reported)
+    }
+
+    func testUnifiedInvalidParamsRejectionPreservesDirectAuthority() async throws {
+        let outcome = try await selectModelThenPrompt("grok-4.6-low", ackShape: "invalidParams")
+        XCTAssertTrue(
+            outcome.failure?.contains("Grok Build rejected model 'grok-4.6-low'") == true,
+            "unexpected failure: \(outcome.failure ?? "none")"
+        )
+        XCTAssertEqual(outcome.after?.currentModelRaw, "grok-4.6")
+        XCTAssertEqual(outcome.after?.currentEffortRaw, "xhigh")
+        XCTAssertTrue(outcome.harness.recordedMethods("session/prompt").isEmpty)
+    }
+
+    private func selectModelThenPrompt(
+        _ model: String,
+        ackShape: String
+    ) async throws -> (failure: String?, after: ACPDiscoveredSessionModels?, harness: Harness) {
+        let harness = try makeHarness(advertiseConfigOptions: true)
+        let provider = EnvForwardingGrokProvider(
+            config: GrokBuildAgentConfig(
+                commandName: harness.scriptPath,
+                additionalPathHints: [],
+                includeRepoPromptMCPServer: false
+            ),
+            extraEnvironment: [
+                "ACP_RECORD_PATH": harness.recordURL.path,
+                "ACP_SET_MODEL_ACK_SHAPE": ackShape
+            ]
+        )
+        let request = ACPRunRequest(
+            agentKind: .grokBuild,
+            modelString: model,
+            workspacePath: harness.workspace.path,
+            resumeSessionID: nil,
+            attachments: [],
+            taskLabelKind: nil
+        )
+        let controller = try ACPAgentSessionController(
+            provider: provider,
+            runRequest: request,
+            allowsProviderProcessLaunchForTesting: true
+        )
+        var failure: String?
+        do {
+            _ = try await controller.bootstrap()
+            let initial = await controller.currentDiscoveredSessionModels()
+            XCTAssertEqual(initial?.currentModelRaw, "grok-4.6")
+            XCTAssertEqual(initial?.currentEffortRaw, "xhigh")
+            try await controller.setSessionModel(model)
+            try await controller.prompt(AgentMessage(userMessage: "hi"), request: request)
+        } catch {
+            failure = error.localizedDescription
+        }
+        // Inspect authority before shutdown, which clears all snapshots.
+        let after = await controller.currentDiscoveredSessionModels()
+        await controller.shutdown()
+        return (failure, after, harness)
+    }
+
     func testSetModelTimeoutInvalidatesDirectAuthority() async throws {
         let harness = try makeHarness(advertiseConfigOptions: true)
         let provider = EnvForwardingGrokProvider(
@@ -598,6 +804,9 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
         post_selection_effort_id = os.environ.get("ACP_POST_SELECTION_EFFORT_ID")
         withhold_set_model_response = os.environ.get("ACP_WITHHOLD_SET_MODEL_RESPONSE") == "1"
         post_ack_different_base_report = os.environ.get("ACP_POST_ACK_DIFFERENT_BASE_REPORT") == "1"
+        post_ack_same_base_effort_id = os.environ.get("ACP_POST_ACK_SAME_BASE_EFFORT_ID")
+        # Switch between the legacy reply, unified model state, and error fixtures.
+        set_model_ack_shape = os.environ.get("ACP_SET_MODEL_ACK_SHAPE", "legacy")
         selected_model = "grok-4.6"
         late_effort_report_pending = False
 
@@ -686,13 +895,52 @@ final class GrokBuildACPHeadlessAgentProviderTests: XCTestCase {
                 if withhold_set_model_response:
                     # Consume the request but leave the peer and both pipes open until shutdown.
                     continue
+                if set_model_ack_shape == "reportWithoutReply":
+                    config_update(post_ack_same_base_effort_id)
+                    continue
+                if set_model_ack_shape.startswith("invalidParams"):
+                    refusal = "Cannot use this model: " + str(params.get("modelId"))
+                    details = {
+                        "invalidParams": refusal,
+                        "invalidParamsUnknownSession": "unknown session id: " + str(params.get("sessionId")),
+                        "invalidParamsQuoted": "unknown session id: " + refusal,
+                        "invalidParamsNested": {"message": refusal}
+                    }
+                    print(json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {
+                        "code": -32602, "message": "Invalid params",
+                        "data": details[set_model_ack_shape]}}), flush=True)
+                    continue
                 selected_model = params.get("modelId")
                 if effort_report_order == "before":
                     config_update(reported_effort_id)
                 late_effort_report_pending = effort_report_order == "after" or post_selection_effort_id is not None
-                respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
+                if set_model_ack_shape.startswith("modelState"):
+                    sent_effort = (params.get("_meta") or {}).get("reasoningEffort")
+                    echoed_effort = "high" if set_model_ack_shape == "modelStateWrongEffort" else sent_effort
+                    current_entry = {"modelId": selected_model, "name": selected_model}
+                    if echoed_effort is not None:
+                        current_entry["_meta"] = {"supportsReasoningEffort": True, "reasoningEffort": echoed_effort}
+                    models = [current_entry]
+                    conflict = {"modelId": selected_model, "_meta": {"reasoningEffort": "high"}}
+                    if set_model_ack_shape == "modelStateDuplicate":
+                        models.append(conflict)
+                    elif set_model_ack_shape == "modelStateMalformed":
+                        models = [conflict, None]
+                    result = {"_meta": {"modelState": {
+                        "currentModelId": selected_model, "availableModels": models,
+                        "_meta": {"acceptsUnlistedModelIds": True}}}}
+                    if set_model_ack_shape == "modelStateMixedReply":
+                        print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result,
+                                          "error": {"code": -32602, "message": "Invalid params"}}), flush=True)
+                    else:
+                        respond(request_id, result)
+                else:
+                    respond(request_id, {"_meta": {"model": {"Ok": selected_model}}})
                 if post_ack_different_base_report:
                     config_update("eff-high", model="grok-4.6")
+                if post_ack_same_base_effort_id is not None:
+                    # grok 2.0.21 sends its config_option_update after the acknowledgement.
+                    config_update(post_ack_same_base_effort_id, model=selected_model)
             elif method == "session/prompt":
                 if ADVERTISE_CONFIG_OPTIONS:
                     # A subsequent request fences the late report behind selection completion.
@@ -807,5 +1055,16 @@ extension EnvForwardingGrokProvider: ACPDirectSessionModelProvider {
             baseModelRaw: baseModelRaw,
             reasoningEffortRaw: reasoningEffortRaw
         )
+    }
+
+    func parseDirectModelSelectionAcknowledgement(
+        _ result: [String: Any],
+        for request: ACPDirectModelSelectionRequest
+    ) -> ACPDirectModelSelectionAcknowledgement {
+        inner.parseDirectModelSelectionAcknowledgement(result, for: request)
+    }
+
+    func directModelSelectionRejection(forResponseError error: [String: Any]) -> ACPDirectModelSelectionRejection? {
+        inner.directModelSelectionRejection(forResponseError: error)
     }
 }

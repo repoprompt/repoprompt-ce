@@ -10,12 +10,8 @@ import SwiftUI
 struct AgentContextFileBrowseView: View {
     @ObservedObject var model: AgentContextFileBrowseModel
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @FocusState private var focus: AgentContextFileBrowseFocusTarget?
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     private var isSearchMode: Bool {
         !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

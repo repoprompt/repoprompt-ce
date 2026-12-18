@@ -7,6 +7,26 @@ import XCTest
 #if DEBUG
     @MainActor
     final class WorkspaceReadSelectionMirrorTests: XCTestCase {
+        func testCommittedEventsInvalidatePromptAndWorkspaceBeforeTheNextRead() async throws {
+            try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
+                let manager = try XCTUnwrap(fixture.manager)
+                let prompt = manager.promptViewModel
+                let workspaceID = fixture.workspace.id
+                let version = manager.stateVersionByWorkspaceID[workspaceID, default: 0]
+                fixture.files.selectionClearedPublisher.send()
+                XCTAssertGreaterThan(manager.stateVersionByWorkspaceID[workspaceID, default: 0], version)
+
+                _ = prompt.promptSnapshotEntriesForChatCached()
+                XCTAssertNotNil(prompt.chatPromptEntriesCache)
+                prompt.tokenCountingViewModel.tokenCalculationCompletedPublisher.send()
+                XCTAssertNil(prompt.chatPromptEntriesCache)
+
+                let deltaVersion = prompt.chatFileSystemDeltaVersion
+                fixture.files.fileSystemDeltasAppliedPublisher.send(.init(rootKey: fixture.rootPaths[0], deltas: []))
+                XCTAssertEqual(prompt.chatFileSystemDeltaVersion, deltaVersion &+ 1)
+            }
+        }
+
         func testSelectionMirrorAllowsSavingThePresentedPromptWithTheCanonicalSelection() async throws {
             try await WorkspaceAuthorityRootTestFixture.withFixture { fixture in
                 let manager = try XCTUnwrap(fixture.manager)

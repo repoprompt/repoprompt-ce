@@ -457,6 +457,8 @@ package actor ACPAgentSessionController {
     var recentDevinToolCalls: [String: [String: Any]] = [:]
     var recentDevinToolCallIDs: [String] = []
     var activePromptTurnID: UUID?
+    var antigravityHeadlessTools: AntigravityHeadlessToolPolicy?
+
     /// ACP updates lack a turn ID. Keep the observed open-tool inventory across prompt boundaries,
     /// and never treat an overlapping prompt response as an idle-start completion.
     /// Tool IDs are opaque. Canonically equivalent Unicode spellings can name different calls.
@@ -579,6 +581,7 @@ package actor ACPAgentSessionController {
         allowsProviderProcessLaunchForTesting: Bool = false,
         oracleRequestContext: OracleRequestContext? = nil
     ) throws {
+        antigravityHeadlessTools = (provider as? AntigravityACPAgentProvider)?.headlessToolPolicy
         self.provider = provider
         providerID = provider.providerID
         self.host = host
@@ -719,6 +722,12 @@ package actor ACPAgentSessionController {
               state != .closing, state != .closed
         else { return nil }
         return host
+    }
+
+    package func checkAntigravityHeadlessToolUsage() throws {
+        if let violation = antigravityHeadlessTools?.violation {
+            throw AIProviderError.invalidConfiguration(detail: violation)
+        }
     }
 
     var antigravityLaunchedWithYolo: Bool {

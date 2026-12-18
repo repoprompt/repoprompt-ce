@@ -96,11 +96,7 @@ struct AgentContextControlDrawerView: View {
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
     @State private var selectedFilesBlankingIdentity: AgentSelectedFilesModelIdentity?
     @State private var tokenBlankingSelection: StoredSelection?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var exportContext: AgentContextExportViewContext {
         AgentContextExportViewContext(

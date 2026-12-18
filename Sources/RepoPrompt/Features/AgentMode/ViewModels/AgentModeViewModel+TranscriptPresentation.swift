@@ -622,11 +622,9 @@ extension AgentModeViewModel {
                 partial + segment.summaryMarkdown.utf8.count + segment.bodyMarkdown.utf8.count
             }
             let claudeReasoningStatusBytes = session.claudeReasoningStatusBuffer.utf8.count
-            let pendingClaudeReasoningStatusBytes = session.claudeReasoningStatusPendingText?.utf8.count ?? 0
             let pendingAssistantDeltaBytes = session.pendingAssistantDelta.utf8.count
             let reasoningBytes = codexReasoningBytes
                 + claudeReasoningStatusBytes
-                + pendingClaudeReasoningStatusBytes
                 + pendingAssistantDeltaBytes
             let pendingInstructionBytes = session.pendingInstructions.reduce(0) { partial, instruction in
                 partial + instruction.providerText.utf8.count

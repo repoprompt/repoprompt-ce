@@ -28,11 +28,7 @@ private struct LargeUnifiedDiffContainer: View {
     let largeBodyMaxHeight: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var fontSize: CGFloat {
         CGFloat(max(fontPreset.rawValue - 2, 9))

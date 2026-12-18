@@ -4,6 +4,8 @@ import Combine
 import Foundation
 import KeyboardShortcuts
 import MCP
+import Observation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -18,6 +20,23 @@ import XCTest
 
 @MainActor
 final class AgentChatTitlebarSafetyTests: XCTestCase {
+    func testTitleClusterOnlyInvalidatesWhenTheDisplayedStateChanges() {
+        let titleCluster = AgentChatTitleClusterModel(title: "Initial")
+        let titleChanges = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = titleCluster.state
+        } onChange: {
+            titleChanges.withLock { $0 += 1 }
+        }
+
+        titleCluster.update(title: "Initial", showsChatOptions: false)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 0)
+        titleCluster.update(title: "Renamed", showsChatOptions: true)
+        XCTAssertEqual(titleChanges.withLock { $0 }, 1)
+        XCTAssertEqual(titleCluster.state.title, "Renamed")
+        XCTAssertTrue(titleCluster.state.showsChatOptions)
+    }
+
     func testButtonPointerStandardAndAccessibilityActivationUseTargetAction() throws {
         let probe = ButtonActionProbe()
         let button = AgentChatOptionsButton()
@@ -1454,9 +1473,9 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(foreignTitle, renamed)
     }
 
-    /// A same-ID colour edit on the active workspace repaints the line with no explicit title
-    /// request; System has no line.
-    func testActiveWorkspaceColorChangeRepaintsLineWithoutExplicitRequest() async throws {
+    /// A same-ID colour edit on the active workspace repaints the title dot with no explicit title
+    /// request; System has no dot.
+    func testActiveWorkspaceColorChangeRepaintsTitleDotWithoutExplicitRequest() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
         let window = fixture.window
         let target = window.workspaceManager.createWorkspace(
@@ -1486,7 +1505,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertEqual(window.workspaceManager.workspace(withID: target.id)?.color, "teal")
     }
 
-    /// Colour changes repaint the line without invalidating the window or title cluster.
+    /// Colour changes repaint the title dot without invalidating the window or title cluster.
     /// Other observers of the workspace list may still re-render; this test does not cover them.
     func testWorkspaceColorChangePublishesNothingOnWindowState() async throws {
         let fixture = try await makeFixture(systemNumber: 6)
@@ -1500,9 +1519,12 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         var windowPublishes = 0
         let subscription = window.objectWillChange.sink { windowPublishes += 1 }
         defer { subscription.cancel() }
-        var titlePublishes = 0
-        let titleSubscription = window.agentChatTitleCluster.objectWillChange.sink { titlePublishes += 1 }
-        defer { titleSubscription.cancel() }
+        let titlePublishes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = window.agentChatTitleCluster.state
+        } onChange: {
+            titlePublishes.withLock { $0 += 1 }
+        }
         let repainted = expectation(description: "title re-resolved for the colour change")
         window.setWindowTitleResolutionDidCompleteHandlerForTesting {
             guard window.workspaceAccent.state.color == .violet else { return }
@@ -1514,7 +1536,7 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await fulfillment(of: [repainted], timeout: 5)
         XCTAssertEqual(window.workspaceAccent.state, .init(workspaceID: target.id, color: .violet))
         XCTAssertEqual(windowPublishes, 0)
-        XCTAssertEqual(titlePublishes, 0, "the title cluster carries no colour")
+        XCTAssertEqual(titlePublishes.withLock { $0 }, 0, "the title cluster carries no colour")
     }
 
     func testTitleWorkspaceColorWithStaleExpectedWorkspaceWritesNothing() async throws {
@@ -1529,6 +1551,20 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         _ = await window.workspaceManager.switchWorkspace(to: first, saveState: false, reason: "titleColorStaleFirst")
         await resolveTitle(window)
         let stale = try XCTUnwrap(window.workspaceAccent.menuAction)
+        let actions = window.agentChatTitleClusterMenuActions()
+        func openMenu(for workspaceID: UUID) -> NSMenu {
+            let target = AgentChatOptionsMenuTarget(
+                windowID: window.windowID, workspaceID: workspaceID, tabID: UUID(), agentSessionID: UUID(), tabName: "Chat"
+            )
+            return AgentChatOptionsMenuPresenter.makeMenu(snapshot: .init(target: target, isPinned: false), actions: actions)
+        }
+
+        func pickPink(in menu: NSMenu) throws {
+            let pink = try XCTUnwrap(menu.item(withTitle: "Window Color")?.submenu?.item(withTitle: "Pink"))
+            XCTAssertTrue(try NSApplication.shared.sendAction(XCTUnwrap(pink.action), to: pink.target, from: pink))
+        }
+
+        let staleMenu = openMenu(for: first.id)
         let stalePicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
 
         _ = await window.workspaceManager.switchWorkspace(to: second, saveState: false, reason: "titleColorStaleSecond")
@@ -1537,6 +1573,8 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         stale(.red)
 
         stalePicker(.red)
+        try pickPink(in: staleMenu)
+        XCTAssertNil(openMenu(for: first.id).item(withTitle: "Window Color"))
         XCTAssertNil(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
         XCTAssertNil(window.workspaceManager.workspace(withID: second.id)?.color)
@@ -1549,8 +1587,11 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         await resolveTitle(window)
         stale(.teal)
         stalePicker(.teal)
+        try pickPink(in: staleMenu)
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
         XCTAssertEqual(window.workspaceManager.workspace(withID: second.id)?.color, "red")
+        try pickPink(in: openMenu(for: first.id))
+        XCTAssertEqual(window.workspaceManager.workspace(withID: first.id)?.color, "pink")
         let currentPicker = try XCTUnwrap(window.workspaceManager.activeWorkspaceColorAction(for: first.id))
         // A same-workspace refresh invalidates root reads without switching the menu target.
         window.workspaceManager.cancelRootReconciliationForLifecycleTransition()
@@ -1561,14 +1602,19 @@ final class WorkspaceRestorationTitleTests: XCTestCase {
         XCTAssertNil(window.workspaceManager.workspace(withID: first.id)?.color)
     }
 
-    func testWorkspaceLineFillsProposedWidthOnlyWhenColored() {
+    /// The workspace colour is a dot before the title, never a full-width line: it takes no space
+    /// while None, so an uncoloured title keeps its exact position.
+    func testWorkspaceTitleDotOccupiesSpaceOnlyWhenColored() {
         let model = WorkspaceAccentModel()
         let id = UUID()
-        for width: CGFloat in [260, 1024] {
-            for color: WorkspaceColor? in [nil, .red, nil] {
-                model.update(workspaceID: id, color: color, activation: 1, menuAction: nil)
-                let host = NSHostingView(rootView: WorkspaceAccentLine(model: model).frame(width: width))
-                XCTAssertEqual(host.fittingSize, NSSize(width: width, height: color == nil ? 0 : 2))
+        for color: WorkspaceColor? in [nil, .red, nil, .magenta] {
+            model.update(workspaceID: id, color: color, activation: 1, menuAction: nil)
+            let host = NSHostingView(rootView: WorkspaceTitleColorDot(model: model))
+            if color == nil {
+                XCTAssertEqual(host.fittingSize, .zero)
+            } else {
+                XCTAssertEqual(host.fittingSize.height, 8)
+                XCTAssertLessThanOrEqual(host.fittingSize.width, 12, "a dot, not a line")
             }
         }
     }

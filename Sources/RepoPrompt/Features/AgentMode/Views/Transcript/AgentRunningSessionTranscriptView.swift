@@ -2,7 +2,7 @@ import RepoPromptDomainRuntime
 import SwiftUI
 
 struct AgentRunningSessionTranscriptSheet: ViewModifier {
-    @ObservedObject var store: AgentRunningSessionTranscriptStore
+    @Bindable var store: AgentRunningSessionTranscriptStore
     let windowID: Int
 
     func body(content: Content) -> some View {
@@ -99,9 +99,7 @@ struct AgentSharedSessionView: View {
     let projection: AgentWindowSessionProjection
     @ObservedObject var transcript: AgentRunningSessionTranscript
     let windowID: Int
-    @ObservedObject var draft: AgentWindowSessionDraft
-    @State private var sending = false
-    @State private var notice: String?
+    let draft: AgentWindowSessionDraft
 
     var body: some View {
         VStack(spacing: 0) {
@@ -123,8 +121,29 @@ struct AgentSharedSessionView: View {
             AgentSessionTranscriptRows(transcript: transcript, windowID: windowID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
+            // Preserve the pending send and its result across a writer detach or reload.
+            AgentSharedSessionComposerBar(
+                projection: projection,
+                draft: draft,
+                canSend: !transcript.isDetached && transcript.snapshot != nil
+            )
+        }
+    }
+}
+
+/// Isolates draft typing from `AgentSharedSessionView` so keystrokes never re-evaluate
+/// the shared transcript stack.
+private struct AgentSharedSessionComposerBar: View {
+    let projection: AgentWindowSessionProjection
+    @ObservedObject var draft: AgentWindowSessionDraft
+    let canSend: Bool
+    @State private var sending = false
+    @State private var notice: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
             if let notice { Text(notice).foregroundStyle(.secondary).padding(.horizontal) }
-            if !transcript.isDetached, transcript.snapshot != nil {
+            if canSend {
                 HStack {
                     TextField("Message this session", text: $draft.text, axis: .vertical)
                         .lineLimit(1 ... 8)
@@ -139,7 +158,7 @@ struct AgentSharedSessionView: View {
 
     private func send() {
         let text = draft.text
-        guard !sending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard canSend, !sending, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         sending = true
         notice = nil
         Task {

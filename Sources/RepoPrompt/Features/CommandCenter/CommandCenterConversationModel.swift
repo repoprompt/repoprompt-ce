@@ -92,7 +92,7 @@ final class CommandCenterConversationModel: ObservableObject {
             case let .saved(session, isCurrent):
                 savedSession = session
                 savedIsCurrent = isCurrent
-                timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+                timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
                     .sink { [weak self] _ in self?.refresh() }
                 refresh()
             }
@@ -118,10 +118,9 @@ final class CommandCenterConversationModel: ObservableObject {
         self.source = source
         observation = source.changes
             .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
-            .receive(on: RunLoop.main)
             .sink { [weak self] in self?.refresh() }
         // Check the captured incarnation; never follow a replacement owner.
-        timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+        timer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
             .sink { [weak self] _ in self?.refresh() }
         refresh()
     }

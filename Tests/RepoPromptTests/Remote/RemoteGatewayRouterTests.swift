@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -8,6 +9,7 @@ import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptVCS
+import ServiceManagement
 import XCTest
 
 @MainActor
@@ -1029,6 +1031,35 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertTrue(isAuthorized(second, on: manager))
     }
 
+    func testStoppingBeforeDeferredGatewayStartLeavesIdentityUntouched() async throws {
+        let suite = "RemoteGatewayStop.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).json")
+        )
+        var reads = 0
+        let identity = RemoteIrohIdentityStore(
+            read: {
+                reads += 1
+                throw TestFailure.unexpectedResponse
+            },
+            write: { _ in XCTFail("Unexpected identity write") },
+            generate: { throw TestFailure.unexpectedResponse }
+        )
+        let gateway = RemoteGatewayController(
+            pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults, irohIdentityStore: identity
+        )
+        gateway.isEnabled = true
+        let scheduled = try XCTUnwrap(gateway.configure(windowStatesManager: manager))
+        gateway.stop()
+        await scheduled.value
+        XCTAssertTrue(gateway.isEnabled)
+        XCTAssertFalse(gateway.isRunning)
+        XCTAssertEqual(reads, 0)
+        XCTAssertNil(gateway.lastError)
+    }
+
     func testGatewayKeepsVoiceConsentAndDeviceListScopedToEachCredential() throws {
         let suite = "RemotePairingTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -1058,6 +1089,72 @@ final class RemoteIrohSecurityTests: XCTestCase {
         XCTAssertEqual(defaults.array(forKey: consentKey) as? [Data], try [XCTUnwrap(manager.credentialFingerprint(deviceID: second.deviceID))])
         reopened.setWorkspaceVoiceDataSharing(false, deviceID: second.deviceID)
         XCTAssertFalse(reopened.allowsWorkspaceVoiceDataSharing(deviceID: second.deviceID))
+    }
+
+    func testFirstPeerJoinsBaselineInProgressAndStopRejectsWaitingPeer() async throws {
+        let suiteName = "RemoteIrohSecurityTests.baseline.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        for stop in [false, true] {
+            let gateway = RemoteGatewayController(pairingManager: makeManager(clock: TestClock(Date())), defaults: defaults)
+            defer { gateway.stop() }
+            let entered = expectation(description: "Initial snapshot started")
+            let joined = expectation(description: "Peer waiting for initial snapshot")
+            var resume: CheckedContinuation<Void, Never>?
+            gateway.test_beforeLiveSnapshot = {
+                await withCheckedContinuation { continuation in
+                    resume = continuation
+                    entered.fulfill()
+                }
+            }
+            gateway.test_baselineReaderWaiting = { joined.fulfill() }
+            let publisher = Task { await gateway.test_publishLiveStateChanges(timerPoll: true) }
+            await fulfillment(of: [entered], timeout: 5)
+            gateway.test_beforeLiveSnapshot = nil
+            let reader = Task { await gateway.test_refreshBeforeRemoteRead() }
+            await fulfillment(of: [joined], timeout: 5)
+            if stop { gateway.stop() }
+            resume?.resume()
+            let ready = await reader.value
+            await publisher.value
+            XCTAssertEqual(ready, !stop)
+            XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+        }
+    }
+
+    func testIdlePollSkipsUnchangedSnapshotAndRefreshesBeforeReplay() async throws {
+        let suiteName = "RemoteIrohSecurityTests.fingerprint.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempSessionURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-idle-fingerprint-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
+        let gateway = RemoteGatewayController(
+            pairingManager: makeManager(clock: TestClock(Date())),
+            defaults: defaults
+        )
+        gateway.configure(windowStatesManager: manager)
+
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+
+        // Second poll with identical state must skip rebuilding the full snapshot.
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 1)
+
+        // A peer can reconnect before the next timer tick. It must see a
+        // current catalog even if only an off-screen provider changed.
+        await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+        await gateway.test_refreshBeforeRemoteRead()
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 2)
+
+        gateway.defaultAuthority = .danger
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertEqual(gateway.test_snapshotBuildCount, 3)
+        let events = await gateway.test_replayEvents(after: 0)
+        XCTAssertTrue(events.contains { $0.type == .authorizationChanged })
     }
 
     func testVersionOneStoragePreservesPairingWhenAnotherAttemptIsCancelled() throws {
@@ -1470,6 +1567,26 @@ final class RemoteMutationBehaviorTests: XCTestCase {
                 XCTFail("Expected a typed remote rejection for \(operation.rawValue), got \(error).")
             }
         }
+    }
+
+    func testUnindexedRunCannotAcquireSleepAssertionOnSecondIdlePoll() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let agent = window.agentModeViewModel
+        let tabID = UUID()
+        let session = try XCTUnwrap(agent.session(for: tabID, createIfNeeded: true))
+        XCTAssertTrue(agent.sessions[tabID] === session)
+        session.runState = .running
+        defer { session.runState = .idle }
+        XCTAssertFalse(agent.sessionIndex.values.contains { $0.tabID == tabID })
+
+        let gateway = RemoteGatewayController()
+        gateway.configure(windowStatesManager: WindowStatesManager.shared)
+        defer { gateway.stop() }
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
+        await gateway.test_publishLiveStateChanges(timerPoll: true)
+        XCTAssertFalse(gateway.availabilityController.preventsIdleSleepForActiveRun)
     }
 
     func testCancelRejectsTerminalSessionWithoutChangingItsState() async throws {
@@ -3419,6 +3536,75 @@ final class RemoteSnapshotProjectionTests: XCTestCase {
             failureSummary: state == .failed ? "failed" : nil,
             lastUpdatedAt: date,
             isLive: false
+        )
+    }
+
+    func testRemoteAvailabilityControllerInitDoesNotSynchronouslyProbeSMAppService() async throws {
+        let suiteName = "RemoteGatewayRouterTests.availability.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let probeRecord = OSAllocatedUnfairLock(initialState: (count: 0, onMainThread: false))
+        let controller = RemoteAvailabilityController(defaults: defaults, statusProvider: {
+            let onMain = Thread.isMainThread
+            probeRecord.withLock { state in
+                state.count += 1
+                state.onMainThread = onMain
+            }
+            return .enabled
+        })
+
+        XCTAssertEqual(probeRecord.withLock(\.count), 0)
+        XCTAssertFalse(controller.launchAtLoginEnabled)
+
+        controller.refreshLaunchAtLoginStatus()
+        await controller.awaitPendingLaunchAtLoginRefreshForTesting()
+
+        let observed = probeRecord.withLock { $0 }
+        XCTAssertEqual(observed.count, 1)
+        XCTAssertFalse(observed.onMainThread, "SMAppService status probe must execute off the main thread")
+        XCTAssertTrue(controller.launchAtLoginEnabled)
+        XCTAssertNil(controller.lastError)
+    }
+
+    func testStatusRefreshPreservesRegistrationFailureUntilSuccessfulChange() async throws {
+        let suite = "RemoteAvailabilityTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var fails = true
+        let controller = RemoteAvailabilityController(
+            defaults: defaults,
+            updateRegistration: { _ in if fails { throw TestFailure.unexpectedResponse } },
+            statusProvider: { .notRegistered }
+        )
+        controller.setLaunchAtLogin(true)
+        let failure = try XCTUnwrap(controller.lastError)
+        await controller.awaitPendingLaunchAtLoginRefreshForTesting()
+        XCTAssertFalse(controller.launchAtLoginEnabled)
+        XCTAssertEqual(controller.lastError, failure)
+        controller.refreshLaunchAtLoginStatus()
+        fails = false
+        controller.setLaunchAtLogin(true)
+        await controller.awaitPendingLaunchAtLoginRefreshForTesting()
+        XCTAssertTrue(controller.launchAtLoginEnabled)
+        XCTAssertNil(controller.lastError)
+    }
+
+    func testRemoteGatewayOptInCheckAndLazyManagerBacking() throws {
+        let suiteName = "RemoteGatewayRouterTests.remote.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertFalse(RemoteGatewayController.isEnabledInDefaults(defaults))
+        defaults.set(true, forKey: "RepoPrompt.remote.gatewayEnabled")
+        XCTAssertTrue(RemoteGatewayController.isEnabledInDefaults(defaults))
+
+        let tempSessionURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("startup-critical-path-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: tempSessionURL)
+        XCTAssertNil(
+            manager.initializedRemoteGatewayController,
+            "Creating WindowStatesManager must not eagerly instantiate RemoteGatewayController"
         )
     }
 }

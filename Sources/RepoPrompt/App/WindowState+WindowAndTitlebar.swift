@@ -401,7 +401,7 @@ extension WindowState {
             isLastAppWindow: allWindows.count == 1 && allWindows.first === self,
             isLastMCPEnabledWindow: mcpEnabledWindowIDs.count == 1 && mcpEnabledWindowIDs.contains(windowID),
             activeItems: activityItems,
-            mcp: mcpServer.closeSafetyState
+            mcp: mcpServer.currentCloseSafetyState
         )
     }
 
@@ -643,6 +643,12 @@ extension WindowState {
             },
             delete: { [weak self] target in
                 self?.confirmDeleteAgentChatFromTitlebar(target: target)
+            },
+            windowColorMenu: { [weak self] workspaceID in
+                guard let self, workspaceAccent.state.workspaceID == workspaceID,
+                      let select = workspaceAccent.menuAction
+                else { return nil }
+                return .init(current: workspaceAccent.state.color, select: select)
             }
         )
     }

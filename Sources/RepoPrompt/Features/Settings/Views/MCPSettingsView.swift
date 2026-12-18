@@ -72,10 +72,7 @@ struct MCPSettingsView: View {
     @State private var feedbackDismissTask: Task<Void, Never>?
 
     @ObservedObject private var toolStore = ToolAvailabilityStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var activeToolCount: Int = 0
     @State private var didCancelTool = false

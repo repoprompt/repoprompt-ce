@@ -22,11 +22,15 @@ final class AgentWorkflowStore: ObservableObject {
 
     /// Maps custom workflow UUID to its file URL on disk.
     private var fileURLsByID: [UUID: URL] = [:]
+    private let customDirectoryURL: URL?
+    private let userDefaults: UserDefaults
+    private var hasCompleteCatalog = false
+    private var refreshTask: Task<Void, Never>?
 
     /// Raw values of built-in workflows the user has hidden.
     @Published var hiddenBuiltInIDs: Set<String> {
         didSet {
-            UserDefaults.standard.set(Array(hiddenBuiltInIDs), forKey: Self.hiddenBuiltInKey)
+            userDefaults.set(Array(hiddenBuiltInIDs), forKey: Self.hiddenBuiltInKey)
         }
     }
 
@@ -61,6 +65,12 @@ final class AgentWorkflowStore: ObservableObject {
     /// All workflows: visible built-in + custom.
     var allWorkflows: [AgentWorkflowDefinition] {
         visibleBuiltInWorkflows + customWorkflows
+    }
+
+    func automaticSelectionCatalog(including isAvailable: (AgentWorkflowDefinition) -> Bool) -> [AgentWorkflowDefinition] {
+        visibleBuiltInWorkflows.filter(isAvailable) + customWorkflows.sorted {
+            $0.displayName == $1.displayName ? $0.id < $1.id : $0.displayName < $1.displayName
+        }
     }
 
     /// All workflows that can appear on the main agent empty state.
@@ -143,22 +153,28 @@ final class AgentWorkflowStore: ObservableObject {
         return url
     }
 
+    private var activeWorkflowsDirectoryURL: URL {
+        customDirectoryURL ?? Self.workflowsDirectoryURL
+    }
+
     // MARK: Init
 
-    private init() {
-        if let saved = UserDefaults.standard.stringArray(forKey: Self.hiddenBuiltInKey) {
+    init(workflowsDirectoryURL: URL? = nil, userDefaults: UserDefaults = .standard) {
+        customDirectoryURL = workflowsDirectoryURL
+        self.userDefaults = userDefaults
+        if let saved = userDefaults.stringArray(forKey: Self.hiddenBuiltInKey) {
             hiddenBuiltInIDs = Set(saved)
         } else {
             hiddenBuiltInIDs = Self.defaultHiddenBuiltInIDs
         }
-        featuredWorkflowIDs = UserDefaults.standard.stringArray(forKey: Self.featuredWorkflowIDsKey)
+        featuredWorkflowIDs = userDefaults.stringArray(forKey: Self.featuredWorkflowIDsKey)
             ?? Self.defaultFeaturedWorkflowIDs
 
-        let persistedVersion = UserDefaults.standard.integer(forKey: Self.featuredDefaultsVersionKey)
+        let persistedVersion = userDefaults.integer(forKey: Self.featuredDefaultsVersionKey)
         if persistedVersion < Self.featuredDefaultsVersion {
             featuredWorkflowIDs = Self.defaultFeaturedWorkflowIDs
             persistFeaturedWorkflowIDs()
-            UserDefaults.standard.set(Self.featuredDefaultsVersion, forKey: Self.featuredDefaultsVersionKey)
+            userDefaults.set(Self.featuredDefaultsVersion, forKey: Self.featuredDefaultsVersionKey)
         }
 
         refresh()
@@ -166,36 +182,60 @@ final class AgentWorkflowStore: ObservableObject {
 
     // MARK: Loading
 
+    /// Reload custom workflows without blocking presentation. The task owns
+    /// its scan so superseded requests can stop between file reads.
     func refresh() {
-        let dir = Self.workflowsDirectoryURL
-        let fm = FileManager.default
-
-        guard fm.fileExists(atPath: dir.path) else {
-            customWorkflows = []
-            fileURLsByID = [:]
-            syncFeaturedWorkflowsWithCurrentCatalog()
-            return
+        refreshTask?.cancel()
+        hasCompleteCatalog = false
+        let directory = activeWorkflowsDirectoryURL
+        refreshTask = Task(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let loaded = await Self.loadWorkflowsFromDisk(in: directory)
+            guard !Task.isCancelled, let self else { return }
+            refreshTask = nil
+            guard let loaded else { return }
+            hasCompleteCatalog = loaded.complete
+            fileURLsByID = loaded.urlsByID
+            if customWorkflows != loaded.workflows { customWorkflows = loaded.workflows }
+            if loaded.complete { updateFeaturedWorkflowIDs(featuredWorkflowIDs) }
         }
+    }
 
+    /// One-shot readers must join the initial load, including a newer scan
+    /// started while a previous one was suspended. Never initiate another read.
+    func waitForRefresh() async {
+        while let current = refreshTask {
+            await current.value
+        }
+    }
+
+    @concurrent
+    private nonisolated static func loadWorkflowsFromDisk(
+        in directory: URL
+    ) async -> (workflows: [AgentWorkflowDefinition], urlsByID: [UUID: URL], complete: Bool)? {
         do {
-            let files = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey])
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter { $0.pathExtension == "md" }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
-
             var workflows: [AgentWorkflowDefinition] = []
             var urlMap: [UUID: URL] = [:]
+            var complete = true
             for fileURL in files {
-                if let workflow = parseWorkflowFile(at: fileURL), let id = workflow.customID {
-                    workflows.append(workflow)
-                    urlMap[id] = fileURL
+                guard !Task.isCancelled else { return nil }
+                guard let workflow = parseWorkflowFile(at: fileURL), let id = workflow.customID else {
+                    complete = false
+                    continue
                 }
+                workflows.append(workflow)
+                urlMap[id] = fileURL
             }
-            customWorkflows = workflows
-            fileURLsByID = urlMap
-            syncFeaturedWorkflowsWithCurrentCatalog()
+            return (workflows, urlMap, complete)
+        } catch CocoaError.fileReadNoSuchFile {
+            // An absent or temporarily unmounted directory cannot certify deletion.
+            return ([], [:], false)
         } catch {
             print("[AgentWorkflowStore] Failed to list Workflows directory: \(error)")
-            return
+            return nil
         }
     }
 
@@ -205,18 +245,19 @@ final class AgentWorkflowStore: ObservableObject {
     ///
     /// Frontmatter keys: `id`, `name`, `icon`, `accent_color`, `tooltip`, `description`
     /// If no `id` in frontmatter, derives UUID from filename pattern `workflow-<uuid>.md`.
-    private func parseWorkflowFile(at url: URL) -> AgentWorkflowDefinition? {
+    private nonisolated static func parseWorkflowFile(at url: URL) -> AgentWorkflowDefinition? {
         guard let content = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return parseWorkflowContent(content, url: url)
+    }
 
+    private nonisolated static func parseWorkflowContent(_ content: String, url: URL) -> AgentWorkflowDefinition {
         var frontmatter: [String: String] = [:]
-        var templateBody = content
 
         // Parse frontmatter
         if content.hasPrefix("---") {
             let searchRange = content.index(content.startIndex, offsetBy: 3) ..< content.endIndex
             if let closingRange = content.range(of: "\n---", range: searchRange) {
                 let fmText = String(content[content.index(content.startIndex, offsetBy: 3) ..< closingRange.lowerBound])
-                templateBody = String(content[closingRange.upperBound...]).trimmingCharacters(in: .newlines)
 
                 for line in fmText.components(separatedBy: .newlines) {
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -264,7 +305,7 @@ final class AgentWorkflowStore: ObservableObject {
     }
 
     /// Generates a deterministic UUID-like string from an input string using simple hashing.
-    private func deterministicUUID(from input: String) -> String {
+    private nonisolated static func deterministicUUID(from input: String) -> String {
         var hash: UInt64 = 5381
         for byte in input.utf8 {
             hash = ((hash << 5) &+ hash) &+ UInt64(byte)
@@ -318,9 +359,16 @@ final class AgentWorkflowStore: ObservableObject {
     /// Deletes a custom workflow file.
     func deleteWorkflow(_ definition: AgentWorkflowDefinition) throws {
         guard let url = fileURL(for: definition) else { return }
-        try AppProfileLocations.current.validateMetadataFile(url)
+        if customDirectoryURL == nil {
+            try AppProfileLocations.current.validateMetadataFile(url)
+        }
         try FileManager.default.removeItem(at: url)
-        refresh()
+        if refreshTask != nil { refresh() }
+        if let customID = definition.customID {
+            fileURLsByID.removeValue(forKey: customID)
+            customWorkflows.removeAll { $0.customID == customID }
+        }
+        removeFeaturedWorkflow(withID: definition.id)
     }
 
     /// Returns the file URL for a custom workflow (for Finder reveal).
@@ -342,14 +390,35 @@ final class AgentWorkflowStore: ObservableObject {
     }
 
     private func writeWorkflowFile(id: UUID, name: String, content: String) throws -> AgentWorkflowDefinition {
-        let dir = try Self.ensureWorkflowsDirectoryExists()
+        let dir: URL
+        if let customDirectoryURL {
+            if !FileManager.default.fileExists(atPath: customDirectoryURL.path) {
+                try FileManager.default.createDirectory(at: customDirectoryURL, withIntermediateDirectories: true)
+            }
+            dir = customDirectoryURL
+        } else {
+            dir = try Self.ensureWorkflowsDirectoryExists()
+        }
         let slug = Self.sanitizedFilename(from: name)
         let fileURL = uniqueWorkflowFileURL(in: dir, baseSlug: slug)
-        try AppProfileLocations.current.validateMetadataFile(fileURL)
+        if customDirectoryURL == nil {
+            try AppProfileLocations.current.validateMetadataFile(fileURL)
+        }
         try content.write(to: fileURL, atomically: true, encoding: .utf8)
-        refresh()
-        return customWorkflows.first(where: { $0.customID == id })
-            ?? AgentWorkflowDefinition(customID: id, displayName: "New Workflow")
+        // A scan that began before this write cannot replace the new file.
+        // Restart it so existing, as yet unseen workflows also become available.
+        if refreshTask != nil { refresh() }
+        let created = Self.parseWorkflowContent(content, url: fileURL)
+        fileURLsByID[id] = fileURL
+        var updated = customWorkflows.filter { $0.customID != id }
+        updated.append(created)
+        updated.sort { lhs, rhs in
+            let lhsName = lhs.customID.flatMap { fileURLsByID[$0]?.lastPathComponent } ?? lhs.displayName
+            let rhsName = rhs.customID.flatMap { fileURLsByID[$0]?.lastPathComponent } ?? rhs.displayName
+            return lhsName < rhsName
+        }
+        customWorkflows = updated
+        return created
     }
 
     private func uniqueWorkflowFileURL(in directory: URL, baseSlug: String) -> URL {
@@ -405,10 +474,6 @@ final class AgentWorkflowStore: ObservableObject {
 
     // MARK: Featured workflow helpers
 
-    private func syncFeaturedWorkflowsWithCurrentCatalog() {
-        updateFeaturedWorkflowIDs(featuredWorkflowIDs)
-    }
-
     private func updateFeaturedWorkflowIDs(_ ids: [String]) {
         let normalized = normalizedFeaturedWorkflowIDs(ids)
         guard featuredWorkflowIDs != normalized else {
@@ -420,7 +485,7 @@ final class AgentWorkflowStore: ObservableObject {
     }
 
     private func persistFeaturedWorkflowIDs() {
-        UserDefaults.standard.set(featuredWorkflowIDs, forKey: Self.featuredWorkflowIDsKey)
+        userDefaults.set(featuredWorkflowIDs, forKey: Self.featuredWorkflowIDsKey)
     }
 
     private func normalizedFeaturedWorkflowIDs(_ ids: [String]) -> [String] {
@@ -429,8 +494,12 @@ final class AgentWorkflowStore: ObservableObject {
 
         func appendIfValid(_ workflowID: String) {
             guard !seenIDs.contains(workflowID) else { return }
-            guard let workflow = resolveWorkflow(workflowID) else { return }
-            guard !isHiddenBuiltIn(workflow) else { return }
+            if let workflow = resolveWorkflow(workflowID) {
+                guard !isHiddenBuiltIn(workflow) else { return }
+            } else {
+                // A partial or pending scan says nothing about saved custom IDs.
+                guard !hasCompleteCatalog, workflowID.hasPrefix("custom-") else { return }
+            }
             orderedIDs.append(workflowID)
             seenIDs.insert(workflowID)
         }

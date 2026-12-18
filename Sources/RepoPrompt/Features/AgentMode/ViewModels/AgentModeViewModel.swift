@@ -1603,11 +1603,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 windowID: testWindowID,
                 workspacePathProvider: sessionWorkspacePathProvider,
                 claudeControllerFactory: claudeControllerFactory,
-                toolEndedCount: { [tools = testMCPServer?.toolExecutionRuntime] runID in
-                    tools?.toolEndedCount(runID: runID) ?? 0
-                },
-                hasActiveMCPTools: { [tools = testMCPServer?.toolExecutionRuntime] runID in
-                    tools?.hasActiveToolExecutions(runID: runID) ?? false
+                mcpRunActivity: { [tools = testMCPServer?.toolExecutionRuntime] runID in
+                    tools?.runActivity(runID: runID) ?? .init(endedCount: 0, hasActiveTools: false)
                 },
                 hasActiveChildAgentRunWaits: { [tools = testMCPServer?.toolExecutionRuntime] runID in
                     tools?.hasActiveChildAgentRunWaits(runID: runID) ?? false

@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
+import RepoPromptSettingsCore
 
 typealias ConversationEntry = RepoPromptDomainRuntime.ConversationEntry
 typealias AIMessage = RepoPromptDomainRuntime.AIMessage
@@ -13,9 +14,7 @@ extension AIMessage {
     /// respecting global on/off and per-model overrides.
     func effectiveTemperature(for model: AIModel) -> Double? {
         // 1) Explicit per-model override stored by the user.
-        if let override = ModelOverridesSettings.shared
-            .temperatureOverride(for: model.rawValue)
-        {
+        if let override = GlobalSettingsStore.sharedModelOverrides.snapshot.temperatureOverrides?[model.rawValue] {
             return override
         }
 

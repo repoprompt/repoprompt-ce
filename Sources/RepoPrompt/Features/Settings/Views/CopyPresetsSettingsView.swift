@@ -6,10 +6,7 @@ import SwiftUI
 struct CopyPresetsSettingsView: View {
     @ObservedObject var promptViewModel: PromptViewModel
     @ObservedObject private var presetManager = CopyPresetManager.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// When hosted inside the unified Workflow Presets surface, the inner
     /// per-type header is suppressed so the outer view can supply a single
@@ -514,10 +511,7 @@ private struct CopyPresetEditView: View {
 
     @ObservedObject var promptViewModel: PromptViewModel
     @ObservedObject private var presetManager = CopyPresetManager.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     let preset: CopyPreset?
     let editMode: EditMode
@@ -985,10 +979,7 @@ private struct StoredPromptChip: View {
     let onRemove: () -> Void
     let isReadOnly: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var isHovering = false
     @State private var showPopover = false
@@ -1075,10 +1066,7 @@ private struct StoredPromptChip: View {
 /// Simple preview popover for stored prompts
 private struct StoredPromptPreview: View {
     let prompt: PromptViewModel.StoredPrompt
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

@@ -13,7 +13,7 @@ struct CommandCenterProjectPicker: View {
     let openFolder: () -> Void
     @State private var expanded = false
     @State private var search = ""
-    @ObservedObject private var fonts = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var ordered: [DomainWorkspaceMetadata] {
         guard let recentID, let recent = projects.first(where: { $0.id == recentID }) else { return projects }
@@ -36,10 +36,10 @@ struct CommandCenterProjectPicker: View {
             Button("Open Folder…", action: openFolder)
         } label: {
             Label(selectedName ?? projects.first(where: { $0.id == selectedID }).map(label) ?? "Choose project", systemImage: "folder")
-                .font(fonts.preset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
                 .lineLimit(1)
                 // Match the native execution-location chip's label bound.
-                .frame(maxWidth: fonts.preset.scaledClamped(170, max: 220), alignment: .leading)
+                .frame(maxWidth: fontPreset.scaledClamped(170, max: 220), alignment: .leading)
                 .padding(.horizontal, AgentPillMetrics.horizontalPadding())
                 .frame(height: AgentPillMetrics.height())
                 .background(.ultraThinMaterial)

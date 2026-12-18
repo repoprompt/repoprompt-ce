@@ -9,7 +9,7 @@ struct AgentNavigationHUDView: View {
     @State private var activityReferenceDate = Date()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// AppKit can represent Shift-Tab as back-tab rather than Tab + Shift.
     /// Lock-state modifiers must not steal focus from the HUD's navigation field.
@@ -20,10 +20,6 @@ struct AgentNavigationHUDView: View {
               navigationModifiers.isEmpty || navigationModifiers == .shift
         else { return nil }
         return isBackTab || navigationModifiers == .shift
-    }
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
     }
 
     var body: some View {

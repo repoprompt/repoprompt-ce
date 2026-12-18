@@ -1361,14 +1361,14 @@ extension PromptViewModel {
     @discardableResult
     @MainActor
     func closeComposeTab(
-        _ id: UUID,
-        deletionOrigin: AgentSessionDeletionOrigin = .current,
+        _ id: UUID, deletionOrigin: AgentSessionDeletionOrigin = .current,
+        postPreflightValidation: (@MainActor () -> Bool)? = nil,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
         await AgentSessionDeletionOrigin.currentTaskLocal.withValue(deletionOrigin) {
             await removeComposeTabs(
-                withIDs: [id],
-                isMutationContextCurrent: isMutationContextCurrent
+                withIDs: [id], isMutationContextCurrent: isMutationContextCurrent,
+                postPreflightValidation: postPreflightValidation
             )
         }
     }
@@ -1400,6 +1400,7 @@ extension PromptViewModel {
     func removeUnavailableComposeTab(
         _ carrier: ComposeTabState,
         workspaceID: UUID,
+        archiving: Bool = false,
         isMutationContextCurrent: @escaping @MainActor () -> Bool = { true },
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
         validate: @escaping () -> Bool,
@@ -1433,6 +1434,7 @@ extension PromptViewModel {
         else { return .refused }
         let report = await removeComposeTabs(
             withIDs: [carrier.id],
+            reason: archiving ? .stash : .close,
             expandCascade: false,
             isMutationContextCurrent: {
                 isMutationContextCurrent() && self.activeComposeTabID == activeID && !self.isSwitchingComposeTab

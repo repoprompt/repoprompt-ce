@@ -123,6 +123,7 @@ struct AgentSessionLinkMCPToolService {
             return try await executeRead(args: args)
         case "send":
             try validateAllowedKeys(args, op: op, allowed: Self.sendKeys)
+            if AgentWorkflowReference.isPresent(in: args) { try await AgentWorkflowReference.prepareCatalog() }
             return try await executeSend(args: args)
         case "cancel_pending_send":
             try validateAllowedKeys(args, op: op, allowed: Self.cancelPendingSendKeys)
@@ -153,6 +154,7 @@ struct AgentSessionLinkMCPToolService {
             return try await executeSetModel(args: args)
         case "create_lane":
             try validateAllowedKeys(args, op: op, allowed: Self.createLaneKeys)
+            if AgentWorkflowReference.isPresent(in: args) { try await AgentWorkflowReference.prepareCatalog() }
             return try await executeCreateLane(args: args)
         case "retire_lane":
             try validateAllowedKeys(args, op: op, allowed: Self.retireLaneKeys)

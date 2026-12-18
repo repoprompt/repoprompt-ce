@@ -29,10 +29,7 @@ struct APISettingsView: View {
     @State private var isLoadingZAI = false
 
     @State private var showOpenAIAdvanced = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var hasAnyValidAPIKey: Bool {
         viewModel.isAnthropicKeyValid || viewModel.isOpenAIKeyValid || viewModel.isGeminiKeyValid

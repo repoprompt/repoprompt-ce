@@ -132,6 +132,9 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 throw RemoteAgentControlServiceError.unsupportedProtocol(request.protocolVersion)
             }
 
+            if request.operation == .startRun, request.workflowID != nil {
+                await AgentWorkflowStore.shared.waitForRefresh()
+            }
             try authorizeDispatch()
             let startWorkflow = request.operation == .startRun ? try resolveStartWorkflow(request.workflowID) : nil
             let files: [RemoteAttachmentUploads.File]
@@ -620,6 +623,9 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             throw RemoteAgentControlServiceError.commandRejected(
                 "The workspace is still opening on the Mac. Try again once it is open."
             )
+        }
+        if request.operation == .startRun, request.workflowID != nil {
+            await AgentWorkflowStore.shared.waitForRefresh()
         }
         try authorizeDispatch()
         do {

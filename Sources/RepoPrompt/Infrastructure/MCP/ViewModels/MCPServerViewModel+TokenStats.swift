@@ -3,6 +3,34 @@ import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
+enum MCPTokenBreakdownOffMain {
+    @concurrent
+    static func calculate(
+        promptText: String,
+        instructions: [String],
+        duplicateUserInstructionsAtTop: Bool
+    ) async -> TokenComponentBreakdown {
+        guard !promptText.isEmpty || !instructions.isEmpty else {
+            return TokenComponentBreakdown(
+                prompt: 0,
+                duplicatePrompt: 0,
+                instructions: 0,
+                fileTree: 0,
+                gitDiff: 0,
+                metadata: 0
+            )
+        }
+        return TokenCalculationService.calculateComponentBreakdown(
+            promptText: promptText,
+            selectedInstructionsText: instructions.joined(separator: "\n\n"),
+            fileTreeText: "",
+            gitDiffText: nil,
+            metadataText: nil,
+            duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
+        )
+    }
+}
+
 extension MCPServerViewModel {
     nonisolated static func makeTokenStats(
         filesTokens: Int,
@@ -229,26 +257,23 @@ extension MCPServerViewModel {
                 lookupContext: lookupContext
             )
         }
-        let selectedInstructionsText = promptVM.metaInstructions(
+        let instructions = promptVM.metaInstructions(
             for: resolvedContext,
             selectedPromptIDsOverride: context.selectedMetaPromptIDs
         )
         .map(\.content)
-        .joined(separator: "\n\n")
         let promptText = resolvedContext.includeUserPrompt ? context.promptText : ""
         let duplicatePrompt = resolvedContext.includeUserPrompt
             ? promptVM.duplicateUserInstructionsAtTop
             : false
+        let breakdown = await MCPTokenBreakdownOffMain.calculate(
+            promptText: promptText,
+            instructions: instructions,
+            duplicateUserInstructionsAtTop: duplicatePrompt
+        )
         return MCPPreparedTokenAccounting(
             entryResultsByFileID: publishedOverlay.entryResultsByFileID,
-            breakdown: TokenCalculationService.calculateComponentBreakdown(
-                promptText: promptText,
-                selectedInstructionsText: selectedInstructionsText,
-                fileTreeText: "",
-                gitDiffText: nil,
-                metadataText: nil,
-                duplicateUserInstructionsAtTop: duplicatePrompt
-            ),
+            breakdown: breakdown,
             tokenAccounting: .init(
                 status: incompleteComponents.isEmpty ? "fresh" : "incomplete",
                 source: "bound_tab_cached_state",

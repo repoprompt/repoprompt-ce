@@ -1287,7 +1287,6 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         fileManager.selectionClearedPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.workspaceManager?.markWorkspaceDirty()
                 self?.updateActiveTabDirtyState()
@@ -1342,7 +1341,6 @@ class PromptViewModel: ObservableObject {
             .store(in: &cancellables)
 
         tokenCountingViewModel.tokenCalculationCompletedPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.bumpChatPromptEntriesCodemapAuthorityVersion()
             }
@@ -1351,7 +1349,6 @@ class PromptViewModel: ObservableObject {
         bumpChatPromptEntriesCodemapAuthorityVersion()
 
         fileManager.fileSystemDeltasAppliedPublisher
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 // File content changes alter full-file prompt blocks even when selection and topology are unchanged.
                 // Track them in the cache key so an in-flight cold rebuild cannot re-store stale content.

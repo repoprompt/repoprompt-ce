@@ -5,6 +5,19 @@ import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
+private extension MCPIndependentHostCapabilities.HostAgentManageOperation {
+    @MainActor
+    static func prepared(_ args: [String: Value]) async throws -> Self {
+        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
+              let operation = Self(rawValue: raw.lowercased())
+        else {
+            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
+        }
+        if operation == .listWorkflows { try await AgentWorkflowReference.prepareCatalog() }
+        return operation
+    }
+}
+
 extension AgentSessionRuntimeHost {
     /// Install the route's catalog independently of session startup. An activation contributes
     /// its exact root lease; two activations sharing a route can reuse the same catalog, never
@@ -48,7 +61,10 @@ extension MCPHostRouteResources {
                 let session = origin.command.writer.session
                 guard let endpoint = origin.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
                       let runID = session.runID, let attemptID = session.activeRunAttemptID else { return nil }
-                return .init(endpoint: endpoint, runID: runID, runAttemptID: attemptID)
+                return .init(
+                    endpoint: endpoint, runID: runID, runAttemptID: attemptID,
+                    wakeAdmission: invocation.toolName == MCPWindowToolName.selfConfigureWake ? .init(session: session) : nil
+                )
             }, captureIndependentWaitInput: { endpoint in
                 AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
             }, windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
@@ -109,6 +125,8 @@ extension MCPHostRouteResources {
                     return try await host.executeHostSelf(args, invocation: invocation)
                 case .selfNoop:
                     return await host.executeHostSelfNoop(args, invocation: invocation)
+                case .selfConfigureWake:
+                    return try await host.executeHostSelfConfigureWake(args, invocation: invocation)
                 case .setStatus:
                     return try await host.executeHostSetStatus(args, invocation: invocation)
                 case .agentSessionLink:
@@ -188,11 +206,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostAgentManage(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
-              let operation = MCPIndependentHostCapabilities.HostAgentManageOperation(rawValue: raw.lowercased())
-        else {
-            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
-        }
+        let operation = try await MCPIndependentHostCapabilities.HostAgentManageOperation.prepared(args)
         guard let command = await hostInteractionCommand(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
         switch operation {
         case .listWorkflows:
@@ -256,6 +270,34 @@ extension AgentSessionRuntimeHost {
             links.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocation.invocationID)
         }
         return AgentSelfNoopTool.acknowledgement
+    }
+
+    func executeHostSelfConfigureWake(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
+        try await AgentSelfMCPToolService.configureWake(
+            args: args,
+            captureCallOrigin: { AgentSelfMCPCallOrigin.current },
+            captureRequestMetadata: { invocation.metadata },
+            resolveWakeRoute: { [weak self] metadata, origin in
+                guard let self, !route.isClosing, let links = scope.linkExecution,
+                      let connectionID = metadata.connectionID,
+                      let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(
+                          runID: origin.runID, windowID: origin.endpoint.windowID, tabID: origin.endpoint.tabID
+                      ), token.connectionID == connectionID, token.observerEndpoint == origin.endpoint,
+                      routeID == origin.endpoint.windowID,
+                      workspaceActivation?.isCurrent == true
+                else { return nil }
+                return .init { [weak self] patch, settings, outbound in
+                    await links.agentSelfConfigureWake(
+                        patch: patch, origin: origin, settings: settings, outbound: outbound
+                    ) { [weak self] in
+                        guard let self else { return false }
+                        return !route.isClosing && workspaceActivation?.isCurrent == true
+                            && route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: origin.endpoint.tabID)
+                    }
+                }
+            },
+            authority: AgentSessionLinkRuntimeBridge.sharedLinkAuthority
+        )
     }
 
     func executeHostSetStatus(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

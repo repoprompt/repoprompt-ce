@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceCore
 import SwiftUI
 
@@ -30,7 +31,7 @@ struct WorkspaceColorMenuSection: View {
                 selection: Binding(get: { selection }, set: { onSelect($0) })
             ) {
                 Text("None").tag(WorkspaceColor?.none)
-                ForEach(WorkspaceColor.allCases) { color in
+                ForEach(WorkspaceColor.pickerColors(including: selection)) { color in
                     Label {
                         Text(color.displayName)
                     } icon: {
@@ -64,7 +65,7 @@ extension View {
     }
 }
 
-/// Observed by the line and title menu only. A colour change need not redraw the session list.
+/// Observed by the title dot and title menu only. A colour change need not redraw the session list.
 @MainActor
 final class WorkspaceAccentModel: ObservableObject {
     struct State: Equatable {
@@ -92,24 +93,58 @@ final class WorkspaceAccentModel: ObservableObject {
     }
 }
 
-struct WorkspaceAccentLine: View {
+/// The window (workspace) colour: a dot before the title, shown only when a colour is set. Clicking
+/// it opens the Window Color menu (also under the title's `…` menu).
+struct WorkspaceTitleColorDot: View {
     @ObservedObject var model: WorkspaceAccentModel
 
     var body: some View {
         if let color = model.state.color {
-            Rectangle()
-                .fill(color.color.opacity(0.85))
-                .frame(height: 2)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            if let select = model.menuAction {
+                StableMenuButton(items: { Self.menuItems(current: color, select: select) }, triggerStyle: .plain) {
+                    WorkspaceColorDot(color: color)
+                        .frame(width: 14, height: 14)
+                        .contentShape(Rectangle())
+                }
+                .hoverTooltip("Window color: \(color.displayName)")
+            } else {
+                WorkspaceColorDot(color: color)
+                    .padding(.trailing, 2)
+                    .allowsHitTesting(false)
+            }
         }
+    }
+
+    static func menuItems(current: WorkspaceColor?, select: @escaping (WorkspaceColor?) -> Void) -> [StableMenuItem] {
+        var items: [StableMenuItem] = [
+            .header("Window Color"),
+            .action("None", isSelected: current == nil, imageSystemName: "circle") { select(nil) },
+            .separator
+        ]
+        items += WorkspaceColor.pickerColors(including: current).map { color -> StableMenuItem in
+            .action(color.displayName, isSelected: color == current, imageSystemName: "circle.fill", imageColor: color.nsColor) {
+                select(color)
+            }
+        }
+        return items
     }
 }
 
+/// Right-click on the window title opens the Window Color menu. Uses the AppKit-backed context
+/// region (as sidebar rows do): a SwiftUI `.contextMenu` never receives right-clicks in the titlebar.
 struct WorkspaceTitleColorMenu: ViewModifier {
     @ObservedObject var model: WorkspaceAccentModel
+    @StateObject private var anchor = StableMenuAnchor()
 
     func body(content: Content) -> some View {
-        content.workspaceColorContextMenu(selection: model.state.color, onSelect: model.menuAction)
+        content.overlay {
+            if model.menuAction != nil {
+                StableMenuContextRegion(anchor: anchor) {
+                    guard let select = model.menuAction else { return [] }
+                    return WorkspaceTitleColorDot.menuItems(current: model.state.color, select: select)
+                }
+                .accessibilityHidden(true)
+            }
+        }
     }
 }

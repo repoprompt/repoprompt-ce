@@ -278,8 +278,7 @@ final class AgentSessionRuntimeHost {
             workspacePathProvider: workspacePath,
             claudeControllerFactory: claudeControllerFactory,
             awaitNoActiveMCPTools: { runID in try await tools.awaitNoActiveToolExecutions(runID: runID) },
-            toolEndedCount: { runID in tools.toolEndedCount(runID: runID) },
-            hasActiveMCPTools: { runID in tools.hasActiveToolExecutions(runID: runID) },
+            mcpRunActivity: { tools.runActivity(runID: $0) },
             hasActiveChildAgentRunWaits: { runID in tools.hasActiveChildAgentRunWaits(runID: runID) },
             autoEffortConfigurationProvider: { modelRouterSettingsStore.autoEffortConfiguration() }
         )

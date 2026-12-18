@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
     static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
@@ -11,9 +12,11 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func agentSessionLinkPeriodicWakeIsEligible(
-        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity
+        _ session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity,
+        ignoresAutomaticWakePause: Bool = false
     ) -> Bool {
-        guard !session.claudeContextBlocksAutoWake,
+        guard ignoresAutomaticWakePause || !GlobalSettingsStore.shared.automaticWakesPaused(),
+              !session.claudeContextBlocksAutoWake,
               session.oversight.periodicIdleWakeEnabled,
               session.permitsBoundOperationAndSave,
               admit(endpoint: endpoint)?.writer.session === session,
@@ -187,7 +190,10 @@ extension AgentSessionLinkExecutionRuntime {
         case let .success(preparation): switchPreparation = preparation
         case .failure:
             releaseComposerSubmitClaim(claim)
-            cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+            // A pause can replace the reservation while provider preparation is suspended.
+            if session.oversight.pendingAutoWake?.wakeID == attempt.wakeID {
+                cancelAgentSessionLinkAutoWake(for: endpoint, reason: .requiredClaimUnavailable)
+            }
             return
         }
         guard command.isCurrent, var current = session.oversight.pendingAutoWake,

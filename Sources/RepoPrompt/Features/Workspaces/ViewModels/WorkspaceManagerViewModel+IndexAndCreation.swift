@@ -51,20 +51,7 @@ extension WorkspaceManagerViewModel {
                 let attempt = beginDomainCatalogAttempt()
                 let snapshot = await domainWorkspaceAuthorityClient.snapshot()
                 guard !Task.isCancelled, !isPreparingForWindowClose else { return }
-                let loaded: [WorkspaceModel]
-                do {
-                    loaded = try snapshot.workspaces.map { try decodeDomainWorkspaceCatalogRecord($0) }
-                } catch {
-                    // All-or-nothing: a partially decoded catalog must never remove membership.
-                    reportDomainCatalogFailure(
-                        .modelProjection(error.localizedDescription), error: error, snapshot: snapshot, attempt: attempt
-                    )
-                    return
-                }
-                applyDomainWorkspaceCatalog(
-                    snapshot, projection: .full(loaded), preferredActiveWorkspaceID: activeWorkspaceID,
-                    rootMapPolicy: .decodedModels, attempt: attempt
-                )
+                _ = await prepareAndApplyFullCatalog(snapshot, attempt: attempt, preserveLocalEdits: true)
             }
             return
         }

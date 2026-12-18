@@ -20,6 +20,12 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import SwiftUI
 
+struct MCPConnectionExecutionRoutingSnapshot {
+    let purpose: MCPRunPurpose
+    let selectedWindowID: Int?
+    let cachedRunID: UUID?
+}
+
 /// A single bootstrap invocation's revocable commit fence, never a grant or provisional activation.
 /// The network owner qualifies/arms it and revokes it before authority writes. Only the final,
 /// synchronous MainActor incarnation CAS may run under its per-request lock; no async settlement.
@@ -312,7 +318,7 @@ extension ServerNetworkManager {
     ) async -> Data? {
         guard let snapshot, let windowID = runPolicyStateByRunID[snapshot.routeToken.runID]?.windowID else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted,
             additional: policy.additional.union(snapshot.additionalGrants),
@@ -585,7 +591,7 @@ extension ServerNetworkManager {
     ) async -> Bool {
         guard let currentRoute = await authoritativeRunCatalogRouteToken(for: routeToken.runID),
               currentRoute.hasSameClientIncarnation(as: routeToken) else { return false }
-        let enabled = await MainActor.run { ToolAvailabilityStore.shared.isEnabled(definition.name) }
+        let enabled = ToolAvailabilityStore.isSharedToolEnabledSnapshot(definition.name)
         let inputs = await runCatalogOfferInputs(route: currentRoute)
         guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
               let observation = runCatalogObservationByRunID[routeToken.runID],
@@ -621,7 +627,7 @@ extension ServerNetworkManager {
               let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
               grants.routeToken == route, grants.hasActiveOutboundLink else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted, additional: policy.additional.union(grants.additionalGrants),
             taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
@@ -1323,45 +1329,20 @@ extension ServerNetworkManager {
             break
         }
 
-        // Get window state on MainActor
-        let (mcpEnabledWindows, multiWindowEffective) = await MainActor.run {
-            let windows = WindowStatesManager.shared.allWindows.filter(\.mcpServer.windowToolsEnabled)
-            let effective = WindowStatesManager.shared.isMultiWindowModeEffectivelyActive
-            return (windows, effective)
+        let (enabled, topology) = await MainActor.run {
+            let manager = WindowStatesManager.shared
+            return (manager.mcpEnabledWindowIDs(), manager.routingSnapshotStore.snapshot)
         }
-
-        // Single MCP-enabled window → unambiguous binding
-        if mcpEnabledWindows.count == 1, let window = mcpEnabledWindows.first {
-            let windowID = window.windowID
-            guard await setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
-                return nil
-            }
-            connectionLog("\(reason): auto-bound connection \(connectionID) to single MCP-enabled window \(windowID)")
-            return windowID
-        }
-
-        // Connection established during single-window mode stays bound.
-        // If capture is missing, treat as unknown and only infer single-window when
-        // current mode is also effectively single-window.
-        let connectedDuringSingleWindow: Bool
-        if let recordedWindowCount = windowCountAtConnectionTime[connectionID] {
-            connectedDuringSingleWindow = recordedWindowCount == 1
-        } else {
-            connectedDuringSingleWindow = !multiWindowEffective && mcpEnabledWindows.count <= 1
-            if multiWindowEffective {
-                connectionLog("\(reason): missing connection-time window count for \(connectionID); treating as multi-window")
-            }
-        }
-        if connectedDuringSingleWindow || !multiWindowEffective {
-            if let firstWindow = await WindowStatesManager.shared.firstMCPEnabledWindow() {
-                let windowID = firstWindow.windowID
-                guard await setAutomaticConnectionWindowMapping(connectionID, windowID: windowID) else {
-                    return nil
-                }
-                let bindReason = connectedDuringSingleWindow ? "single-window-at-connect" : "single-window-mode"
-                connectionLog("\(reason): auto-bound connection \(connectionID) to window \(windowID) (\(bindReason))")
-                return windowID
-            }
+        if let id = enabled.first,
+           enabled.count == 1 || topology.permitsActiveWindowSelection(
+               connectedWindowCount: windowCountAtConnectionTime[connectionID]
+           )
+        {
+            guard await setAutomaticConnectionWindowMapping(
+                connectionID, windowID: id, expectedTopology: topology, expectedEnabledWindowIDs: enabled
+            ) else { return nil }
+            connectionLog("\(reason): auto-bound connection \(connectionID) to window \(id)")
+            return id
         }
 
         // Multi-window ambiguous - caller must handle
@@ -1438,6 +1419,11 @@ extension ServerNetworkManager {
         runPurposeByConnection[connectionID] ?? .unknown
     }
 
+    /// Reads a connection's purpose, window binding, and cached run ID atomically in one actor hop.
+    func connectionExecutionRoutingSnapshot(for connectionID: UUID) -> MCPConnectionExecutionRoutingSnapshot {
+        .init(purpose: runPurposeByConnection[connectionID] ?? .unknown, selectedWindowID: presentationWindowByConnection[connectionID], cachedRunID: runIDByConnectionID[connectionID])
+    }
+
     func setRunPurpose(_ purpose: MCPRunPurpose, for connectionID: UUID) {
         setConnectionRunPurpose(purpose, for: connectionID)
     }
@@ -1491,13 +1477,28 @@ extension ServerNetworkManager {
         return preferredLiveRunAffinity(for: clientName, sessionKey: sessionKey)
     }
 
-    func setAutomaticConnectionWindowMapping(_ connectionID: UUID, windowID: Int) async -> Bool {
-        // Re-check immediately before publication: this setter is the last boundary
-        // before presentationWindowByConnection and durable routing state can change.
-        if liveRunAffinity(for: connectionID) != nil {
-            return false
+    func setAutomaticConnectionWindowMapping(
+        _ connectionID: UUID, windowID: Int,
+        expectedTopology: WindowRoutingSnapshot? = nil, expectedEnabledWindowIDs: [Int]? = nil
+    ) async -> Bool {
+        let persisted = await persistedRoutingResolution(for: connectionID)
+        // Inferred routes may outlive their evidence across an await. Never overwrite a
+        // newer explicit selection, a live run or a changed set of candidate windows.
+        // Only the active-window inference depends on which tools are enabled.
+        // The single registered-scope fallback intentionally does not.
+        if let expectedEnabledWindowIDs {
+            guard expectedEnabledWindowIDs.first == windowID,
+                  await WindowStatesManager.shared.mcpEnabledWindowIDs() == expectedEnabledWindowIDs
+            else { return false }
         }
-        switch await persistedRoutingResolution(for: connectionID) {
+        if let expectedTopology {
+            guard expectedTopology.hasWindow(id: windowID),
+                  WindowRoutingSnapshotStore.sharedSnapshot() == expectedTopology
+            else { return false }
+        }
+        guard liveRunAffinity(for: connectionID) == nil else { return false }
+        if let selected = presentationWindowByConnection[connectionID], selected != windowID { return false }
+        switch persisted {
         case .none:
             setConnectionWindowMapping(connectionID, windowID: windowID)
             return true

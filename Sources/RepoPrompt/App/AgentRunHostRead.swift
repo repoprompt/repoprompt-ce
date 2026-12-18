@@ -249,7 +249,7 @@ extension AgentRunHostAdmission {
         }
         let tools = makeHostToolService()
         let interactionID = try tools.requireUUID(args["interaction_id"], name: "interaction_id")
-        let workflow = try tools.resolveWorkflow(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
         let payload = try AgentRunMCPToolService.parseResponsePayload(args: args)
         try await requireReadTargets(targets, operation: .runRespond)
         let delivery = try await interactions.resolveMCPResponse(command: target.command, interactionID: interactionID, payload: payload) { text in
@@ -336,7 +336,7 @@ extension AgentRunHostAdmission {
         let sessionID = try Self.controlSessionID(Self.requireControlSessionReference(args))
         let tools = makeHostToolService()
         let text = try tools.resolveMessage(args["message"], name: "message")
-        let workflow = try tools.resolveWorkflow(args: args)
+        let workflow = try AgentWorkflowReference.resolve(args: args)
         let manager = WindowStatesManager.shared
         var holdingPreparation = false
         defer { if holdingPreparation { manager.endPreparedOversightPreparation(sessionID) } }

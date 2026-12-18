@@ -132,7 +132,7 @@ extension WorkspaceManagerViewModel {
         id: UUID, client: DomainWorkspaceAuthorityClient, presenter: WorkspaceManagerViewModel?
     ) async -> WorkspaceModel? {
         guard let record = await client.canonicalWorkspaceSnapshot(id) else { return nil }
-        guard let model = try? (presenter?.decodeDomainWorkspaceCatalogRecord(record) ?? decodeDomainWorkspaceCatalogRecordBytes(record)),
+        guard let model = try? (presenter?.decodeDomainWorkspaceCatalogRecord(record) ?? WorkspaceDocumentPreparation.decodeRecordBytes(record)),
               qualifiesAsAgentOpenDestination(model) else { return nil }
         if record.revisions.dirtyRevision != nil {
             guard await Self.savedWorkspaceIsUnmarked(id: id, fileURL: record.document.fileURL),

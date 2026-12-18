@@ -293,7 +293,7 @@ struct AgentContextStoredPromptEditorSheet: View {
     let onSave: (PromptViewModel.StoredPrompt, String, String) -> PromptViewModel.StoredPromptEditResult
 
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var title: String
     @State private var content: String
     @State private var errorMessage: String?
@@ -309,10 +309,6 @@ struct AgentContextStoredPromptEditorSheet: View {
         self.onSave = onSave
         _title = State(initialValue: mode.initialTitle)
         _content = State(initialValue: mode.initialContent)
-    }
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
     }
 
     private var normalizedTitle: String {

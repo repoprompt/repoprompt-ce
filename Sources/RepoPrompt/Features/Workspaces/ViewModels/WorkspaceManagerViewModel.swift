@@ -1328,6 +1328,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     private(set) var requiresFullCatalogReconciliation = false
 
     #if DEBUG
+        var didPrepareFullCatalogForTesting: ((Bool) async -> Void)?
         var catalogRecordDecodeFailureForTesting: ((UUID) -> Error?)?
         var beforeAuthorityRestoreSavedReadForTesting: ((UUID?) async -> Void)?
     #endif

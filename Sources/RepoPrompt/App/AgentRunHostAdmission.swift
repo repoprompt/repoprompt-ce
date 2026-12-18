@@ -143,7 +143,12 @@ struct AgentRunHostAdmission {
     }
 
     func executeAgentRun(_ args: [String: Value]) async throws -> Value {
-        switch try makeHostToolService().resolveOperation(args) {
+        let operation = try makeHostToolService().resolveOperation(args)
+        if [.start, .steer, .respond].contains(operation), AgentWorkflowReference.isPresent(in: args) {
+            try await AgentWorkflowReference.prepareCatalog()
+            try await requireCurrent()
+        }
+        return switch operation {
         case .start: try await executeCanonicalStart(args)
         case .poll: try await executeControlRead(args, poll: true)
         case .wait: try await executeControlRead(args, poll: false)

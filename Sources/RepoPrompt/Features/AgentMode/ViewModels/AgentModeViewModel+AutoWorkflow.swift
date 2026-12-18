@@ -40,10 +40,7 @@ extension AgentModeViewModel {
         #if DEBUG
             if let catalog = test_autoWorkflowCatalog { return catalog }
         #endif
-        let store = AgentWorkflowStore.shared
-        return store.visibleBuiltInWorkflows.filter { effectiveWorkflowAvailability(for: $0, session: session) == .available } + store.customWorkflows.sorted {
-            $0.displayName == $1.displayName ? $0.id < $1.id : $0.displayName < $1.displayName
-        }
+        return workflowStore.automaticSelectionCatalog { effectiveWorkflowAvailability(for: $0, session: session) == .available }
     }
 
     /// Manual choices (including edits made while a judgment was pending) always win.
@@ -66,8 +63,11 @@ extension AgentModeViewModel {
         session: TabSession
     ) async -> AutoWorkflowTurnSelection? {
         let configuration = modelRouterSettingsStore.autoWorkflowConfiguration()
-        guard !Task.isCancelled, configuration.enabled,
-              claim.ownsInput(to: session),
+        let generation = session.userWorkflowSelectionMutationGeneration
+        guard !Task.isCancelled, configuration.enabled, session.selectedWorkflow == nil, autoWorkflowSessionIsInitial(session) else { return nil }
+        await workflowStore.waitForRefresh()
+        guard !Task.isCancelled, configuration == modelRouterSettingsStore.autoWorkflowConfiguration(),
+              generation == session.userWorkflowSelectionMutationGeneration, claim.ownsInput(to: session),
               session.selectedWorkflow == nil,
               autoWorkflowIsEligible(session: session, text: text),
               let excerpt = AutoEffortTaskSummary.make(from: AgentTaskRoutingTaskExcerpt.make(from: text)),
@@ -79,7 +79,6 @@ extension AgentModeViewModel {
         guard !catalog.isEmpty else { return nil }
         claim.cancellation.retainProducer()
         defer { claim.cancellation.releaseProducer() }
-        let generation = session.userWorkflowSelectionMutationGeneration
         guard let registration = await runtime.registry.registration(for: backendID),
               !Task.isCancelled, claim.ownsInput(to: session),
               session.selectedWorkflow == nil,

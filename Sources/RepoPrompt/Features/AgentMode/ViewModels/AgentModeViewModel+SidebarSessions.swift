@@ -136,15 +136,12 @@ extension AgentModeViewModel {
         for stashedTab: StashedTab,
         lookup: ArchivedSidebarSessionLookup
     ) -> Bool {
-        if let explicitEntry = lookup.explicitEntry(for: stashedTab.tab.activeAgentSessionID) {
-            return AgentModeSidebarSessionBuilder.sessionIndexEntryHasConversationContent(explicitEntry)
-        }
-        guard stashedTab.tab.activeAgentSessionID != nil || lookup.hasEntries(for: stashedTab.tab.id) else {
-            return false
-        }
-        guard let entry = AgentModeSidebarSessionBuilder.preferredSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, entries: lookup.entries(for: stashedTab.tab.id)) else {
-            return false
-        }
+        // A bound tab can carry saved Chat history even when its Agent payload is
+        // missing or the index still contains only its initial configuration.
+        if stashedTab.tab.activeAgentSessionID != nil { return true }
+        guard lookup.hasEntries(for: stashedTab.tab.id),
+              let entry = archivedSidebarEntry(for: stashedTab, lookup: lookup)
+        else { return false }
         return AgentModeSidebarSessionBuilder.sessionIndexEntryHasConversationContent(entry)
     }
 

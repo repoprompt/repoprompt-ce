@@ -4,13 +4,9 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 struct ModelOverridesSettingsView: View {
-    @ObservedObject var overrides = ModelOverridesSettings.shared
+    @ObservedObject var overrides = GlobalSettingsStore.shared
     @ObservedObject var apiSettingsViewModel: APISettingsViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     // 1️⃣  Add right after existing @ObservedObject declarations
     @State private var providerSections: [(provider: AIProviderType, models: [AIModel])] = []
@@ -165,7 +161,7 @@ private struct ModelOverrideDisclosureGroup: View {
     let isExpanded: Bool
     let hasOverride: Bool
     let fontPreset: FontScalePreset
-    @ObservedObject var overrides: ModelOverridesSettings
+    @ObservedObject var overrides: GlobalSettingsStore
     let onToggle: () -> Void
 
     var body: some View {
@@ -213,17 +209,12 @@ private struct ModelOverrideDisclosureGroup: View {
 
 private struct ModelOverrideRow: View {
     let model: AIModel
-    @ObservedObject var overrides: ModelOverridesSettings
+    @ObservedObject var overrides: GlobalSettingsStore
     let fontPreset: FontScalePreset
-
-    /// Global default temperature now lives in the JSON-backed GlobalSettingsStore.
-    /// Observing the store keeps the slider fallback in sync when the global
-    /// temperature changes elsewhere in Settings.
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
 
     /// Convenience value that already respects model-specific defaults.
     private var fallbackTemperature: Double {
-        model.defaultTemperature ?? globalSettings.modelTemperature()
+        model.defaultTemperature ?? overrides.modelTemperature()
     }
 
     var body: some View {

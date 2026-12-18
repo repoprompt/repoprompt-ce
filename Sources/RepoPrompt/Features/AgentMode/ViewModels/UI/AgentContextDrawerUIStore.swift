@@ -1,16 +1,22 @@
 import Combine
+import Observation
 import RepoPromptWorkspaceContext
 
 @MainActor
-final class AgentContextDrawerPresentationStore: ObservableObject {
-    @Published private(set) var isPresented = false
+@Observable
+final class AgentContextDrawerPresentationStore {
+    private(set) var isPresented = false
 
     func present() {
-        isPresented = true
+        if !isPresented {
+            isPresented = true
+        }
     }
 
     func close() {
-        isPresented = false
+        if isPresented {
+            isPresented = false
+        }
     }
 }
 

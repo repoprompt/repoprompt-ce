@@ -591,7 +591,13 @@ extension MCPServerViewModel {
         )
     }
 
-    private func agentSelfToolService(route routeResources: MCPHostRouteResources) -> AgentSelfMCPToolService {
+    static func wakeRoutingWindow(withID windowID: Int, route: MCPHostRouteResources) -> WindowState? {
+        guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: windowID),
+              window.mcpServer.routeResources === route else { return nil }
+        return window
+    }
+
+    func agentSelfToolService(route routeResources: MCPHostRouteResources) -> AgentSelfMCPToolService {
         AgentSelfMCPToolService(
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
             requireTargetWindow: { [self] in try requireTargetWindow() },
@@ -614,7 +620,26 @@ extension MCPServerViewModel {
                 await window.agentModeViewModel.linkExecutionRuntime.agentSelfCompactMCPAdmission(
                     endpoint: endpoint, origin: origin, note: note, idempotencyKey: key
                 )
-            }
+            },
+            resolveWakeRoute: { metadata, origin in
+                let endpoint = origin.endpoint
+                guard !routeResources.isClosing, let connectionID = metadata.connectionID,
+                      let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(
+                          runID: origin.runID, windowID: endpoint.windowID, tabID: endpoint.tabID
+                      ), token.connectionID == connectionID, token.observerEndpoint == endpoint
+                else { return nil }
+                guard let window = Self.wakeRoutingWindow(withID: endpoint.windowID, route: routeResources) else { return nil }
+                let links = window.agentModeViewModel.linkExecutionRuntime
+                return .init { patch, settings, outbound in
+                    await links.agentSelfConfigureWakeMCPAdmission(
+                        patch: patch, origin: origin, settings: settings, outbound: outbound
+                    ) {
+                        !routeResources.isClosing && !window.isClosing
+                            && routeResources.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
+                    }
+                }
+            },
+            resolveLinkAuthority: { AgentSessionLinkExecutionRuntime.selfWakeLinkAuthority }
         )
     }
 
@@ -770,6 +795,9 @@ extension MCPServerViewModel {
                 }
                 if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfNoop {
                     return try await agentSelfToolService(route: routeResources).executeNoop(args: args)
+                }
+                if MCPInvocationContextBridge.current?.toolName == MCPWindowToolName.selfConfigureWake {
+                    return try await agentSelfToolService(route: routeResources).configureWake(args: args)
                 }
                 return try await agentSelfToolService(route: routeResources).execute(args: args)
             },

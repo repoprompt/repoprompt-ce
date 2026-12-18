@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -567,7 +568,7 @@ final class CommandCenterTests: XCTestCase {
         let disabled = expectation(description: "disabling clears the observed projection")
         var didOpen = false
         var didDisable = false
-        let token = model.$snapshot.sink { value in
+        let token = SnapshotObservationToken.observe(model) { value in
             if !didOpen, value.sessions.count == 1 { didOpen = true
                 opened.fulfill()
             }
@@ -843,7 +844,7 @@ final class CommandCenterTests: XCTestCase {
         var firstDone = false
         var gapDone = false
         var inventoryDone = false
-        let token = model.$snapshot.sink { value in
+        let token = SnapshotObservationToken.observe(model) { value in
             latest = value
             if !firstDone, value.workspaces.contains(where: { $0.id == self.workspaceID }) { firstDone = true
                 first.fulfill()
@@ -856,7 +857,7 @@ final class CommandCenterTests: XCTestCase {
             }
         }
         model.start()
-        await fulfillment(of: [first], timeout: 3)
+        await fulfillment(of: [first, inventory], timeout: 3)
         let unloaded = await reads.values
         XCTAssertEqual(unloaded, [100], "Cold model installation starts bounded inventory, without a UI onChange or later stream event")
         // Intentionally skip hundreds of sequence values, as a bounded stream may do.
@@ -865,7 +866,6 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertGreaterThan(refetches, 0)
         model.loadSaved(workspaceID: workspaceID)
         model.loadSaved(workspaceID: workspaceID)
-        await fulfillment(of: [inventory], timeout: 3)
         let loaded = await reads.values
         XCTAssertEqual(loaded, [100])
         XCTAssertTrue(latest.sessions.isEmpty)
@@ -876,6 +876,39 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertTrue(model.snapshot.workspaces.isEmpty)
         stream.continuation.finish()
         token.cancel()
+    }
+}
+
+@MainActor
+private final class SnapshotObservationToken {
+    private weak var model: CommandCenterReadModel?
+    private var handler: (@MainActor (CommandCenterSnapshot) -> Void)?
+
+    func cancel() {
+        handler = nil
+        model = nil
+    }
+
+    static func observe(
+        _ model: CommandCenterReadModel,
+        handler: @escaping @MainActor (CommandCenterSnapshot) -> Void
+    ) -> SnapshotObservationToken {
+        let token = SnapshotObservationToken()
+        token.model = model
+        token.handler = handler
+        token.track()
+        return token
+    }
+
+    private func track() {
+        guard let model, let handler else { return }
+        let value = withObservationTracking {
+            model.snapshot
+        } onChange: { [weak self] in
+            // Observation calls back before the mutation. Read the committed snapshot on the next turn.
+            Task { @MainActor [weak self] in self?.track() }
+        }
+        handler(value)
     }
 }
 
@@ -1112,6 +1145,147 @@ final class CommandCenterSendCoordinatorTests: XCTestCase {
         XCTAssertNil(model.onCreatedSession)
         XCTAssertNil(model.window)
         XCTAssertEqual(model.props, .empty)
+    }
+
+    private func liveComposerFixture() async throws -> (CommandCenterComposerModel, AgentRunMCPControlledSessionContext, CommandCenterSessionRow.ID) {
+        let fixture = try await AgentRunMCPControlledSessionContext.make(
+            workspaceNamePrefix: "Command Center", workspaceSwitchReason: "Composer ownership",
+            clientName: "Command Center", unusedStartRunMessage: "unused"
+        )
+        addTeardownBlock { await fixture.cleanup() }
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        let model = CommandCenterComposerModel()
+        addTeardownBlock { @MainActor in
+            model.stop()
+            settings.setExperimentalCommandCenter(prior, commit: false)
+        }
+        let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspaceID)
+        model.start()
+        return (model, fixture, .init(workspaceID: workspace, sessionID: fixture.sessionID))
+    }
+
+    func testDraftActionsReadCurrentEffortOptionsAndRejectSubmitAfterTargetChange() async throws {
+        let (model, fixture, destination) = try await liveComposerFixture()
+        model.newDraft(projectID: destination.workspaceID, selection: selection)
+        XCTAssertTrue(model.catalogDonor === fixture.window)
+        let actions = model.actions()
+        XCTAssertTrue(actions.reasoningEffortOptionsForCurrentSelection().isEmpty)
+        let options = fixture.window.agentModeViewModel.codexCoordinator.modelOptions(for: .codexExec)
+        let option = try XCTUnwrap(options.first { !$0.isPlaceholderDefault && !$0.supportedReasoningEfforts.isEmpty })
+        actions.selectAgentModel(.codexExec, option.rawValue)
+        XCTAssertEqual(model.composerUI.props.selectedAgent, .codexExec)
+        XCTAssertEqual(actions.reasoningEffortOptionsForCurrentSelection(), option.supportedReasoningEfforts)
+        actions.selectAgentModel(.claudeCode, selection.modelRaw)
+        XCTAssertTrue(actions.reasoningEffortOptionsForCurrentSelection().isEmpty)
+
+        let submit = try XCTUnwrap(actions.submitDraft)
+        model.chooseProject(nil)
+        model.storeLocalDraftText("new target")
+        let result = await submit("previous target")
+        guard case .blocked = result else { return XCTFail("Retired draft submitted") }
+        XCTAssertEqual(model.draftText, "new target")
+        XCTAssertEqual(model.composerUI.props.draftText, "new target")
+    }
+
+    func testDraftSubmitCannotMoveToAnotherWindowInTheSameProject() async throws {
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(prior, commit: false) }
+        var createdIn: [Int] = []
+        let coordinator = CommandCenterSendCoordinator(environment: .init(
+            isEnabled: { true }, resolve: { _ in nil }, destinations: { _ in [1, 2] },
+            create: { _, window, _, _, _ in
+                createdIn.append(window)
+                return .incomplete(self.id)
+            }
+        ))
+        let model = CommandCenterComposerModel(coordinator: coordinator)
+        defer { model.stop() }
+        model.start()
+        model.newDraft(projectID: id.workspaceID, selection: selection)
+        model.chooseWindow(1)
+        let old = model.actions()
+        let firstSubmit = try XCTUnwrap(old.submitDraft)
+        model.chooseWindow(2)
+        model.storeLocalDraftText("retained")
+        let next = model.actions()
+        XCTAssertFalse(AgentComposerView.hasEquivalentActionIdentity(old, next))
+        let result = await firstSubmit("stale")
+        guard case .blocked = result else { return XCTFail("Stale draft was dispatched") }
+        XCTAssertTrue(createdIn.isEmpty)
+        XCTAssertEqual(model.draftText, "retained")
+        let nextSubmit = try XCTUnwrap(next.submitDraft)
+        _ = await nextSubmit("retained")
+        XCTAssertEqual(createdIn, [2])
+    }
+
+    func testReloadingSameTabReplacesRetainedWriterActions() async throws {
+        let (model, fixture, destination) = try await liveComposerFixture()
+        model.selectSession(destination)
+        let session = fixture.session
+        let tab = session.tabID
+        let old = model.actions()
+        XCTAssertEqual(model.presentationID, tab)
+        XCTAssertFalse(model.isUnavailableSession)
+        old.storeDraft(tab, "initial", old.loadDraft(tab).restorationSequence)
+        let drafts = fixture.window.agentModeViewModel.draftRuntime
+        XCTAssertEqual(drafts.text(for: tab), "initial")
+
+        let generation = session.beginPersistentBindingTransition()
+        session.finishPersistentBindingTransition(generation: generation)
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.markCurrentBindingHydrated()
+        var invalidations = 0
+        let observation = model.objectWillChange.sink { _ in invalidations += 1 }
+        defer { observation.cancel() }
+        model.selectSession(destination)
+        let current = model.actions()
+        XCTAssertGreaterThan(invalidations, 0)
+        XCTAssertEqual(model.presentationID, tab)
+        XCTAssertFalse(model.isUnavailableSession)
+        XCTAssertFalse(AgentComposerView.hasEquivalentActionIdentity(old, current))
+        current.storeDraft(tab, "replacement", current.loadDraft(tab).restorationSequence)
+        old.storeDraft(tab, "stale", current.loadDraft(tab).restorationSequence)
+        XCTAssertEqual(drafts.text(for: tab), "replacement")
+        XCTAssertTrue(AgentComposerView.hasEquivalentActionIdentity(current, model.actions()))
+    }
+
+    func testIdleRefreshAndDraftTypingDoNotInvalidateComposerModel() {
+        let settings = GlobalSettingsStore.shared
+        let prior = settings.experimentalCommandCenter()
+        settings.setExperimentalCommandCenter(true, commit: false)
+        defer { settings.setExperimentalCommandCenter(prior, commit: false) }
+
+        let model = CommandCenterComposerModel()
+        defer { model.stop() }
+        let projectA = UUID()
+        let projectB = UUID()
+        model.chooseProject(projectA)
+        model.start()
+
+        var invalidations = 0
+        let cancellable = model.objectWillChange.sink { _ in
+            invalidations += 1
+        }
+        defer { cancellable.cancel() }
+
+        for _ in 0 ..< 10 {
+            model.refresh()
+        }
+        XCTAssertEqual(invalidations, 0, "Idle Command Center safety refreshes must not invalidate the composer model")
+
+        for i in 0 ..< 20 {
+            model.storeLocalDraftText("draft \(i)")
+        }
+        XCTAssertEqual(invalidations, 0, "Typing into the Command Center draft must route through composerUI without invalidating CommandCenterComposerModel")
+        XCTAssertEqual(model.draftText, "draft 19")
+        XCTAssertEqual(model.composerUI.props.draftText, "draft 19")
+
+        model.chooseProject(projectB)
+        XCTAssertGreaterThan(invalidations, 0, "Structural target changes must still notify observers")
     }
 }
 

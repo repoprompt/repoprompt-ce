@@ -15,6 +15,8 @@ import RepoPromptShared
 import Combine
 import Foundation
 import KeyboardShortcuts
+import os
+import RepoPromptDomainRuntime
 import SwiftUI
 
 /// Guards `windowSessions.json` writes while the startup restore session is still
@@ -92,6 +94,46 @@ struct WindowSessionRestorePersistenceGate {
         guard !isRestoreInProgress, let reason = deferredPersistReason else { return nil }
         deferredPersistReason = nil
         return reason
+    }
+}
+
+/// Lock-backed window topology snapshot for off-main MCP routing and admission paths.
+struct WindowRoutingSnapshot: Equatable {
+    let windowCount: Int
+    let openWindowIDs: Set<Int>
+
+    static let empty = WindowRoutingSnapshot(windowCount: 0, openWindowIDs: [])
+
+    var isMultiWindowModeEffectivelyActive: Bool {
+        windowCount > 1
+    }
+
+    func hasWindow(id: Int) -> Bool {
+        openWindowIDs.contains(id)
+    }
+
+    func permitsActiveWindowSelection(connectedWindowCount: Int?) -> Bool {
+        windowCount == 1 || (isMultiWindowModeEffectivelyActive && connectedWindowCount == 1)
+    }
+}
+
+/// Lock-backed holder for window topology snapshots readable off `@MainActor`.
+final class WindowRoutingSnapshotStore: Sendable {
+    fileprivate static let processWindows = WindowRoutingSnapshotStore()
+    private let lock = OSAllocatedUnfairLock<WindowRoutingSnapshot>(initialState: .empty)
+
+    static func sharedSnapshot() -> WindowRoutingSnapshot {
+        processWindows.snapshot
+    }
+
+    var snapshot: WindowRoutingSnapshot {
+        lock.withLock { $0 }
+    }
+
+    @MainActor
+    fileprivate func update(windows: [WindowState]) {
+        let next = WindowRoutingSnapshot(windowCount: windows.count, openWindowIDs: Set(windows.map(\.windowID)))
+        lock.withLock { $0 = next }
     }
 }
 
@@ -253,9 +295,23 @@ class WindowStatesManager: ObservableObject {
         return manager
     }()
 
-    /// One gateway per application window catalog. Lazy ownership keeps Remote
-    /// credentials and availability services out of ordinary window/test setup.
-    lazy var remoteGatewayController = RemoteGatewayController()
+    /// One gateway per application window catalog. Truly lazy backing keeps Remote
+    /// Keychain and ServiceManagement work out of cold launch, ordinary tests, and
+    /// shutdown paths whenever Remote is disabled.
+    private var _remoteGatewayController: RemoteGatewayController?
+    var remoteGatewayController: RemoteGatewayController {
+        if let existing = _remoteGatewayController {
+            return existing
+        }
+        let controller = RemoteGatewayController()
+        _remoteGatewayController = controller
+        return controller
+    }
+
+    /// Returns the Remote gateway controller only if it was already instantiated.
+    var initializedRemoteGatewayController: RemoteGatewayController? {
+        _remoteGatewayController
+    }
 
     /// App-global bundled router registry plus shared backend credential/readiness authorities.
     let modelRouterRuntime = AgentTaskRouterRuntime()
@@ -287,6 +343,7 @@ class WindowStatesManager: ObservableObject {
     ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
         self.touchesProcessWideState = touchesProcessWideState
+        routingSnapshotStore = touchesProcessWideState ? .processWindows : WindowRoutingSnapshotStore()
         customOpenMainWindow = openMainWindow
         customDiscardPendingIntent = discardPendingIntent
         customIsOpenerAvailable = isOpenerAvailable
@@ -340,9 +397,11 @@ class WindowStatesManager: ObservableObject {
     // Existing stored properties follow (unchanged)
     // ──────────────────────────────────────────────────────────────
 
+    nonisolated let routingSnapshotStore: WindowRoutingSnapshotStore
     /// All active windows in the order they were created
     @Published var allWindows: [WindowState] = [] {
         didSet {
+            routingSnapshotStore.update(windows: allWindows)
             modelRoutingWindowIndexes = Dictionary(
                 allWindows.enumerated().map { ($1.windowID, $0) },
                 uniquingKeysWith: { _, _ in -1 }
@@ -445,6 +504,17 @@ class WindowStatesManager: ObservableObject {
     func modelRoutingWindow(withID id: Int) -> WindowState? {
         guard !isTerminating else { return nil }
         return indexedRegisteredWindow(withID: id)
+    }
+
+    /// Catalog visibility only. The tool revalidates the caller and route at mutation time.
+    static func canListSelfConfigureWake(for endpoint: DomainAgentSessionLinkEndpointIdentity, runID: UUID) -> Bool {
+        guard !AgentSessionLinkRuntimeBridge.shared.isFrozenForShutdown,
+              GlobalSettingsStore.shared.allowsSelfWakeConfiguration(),
+              let session = shared.agentSessionLinkCatalogSession(for: endpoint),
+              session.runID == runID, session.activeAgentSessionID == endpoint.sessionID,
+              !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
+              session.bindingTransitionGeneration == endpoint.bindingTransitionGeneration else { return false }
+        return session.parentSessionID == nil
     }
 
     private func indexedRegisteredWindow(withID id: Int) -> WindowState? {
@@ -1368,19 +1438,9 @@ class WindowStatesManager: ObservableObject {
         allWindows.first { $0.windowID == id && $0.mcpServer.windowToolsEnabled }
     }
 
-    /// Get the first window that has MCP tools enabled.
-    func firstMCPEnabledWindow() -> WindowState? {
-        allWindows.first { $0.mcpServer.windowToolsEnabled }
-    }
-
     /// Get all window IDs that have MCP tools enabled.
     func mcpEnabledWindowIDs() -> [Int] {
         allWindows.filter(\.mcpServer.windowToolsEnabled).map(\.windowID)
-    }
-
-    /// Returns window count and multi-window mode status in a single call.
-    func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
-        (allWindows.count, allWindows.count > 1)
     }
 
     // MARK: - App Termination
@@ -1856,6 +1916,7 @@ extension WindowStatesManager: SettingsProviderRuntimeHost {
     }
 
     func configureRemoteGateway() {
+        guard !isTerminating else { return }
         remoteGatewayController.configure(windowStatesManager: self)
     }
 }

@@ -91,13 +91,23 @@ package final class DomainDelegationScopeLinkConsent: @unchecked Sendable {
     }
 
     package func permits(scopeID: UUID, observer: UUID, target: UUID, at date: Date) -> Bool {
-        guard let grant = lock.withLock({ grants[scopeID] }), grant.granteeSessionID == observer,
-              grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),
-              grant.guardrails.expiresAt.map({ $0 > date }) ?? true else { return false }
-        switch grant.kind {
-        case let .session(approvedTarget): return approvedTarget == target
-        case .allSessions: return grant.unrestricted
-        case .tree, .workspace: return false
+        withPermittedLink(scopeID: scopeID, observer: observer, target: target, at: date) { true } == true
+    }
+
+    /// Orders a bounded local write against scope replacement, before physical link cleanup.
+    /// Acquire the link fence first. The body must not call either authority or publish callbacks.
+    func withPermittedLink<T>(
+        scopeID: UUID, observer: UUID, target: UUID, at date: Date, _ body: () -> T
+    ) -> T? {
+        lock.withLock {
+            guard let grant = grants[scopeID], grant.granteeSessionID == observer,
+                  grant.capabilities.isSuperset(of: [.observe, .control, .restructure]),
+                  grant.guardrails.expiresAt.map({ $0 > date }) ?? true else { return nil }
+            switch grant.kind {
+            case let .session(approvedTarget): return approvedTarget == target ? body() : nil
+            case .allSessions: return grant.unrestricted ? body() : nil
+            case .tree, .workspace: return nil
+            }
         }
     }
 }

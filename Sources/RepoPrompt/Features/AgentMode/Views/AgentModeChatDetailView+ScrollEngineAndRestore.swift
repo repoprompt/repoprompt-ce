@@ -1696,10 +1696,7 @@ private struct AgentRunningElapsedText: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let startedAt: Date
     let isLive: Bool
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         if isLive {

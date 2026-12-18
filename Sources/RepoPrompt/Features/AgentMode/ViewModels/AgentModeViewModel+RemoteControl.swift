@@ -169,6 +169,83 @@ extension AgentModeViewModel {
         )
     }
 
+    /// Pre-indexed model lookup for a `DiscoveryAgent` so snapshot projection resolves
+    /// hundreds of persisted sessions in O(1) without rescanning model lists or hitting UserDefaults.
+    struct RemoteDiscoveryModelLookup {
+        let discoveryAgent: AgentModelCatalog.DiscoveryAgent
+        let allowedModelRawValues: [String]
+        private let byFoldedID: [String: AgentModelCatalog.DiscoveryModel]
+        private let byFoldedStartTarget: [String: AgentModelCatalog.DiscoveryModel]
+        private let byFoldedCodexSlug: [String: AgentModelCatalog.DiscoveryModel]
+        private let codexCatalogRecords: [CodexDynamicModelRecord]
+
+        init(
+            discoveryAgent: AgentModelCatalog.DiscoveryAgent,
+            codexCatalogRecords: [CodexDynamicModelRecord] = []
+        ) {
+            self.discoveryAgent = discoveryAgent
+            allowedModelRawValues = discoveryAgent.models.filter(\.available).map(\.id)
+            var byID: [String: AgentModelCatalog.DiscoveryModel] = [:]
+            var byTarget: [String: AgentModelCatalog.DiscoveryModel] = [:]
+            var bySlug: [String: AgentModelCatalog.DiscoveryModel] = [:]
+            let records = discoveryAgent.agent == .codexExec
+                ? (codexCatalogRecords.isEmpty ? CodexDynamicModelStore.load() : codexCatalogRecords)
+                : []
+            self.codexCatalogRecords = records
+            for model in discoveryAgent.models {
+                let idKey = model.id.folding(options: .caseInsensitive, locale: nil)
+                if byID[idKey] == nil {
+                    byID[idKey] = model
+                }
+                for target in model.startTargets {
+                    let targetKey = target.modelRaw.folding(options: .caseInsensitive, locale: nil)
+                    if byTarget[targetKey] == nil {
+                        byTarget[targetKey] = model
+                    }
+                }
+                if discoveryAgent.agent == .codexExec {
+                    let slugKey = Self.codexSlug(forModelRaw: model.id, records: records)
+                    if bySlug[slugKey] == nil {
+                        bySlug[slugKey] = model
+                    }
+                }
+            }
+            byFoldedID = byID
+            byFoldedStartTarget = byTarget
+            byFoldedCodexSlug = bySlug
+        }
+
+        func matching(_ rawModel: String) -> AgentModelCatalog.DiscoveryModel? {
+            let lowered = rawModel.folding(options: .caseInsensitive, locale: nil)
+            if let exact = byFoldedID[lowered] {
+                return exact
+            }
+            if let targetMatch = byFoldedStartTarget[lowered] {
+                return targetMatch
+            }
+            guard discoveryAgent.agent == .codexExec else { return nil }
+            let requestedSlug = Self.codexSlug(forModelRaw: rawModel, records: codexCatalogRecords)
+            return byFoldedCodexSlug[requestedSlug]
+        }
+
+        private static func codexSlug(forModelRaw rawModel: String, records: [CodexDynamicModelRecord]) -> String {
+            CodexAgentToolPreferences.reasoningEffortPreferenceSlug(forModelRaw: rawModel, catalogRecords: { records })
+                .folding(options: .caseInsensitive, locale: nil)
+        }
+    }
+
+    static func remoteDiscoveryModelLookups(
+        from discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+    ) -> [AgentProviderKind: RemoteDiscoveryModelLookup] {
+        let codexRecords = discoveryAgents[.codexExec] != nil ? CodexDynamicModelStore.load() : []
+        return discoveryAgents.mapValues { agent in
+            RemoteDiscoveryModelLookup(
+                discoveryAgent: agent,
+                codexCatalogRecords: agent.agent == .codexExec ? codexRecords : []
+            )
+        }
+    }
+
     func remoteDiscoveryAgents() -> [AgentProviderKind: AgentModelCatalog.DiscoveryAgent] {
         availableAgents.reduce(into: [:]) { result, agent in
             result[agent] = remoteSelectableDiscoveryAgent(for: agent)
@@ -178,11 +255,13 @@ extension AgentModeViewModel {
     func mcpSessionSelectionCapabilities(
         tabID: UUID,
         sessionID: UUID,
-        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent],
+        discoveryLookups: [AgentProviderKind: RemoteDiscoveryModelLookup]? = nil
     ) -> AgentSessionSelectionCapabilities? {
         guard let session = sessions[tabID], session.activeAgentSessionID == sessionID else { return nil }
         return remoteSessionSelectionCapabilities(
             discoveryAgent: discoveryAgents[session.selectedAgent],
+            discoveryLookup: discoveryLookups?[session.selectedAgent],
             allowedAgents: availableAgents.filter { discoveryAgents[$0] != nil && canSelectAgent($0, for: session) },
             modelRaw: session.selectedModelRaw,
             reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
@@ -197,7 +276,8 @@ extension AgentModeViewModel {
         modelRaw: String?,
         reasoningEffortRaw: String?,
         isMutable: Bool,
-        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent],
+        discoveryLookups: [AgentProviderKind: RemoteDiscoveryModelLookup]? = nil
     ) -> AgentSessionSelectionCapabilities? {
         guard let agentRaw,
               let agent = AgentProviderKind(rawValue: agentRaw),
@@ -208,6 +288,7 @@ extension AgentModeViewModel {
         }
         return remoteSessionSelectionCapabilities(
             discoveryAgent: discoveryAgents[agent],
+            discoveryLookup: discoveryLookups?[agent],
             allowedAgents: availableAgents.filter {
                 discoveryAgents[$0] != nil && ($0 == agent || (agent.usesClaudeNativeRuntime && $0.usesClaudeNativeRuntime))
             },
@@ -219,6 +300,7 @@ extension AgentModeViewModel {
 
     private func remoteSessionSelectionCapabilities(
         discoveryAgent: AgentModelCatalog.DiscoveryAgent?,
+        discoveryLookup: RemoteDiscoveryModelLookup? = nil,
         allowedAgents: [AgentProviderKind],
         modelRaw: String,
         reasoningEffortRaw: String?,
@@ -226,6 +308,7 @@ extension AgentModeViewModel {
     ) -> AgentSessionSelectionCapabilities? {
         Self.buildRemoteSessionSelectionCapabilities(
             discoveryAgent: discoveryAgent,
+            discoveryLookup: discoveryLookup,
             allowedAgents: allowedAgents,
             modelRaw: modelRaw,
             reasoningEffortRaw: reasoningEffortRaw,
@@ -235,18 +318,24 @@ extension AgentModeViewModel {
 
     static func buildRemoteSessionSelectionCapabilities(
         discoveryAgent: AgentModelCatalog.DiscoveryAgent?,
+        discoveryLookup: RemoteDiscoveryModelLookup? = nil,
         allowedAgents: [AgentProviderKind],
         modelRaw: String,
         reasoningEffortRaw: String?,
         isMutable: Bool
     ) -> AgentSessionSelectionCapabilities? {
         guard let discoveryAgent else { return nil }
-        let discoveryModel = Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
+        let discoveryModel = if let discoveryLookup {
+            discoveryLookup.matching(modelRaw)
+        } else {
+            Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
+        }
         let efforts = discoveryModel?.remoteReasoningEfforts(for: discoveryAgent.agent).map(\.id) ?? []
         let selectionReason = isMutable ? nil : "Model and reasoning controls are locked in the current chat state."
+        let allowedModels = discoveryLookup?.allowedModelRawValues ?? discoveryAgent.models.filter(\.available).map(\.id)
         return AgentSessionSelectionCapabilities(
             allowedAgentRawValues: allowedAgents.map(\.rawValue),
-            allowedModelRawValues: discoveryAgent.models.filter(\.available).map(\.id),
+            allowedModelRawValues: allowedModels,
             allowedReasoningEffortRawValues: efforts,
             resolvedModelRaw: discoveryModel?.id ?? modelRaw,
             resolvedReasoningEffortRaw: reasoningEffortRaw,

@@ -26,6 +26,83 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         try await assertCancellationPreservesAuthority(.explicit, pauseReload: true, reloadWhileStreaming: true)
     }
 
+    func testProviderFailurePersistsBufferedReplyBeforeError() async throws {
+        try await assertBufferedReply(.failure)
+    }
+
+    func testTransportCancellationPersistsBufferedReply() async throws {
+        try await assertBufferedReply(.cancelled)
+    }
+
+    func testStopPersistsBufferedReplyAndFinalProgress() async throws {
+        try await assertBufferedReply(.stop)
+    }
+
+    func testEmptyProviderCompletionPreservesLastUsage() async throws {
+        try await assertBufferedReply(.completed)
+    }
+
+    private enum BurstEnd { case failure, cancelled, stop, completed }
+
+    private func assertBufferedReply(_ end: BurstEnd) async throws {
+        try await withCatalogFixture { composition, workspace, _ in
+            let oracle = composition.oracleViewModel
+            composition.apiSettingsViewModel.openAIApiKey = "test-key"
+            composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            await oracle.startNewChatSession(reuseBlankSession: false)
+            let sessionID = try XCTUnwrap(oracle.currentSessionID)
+            let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            defer {
+                stream.continuation.finish()
+                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+                oracle.streamOutputObservedForTesting = nil
+            }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream.stream) }
+            var progress: [(String, String?)] = []
+            let received = end == .stop ? expectation(description: "accepted last delta before Stop") : nil
+            if let received {
+                oracle.streamOutputObservedForTesting = { _, output in
+                    if output.text == "two" { received.fulfill() }
+                }
+            }
+            stream.continuation.yield(.init(text: "one ", reasoning: "think ", tokens: .init()))
+            stream.continuation.yield(.init(text: "two", reasoning: "twice", tokens: .init(completionTokens: 7)))
+            switch end {
+            case .failure:
+                stream.continuation.finish(throwing: URLError(.networkConnectionLost))
+            case .cancelled:
+                stream.continuation.finish(throwing: CancellationError())
+            case .stop:
+                break
+            case .completed:
+                stream.continuation.yield(.init(text: "", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+                stream.continuation.finish()
+            }
+            let sent = await oracle.sendMessage(
+                "Brief answer", sessionID: sessionID, overrideModel: .gpt54Mini,
+                onProgress: { progress.append(($0, $1)) }
+            )
+            let queryID = try XCTUnwrap(sent)
+            if let received {
+                await fulfillment(of: [received], timeout: 5)
+                await oracle.cancelAIResponse(in: sessionID)
+            }
+            try await AsyncTestWait.waitUntil("physical turn saved and released") {
+                oracle.physicalOracleWork[queryID] == nil
+            }
+            XCTAssertEqual(progress.last?.0, "one two")
+            XCTAssertEqual(progress.last?.1, "think twice")
+            let saved = try await oracle.chatData.oracleSession(id: sessionID, workspace: workspace)
+            let reply = try XCTUnwrap(saved?.messages.first { $0.id == queryID })
+            if end == .failure {
+                XCTAssertTrue(reply.rawText.hasPrefix("one two\n\n--\nError:\n"), reply.rawText)
+            } else {
+                XCTAssertEqual(reply.rawText, "one two")
+            }
+            if end == .completed { XCTAssertEqual(reply.completionTokens, 7) }
+        }
+    }
+
     func testImagePreparationPublicationOwnership() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -9342, sharedMCPService: MCPService(),

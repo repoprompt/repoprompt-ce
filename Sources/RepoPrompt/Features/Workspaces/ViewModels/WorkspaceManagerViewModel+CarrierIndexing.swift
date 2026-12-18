@@ -505,6 +505,7 @@ extension WorkspaceManagerViewModel {
         var pinnedOrder: Int?
         var sidebarGroup: String?
         var sidebarGroupOrder: Int?
+        var color: String?
 
         init(_ tab: ComposeTabState) {
             id = tab.id
@@ -514,6 +515,7 @@ extension WorkspaceManagerViewModel {
             pinnedOrder = tab.pinnedOrder
             sidebarGroup = tab.sidebarGroup
             sidebarGroupOrder = tab.sidebarGroupOrder
+            color = tab.color
         }
 
         func apply(to tab: inout ComposeTabState) {
@@ -523,6 +525,7 @@ extension WorkspaceManagerViewModel {
             tab.pinnedOrder = pinnedOrder
             tab.sidebarGroup = sidebarGroup
             tab.sidebarGroupOrder = sidebarGroupOrder
+            tab.color = color
         }
     }
 

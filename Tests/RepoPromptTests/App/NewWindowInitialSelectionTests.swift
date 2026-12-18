@@ -3999,6 +3999,67 @@ import XCTest
             }
         }
 
+        func testAuthorityReloadPreservesTabRenameMadeDuringPreparation() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                manager.reloadWorkspacesFromDisk()
+                await manager.awaitWorkspaceReloadForTesting()
+                let original = try XCTUnwrap(manager.workspace(withID: Fixture.aardvarkID))
+                let tab = try XCTUnwrap(original.composeTabs.first)
+                let generation = manager.domainCatalogReconciliationGeneration
+                let gate = f.makeGate()
+                let entered = Signal("reload decoded the original title")
+                manager.didPrepareFullCatalogForTesting = { onMain in
+                    XCTAssertFalse(onMain)
+                    entered.fire()
+                    await gate.wait()
+                }
+                defer { manager.didPrepareFullCatalogForTesting = nil }
+                manager.reloadWorkspacesFromDisk()
+                try await f.wait(entered)
+                let title = "Local rename during reload"
+                XCTAssertEqual(manager.updateComposeTabPresentation(workspaceID: original.id, tabIDs: [tab.id]) { _, value in
+                    value.name = title
+                }, [tab.id])
+                manager.markWorkspaceDirty(workspaceID: original.id)
+                gate.release()
+                await manager.awaitWorkspaceReloadForTesting()
+                XCTAssertEqual(manager.domainCatalogReconciliationGeneration, generation + 1)
+                XCTAssertEqual(manager.workspace(withID: original.id)?.composeTabs.first?.name, title)
+                XCTAssertNil(manager.workspaceChooserPresentation.failure)
+            }
+        }
+
+        func testFailedSaveRefetchesAndRejectsOlderPointRevisionWithoutCatalogChange() async throws {
+            try await Fixture.run { f in
+                let manager = f.makeManager()
+                manager.reloadWorkspacesFromDisk()
+                await manager.awaitWorkspaceReloadForTesting()
+                let generation = manager.domainCatalogReconciliationGeneration
+                let snapshot = await f.runtime.workspaceStore.snapshot()
+                let record = try XCTUnwrap(snapshot.workspaces.first { $0.document.workspaceID == Fixture.aardvarkID })
+                let revision = record.revisions.workingRevision + 1
+                var preparations = 0
+                manager.didPrepareFullCatalogForTesting = { [weak manager] onMain in
+                    XCTAssertFalse(onMain)
+                    preparations += 1
+                    guard preparations == 1 else { return }
+                    manager?.applyDomainAuthorityBaseline(
+                        workspaceID: record.document.workspaceID,
+                        revisions: .init(workingRevision: revision, savedRevision: record.revisions.savedRevision, dirtyRevision: revision),
+                        digest: record.document.contentDigest, health: record.health, catalogRevision: snapshot.catalogRevision
+                    )
+                }
+                defer { manager.didPrepareFullCatalogForTesting = nil }
+                let accepted = await manager.reconcileDuplicateCleanupAuthorityAfterFailedSaveForTesting()
+                XCTAssertFalse(accepted)
+                XCTAssertEqual(preparations, 2)
+                XCTAssertEqual(manager.domainCatalogReconciliationGeneration, generation)
+                XCTAssertTrue(manager.requiresFullCatalogReconciliation)
+                XCTAssertTrue(manager.isOlderDomainRevision(record.revisions, workspaceID: record.document.workspaceID))
+            }
+        }
+
         func testAuthorityReloadAppliesNothingWhenAnyCatalogRecordFailsToDecode() async throws {
             struct InjectedDecodeFailure: Error {}
             try await Fixture.run { f in

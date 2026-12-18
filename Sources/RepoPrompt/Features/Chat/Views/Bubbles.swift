@@ -45,10 +45,7 @@ private struct TokenUsageIndicator: View {
     let inputTokens: Int?
     let outputTokens: Int?
     let modelName: String?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         HStack(spacing: 4) {
@@ -68,11 +65,8 @@ private struct TokenUsageIndicator: View {
 
 private struct FileSelectionIndicator: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    let viewModel: OracleViewModel
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var isHovering = false
     @State private var showPopover = false
@@ -127,11 +121,8 @@ private struct FileSelectionIndicator: View {
     /// ────────────────────────────────────────────────
     private struct FileSelectionPopover: View {
         let message: AIChatMessage
-        @ObservedObject var viewModel: OracleViewModel
-        @ObservedObject private var fontScale = FontScaleManager.shared
-        private var fontPreset: FontScalePreset {
-            fontScale.preset
-        }
+        let viewModel: OracleViewModel
+        @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
         /// Convenience
         private var paths: [String] {
@@ -304,13 +295,48 @@ private struct MiniProgressRing: View {
     }
 }
 
-struct MessageBubble: View {
+private extension AIChatMessage {
+    /// Restoring a transcript can reconstruct a message with the same ID and
+    /// revision. Preserve exact text for Markdown rendering and copying.
+    func matchesBubble(_ other: AIChatMessage) -> Bool {
+        self == other
+            && isUser == other.isUser
+            && isFinalized == other.isFinalized
+            && reasoningRevisionCount == other.reasoningRevisionCount
+            && promptTokens == other.promptTokens
+            && completionTokens == other.completionTokens
+            && modelName == other.modelName
+            && allowedFilePaths == other.allowedFilePaths
+            && fileAttachments == other.fileAttachments
+            && content.utf8.elementsEqual(other.content.utf8)
+            && reasoningContent.utf8.elementsEqual(other.reasoningContent.utf8)
+    }
+}
+
+struct MessageBubble: View, Equatable {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
+    let viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
     var oracleElapsedSeconds: Double?
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    let mutationSessionID: UUID?
+    let isSessionStreaming: Bool
+    let debugMode: Bool
+    #if DEBUG
+        var onBodyEvaluatedForTesting: ((Bool) -> Void)?
+    #endif
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
+
+    static func == (lhs: MessageBubble, rhs: MessageBubble) -> Bool {
+        lhs.viewModel === rhs.viewModel
+            && lhs.mutationSessionID == rhs.mutationSessionID
+            && lhs.isLatestMessage == rhs.isLatestMessage
+            && lhs.actionPolicy == rhs.actionPolicy
+            && lhs.oracleElapsedSeconds == rhs.oracleElapsedSeconds
+            && lhs.isSessionStreaming == rhs.isSessionStreaming
+            && lhs.debugMode == rhs.debugMode
+            && lhs.message.matchesBubble(rhs.message)
+    }
 
     // Flags for hover states
     @State private var isHoveringDelete = false
@@ -326,11 +352,10 @@ struct MessageBubble: View {
     /// For adaptive colors
     @Environment(\.colorScheme) private var colorScheme
 
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
     var body: some View {
+        #if DEBUG
+            let _ = onBodyEvaluatedForTesting?(debugMode)
+        #endif
         // Stack them vertically, letting each sub-bubble
         // handle alignment to trailing/leading
         VStack(spacing: 0) {
@@ -343,11 +368,28 @@ struct MessageBubble: View {
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
     }
 
+    private var canSubmitEdit: Bool {
+        mutationSessionID != nil && !isSessionStreaming
+            && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func submitEdit() {
+        guard canSubmitEdit, let mutationSessionID else { return }
+        let content = editedText
+        Task {
+            if await viewModel.editAndResendMessage(messageId: message.id, newContent: content, in: mutationSessionID),
+               editedText == content
+            {
+                isEditingMessage = false
+            }
+        }
+    }
+
     private var userBubble: some View {
         VStack(alignment: .trailing, spacing: 4) {
             // The user bubble content
             Group {
-                if isEditingMessage {
+                if isEditingMessage, mutationSessionID != nil {
                     // Edit mode: show text editor
                     VStack(alignment: .leading, spacing: 8) {
                         ZStack {
@@ -365,16 +407,10 @@ struct MessageBubble: View {
                             .keyboardShortcut(.escape, modifiers: [])
                             .hidden()
 
-                            Button("") {
-                                if !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Task {
-                                        await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                        isEditingMessage = false
-                                    }
-                                }
-                            }
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .hidden()
+                            Button("", action: submitEdit)
+                                .disabled(!canSubmitEdit)
+                                .keyboardShortcut(.return, modifiers: .command)
+                                .hidden()
                         }
 
                         // Submit and Cancel buttons
@@ -391,12 +427,7 @@ struct MessageBubble: View {
                             }
                             .buttonStyle(CustomButtonStyle())
 
-                            Button {
-                                Task {
-                                    await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                    isEditingMessage = false
-                                }
-                            } label: {
+                            Button(action: submitEdit) {
                                 HStack(spacing: 4) {
                                     Text("Submit")
                                     Text("⌘⏎")
@@ -404,7 +435,7 @@ struct MessageBubble: View {
                                 }
                             }
                             .buttonStyle(CustomButtonStyle())
-                            .disabled(editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(!canSubmitEdit)
                         }
                     }
                 } else {
@@ -447,17 +478,18 @@ struct MessageBubble: View {
                         showingDeleteConfirmation: $showingDeleteConfirmation
                     )
 
-                    if actionPolicy.allowsMutatingActions {
+                    if let mutationSessionID {
                         EditButtonOverlay(
                             isHoveringEdit: $isHoveringEdit,
                             isEditingMessage: $isEditingMessage,
                             editedText: $editedText,
                             messageContent: message.content,
-                            isDisabled: viewModel.isSessionStreaming(viewModel.currentSessionID)
+                            isDisabled: isSessionStreaming
                         )
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: mutationSessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
@@ -481,7 +513,7 @@ struct MessageBubble: View {
             // main content - no background to avoid re-renders
             MessageBubbleContent(
                 message: message,
-                viewModel: viewModel,
+                debugMode: debugMode,
                 isLatestMessage: isLatestMessage
             )
             .padding(12)
@@ -513,23 +545,24 @@ struct MessageBubble: View {
                         showingDeleteConfirmation: $showingDeleteConfirmation
                     )
 
-                    if actionPolicy.allowsMutatingActions {
+                    if let mutationSessionID {
                         ForkButtonOverlay(
                             message: message,
+                            sessionID: mutationSessionID,
                             viewModel: viewModel,
                             isHoveringFork: $isHoveringFork
                         )
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: mutationSessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
                         )
-
-                        if message.selectedFileCount > 0 {
-                            FileSelectionIndicator(message: message, viewModel: viewModel)
-                        }
+                    }
+                    if actionPolicy.allowsMutatingActions, message.selectedFileCount > 0 {
+                        FileSelectionIndicator(message: message, viewModel: viewModel)
                     }
 
                     if actionPolicy.showsTokenUsage {
@@ -568,13 +601,14 @@ struct MessageBubble: View {
 /// Add the new ForkButtonOverlay struct
 private struct ForkButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID
     let viewModel: OracleViewModel
     @Binding var isHoveringFork: Bool
 
     var body: some View {
         Button(action: {
             Task {
-                await viewModel.forkChatSession(from: message.id)
+                await viewModel.forkChatSession(from: message.id, in: sessionID)
             }
         }) {
             Image(systemName: "arrow.triangle.branch") // Fork icon
@@ -652,6 +686,7 @@ private struct EditButtonOverlay: View {
 
 private struct DeleteButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID
     let viewModel: OracleViewModel
     @Binding var isHoveringDelete: Bool
     @Binding var showingConfirmation: Bool
@@ -664,7 +699,7 @@ private struct DeleteButtonOverlay: View {
                 Button(action: {
                     let id = message.id
                     Task {
-                        await viewModel.removeMessage(id)
+                        await viewModel.removeMessage(id, from: sessionID)
                     }
                 }) {
                     Image(systemName: "checkmark")
@@ -745,10 +780,7 @@ private struct CopyButtonOverlay: View {
 private struct ReasoningPopover: View {
     @Binding var reasoningContent: String
     var externalUpdateTick: Int = 0
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -790,10 +822,7 @@ private struct ReasoningButton: View {
     @State private var showReasoningPopover = false
     @State private var isHovering = false
     @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         Button(action: {
@@ -835,13 +864,10 @@ private struct ReasoningButton: View {
 
 private struct MessageBubbleContent: View {
     let message: AIChatMessage
-    @ObservedObject var viewModel: OracleViewModel
+    let debugMode: Bool
     let isLatestMessage: Bool
     @State private var isCollapsed = true
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -849,7 +875,7 @@ private struct MessageBubbleContent: View {
 
             if message.content.isEmpty, !shouldShowReasoningButton, !message.isFinalized {
                 loadingView
-            } else if viewModel.debugMode {
+            } else if debugMode {
                 debugContent
             } else if message.isUser {
                 userContent
@@ -981,10 +1007,7 @@ private extension String {
 /// A small bubble view for displaying errors (e.g. unloadable files).
 private struct ErrorMessagesBubbleView: View {
     let errors: [String]
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {

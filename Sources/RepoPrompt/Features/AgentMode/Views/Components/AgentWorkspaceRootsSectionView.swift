@@ -40,10 +40,7 @@ struct AgentWorkspaceRootsSectionView: View {
     @State private var showCodemapPopover = false
     @State private var showCodeMapButtons = OptionalToolbarButton.codeMaps.isVisible(in: GlobalSettingsStore.shared.shownOptionalToolbarButtons)
     @State private var isAddFolderHovered = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private typealias CodemapSummary = AgentWorkspaceCodemapSummary
 

@@ -92,11 +92,8 @@ struct AgentAttachmentsStrip: View, Equatable {
     var allowsRemoval: Bool = true
     var onRemoveAttachment: ((UUID) -> Void)?
     var onRemoveTaggedFile: ((UUID) -> Void)?
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var previewAttachment: AgentFileAttachment?
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     init(
         snapshot: AgentAttachmentStripSnapshot,
