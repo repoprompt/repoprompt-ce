@@ -515,9 +515,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
         let pending = try XCTUnwrap(f.stageTranscript())
         let generation = f.session.derivedTranscriptRefreshGeneration
         var cleanupCount = 0
-        let attachment = f.scope.presentation.attach(f.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             prepareTerminal: { session in
                 cleanupCount += 1
                 session.installPersistentSessionBinding(.init(
@@ -551,9 +549,7 @@ final class AgentSessionObservationRuntimeTests: XCTestCase {
             return XCTFail("Expected competing claims")
         }
         var cleanupCount = 0
-        let attachment = f.scope.presentation.attach(f.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             prepareTerminal: { _ in cleanupCount += 1 }
         ))
         f.scope.observation.prepareTerminalPublication(for: f.session)

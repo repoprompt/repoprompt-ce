@@ -554,13 +554,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let installed = expectation(description: "instruction installed \(drift)")
             var bindings = 0
             var interactions = 0
-            let attachment = f.scope.presentation.attach(f.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
                 binding: { _ in
                     bindings += 1
                     XCTAssertNotNil(f.session.instructionWait, "Publish the receipt before waiting state")
                     if bindings == 1 { installed.fulfill() }
-                }, interaction: { _ in interactions += 1 }
+                },
+                interaction: { _ in interactions += 1 }
             ))
             defer { f.scope.presentation.detach(attachment) }
             let waiting = Task { try await f.runtime.waitForInstruction(command: command, waitID: waitID, prompt: "Original", timeoutSeconds: nil) }
@@ -921,9 +921,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(submissions.clearSubmittedDraft(claim))
         var didRefresh = false
         var deliveryWasOwnedAtRefresh = false
-        let presentation = scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let presentation = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { observed in
                 deliveryWasOwnedAtRefresh = scope.messageDelivery.hasPending(for: ObjectIdentifier(observed))
                 didRefresh = scope.observation.catchUpDerivedTranscriptIfNeeded(for: observed, reason: .liveMutation)
@@ -1556,9 +1554,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await AgentSessionHostDrainRuntime.shutdown([drain])
         }
         let session = f.session
-        let attachment = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }
-        ))
+        let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
         let outcome = AgentRunStartOutcomeRecorder()
         let prompt = "Persist the admitted turn after detaching"
         // The direct startup runtime consumes the row published by its caller.
@@ -2346,7 +2342,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         if reattach {
             let original = try XCTUnwrap(presentation.currentAttachment(for: session))
             replacement = presentation.attachCurrent(
-                session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }),
+                session, presenter: TestAgentSessionPresenter(),
                 isDestinationCurrent: { [weak agent, weak session] in
                     guard let agent, let session else { return false }
                     return agent.sessions[session.tabID] === session
@@ -5177,8 +5173,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let baseText = "Exact provider input including the rendered supplement"
             let proof = origin == .user ? nil : await AgentSessionLinkProviderInputRelease.prove(claim, readProof: { _ in false })
             let text = proof == nil ? baseText : AgentSessionLinkPromptComposer.decorated(baseText, with: claim)
-            let attachment = f.scope.presentation.attach(f.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
                 binding: { _ in
                     XCTAssertFalse(f.runtime.agentSessionLinkPromptClaimStore.isPending(claim), "Receipt precedes optional presentation")
                     available = false

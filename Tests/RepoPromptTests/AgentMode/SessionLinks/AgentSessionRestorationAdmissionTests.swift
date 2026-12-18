@@ -392,9 +392,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             fixture.vm.test_setSuppressesAgentSessionPersistence(false)
             let saves = session.saveRequestGeneration
             var events: [String] = []
-            let attachment = writer.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = writer.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 hydration: { observed, event in
                     XCTAssertTrue(observed === session)
                     XCTAssertFalse(session.hasLoadedPersistedState)

@@ -1787,10 +1787,7 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             let presentation = command.writer.scope.presentation
             if detachPresentation {
                 // Replace the VM sink, then detach its exact token: activation has no UI recipient.
-                let attachment = presentation.attach(session, sink: .init(
-                    activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                    turnComplete: { _ in }, turnFailed: { _, _ in }
-                ))
+                let attachment = presentation.attach(session, presenter: TestAgentSessionPresenter())
                 presentation.detach(attachment)
             }
             let approvals = viewModel.applyEditsApprovalStore

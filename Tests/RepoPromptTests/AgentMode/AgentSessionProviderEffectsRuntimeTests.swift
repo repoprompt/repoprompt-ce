@@ -424,11 +424,8 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         var refreshes = 0
         let attachment = f.scope.presentation.attach(
             session,
-            sink: .init(
-                activityChanged: { _, _ in },
-                refresh: { _, _, _ in refreshes += 1 },
-                turnComplete: { _ in },
-                turnFailed: { _, _ in }
+            presenter: TestAgentSessionPresenter(
+                refresh: { _, _, _ in refreshes += 1 }
             )
         )
         defer { f.scope.presentation.detach(attachment) }
@@ -525,7 +522,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         let f = Fixture()
         let runtime = f.scope.stream
         var refreshes = 0
-        let attachment = f.scope.presentation.attach(f.session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in refreshes += 1 }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        let attachment = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(refresh: { _, _, _ in refreshes += 1 }))
         f.scope.presentation.detach(attachment)
         let owner = try XCTUnwrap(f.session.activeRunOwnership)
         let runID = try XCTUnwrap(f.session.runID)
@@ -588,7 +585,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         successor.isDirty = true
         f.scope.replaceSessions([successor.tabID: successor])
         var successorRefreshes = 0
-        _ = f.scope.presentation.attach(successor, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in successorRefreshes += 1 }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        _ = f.scope.presentation.attach(successor, presenter: TestAgentSessionPresenter(refresh: { _, _, _ in successorRefreshes += 1 }))
         hooks.requestUIRefresh(f.session, true)
         hooks.scheduleSave(f.session)
         XCTAssertEqual(successorRefreshes, 0)
@@ -606,8 +603,7 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         let f = Fixture()
         var assistantPublications: [(Int, UInt64)] = []
         var derivedPublications = 0
-        _ = f.scope.presentation.attach(f.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        _ = f.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter(
             assistantDelta: { [weak expected = f.session] session, revision, generation in
                 XCTAssertTrue(session === expected)
                 assistantPublications.append((revision, generation))
@@ -1491,8 +1487,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
     private func observeQuestionInstallation(
         scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession, installed: XCTestExpectation
     ) -> AgentSessionPresentationRuntime.Attachment {
-        scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { session in
                 if session.pendingAskUser != nil {
                     XCTAssertNotNil(session.askUserContinuation, "Publication must not precede its response/cancellation capability")
@@ -1927,9 +1922,9 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
             let generation = session.pendingAskUserTimeoutGeneration
             var bindings = 0
             var interactions = 0
-            let repaint = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
-                binding: { _ in bindings += 1 }, interaction: { _ in interactions += 1 }
+            let repaint = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+                binding: { _ in bindings += 1 },
+                interaction: { _ in interactions += 1 }
             ))
             if mutation == "reacquire" {
                 scope.replaceSessions([:])
@@ -2797,12 +2792,11 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         let runtime = scope.interactions(routeID: 42, approvalStore: store)
         let subscribed = expectation(description: "Initial approval projection")
         var refreshes = 0
-        let attachment = scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in },
-            refresh: { _, _, _ in refreshes += 1
+        let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+            refresh: { _, _, _ in
+                refreshes += 1
                 if refreshes == 1 { subscribed.fulfill() }
-            },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
+            }
         ))
         runtime.ensureApprovalSync(for: session)
         await fulfillment(of: [subscribed], timeout: 5)
@@ -2854,13 +2848,12 @@ final class AgentSessionCodexRuntimeEffectsTests: XCTestCase {
         XCTAssertTrue(session.isDirty)
 
         var scopes: [AgentSessionPresentationRefreshScope] = []
-        let attachment = scope.presentation.attach(session, sink: .init(
+        let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             activityChanged: { _, _ in XCTFail("Attaching a presenter must not restart the turn") },
             refresh: { actual, _, refreshScope in
                 XCTAssertTrue(actual === session)
                 scopes.append(refreshScope)
-            },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
+            }
         ))
         await coordinator.test_handleCodexNativeEvent(.tokenUsage(.init(modelContextWindow: 200_000, lastTotalTokens: 2400, totalTotalTokens: 3600)), session: session)
         XCTAssertEqual(scopes, [.runtimeMetrics])

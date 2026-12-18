@@ -529,11 +529,11 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
                 return trusted
             })
             session.codexController = controller
-            _ = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { [weak self] _, _, _ in
+            _ = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+                refresh: { [weak self] _, _, _ in
                     self?.refreshes += 1
                     self?.onRefresh?()
-                }, turnComplete: { _ in }, turnFailed: { _, _ in },
+                },
                 interaction: { [weak self] _ in self?.interactionRefreshes += 1 }
             ))
         }

@@ -3,6 +3,112 @@ import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
 
+@MainActor
+final class TestAgentSessionPresenter: AgentSessionPresenter {
+    var onActivityChanged: ((AgentTabSession, Bool) -> Void)?
+    var onRefresh: ((AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void)?
+    var onTurnComplete: ((AgentTabSession) -> Void)?
+    var onTurnFailed: ((AgentTabSession, String?) -> Void)?
+    var onAssistantDelta: ((AgentTabSession, Int, UInt64) -> Void)?
+    var onDerivedTranscript: ((AgentTabSession) -> Void)?
+    var onPrepareTerminal: ((AgentTabSession) -> Void)?
+    var onBinding: ((AgentTabSession) -> Void)?
+    var onInteraction: ((AgentTabSession) -> Void)?
+    var onPermissions: ((AgentTabSession) -> Void)?
+    var onDraftChanged: ((AgentTabSession, String) -> Void)?
+    var onDraftRestored: ((AgentTabSession, AgentComposerDraftRestorationEvent) -> Void)?
+    var onHydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)?
+    var onCanPublishActiveTranscriptBindings: ((AgentTabSession) -> Bool)?
+
+    init(
+        activityChanged: ((AgentTabSession, Bool) -> Void)? = nil,
+        refresh: ((AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void)? = nil,
+        turnComplete: ((AgentTabSession) -> Void)? = nil,
+        turnFailed: ((AgentTabSession, String?) -> Void)? = nil,
+        assistantDelta: ((AgentTabSession, Int, UInt64) -> Void)? = nil,
+        derivedTranscript: ((AgentTabSession) -> Void)? = nil,
+        prepareTerminal: ((AgentTabSession) -> Void)? = nil,
+        binding: ((AgentTabSession) -> Void)? = nil,
+        interaction: ((AgentTabSession) -> Void)? = nil,
+        permissions: ((AgentTabSession) -> Void)? = nil,
+        draftChanged: ((AgentTabSession, String) -> Void)? = nil,
+        draftRestored: ((AgentTabSession, AgentComposerDraftRestorationEvent) -> Void)? = nil,
+        hydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)? = nil,
+        canPublishActiveTranscriptBindings: ((AgentTabSession) -> Bool)? = nil
+    ) {
+        onActivityChanged = activityChanged
+        onRefresh = refresh
+        onTurnComplete = turnComplete
+        onTurnFailed = turnFailed
+        onAssistantDelta = assistantDelta
+        onDerivedTranscript = derivedTranscript
+        onPrepareTerminal = prepareTerminal
+        onBinding = binding
+        onInteraction = interaction
+        onPermissions = permissions
+        onDraftChanged = draftChanged
+        onDraftRestored = draftRestored
+        onHydration = hydration
+        onCanPublishActiveTranscriptBindings = canPublishActiveTranscriptBindings
+    }
+
+    func activityChanged(_ session: AgentTabSession, isActive: Bool) {
+        onActivityChanged?(session, isActive)
+    }
+
+    func refresh(_ session: AgentTabSession, urgent: Bool, scope: AgentSessionPresentationRefreshScope) {
+        onRefresh?(session, urgent, scope)
+    }
+
+    func turnComplete(_ session: AgentTabSession) {
+        onTurnComplete?(session)
+    }
+
+    func turnFailed(_ session: AgentTabSession, error: String?) {
+        onTurnFailed?(session, error)
+    }
+
+    func assistantDelta(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
+        onAssistantDelta?(session, sourceItemsRevision, flushGeneration)
+    }
+
+    func derivedTranscript(_ session: AgentTabSession) {
+        onDerivedTranscript?(session)
+    }
+
+    func prepareTerminal(_ session: AgentTabSession) {
+        onPrepareTerminal?(session)
+    }
+
+    func binding(_ session: AgentTabSession) {
+        onBinding?(session)
+    }
+
+    func interaction(_ session: AgentTabSession) {
+        onInteraction?(session)
+    }
+
+    func permissions(_ session: AgentTabSession) {
+        onPermissions?(session)
+    }
+
+    func draftChanged(_ session: AgentTabSession, previousText: String) {
+        onDraftChanged?(session, previousText)
+    }
+
+    func draftRestored(_ session: AgentTabSession, event: AgentComposerDraftRestorationEvent) {
+        onDraftRestored?(session, event)
+    }
+
+    func hydration(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
+        onHydration?(session, event)
+    }
+
+    func canPublishActiveTranscriptBindings(for session: AgentTabSession) -> Bool {
+        onCanPublishActiveTranscriptBindings?(session) ?? true
+    }
+}
+
 final class AgentNotificationPlannerTests: XCTestCase {
     private let workspaceID = UUID()
     private let now = Date(timeIntervalSince1970: 1000)
@@ -296,11 +402,10 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
         scope.replaceSessions([session.tabID: session])
         scope.installDetachedNotificationSink(routeID: 7, coordinator: coordinator, displayName: { _ in "Detached task" })
         var presentedCompletions = 0
-        let sink = AgentSessionPresentationRuntime.Sink(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in presentedCompletions += 1 }, turnFailed: { _, _ in }
+        let presenter = TestAgentSessionPresenter(
+            turnComplete: { _ in presentedCompletions += 1 }
         )
-        let old = scope.presentation.attach(session, sink: sink)
+        let old = scope.presentation.attach(session, presenter: presenter)
         let hooks = scope.presentation.makeRunHooks()
         hooks.notifyAgentTurnComplete(session)
         await coordinator.waitForIdleForTesting()
@@ -324,7 +429,7 @@ final class AgentNotificationCoordinatorTests: XCTestCase {
         XCTAssertEqual(center.addedRequests.last?.identifier, AppNotificationIdentifier.interaction(interactionID))
         XCTAssertEqual(center.badgeCounts.last, 1, "A removed window must not erase detached attention")
         XCTAssertEqual(presentedCompletions, 1)
-        _ = scope.presentation.attach(session, sink: sink)
+        _ = scope.presentation.attach(session, presenter: presenter)
         scope.presentation.detach(old)
         await coordinator.waitForIdleForTesting()
         XCTAssertEqual(center.badgeCounts.last, 0, "Reattachment withdraws only the detached projection")
