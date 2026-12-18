@@ -3762,7 +3762,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(history.compactionFrontier?.frozenPrefixTurnCount, 9999)
         XCTAssertEqual(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history), 70)
         print("C2 compacted setup=\(setupStarted.duration(to: .now)) seededItems=20000 turns=\(history.turns.count) workingRows=\(AgentTranscriptIO.workingSourceItems(from: history).count) frozenPrefix=\(history.compactionFrontier?.frozenPrefixTurnCount ?? 0) workingUnits=\(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history))")
-        AgentTranscriptDebugInstrumentation.configure(.init(refreshAttemptHandler: { metrics in
+        AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(refreshAttempt: { metrics in
             print("C2 refresh tab=\(metrics.tabID) state=\(metrics.runState) path=\(metrics.incrementalPath)")
         }))
         defer { AgentTranscriptDebugInstrumentation.reset() }

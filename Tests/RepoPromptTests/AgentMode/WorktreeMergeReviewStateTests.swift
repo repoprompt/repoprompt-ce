@@ -616,11 +616,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         scope.replaceSessions([session.tabID: session])
-        scope.persistence.composition = .init(
-            workspace: { nil }, workspaceWithID: { _ in nil }, displayName: { _ in "Review runtime" },
-            isSuppressed: { false }, bypassesSuppression: { false }, isPreparedSavedHost: { true },
-            saveAdmission: { _ in nil }, creationIsCurrent: { _ in false }, admitBinding: { _ in nil }
-        )
+        scope.persistence.composition = TestPersistenceComposition(displayName: "Review runtime")
         return try (store, scope, session, scope.interactions(routeID: 42, approvalStore: ApplyEditsApprovalStore()), reviewCommand(scope: scope, session: session))
     }
 

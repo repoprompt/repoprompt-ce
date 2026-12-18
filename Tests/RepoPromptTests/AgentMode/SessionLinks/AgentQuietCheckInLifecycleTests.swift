@@ -43,6 +43,35 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         ))
     }
 
+    #if DEBUG
+        func testIncompleteQuietObservationsPreventSealingWithoutAFlush() async {
+            let (harness, session, owner, _) = fixture()
+            var eligibility: [Bool] = []
+            session.test_observeQuietSealEligibility = { eligibility.append($0) }
+            session.test_quietToolObservationsAreComplete = { false }
+
+            await commit(harness, session, owner)
+
+            XCTAssertEqual(eligibility, [false])
+        }
+
+        func testQuietSealUsesTheCompletionCheckBoundBeforeFlush() async {
+            let (harness, session, owner, _) = fixture()
+            var eligibility: [Bool] = []
+            session.test_observeQuietSealEligibility = { eligibility.append($0) }
+            session.test_quietToolObservationsAreComplete = { false }
+            session.test_flushQuietToolObservations = { [weak session] in
+                session?.test_quietToolObservationsAreComplete = { true }
+                return true
+            }
+
+            await commit(harness, session, owner)
+
+            XCTAssertTrue(session.test_quietToolObservationsAreComplete())
+            XCTAssertEqual(eligibility, [false])
+        }
+    #endif
+
     func testUndeclaredBarrierSealsOrdinaryBeforeTeardownWithoutSuppressingNotification() async {
         let (h, s, owner, _) = fixture()
         var completed = 0

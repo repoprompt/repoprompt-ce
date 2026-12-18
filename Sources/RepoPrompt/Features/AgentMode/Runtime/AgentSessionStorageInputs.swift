@@ -25,31 +25,13 @@ struct AgentSessionStorageInputs {
         scope: AgentSessionRuntimeStore.Scope,
         saveAdmission: @escaping (AgentTabSession) -> String? = { _ in nil },
         canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage? = nil
-    ) -> AgentSessionPersistenceRuntime.Composition {
+    ) -> SavedHostPersistenceComposition {
         precondition(canonicalStorage == nil || canonicalStorage?.workspaceID == workspaceID)
-        let currentWriter: (AgentTabSession) -> AgentSessionRuntimeStore.Writer? = { [weak scope] session in
-            guard let scope, scope.sessions[session.tabID] === session,
-                  let id = session.activeAgentSessionID,
-                  case let .unique(writer) = scope.resolveWriter(sessionID: id, expectedWorkspaceID: workspaceID),
-                  writer.scope === scope, writer.session === session else { return nil }
-            return writer
-        }
-        return .init(
-            workspace: { workspace }, workspaceWithID: workspaceWithID, displayName: displayName,
-            isSuppressed: isSuppressed, bypassesSuppression: { false }, isPreparedSavedHost: { true },
+        return SavedHostPersistenceComposition(
+            inputs: self,
+            scope: scope,
             saveAdmission: saveAdmission,
-            creationIsCurrent: { handle in
-                guard canonicalStorage != nil || workspace != nil, let writer = currentWriter(handle.session) else { return false }
-                guard writer.restoration == handle.bindingToken else { return false }
-                return (try? writer.admitCommand(.creation(handle)).get()) != nil
-                    || handle.session.qualifiedRestorationReadiness == .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
-            },
-            admitBinding: { session in
-                // Originating final saves remain valid during retirement. Command admission is
-                // deliberately not substituted for the save owner's restoration/creation checks.
-                guard canonicalStorage != nil || workspace != nil, let writer = currentWriter(session) else { return nil }
-                return .init(sessionID: writer.identity.sessionID, creation: nil)
-            }, canonicalStorage: canonicalStorage
+            canonicalStorage: canonicalStorage
         )
     }
 
@@ -108,5 +90,81 @@ struct AgentSessionStorageInputs {
             .workspaceDirectory(for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())
             .appendingPathComponent("AgentSessions", isDirectory: true)
         return AgentSessionAttachmentStore.rootURL(forAgentSessionsFolder: folder)
+    }
+}
+
+@MainActor
+final class SavedHostPersistenceComposition: AgentSessionPersistenceComposition {
+    private let inputs: AgentSessionStorageInputs
+    private weak var scope: AgentSessionRuntimeStore.Scope?
+    var saveAdmissionOverride: (AgentTabSession) -> String?
+    var isRestoringConfigurationOverride: () -> Bool = { false }
+    var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+    var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+    init(
+        inputs: AgentSessionStorageInputs,
+        scope: AgentSessionRuntimeStore.Scope,
+        saveAdmission: @escaping (AgentTabSession) -> String? = { _ in nil },
+        canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage? = nil
+    ) {
+        self.inputs = inputs
+        self.scope = scope
+        saveAdmissionOverride = saveAdmission
+        self.canonicalStorage = canonicalStorage
+    }
+
+    private func currentWriter(for session: AgentTabSession) -> AgentSessionRuntimeStore.Writer? {
+        guard let scope, scope.sessions[session.tabID] === session,
+              let id = session.activeAgentSessionID,
+              case let .unique(writer) = scope.resolveWriter(sessionID: id, expectedWorkspaceID: inputs.workspaceID),
+              writer.scope === scope, writer.session === session else { return nil }
+        return writer
+    }
+
+    func workspace() -> (any AgentSessionWorkspaceTarget)? {
+        inputs.workspace
+    }
+
+    func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+        inputs.workspaceWithID(id)
+    }
+
+    func displayName(_ tabID: UUID) -> String {
+        inputs.displayName(tabID)
+    }
+
+    func isSuppressed() -> Bool {
+        inputs.isSuppressed()
+    }
+
+    func bypassesSuppression() -> Bool {
+        false
+    }
+
+    func isPreparedSavedHost() -> Bool {
+        true
+    }
+
+    func saveAdmission(_ session: AgentTabSession) -> String? {
+        saveAdmissionOverride(session)
+    }
+
+    func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+        guard canonicalStorage != nil || inputs.workspace != nil, let writer = currentWriter(for: handle.session) else { return false }
+        guard writer.restoration == handle.bindingToken else { return false }
+        return (try? writer.admitCommand(.creation(handle)).get()) != nil
+            || handle.session.qualifiedRestorationReadiness == .authoritative(handle.bindingToken, .freshBindingDurablyCreated)
+    }
+
+    func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+        // Originating final saves remain valid during retirement. Command admission is
+        // deliberately not substituted for the save owner's restoration/creation checks.
+        guard canonicalStorage != nil || inputs.workspace != nil, let writer = currentWriter(for: session) else { return nil }
+        return .init(sessionID: writer.identity.sessionID, creation: nil)
+    }
+
+    func isRestoringConfiguration() -> Bool {
+        isRestoringConfigurationOverride()
     }
 }

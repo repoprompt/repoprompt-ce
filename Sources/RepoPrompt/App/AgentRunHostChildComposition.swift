@@ -52,7 +52,7 @@ enum AgentRunHostChildComposition {
                       snapshot.document.workspaceID == id, snapshot.health != .removed else { return nil }
                 return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
             }
-            var persistence = storage.persistenceComposition(scope: child.scope, canonicalStorage: canonical)
+            let persistence = storage.persistenceComposition(scope: child.scope, canonicalStorage: canonical)
             persistence.canonicalDisplayName = { workspace, tabID in
                 guard let workspace = workspace as? WorkspaceModel else { return nil }
                 let tab = workspace.composeTabs.first { $0.id == tabID }

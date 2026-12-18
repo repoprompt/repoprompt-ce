@@ -199,11 +199,11 @@ final class ClaudeAgentModeCoordinator {
     var controllerListeners: [UUID: ClaudeControllerEventListener] = [:]
     private(set) weak var providerBindingService: AgentModeProviderBindingService?
     private(set) var hostCapabilities: HostCapabilities = .noOp
-    private let windowID: Int
+    fileprivate let windowID: Int
     private let workspacePathProvider: (AgentTabSession) throws -> String?
     private let claudeControllerFactory: ClaudeControllerFactory
     private let awaitNoActiveMCPTools: MCPToolIdleWaiter?
-    private let mcpRunActivity: MCPRunActivityProvider
+    fileprivate let mcpRunActivity: MCPRunActivityProvider
     private let hasActiveChildAgentRunWaits: ActiveAgentRunWaitQuery
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
     let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
@@ -613,40 +613,25 @@ final class ClaudeAgentModeCoordinator {
     }
 
     func bindingTerminalObservations(
-        _ binding: AgentRunTerminalSessionBinding, session: AgentTabSession,
+        _ binding: any AgentRunTerminalSessionBinding, session: AgentTabSession,
         owner: AgentRunOwnership, runID: UUID
-    ) -> AgentRunTerminalSessionBinding {
-        var binding = binding
-        if let listener = controllerListeners[session.tabID] {
-            let installation = listener.installationWitness
-            binding.hooks.deferQueuedFollowUp = { [weak listener, weak session] revision in
-                guard let listener, let session, listener.hasInstallation(installation), revision.ownership == owner else { return false }
-                return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
-            }
-        }
+    ) -> any AgentRunTerminalSessionBinding {
+        let listener = controllerListeners[session.tabID]
+        let installation = listener?.installationWitness
         #if DEBUG
-            if session.test_flushQuietToolObservations != nil { return binding }
+            let injectedQuietObservations = session.test_flushQuietToolObservations != nil ? binding.terminalObservations : nil
+        #else
+            let injectedQuietObservations: (any AgentRunTerminalObservationDelegate)? = nil
         #endif
-        binding.hooks.flushQuietToolObservations = { [weak self, weak session] in
-            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
-                  session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,
-                  !mcpRunActivity(runID).hasActiveTools,
-                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                  let handler = toolHandlerByTabID[session.tabID] else { return false }
-            // Returned MCP calls may have enqueued their first host callback without delivering it.
-            // Drain that existing FIFO before requiring its exact native/host join at the second cut.
-            await handler.waitForPendingEventDeliveries()
-            return true
-        }
-        binding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
-            guard let self, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
-                  let id = session.quietLedger.acceptedDeclarationInvocationID(owner: owner),
-                  !mcpRunActivity(runID).hasActiveTools,
-                  !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                  let handler = toolHandlerByTabID[session.tabID] else { return false }
-            return handler.hasCompleteExactAssociation(hostInvocationID: id, owner: owner, session: session)
-                && session.quietLedger.declarationMaySeal(owner: owner, canonicalInvocations: [id])
-        }
+        binding.terminalObservations = ClaudeTerminalObservationDelegate(
+            coordinator: self,
+            session: session,
+            listener: listener,
+            installation: installation,
+            owner: owner,
+            runID: runID,
+            injectedQuietObservations: injectedQuietObservations
+        )
         return binding
     }
 
@@ -1422,5 +1407,72 @@ final class ClaudeAgentModeCoordinator {
             "Claude steering safe-point timed out runID=\(runID.uuidString, privacy: .public) localCount=\(localCount) ackCount=\(snapshot.ackCount) stillActive=\(stillActive) trackedRunID=\(snapshot.trackedRunID?.uuidString ?? "nil", privacy: .public) recent=\(recent, privacy: .public) error=\(errorDescription, privacy: .public)"
         )
         return .timedOut(snapshot: snapshot, localCount: localCount, stillActive: stillActive)
+    }
+}
+
+@MainActor
+private final class ClaudeTerminalObservationDelegate: AgentRunTerminalObservationDelegate {
+    private weak var coordinator: ClaudeAgentModeCoordinator?
+    private weak var session: AgentTabSession?
+    private weak var listener: ClaudeControllerEventListener?
+    private let installation: UUID?
+    private let owner: AgentRunOwnership
+    private let runID: UUID
+    private let injectedQuietObservations: (any AgentRunTerminalObservationDelegate)?
+
+    init(
+        coordinator: ClaudeAgentModeCoordinator,
+        session: AgentTabSession,
+        listener: ClaudeControllerEventListener?,
+        installation: UUID?,
+        owner: AgentRunOwnership,
+        runID: UUID,
+        injectedQuietObservations: (any AgentRunTerminalObservationDelegate)?
+    ) {
+        self.coordinator = coordinator
+        self.session = session
+        self.listener = listener
+        self.installation = installation
+        self.owner = owner
+        self.runID = runID
+        self.injectedQuietObservations = injectedQuietObservations
+    }
+
+    var canFlushQuietToolObservations: Bool {
+        injectedQuietObservations?.canFlushQuietToolObservations ?? true
+    }
+
+    func flushQuietToolObservations() async -> Bool {
+        if let injectedQuietObservations {
+            return await injectedQuietObservations.flushQuietToolObservations()
+        }
+        guard let coordinator, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+              session.quietLedger.acceptedDeclarationInvocationID(owner: owner) != nil,
+              !coordinator.mcpRunActivity(runID).hasActiveTools,
+              !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: coordinator.windowID, runID: runID),
+              let handler = coordinator.toolHandlerByTabID[session.tabID] else { return false }
+        // Returned MCP calls may have enqueued their first host callback without delivering it.
+        // Drain that existing FIFO before requiring its exact native/host join at the second cut.
+        await handler.waitForPendingEventDeliveries()
+        return true
+    }
+
+    func quietToolObservationsAreComplete() -> Bool {
+        if let injectedQuietObservations {
+            return injectedQuietObservations.quietToolObservationsAreComplete()
+        }
+        guard let coordinator, let session, session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID),
+              let id = session.quietLedger.acceptedDeclarationInvocationID(owner: owner),
+              !coordinator.mcpRunActivity(runID).hasActiveTools,
+              !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: coordinator.windowID, runID: runID),
+              let handler = coordinator.toolHandlerByTabID[session.tabID] else { return false }
+        return handler.hasCompleteExactAssociation(hostInvocationID: id, owner: owner, session: session)
+            && session.quietLedger.declarationMaySeal(owner: owner, canonicalInvocations: [id])
+    }
+
+    func deferQueuedFollowUp(_ revision: AgentRunTerminalCommitRevision) -> Bool {
+        guard let listener, let installation, let session,
+              listener.hasInstallation(installation), revision.ownership == owner else { return false }
+        return listener.deferFollowUps(session.pendingInstructions, after: revision.commitID)
     }
 }

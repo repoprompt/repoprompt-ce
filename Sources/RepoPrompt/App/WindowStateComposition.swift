@@ -209,7 +209,7 @@ enum WindowStateCompositionFactory {
             displayName: { _ in AgentSessionRestoreSupport.normalizedSessionTitle(nil) }, isSuppressed: { AppLaunchConfiguration.current.suppressesAgentSessionPersistence },
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
-        var persistence = storage.persistenceComposition(
+        let persistence = storage.persistenceComposition(
             scope: host.scope, canonicalStorage: .init(workspaceID: workspace.id) { id in
                 guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id), snapshot.health != .removed else { return nil }
                 return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
