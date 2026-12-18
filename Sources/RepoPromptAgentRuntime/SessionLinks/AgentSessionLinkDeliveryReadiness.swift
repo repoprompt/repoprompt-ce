@@ -50,7 +50,17 @@ package enum AgentSessionLinkDeliveryReadiness {
         package var hasCancellableComposerStart: Bool = false
         package var composerStartHasLaunched: Bool = false
 
+        /// A reserved wake yields to this queue. Neither reservation may block its own drain.
+        package var forDirectFollowUp: Self {
+            guard hasDirectFollowUps else { return self }
+            var copy = self
+            copy.hasDirectFollowUps = false
+            copy.pendingOversightAutoWake = false
+            return copy
+        }
+
         // Target queues
+        package var hasDirectFollowUps: Bool
         package var pendingInstructionCount: Int
         package var pendingACPSteeringCount: Int
         package var pendingClaudeSteeringCount: Int
@@ -101,6 +111,7 @@ package enum AgentSessionLinkDeliveryReadiness {
             isChangingExecutionLocation: Bool,
             hasCancellableComposerStart: Bool = false,
             composerStartHasLaunched: Bool = false,
+            hasDirectFollowUps: Bool = false,
             pendingInstructionCount: Int,
             pendingACPSteeringCount: Int,
             pendingClaudeSteeringCount: Int,
@@ -134,6 +145,7 @@ package enum AgentSessionLinkDeliveryReadiness {
             self.isChangingExecutionLocation = isChangingExecutionLocation
             self.hasCancellableComposerStart = hasCancellableComposerStart
             self.composerStartHasLaunched = composerStartHasLaunched
+            self.hasDirectFollowUps = hasDirectFollowUps
             self.pendingInstructionCount = pendingInstructionCount
             self.pendingACPSteeringCount = pendingACPSteeringCount
             self.pendingClaudeSteeringCount = pendingClaudeSteeringCount
@@ -292,13 +304,14 @@ package enum AgentSessionLinkDeliveryReadiness {
 
     /// Every non-lifecycle blocker. Completed, cancelled, and failed prior runs are *not* blockers:
     /// a terminal run in a still-live session is idle and remains sendable.
-    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+    static func hasPendingWork(_ snapshot: Snapshot) -> Bool {
         snapshot.runStateIsActive
             || snapshot.terminalCommitInProgress
             || snapshot.mcpFollowUpRunPending
             || snapshot.isComposerSubmissionInFlight
             || snapshot.isPreparingInitialWorktree
             || snapshot.isChangingExecutionLocation
+            || snapshot.hasDirectFollowUps
             || snapshot.pendingInstructionCount > 0
             || snapshot.pendingACPSteeringCount > 0
             || snapshot.pendingClaudeSteeringCount > 0
@@ -306,6 +319,10 @@ package enum AgentSessionLinkDeliveryReadiness {
             || snapshot.pendingSelfCompact
             || snapshot.stopInProgress
             || snapshot.backgroundCompactionSettling
+    }
+
+    private static func isTargetBusy(_ snapshot: Snapshot) -> Bool {
+        hasPendingWork(snapshot)
             || snapshot.hasWaitingPrompt
             || snapshot.hasPendingAskUser
             || snapshot.hasPendingUserInputRequest

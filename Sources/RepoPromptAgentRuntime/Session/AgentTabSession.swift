@@ -364,7 +364,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
-            if oldValue.cancellationGeneration != stopState.cancellationGeneration
+            let clearQueue = oldValue.explicitStopGeneration != stopState.explicitStopGeneration && !directFollowUps.isEmpty
+            if clearQueue { directFollowUps.removeAll() }
+            if clearQueue || oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
                 noteMonitorObservationInputsChanged()
@@ -728,6 +730,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
+        if !directFollowUps.isEmpty { scheduleDirectFollowUps() }
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -848,6 +851,60 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             if oldValue.count != pendingInstructions.count {
                 noteMonitorObservationInputsChanged()
+            }
+        }
+    }
+
+    // Direct sends need the originating window's live authority and a fresh idle submission.
+    // PendingInstruction cannot retain that proof and may be consumed by a running agent.
+    package typealias DirectFollowUp = @Sendable () async -> Void
+    private var directFollowUps: [DirectFollowUp] = []
+    private var drainingDirectFollowUps = false
+
+    package var hasDirectFollowUps: Bool {
+        drainingDirectFollowUps || !directFollowUps.isEmpty
+    }
+
+    package var directFollowUpQueueIsFull: Bool {
+        directFollowUps.count >= 8
+    }
+
+    package func enqueueDirectFollowUp(_ submit: @escaping DirectFollowUp) -> Bool {
+        guard !directFollowUpQueueIsFull else { return false }
+        let wasIdle = !hasDirectFollowUps
+        directFollowUps.append(submit)
+        if wasIdle {
+            noteMonitorObservationInputsChanged()
+        } else {
+            scheduleDirectFollowUps()
+        }
+        return true
+    }
+
+    private var canDrainDirectFollowUps: Bool {
+        guard !runState.isActive, !terminalCommitInProgress, activeRunOwnership == nil else { return false }
+        // Wait for transient work. The submission itself checks prompts and the full target proof.
+        let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
+            session: self, endpointMatchesGrant: true, isClosing: false,
+            ignoresProviderSwitchStalenessAfterAcceptance: true
+        )
+        return !AgentSessionLinkDeliveryReadiness.hasPendingWork(readiness.forDirectFollowUp)
+    }
+
+    private func scheduleDirectFollowUps() {
+        guard !drainingDirectFollowUps, canDrainDirectFollowUps else { return }
+        drainingDirectFollowUps = true
+        // Let the terminal barrier hand off any reserved local successor first.
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                drainingDirectFollowUps = false
+                if directFollowUps.isEmpty { noteMonitorObservationInputsChanged() }
+            }
+            while !directFollowUps.isEmpty, canDrainDirectFollowUps {
+                // Consume before suspension. Even an indeterminate write must never be retried.
+                let submit = directFollowUps.removeFirst()
+                await submit()
             }
         }
     }

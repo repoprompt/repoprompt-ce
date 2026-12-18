@@ -107,6 +107,7 @@ package extension AgentSessionLinkDeliveryReadiness {
             isChangingExecutionLocation: session.isChangingExecutionLocation,
             hasCancellableComposerStart: session.composerStartCancellation?.canWithdraw(on: session) == true,
             composerStartHasLaunched: session.composerStartCancellation?.allowsActiveRunStopClassification == true,
+            hasDirectFollowUps: session.hasDirectFollowUps,
             pendingInstructionCount: session.pendingInstructions.count,
             pendingACPSteeringCount: session.pendingACPSteeringInstructions.count,
             pendingClaudeSteeringCount: session.pendingClaudeSteeringInstructions.count,

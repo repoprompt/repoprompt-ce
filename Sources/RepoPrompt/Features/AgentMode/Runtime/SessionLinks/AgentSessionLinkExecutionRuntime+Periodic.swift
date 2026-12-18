@@ -39,7 +39,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.permitsBoundOperationAndSave && !session.terminalCommitInProgress
             && !session.isChangingExecutionLocation && !session.isPreparingInitialWorktree
             && !session.selfCompactState.blocksAutomaticWake
-            && session.pendingInstructions.isEmpty && session.pendingACPSteeringInstructions.isEmpty
+            && !session.hasDirectFollowUps && session.pendingInstructions.isEmpty && session.pendingACPSteeringInstructions.isEmpty
             && session.pendingClaudeSteeringInstructions.isEmpty
             && session.pendingAskUser == nil && session.pendingUserInputRequest == nil
             && session.pendingApproval == nil && session.pendingPermissionsRequest == nil
