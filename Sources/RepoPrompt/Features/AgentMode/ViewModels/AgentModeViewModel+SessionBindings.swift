@@ -69,7 +69,7 @@ extension AgentModeViewModel {
             return
         }
 
-        if presentSharedSessionIfNeeded(tabID: tabID) || presentRetainedTranscriptIfNeeded(tabID: tabID) {
+        if presentSharedSessionIfNeeded(tabID: tabID) || ui.sharedSession.presentRetainedTranscriptIfNeeded(tabID: tabID, in: self) {
             workspaceSwitchInFlight = false
             pendingTabIDForLoad = nil
             clearBindings()

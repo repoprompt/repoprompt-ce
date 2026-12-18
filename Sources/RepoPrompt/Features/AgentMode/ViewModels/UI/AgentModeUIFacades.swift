@@ -10,6 +10,7 @@ final class AgentModeUIFacades {
     let sessionSidebar = AgentSessionSidebarUIStore()
     let transcript = AgentTranscriptUIStore()
     let sharedSession = AgentWindowSessionStore()
+    let peerSessionIndex = AgentPeerSessionIndexObserver()
     let runningSessionTranscript = AgentRunningSessionTranscriptStore()
     let runInteraction = AgentRunInteractionUIStore()
 

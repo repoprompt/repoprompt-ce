@@ -1250,7 +1250,7 @@ import XCTest
                         session.runState = .completed
                         session.isDirty = true
                         try await child.host.scope.persistence.flushSaveRequired(writer: child.command.writer).get()
-                        XCTAssertNotNil(peerVM.pendingPeerBindings[session.tabID])
+                        XCTAssertNotNil(peerVM.ui.peerSessionIndex.pendingPeerBindings[session.tabID])
                         XCTAssertNotEqual(peerVM.ownerValidatedSessionIndex[id]?.lastRunStateRaw, AgentSessionRunState.completed.rawValue)
                         bridge.start()
                         try await AsyncTestWait.waitUntil("peer carrier projected after save") {

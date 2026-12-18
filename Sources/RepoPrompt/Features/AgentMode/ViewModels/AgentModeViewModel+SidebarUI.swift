@@ -638,13 +638,7 @@ extension AgentModeViewModel {
             order: order,
             normalizedName: AgentSessionRestoreSupport.normalizedSessionTitle(tab.name),
             activeAgentSessionID: tab.activeAgentSessionID,
-            foreignParentSessionID: tab.activeAgentSessionID.flatMap { sessionID -> UUID? in
-                guard sessions[tab.id] == nil, let owner = sessionIndexOwner, let workspaceID = owner.workspaceID,
-                      sessionIndexStore.isOwnerCurrent(owner) else { return nil }
-                return runtimeSessionStore.store.foreignParent(
-                    workspaceID: workspaceID, tabID: tab.id, sessionID: sessionID, excluding: runtimeSessionStore.id
-                )
-            },
+            foreignParentSessionID: AgentPeerSessionIndexObserver.foreignParentSessionID(for: tab, in: self),
             isPinned: tab.isPinned,
             pinnedOrder: tab.pinnedOrder,
             sidebarGroup: tab.sidebarGroup,
