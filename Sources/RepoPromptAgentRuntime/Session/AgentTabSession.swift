@@ -1575,10 +1575,10 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     // repeated attempts against the same oversized reference must not spawn another process.
     package var codexOversizedResumeTarget: AgentCodexOversizedResumeTarget?
     package var codexToolPreferencesGeneration: Int = 0
-    package var codexControllerStorage: AnyObject? {
+    package var codexControllerHandle: (any AgentCodexControllerHandle)? {
         didSet {
             let oldIdentity = oldValue.map { ObjectIdentifier($0) }
-            let newIdentity = codexControllerStorage.map { ObjectIdentifier($0) }
+            let newIdentity = codexControllerHandle.map { ObjectIdentifier($0) }
             guard oldIdentity != newIdentity else { return }
             resetCodexHookGateBinding()
             codexControllerGeneration = UUID()

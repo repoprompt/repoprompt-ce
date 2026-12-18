@@ -12,7 +12,7 @@ import RepoPromptShared
 /// The executable composition owns the live scope and provider coordinators. Presentation
 /// consumes these same objects; it cannot create a second writer or provider lifecycle.
 @MainActor
-final class AgentSessionRuntimeHost {
+final class AgentSessionRuntimeHost: AgentSessionExecutableHost {
     enum RunRoutingCleanup: ClaudeControllerRoutingCleanupToken {
         case registered([MCPRunRoutingCleanupReceipt])
         /// Compatibility adapter only; an independent host may never construct this fallback.

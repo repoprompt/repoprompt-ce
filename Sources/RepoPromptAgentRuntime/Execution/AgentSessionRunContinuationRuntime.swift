@@ -58,7 +58,7 @@ package final class AgentSessionRunContinuationRuntime {
                 scheduleTypedACPFollowUp(session: session, instruction: instruction, launch: prepareSessionLaunch(session))
             },
             signalMCPInstructionDelivered: { [self] session in
-                await scope?.appHooks.onSignalMCPInstructionDelivered(session)
+                await scope?.appDelegate?.onSignalMCPInstructionDelivered(for: session)
             }
         )
     }
@@ -220,7 +220,7 @@ package final class AgentSessionRunContinuationRuntime {
             }
             if session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
-                owner.appHooks.onObservedMCPStateChange(session)
+                owner.appDelegate?.onObservedMCPStateChange(for: session)
             }
         }
     }
@@ -377,7 +377,7 @@ package final class AgentSessionRunContinuationRuntime {
                 session.perfRecorder.increment("run.followUp.dropped.staleSession", tabID: session.tabID)
                 session.perfRecorder.event("run.followUp.dropped", tabID: session.tabID, fields: ["reason": "staleSession"])
             #endif
-            owner.appHooks.onObservedMCPStateChange(session)
+            owner.appDelegate?.onObservedMCPStateChange(for: session)
             return
         }
         let fence = instruction.stopFence ?? AgentRunStartStopFence(session: session)
@@ -395,7 +395,7 @@ package final class AgentSessionRunContinuationRuntime {
            fence.binding == session.persistentSessionBindingIdentity
         {
             session.mcpFollowUpRunPending = false
-            owner.appHooks.onObservedMCPStateChange(session)
+            owner.appDelegate?.onObservedMCPStateChange(for: session)
         }
         if !outcome.outcome.didStart,
            owner.sessions[session.tabID] === session, fence.permitsStart(of: session),
@@ -423,7 +423,7 @@ package final class AgentSessionRunContinuationRuntime {
             guard isCurrent() else { return }
             if clearReservation { session.mcpFollowUpRunPending = false }
             if owner.drafts.recoverRetiringTurn(instruction, for: session) {
-                owner.appHooks.onObservedMCPStateChange(session)
+                owner.appDelegate?.onObservedMCPStateChange(for: session)
                 return
             }
             owner.drafts.restoreRejectedSubmission(
@@ -432,7 +432,7 @@ package final class AgentSessionRunContinuationRuntime {
                 workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration,
                 message: reason ?? "Restored a queued message that could not start"
             )
-            owner.appHooks.onObservedMCPStateChange(session)
+            owner.appDelegate?.onObservedMCPStateChange(for: session)
         }
         guard let launch, !Task.isCancelled, !owner.isRetiring, isCurrent(), fence.permitsStart(of: session),
               !session.runState.isActive, !session.isComposerSubmissionInFlight

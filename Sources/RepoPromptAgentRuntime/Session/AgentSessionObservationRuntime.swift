@@ -150,7 +150,7 @@ package final class AgentSessionObservationRuntime {
             }
             scope.presentation.runStateChanged(session)
         }
-        scope?.appHooks.installSessionStateObservation(session)
+        scope?.appDelegate?.installSessionStateObservation(for: session)
     }
 
     /// Derived projections may follow an unbound local draft, but a persistent session must

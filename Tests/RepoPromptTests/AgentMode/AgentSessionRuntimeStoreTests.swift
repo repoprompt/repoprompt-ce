@@ -17,6 +17,8 @@ enum AgentSessionHostDrainTestEffects {
     }
 }
 
+final class AgentSessionHostDrainTestOwner: AgentSessionDrainOwner {}
+
 @MainActor
 final class AgentSessionRuntimeStoreTests: XCTestCase {
     func testRunningTranscriptSheetObservesPresentationAndDismissalOfTheSameWriter() {
@@ -64,8 +66,8 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         let releaseEntered = AgentSessionLinkStopSignal<Bool>()
         let releaseGate = AgentSessionLinkStopSignal<Bool>()
         var resourceReleases = 0
-        var owner: NSObject? = NSObject()
-        weak var weakOwner: NSObject?
+        var owner: AgentSessionHostDrainTestOwner? = AgentSessionHostDrainTestOwner()
+        weak var weakOwner: AgentSessionHostDrainTestOwner?
         weakOwner = owner
         let drain = try AgentSessionHostDrainRuntime.begin(scope: scope, owner: XCTUnwrap(owner), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
@@ -111,7 +113,7 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         let gate = AgentSessionLinkStopSignal<Void>()
         interactions.performEffect(for: session) { await gate.value() }
         scope.replaceSessions([:])
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in }, probe: { _, current in current() }
         ))
@@ -143,7 +145,7 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         let saveID = UUID()
         XCTAssertTrue(scope.saveQueue.begin(sessionID: saveID))
         scope.replaceSessions([:])
-        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: AgentSessionHostDrainTestOwner(), adapters: .init(
             managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
             finishProvider: { _ in XCTFail("No current participant") }, probe: { _, _ in false }
         ))
