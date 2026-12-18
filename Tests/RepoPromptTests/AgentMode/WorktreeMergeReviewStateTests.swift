@@ -408,8 +408,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         let runtime = fixture.runtime
         var publications = 0
         let installed = expectation(description: "first review installed")
-        let attachment = fixture.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = fixture.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { session in
                 publications += 1
                 if session.pendingWorktreeMergeReview?.operationID == "first" {
@@ -434,8 +433,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
 
         let replacementInstalled = expectation(description: "replacement review installed")
         fixture.scope.presentation.detach(attachment)
-        let secondAttachment = fixture.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let secondAttachment = fixture.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             binding: { session in
                 publications += 1
                 if session.pendingWorktreeMergeReview?.operationID == "second" { replacementInstalled.fulfill() }
@@ -475,8 +473,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
             let runtime = fixture.runtime
             let installed = expectation(description: "review installed before \(drift)")
             var publications = 0
-            let attachment = fixture.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = fixture.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 binding: { session in
                     publications += 1
                     if session.pendingWorktreeMergeReview != nil { installed.fulfill() }
@@ -550,8 +547,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         let original = fixture.session
         let runtime = fixture.runtime
         let installed = expectation(description: "original timer armed")
-        let attachment = fixture.scope.presentation.attach(original, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = fixture.scope.presentation.attach(original, presenter: TestAgentSessionPresenter(
             binding: { session in
                 if session.pendingWorktreeMergeReview != nil {
                     XCTAssertNotNil(session.worktreeMergeReviewWait?.timeoutTask)
@@ -572,8 +568,7 @@ final class WorktreeMergeReviewStateTests: XCTestCase {
         fixture.scope.replaceSessions([replacement.tabID: replacement])
         let command = try reviewCommand(scope: fixture.scope, session: replacement)
         let nextInstalled = expectation(description: "replacement waiting")
-        let nextAttachment = fixture.scope.presentation.attach(replacement, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let nextAttachment = fixture.scope.presentation.attach(replacement, presenter: TestAgentSessionPresenter(
             binding: { session in if session.pendingWorktreeMergeReview != nil { nextInstalled.fulfill() } }
         ))
         defer { fixture.scope.presentation.detach(nextAttachment)

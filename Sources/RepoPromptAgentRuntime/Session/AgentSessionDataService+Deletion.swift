@@ -254,10 +254,14 @@ package extension AgentSessionDataService {
         #endif
         // Admission must precede the local save fence. Already-admitted writes are drained, but
         // must remain durable while the destructive fence can still refuse this deletion.
-        let hooks = resolvedRuntimeHooks
+        let runtimeDelegate = resolvedRuntimeDelegate
         try AppProfileLocations.current.validateMetadataFile(fileURL)
         if let idleOnly, try await !idleOnly() { throw AgentSessionDestructiveCommitRefused() }
-        let attempt = try await hooks.beginDurableDeletion(sessionID, origin, commitIsCurrent)
+        let attempt = try await runtimeDelegate.beginDurableDeletion(
+            sessionID: sessionID,
+            origin: origin,
+            admissionIsCurrent: commitIsCurrent
+        )
         deletedSessionFileURLs.insert(fileURL)
         deletionAttemptsByFileURL[fileURL, default: DeletionAttempts()].activeCount += 1
         #if DEBUG
@@ -273,7 +277,7 @@ package extension AgentSessionDataService {
                       await !diskWriter.hasPendingWrite(for: fileURL),
                       attachmentFileTasksByFileURL[fileURL]?.isEmpty != false
                 else { throw AgentSessionDestructiveCommitRefused() }
-                guard await MainActor.run(body: { hooks.isOracleIdleForDeletion(sessionID) }) else {
+                guard await MainActor.run(body: { runtimeDelegate.isOracleIdleForDeletion(sessionID) }) else {
                     throw OwnedSubagentBecameActive()
                 }
             } else {
@@ -284,7 +288,7 @@ package extension AgentSessionDataService {
                     await operation.value
                 }
                 let oracleDrain = await MainActor.run {
-                    hooks.closeAllOracleInvocations(sessionID)
+                    runtimeDelegate.closeAllOracleInvocations(sessionID)
                 }
                 await oracleDrain.value
             }
@@ -335,7 +339,7 @@ package extension AgentSessionDataService {
             }
         } catch {
             finishDeletionAttempt(for: fileURL, committed: false)
-            await hooks.didFailDurableDeletion(attempt)
+            await runtimeDelegate.didFailDurableDeletion(attempt)
             throw error
         }
         // Publish the irreversible fact before the reporter hop: a late admitted write must be
@@ -346,13 +350,13 @@ package extension AgentSessionDataService {
         if mayCleanDeletedSession(sessionID, fileURL: fileURL, location: location) {
             AgentSessionAttachmentStore.removeSessionFolder(sessionID: sessionID, agentSessionsFolder: fileURL.deletingLastPathComponent())
         }
-        await hooks.didCommitDurableDeletion(attempt, fileRemoved)
+        await runtimeDelegate.didCommitDurableDeletion(attempt, fileRemoved: fileRemoved)
         let idleOnlyDeletion = exactOwner != nil
         await MainActor.run {
             if idleOnlyDeletion {
-                hooks.removeIdleDeletedOracleSession(sessionID)
+                runtimeDelegate.removeIdleDeletedOracleSession(sessionID)
             } else {
-                hooks.removeSettledOracleSession(sessionID)
+                runtimeDelegate.removeSettledOracleSession(sessionID)
             }
         }
         finishDeletionAttempt(for: fileURL, committed: true)

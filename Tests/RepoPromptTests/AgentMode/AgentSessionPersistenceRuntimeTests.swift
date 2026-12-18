@@ -386,9 +386,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             if scenario != "draft" {
                 let seeded = expectation(description: "Bound seed projected before configuring the payload")
                 var didSeed = false
-                let attachment = scope.presentation.attach(session, sink: .init(
-                    activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                    turnComplete: { _ in }, turnFailed: { _, _ in },
+                let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                     permissions: { _ in
                         if !didSeed {
                             didSeed = true
@@ -407,9 +405,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             var didProject = false
             // Observation only: no VM or command callback is needed to earn readiness.
             // This callback runs after auto-edit projection, unlike joining the finite seed task.
-            _ = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in },
+            _ = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 permissions: { current in
                     if !didProject, current.applyEditsApprovalSubscriptionID != beforeSaveSubscription {
                         didProject = true

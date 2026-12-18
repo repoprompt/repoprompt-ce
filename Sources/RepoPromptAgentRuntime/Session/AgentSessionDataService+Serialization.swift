@@ -362,9 +362,9 @@ package extension AgentSessionDataService {
         _ operations: [AgentSessionWorktreeMergeOperation]
     ) async -> [AgentSessionWorktreeMergeOperation] {
         #if DEBUG
-            let hooks = testWorktreeMergeReconciliationHooks ?? resolvedRuntimeHooks.defaultWorktreeMergeReconciliationHooks()
+            let hooks = testWorktreeMergeReconciliationHooks ?? resolvedRuntimeDelegate.defaultWorktreeMergeReconciliationHooks()
         #else
-            let hooks = resolvedRuntimeHooks.defaultWorktreeMergeReconciliationHooks()
+            let hooks = resolvedRuntimeDelegate.defaultWorktreeMergeReconciliationHooks()
         #endif
         return await AgentSessionWorktreeMergeReconciler.reconcile(operations, hooks: hooks)
     }

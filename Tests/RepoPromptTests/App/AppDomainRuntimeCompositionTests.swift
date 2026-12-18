@@ -2371,10 +2371,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 session.items.contains { $0.kind == .user && $0.text == text }
             }
 
-            let attachment = host.scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in }
-            ))
+            let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
             defer { host.scope.presentation.detach(attachment) }
             XCTAssertTrue(command.isCurrent)
             XCTAssertFalse(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(command.writer))
@@ -2476,9 +2473,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertEqual(snapshot.runState, AgentSessionRunState.running.rawValue)
         XCTAssertTrue(snapshot.rows.contains(where: { $0.text.contains("detached cc live output") }))
 
-        let presenter = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in },
+        let presenter = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             canPublishActiveTranscriptBindings: { _ in false }
         ))
         defer { host.scope.presentation.detach(presenter) }
@@ -2937,10 +2932,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             session.items.contains { $0.kind == .user && $0.text == framed }
         }
 
-        let attachment = host.scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
-        ))
+        let attachment = host.scope.presentation.attach(session, presenter: TestAgentSessionPresenter())
         defer { host.scope.presentation.detach(attachment) }
         XCTAssertTrue(command.isCurrent)
         XCTAssertFalse(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(command.writer))

@@ -350,7 +350,7 @@ extension AgentModeViewModel {
         publishAgentRunActivity(tabID: tabID, session: session, isActive: isActive)
     }
 
-    private func publishAgentRunActivity(tabID: UUID, session: TabSession?, isActive: Bool) {
+    fileprivate func publishAgentRunActivity(tabID: UUID, session: TabSession?, isActive: Bool) {
         if isActive {
             tabsWithActiveAgentRun.insert(tabID)
             // A new/resumed run clears any stale "completed in background"
@@ -412,156 +412,11 @@ extension AgentModeViewModel {
     private func attachRunPresentations(_ candidates: some Sequence<TabSession>, host: AgentSessionRuntimeHost) {
         for session in candidates {
             let tabID = session.tabID
-            let workspaceOwner = sessionIndexOwner
-            let sink = AgentSessionPresentationRuntime.Sink(
-                activityChanged: { [weak self] session, isActive in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishAgentRunActivity(tabID: session.tabID, session: session, isActive: isActive)
-                },
-                refresh: { [weak self] session, urgent, scope in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    requestUIRefresh(tabID: session.tabID, urgent: urgent, scope: scope)
-                },
-                turnComplete: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    notifyAgentTurnComplete(for: session)
-                },
-                turnFailed: { [weak self] session, error in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    notifyAgentTurnFailed(for: session, errorText: error)
-                },
-                assistantDelta: { [weak self] session, revision, generation in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    requestAssistantPresentationRefresh(session: session, sourceItemsRevision: revision, flushGeneration: generation)
-                },
-                derivedTranscript: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishDerivedTranscriptState(for: session)
-                },
-                prepareTerminal: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    removePendingUIRefresh(for: session.tabID)
-                },
-                composerClaim: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    syncComposerUIState(tabID: session.tabID)
-                },
-                composerStartWithdrawal: { [weak self] session, attemptID in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
-                },
-                binding: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    updateBindingsFromSession(session)
-                },
-                interaction: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    syncRunInteractionUIState()
-                },
-                elapsedTime: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishActiveAgentRunStartedAt(for: session.tabID, session: session)
-                },
-                runState: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    republishTranscriptPresentationForRunStateChangeIfNeeded(session)
-                },
-                oversightBinding: { [weak self] session in
-                    self?.agentSessionLinkRepaintCurrentPillIfOwned(session)
-                },
-                oversightProjection: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    agentSessionLinkProjectionDidChange()
-                },
-                oversightPolicy: { [weak self] session in
-                    self?.agentSessionLinkWakePolicyDidChange(session)
-                },
-                permissions: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    refreshAutoEditPermissionGuidanceForActiveSession()
-                },
-                providerSwitchSummary: { [weak self] tabID in
-                    guard let self, let session = sessions[tabID] else { return }
-                    providerSwitchGenerationSettled(session)
-                },
-                worktreeOperations: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishWorktreeMergeOperationsChange(in: session)
-                },
-                draftChanged: { [weak self] session, previousText in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishDraftTextChange(tabID: session.tabID, previousText: previousText, session: session)
-                },
-                draftRestored: { [weak self] session, event in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    publishDraftRestoration(event)
-                },
-                modelConfiguration: { [weak self] session, selection in
-                    self?.publishSessionLinkModelConfiguration(session, selection: selection)
-                },
-                reasoningEffort: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    let restoring = isRestoringState
-                    isRestoringState = true
-                    defer { isRestoringState = restoring }
-                    selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
-                },
-                mcpControl: { [weak self] session, controlled in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    if controlled { mcpControlledTabIDs.insert(session.tabID) }
-                    else { mcpControlledTabIDs.remove(session.tabID) }
-                    if session.tabID == currentTabID { updateBindingsFromSession(session) }
-                },
-                hydration: { [weak self] session, event in
-                    guard let self, sessions[session.tabID] === session else { return }
-                    switch event {
-                    case let .sortDate(date):
-                        if let date { sessionIndexStore.setSortDate(date, forTabID: session.tabID) }
-                        else { sessionIndexStore.removeSortDate(forTabID: session.tabID) }
-                    case let .restored(entry):
-                        if session.tabID == currentTabID {
-                            applyCodexSelectionToBindings(
-                                modelRaw: session.selectedModelRaw,
-                                reasoningEffortRaw: session.selectedReasoningEffortRaw
-                            )
-                        }
-                        applyLocalSessionIndexUpsert(entry)
-                    }
-                },
-                saveCommitted: { [weak self, weak host] session, receipt, count in
-                    guard let self, let host, runtimeHost === host, sessions[session.tabID] === session,
-                          !hasDetachedClosingPresentation, !hasPreparedForWindowClose else { return }
-                    publishSessionSave(session, receipt: receipt, canonicalItemCount: count)
-                },
-                isAvailable: { [weak self, weak host, weak session] in
-                    guard let self, let host, let session, runtimeHost === host,
-                          !hasDetachedClosingPresentation,
-                          host.scope.sessions[tabID] === session else { return false }
-                    guard let activation = host.workspaceActivation else { return true }
-                    guard let workspaceOwner, workspaceOwner.workspaceID == activation.key.owner.workspaceID else { return false }
-                    return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
-                        && activation.owns(scope: host.scope, route: host.route)
-                },
-                admitsNewWork: { [weak self, weak host, weak session] in
-                    guard let self, let host, let session, !hasPreparedForWindowClose else { return false }
-                    // A draining writer still receives terminal updates. It cannot start new work.
-                    guard let activation = host.workspaceActivation, session.activeAgentSessionID != nil else { return true }
-                    return (try? host.scope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)) != nil
-                },
-                isActivelyPresenting: { [weak self] session in self?.currentTabID == session.tabID },
-                canPublishActiveTranscriptBindings: { [weak self] session in
-                    self?.canBuildOrPublishActiveTranscriptBindings(for: session) == true
-                },
-                codexSelection: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-                    applyCodexSelectionToBindings(
-                        modelRaw: session.selectedModelRaw,
-                        reasoningEffortRaw: session.selectedReasoningEffortRaw
-                    )
-                },
-                sessionDisplayName: { [weak self] session in
-                    self?.codexThreadDisplayName(for: session.tabID)
-                }
+            let presenter = AgentModeSessionPresenter(
+                viewModel: self,
+                host: host,
+                session: session,
+                workspaceOwner: sessionIndexOwner
             )
             let identity = ObjectIdentifier(session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
@@ -573,7 +428,7 @@ extension AgentModeViewModel {
                 else { continue }
                 let writerIdentity = writer.identity
                 if let attachment = host.scope.presentation.attachCurrent(
-                    session, sink: sink, isDestinationCurrent: { [weak self, weak host, weak session] in
+                    session, presenter: presenter, isDestinationCurrent: { [weak self, weak host, weak session] in
                         guard let self, let host, let session, runtimeHost === host,
                               !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
                               sessions[tabID] === session, sessionIndexStore.isOwnerCurrent(destination),
@@ -588,7 +443,7 @@ extension AgentModeViewModel {
                     runPresentationAttachments[identity] = attachment
                 }
             } else {
-                runPresentationAttachments[identity] = host.scope.presentation.attach(session, sink: sink)
+                runPresentationAttachments[identity] = host.scope.presentation.attach(session, presenter: presenter)
             }
         }
     }
@@ -1043,4 +898,202 @@ extension AgentModeViewModel {
             shouldAdoptDiscoveredPreferredModel(for: agent)
         }
     #endif
+}
+
+@MainActor
+private final class AgentModeSessionPresenter: AgentSessionPresenter {
+    private weak var viewModel: AgentModeViewModel?
+    private weak var host: AgentSessionRuntimeHost?
+    private weak var session: AgentTabSession?
+    private let tabID: UUID
+    private let workspaceOwner: AgentModeViewModel.SessionIndexOwner?
+
+    init(
+        viewModel: AgentModeViewModel,
+        host: AgentSessionRuntimeHost,
+        session: AgentTabSession,
+        workspaceOwner: AgentModeViewModel.SessionIndexOwner?
+    ) {
+        self.viewModel = viewModel
+        self.host = host
+        self.session = session
+        tabID = session.tabID
+        self.workspaceOwner = workspaceOwner
+    }
+
+    private func owningViewModel(for session: AgentTabSession) -> AgentModeViewModel? {
+        guard let viewModel, viewModel.sessions[session.tabID] === session else { return nil }
+        return viewModel
+    }
+
+    func activityChanged(_ session: AgentTabSession, isActive: Bool) {
+        owningViewModel(for: session)?.publishAgentRunActivity(tabID: session.tabID, session: session, isActive: isActive)
+    }
+
+    func refresh(_ session: AgentTabSession, urgent: Bool, scope: AgentSessionPresentationRefreshScope) {
+        owningViewModel(for: session)?.requestUIRefresh(tabID: session.tabID, urgent: urgent, scope: scope)
+    }
+
+    func turnComplete(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.notifyAgentTurnComplete(for: session)
+    }
+
+    func turnFailed(_ session: AgentTabSession, error: String?) {
+        owningViewModel(for: session)?.notifyAgentTurnFailed(for: session, errorText: error)
+    }
+
+    func assistantDelta(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
+        owningViewModel(for: session)?.requestAssistantPresentationRefresh(
+            session: session,
+            sourceItemsRevision: sourceItemsRevision,
+            flushGeneration: flushGeneration
+        )
+    }
+
+    func derivedTranscript(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.publishDerivedTranscriptState(for: session)
+    }
+
+    func prepareTerminal(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.removePendingUIRefresh(for: session.tabID)
+    }
+
+    func composerClaim(_ session: AgentTabSession) {
+        guard let viewModel = owningViewModel(for: session), viewModel.currentTabID == session.tabID else { return }
+        viewModel.syncComposerUIState(tabID: session.tabID)
+    }
+
+    func composerStartWithdrawal(_ session: AgentTabSession, attemptID: UUID) {
+        owningViewModel(for: session)?.finishWithdrawnComposerSubmission(session: session, attemptID: attemptID)
+    }
+
+    func binding(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.updateBindingsFromSession(session)
+    }
+
+    func interaction(_ session: AgentTabSession) {
+        guard let viewModel = owningViewModel(for: session), viewModel.currentTabID == session.tabID else { return }
+        viewModel.syncRunInteractionUIState()
+    }
+
+    func elapsedTime(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.publishActiveAgentRunStartedAt(for: session.tabID, session: session)
+    }
+
+    func runState(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.republishTranscriptPresentationForRunStateChangeIfNeeded(session)
+    }
+
+    func oversightBinding(_ session: AgentTabSession) {
+        viewModel?.agentSessionLinkRepaintCurrentPillIfOwned(session)
+    }
+
+    func oversightProjection(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.agentSessionLinkProjectionDidChange()
+    }
+
+    func oversightPolicy(_ session: AgentTabSession) {
+        viewModel?.agentSessionLinkWakePolicyDidChange(session)
+    }
+
+    func permissions(_ session: AgentTabSession) {
+        guard let viewModel = owningViewModel(for: session), viewModel.currentTabID == session.tabID else { return }
+        viewModel.refreshAutoEditPermissionGuidanceForActiveSession()
+    }
+
+    func providerSwitchSummary(tabID: UUID) {
+        guard let viewModel, let session = viewModel.sessions[tabID] else { return }
+        viewModel.providerSwitchGenerationSettled(session)
+    }
+
+    func worktreeOperations(_ session: AgentTabSession) {
+        owningViewModel(for: session)?.publishWorktreeMergeOperationsChange(in: session)
+    }
+
+    func draftChanged(_ session: AgentTabSession, previousText: String) {
+        owningViewModel(for: session)?.publishDraftTextChange(tabID: session.tabID, previousText: previousText, session: session)
+    }
+
+    func draftRestored(_ session: AgentTabSession, event: AgentComposerDraftRestorationEvent) {
+        owningViewModel(for: session)?.publishDraftRestoration(event)
+    }
+
+    func modelConfiguration(_ session: AgentTabSession, selection: AgentModelCatalogSelection) {
+        viewModel?.publishSessionLinkModelConfiguration(session, selection: selection)
+    }
+
+    func reasoningEffort(_ session: AgentTabSession) {
+        guard let viewModel = owningViewModel(for: session), viewModel.currentTabID == session.tabID else { return }
+        let restoring = viewModel.isRestoringState
+        viewModel.isRestoringState = true
+        defer { viewModel.isRestoringState = restoring }
+        viewModel.selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
+    }
+
+    func mcpControl(_ session: AgentTabSession, controlled: Bool) {
+        guard let viewModel = owningViewModel(for: session) else { return }
+        if controlled { viewModel.mcpControlledTabIDs.insert(session.tabID) }
+        else { viewModel.mcpControlledTabIDs.remove(session.tabID) }
+        if session.tabID == viewModel.currentTabID { viewModel.updateBindingsFromSession(session) }
+    }
+
+    func hydration(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
+        guard let viewModel = owningViewModel(for: session) else { return }
+        switch event {
+        case let .sortDate(date):
+            if let date { viewModel.sessionIndexStore.setSortDate(date, forTabID: session.tabID) }
+            else { viewModel.sessionIndexStore.removeSortDate(forTabID: session.tabID) }
+        case let .restored(entry):
+            if session.tabID == viewModel.currentTabID {
+                viewModel.applyCodexSelectionToBindings(
+                    modelRaw: session.selectedModelRaw,
+                    reasoningEffortRaw: session.selectedReasoningEffortRaw
+                )
+            }
+            viewModel.applyLocalSessionIndexUpsert(entry)
+        }
+    }
+
+    func saveCommitted(_ session: AgentTabSession, receipt: AgentSessionSaveRuntime.Receipt, canonicalItemCount: Int) {
+        guard let viewModel, let host, viewModel.runtimeHost === host, viewModel.sessions[session.tabID] === session,
+              !viewModel.hasDetachedClosingPresentation, !viewModel.hasPreparedForWindowClose else { return }
+        viewModel.publishSessionSave(session, receipt: receipt, canonicalItemCount: canonicalItemCount)
+    }
+
+    func isAvailable() -> Bool {
+        guard let viewModel, let host, let session, viewModel.runtimeHost === host,
+              !viewModel.hasDetachedClosingPresentation,
+              host.scope.sessions[tabID] === session else { return false }
+        guard let activation = host.workspaceActivation else { return true }
+        guard let workspaceOwner, workspaceOwner.workspaceID == activation.key.owner.workspaceID else { return false }
+        return !viewModel.hasPreparedForWindowClose && viewModel.sessionIndexStore.isOwnerCurrent(workspaceOwner)
+            && activation.owns(scope: host.scope, route: host.route)
+    }
+
+    func admitsNewWork() -> Bool {
+        guard let viewModel, let host, let session, !viewModel.hasPreparedForWindowClose else { return false }
+        // A draining writer still receives terminal updates. It cannot start new work.
+        guard let activation = host.workspaceActivation, session.activeAgentSessionID != nil else { return true }
+        return (try? host.scope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)) != nil
+    }
+
+    func isActivelyPresenting(_ session: AgentTabSession) -> Bool {
+        viewModel?.currentTabID == session.tabID
+    }
+
+    func canPublishActiveTranscriptBindings(for session: AgentTabSession) -> Bool {
+        viewModel?.canBuildOrPublishActiveTranscriptBindings(for: session) == true
+    }
+
+    func codexSelection(_ session: AgentTabSession) {
+        guard let viewModel = owningViewModel(for: session), viewModel.currentTabID == session.tabID else { return }
+        viewModel.applyCodexSelectionToBindings(
+            modelRaw: session.selectedModelRaw,
+            reasoningEffortRaw: session.selectedReasoningEffortRaw
+        )
+    }
+
+    func sessionDisplayName(for session: AgentTabSession) -> String? {
+        viewModel?.codexThreadDisplayName(for: session.tabID)
+    }
 }

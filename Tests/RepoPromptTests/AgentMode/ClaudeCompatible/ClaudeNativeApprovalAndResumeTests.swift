@@ -2862,7 +2862,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertNil(before)
         sessions.removeValue(forKey: other.tabID)
         writer.scope.replaceSessions(sessions)
-        let attachment = writer.scope.presentation.attach(f.session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        let attachment = writer.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter())
         writer.scope.presentation.detach(attachment)
         let prepared = await writer.scope.mcp.prepareClaudeProviderEpoch(command: command, fence: .init(session: f.session))
         XCTAssertTrue(prepared, "Runtime epoch preparation does not require a presentation sink")

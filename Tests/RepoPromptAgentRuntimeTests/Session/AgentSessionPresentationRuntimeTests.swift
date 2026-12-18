@@ -1,7 +1,65 @@
 import Foundation
 @testable import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import XCTest
+
+@MainActor
+final class TestAgentSessionPresenter: AgentSessionPresenter {
+    var onActivityChanged: ((AgentTabSession, Bool) -> Void)?
+    var onRefresh: ((AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void)?
+    var onTurnComplete: ((AgentTabSession) -> Void)?
+    var onTurnFailed: ((AgentTabSession, String?) -> Void)?
+    var onComposerClaim: ((AgentTabSession) -> Void)?
+    var onIsAvailable: (() -> Bool)?
+    var onAdmitsNewWork: (() -> Bool)?
+
+    init(
+        activityChanged: ((AgentTabSession, Bool) -> Void)? = nil,
+        refresh: ((AgentTabSession, Bool, AgentSessionPresentationRefreshScope) -> Void)? = nil,
+        turnComplete: ((AgentTabSession) -> Void)? = nil,
+        turnFailed: ((AgentTabSession, String?) -> Void)? = nil,
+        composerClaim: ((AgentTabSession) -> Void)? = nil,
+        isAvailable: (() -> Bool)? = nil,
+        admitsNewWork: (() -> Bool)? = nil
+    ) {
+        onActivityChanged = activityChanged
+        onRefresh = refresh
+        onTurnComplete = turnComplete
+        onTurnFailed = turnFailed
+        onComposerClaim = composerClaim
+        onIsAvailable = isAvailable
+        onAdmitsNewWork = admitsNewWork
+    }
+
+    func activityChanged(_ session: AgentTabSession, isActive: Bool) {
+        onActivityChanged?(session, isActive)
+    }
+
+    func refresh(_ session: AgentTabSession, urgent: Bool, scope: AgentSessionPresentationRefreshScope) {
+        onRefresh?(session, urgent, scope)
+    }
+
+    func turnComplete(_ session: AgentTabSession) {
+        onTurnComplete?(session)
+    }
+
+    func turnFailed(_ session: AgentTabSession, error: String?) {
+        onTurnFailed?(session, error)
+    }
+
+    func composerClaim(_ session: AgentTabSession) {
+        onComposerClaim?(session)
+    }
+
+    func isAvailable() -> Bool {
+        onIsAvailable?() ?? true
+    }
+
+    func admitsNewWork() -> Bool {
+        onAdmitsNewWork?() ?? true
+    }
+}
 
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
@@ -17,7 +75,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
             return XCTFail("Expected exact runtime owner")
         }
         let events = Events()
-        let attachment = scope.presentation.attach(session, sink: events.sink)
+        let attachment = scope.presentation.attach(session, presenter: events.makePresenter())
         let hooks = scope.presentation.makeRunHooks()
         hooks.setAgentRunActive(session, true)
         let startedAt = try XCTUnwrap(session.activeAgentRunStartedAt)
@@ -43,9 +101,8 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let events = Events()
         var closing = false
-        var sink = events.sink
-        sink.admitsNewWork = { !closing }
-        let attachment = runtime.attach(session, sink: sink)
+        let presenter = events.makePresenter(admitsNewWork: { !closing })
+        let attachment = runtime.attach(session, presenter: presenter)
         XCTAssertEqual(runtime.admissionAttachment(for: session), attachment)
         runtime.setAgentRunActive(session, isActive: true)
 
@@ -63,8 +120,8 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let oldEvents = Events(), newEvents = Events(), replacementEvents = Events()
-        let old = runtime.attach(session, sink: oldEvents.sink)
-        let current = runtime.attach(session, sink: newEvents.sink)
+        let old = runtime.attach(session, presenter: oldEvents.makePresenter())
+        let current = runtime.attach(session, presenter: newEvents.makePresenter())
         runtime.detach(old)
         let hooks = runtime.makeRunHooks()
         hooks.requestUIRefresh(session, true)
@@ -72,7 +129,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(newEvents.refreshes, 1)
         runtime.detach(current)
         let replacement = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
-        _ = runtime.attach(replacement, sink: replacementEvents.sink)
+        _ = runtime.attach(replacement, presenter: replacementEvents.makePresenter())
         hooks.requestUIRefresh(session, true)
         hooks.notifyAgentTurnComplete(session)
         hooks.setAgentRunActive(session, true)
@@ -86,7 +143,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let outgoing = Events(), incoming = Events()
-        let initial = runtime.attach(session, sink: outgoing.sink)
+        let initial = runtime.attach(session, presenter: outgoing.makePresenter())
         let hooks = runtime.makeRunHooks()
         session.runState = .running
         hooks.setAgentRunActive(session, true)
@@ -97,7 +154,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
         var epochIsCurrent = true
         var seeds = 0
-        let next = try XCTUnwrap(runtime.attachCurrent(session, sink: incoming.sink, isDestinationCurrent: { epochIsCurrent }) { settled in
+        let next = try XCTUnwrap(runtime.attachCurrent(session, presenter: incoming.makePresenter(), isDestinationCurrent: { epochIsCurrent }) { settled in
             XCTAssertTrue(settled === session)
             XCTAssertEqual(settled.runState, .idle)
             XCTAssertNil(settled.activeAgentRunStartedAt)
@@ -118,13 +175,13 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let incumbent = Events(), candidate = Events()
-        _ = runtime.attach(session, sink: incumbent.sink)
+        _ = runtime.attach(session, presenter: incumbent.makePresenter())
         var destinationIsCurrent = true
         runtime.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: {
             destinationIsCurrent = false
         })
 
-        let refused = runtime.attachCurrent(session, sink: candidate.sink, isDestinationCurrent: { destinationIsCurrent }) { _ in
+        let refused = runtime.attachCurrent(session, presenter: candidate.makePresenter(), isDestinationCurrent: { destinationIsCurrent }) { _ in
             XCTFail("The destination was invalidated before seeding")
         }
 
@@ -140,10 +197,10 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let obsolete = Events(), successor = Events()
         runtime.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: {
             runtime.detachedSink = nil
-            _ = runtime.attach(session, sink: successor.sink)
+            _ = runtime.attach(session, presenter: successor.makePresenter())
         })
 
-        let stale = runtime.attachCurrent(session, sink: obsolete.sink, isDestinationCurrent: { true }) { _ in
+        let stale = runtime.attachCurrent(session, presenter: obsolete.makePresenter(), isDestinationCurrent: { true }) { _ in
             XCTFail("An obsolete presenter must not seed over its successor")
         }
 
@@ -158,7 +215,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var presenter: Events? = Events()
         weak let weakPresenter = presenter
-        _ = try runtime.attach(session, sink: XCTUnwrap(presenter?.sink))
+        _ = try runtime.attach(session, presenter: XCTUnwrap(presenter?.makePresenter()))
         let hooks = runtime.makeRunHooks()
         hooks.setAgentRunActive(session, true)
         presenter = nil
@@ -177,9 +234,8 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         )
         var presenter: Events? = Events()
         weak let weakPresenter = presenter
-        var sink = try XCTUnwrap(presenter).sink
-        sink.isAvailable = { [weak presenter] in presenter != nil }
-        let old = runtime.attach(session, sink: sink)
+        let adapter = try XCTUnwrap(presenter).makePresenter(requireLiveHost: true)
+        let old = runtime.attach(session, presenter: adapter)
         let hooks = runtime.makeRunHooks()
         hooks.notifyAgentTurnComplete(session)
         runtime.interactionChanged(session)
@@ -195,11 +251,36 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(failed, 1)
         XCTAssertEqual(stateChanges, beforeLoss + 1)
         let next = Events()
-        _ = runtime.attach(session, sink: next.sink)
+        _ = runtime.attach(session, presenter: next.makePresenter())
         runtime.detach(old)
         hooks.notifyAgentTurnComplete(session)
         XCTAssertEqual(next.completions, 1)
         XCTAssertEqual(complete, 1, "A stale detach cannot re-enable fallback over a newer presenter")
+    }
+
+    func testDataServiceRuntimeDelegateOverrideTakesPrecedenceOverDefault() async {
+        struct StubDelegate: AgentSessionDataServiceRuntimeDelegate {
+            func normalizePersistedSelection(agentRaw _: String?, modelRaw _: String?) -> AgentNormalizedSelection {
+                AgentNormalizedSelection(agent: .codexExec, modelRaw: "stub-model")
+            }
+        }
+
+        // App tests in the same process can install a live model catalog.
+        let defaultService = AgentSessionDataService(runtimeDelegate: DefaultAgentSessionDataServiceRuntimeDelegate())
+        let defaultSelection = await defaultService.resolvedRuntimeDelegate.normalizePersistedSelection(
+            agentRaw: nil,
+            modelRaw: nil
+        )
+        XCTAssertEqual(defaultSelection.agent, .claudeCode)
+        XCTAssertEqual(defaultSelection.modelRaw, "")
+
+        let customService = AgentSessionDataService(runtimeDelegate: StubDelegate())
+        let customSelection = await customService.resolvedRuntimeDelegate.normalizePersistedSelection(
+            agentRaw: nil,
+            modelRaw: nil
+        )
+        XCTAssertEqual(customSelection.agent, .codexExec)
+        XCTAssertEqual(customSelection.modelRaw, "stub-model")
     }
 
     @MainActor
@@ -209,12 +290,17 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         var completions = 0
         var failures = 0
 
-        var sink: AgentSessionPresentationRuntime.Sink {
-            .init(
+        func makePresenter(
+            requireLiveHost: Bool = false,
+            admitsNewWork: (() -> Bool)? = nil
+        ) -> TestAgentSessionPresenter {
+            TestAgentSessionPresenter(
                 activityChanged: { [weak self] _, active in self?.activity.append(active) },
                 refresh: { [weak self] _, _, _ in self?.refreshes += 1 },
                 turnComplete: { [weak self] _ in self?.completions += 1 },
-                turnFailed: { [weak self] _, _ in self?.failures += 1 }
+                turnFailed: { [weak self] _, _ in self?.failures += 1 },
+                isAvailable: requireLiveHost ? { [weak self] in self != nil } : nil,
+                admitsNewWork: admitsNewWork
             )
         }
     }
