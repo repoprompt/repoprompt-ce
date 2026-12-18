@@ -4621,7 +4621,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                         guard id == sessionID else { return }
                         await reads.record(id)
-                        await entered.finish(())
+                        entered.finish(())
                         await release.value()
                     }
                     var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
@@ -4698,7 +4698,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 addTeardownBlock { await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil) }
                 await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
                     guard id == sessionID else { return }
-                    await entered.finish(())
+                    entered.finish(())
                     await release.value()
                 }
                 var pending: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>?
