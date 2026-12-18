@@ -567,11 +567,21 @@ package struct AgentConversationReplaySerialization: Equatable {
         }
 
         package static func configure(_ sink: (any AgentTranscriptDebugEventSink)? = nil) {
-            state.withLockUnchecked { $0 = State(isEnabled: true, sink: sink) }
+            replaceState(State(isEnabled: true, sink: sink))
         }
 
         package static func reset() {
-            state.withLockUnchecked { $0 = State() }
+            replaceState(State())
+        }
+
+        private static func replaceState(_ next: State) {
+            // Sink getters, callbacks and deinitializers can read instrumentation state.
+            let previous = state.withLockUnchecked { current in
+                let previous = current.sink
+                current = next
+                return previous
+            }
+            withExtendedLifetime(previous) {}
         }
 
         package static func removeRefreshInputSignatures(for tabIDs: Set<UUID>) {
@@ -604,10 +614,9 @@ package struct AgentConversationReplaySerialization: Equatable {
                 guard $0.isEnabled else { return nil }
                 let previous = $0.lastRefreshInputSignatureByTabID[tabID]
                 $0.lastRefreshInputSignatureByTabID[tabID] = inputSignature
-                let sink = ($0.sink?.observedEvents.contains(.refreshAttempt) == true) ? $0.sink : nil
-                return (sink, previous)
+                return ($0.sink, previous)
             }
-            guard let emission, let sink = emission.0 else { return }
+            guard let emission, let sink = emission.0, sink.observedEvents.contains(.refreshAttempt) else { return }
             sink.handleRefreshAttempt(.init(
                 tabID: tabID,
                 reason: reason,
@@ -668,11 +677,8 @@ package struct AgentConversationReplaySerialization: Equatable {
             _ metrics: () -> Metrics,
             deliver: (any AgentTranscriptDebugEventSink, Metrics) -> Void
         ) {
-            let sink: (any AgentTranscriptDebugEventSink)? = state.withLockUnchecked {
-                guard $0.isEnabled, let sink = $0.sink, sink.observedEvents.contains(kind) else { return nil }
-                return sink
-            }
-            guard let sink else { return }
+            let sink = state.withLockUnchecked { $0.isEnabled ? $0.sink : nil }
+            guard let sink, sink.observedEvents.contains(kind) else { return }
             deliver(sink, metrics())
         }
 

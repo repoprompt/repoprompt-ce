@@ -232,7 +232,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             readWorkspace = true
             return workspace
         }
-        (persistence.composition as? SavedHostPersistenceComposition)?.saveAdmissionOverride = { session in
+        let composition = try XCTUnwrap(persistence.composition as? SavedHostPersistenceComposition)
+        composition.saveAdmissionOverride = { session in
             // Queue a source refresh after the canonical read, with no suspension before save folds it.
             if readWorkspace, pendingRefresh == nil {
                 session.updateLastItem { $0.text = updatedText }
@@ -318,11 +319,12 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         f.scope.observation.install(on: f.session)
         f.session.hasLoadedPersistedState = true
         f.session.isDirty = false
-        (f.scope.persistence.composition as? SavedHostPersistenceComposition)?.isRestoringConfigurationOverride = { true }
+        let composition = try XCTUnwrap(f.scope.persistence.composition as? SavedHostPersistenceComposition)
+        composition.isRestoringConfigurationOverride = { true }
         f.session.runState = .running
         XCTAssertFalse(f.session.isDirty)
         XCTAssertNil(f.session.saveDebounceTask)
-        (f.scope.persistence.composition as? SavedHostPersistenceComposition)?.isRestoringConfigurationOverride = { false }
+        composition.isRestoringConfigurationOverride = { false }
         f.scope.persistence.debounce = {}
         f.scope.beginRetirement()
         f.session.runState = .completed

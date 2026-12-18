@@ -62,6 +62,60 @@
             XCTAssertEqual(next.baseProjection, first.baseProjection)
         }
 
+        func testSinkCanReadInstrumentationWhileFilteringAndOnRelease() {
+            final class Recorder {
+                var itemCounts: [Int] = []
+                var duplicates: [Bool] = []
+                var enabledOnRelease: [Bool] = []
+            }
+
+            final class Sink: AgentTranscriptDebugEventSink {
+                let recorder: Recorder
+
+                init(_ recorder: Recorder) {
+                    self.recorder = recorder
+                }
+
+                var observedEvents: AgentTranscriptDebugEventKind {
+                    AgentTranscriptDebugInstrumentation.isEnabled ? [.workingSourceItems, .refreshAttempt] : []
+                }
+
+                func handleWorkingSourceItems(_ metrics: AgentTranscriptWorkingSourceItemsMetrics) {
+                    recorder.itemCounts.append(metrics.itemCount)
+                }
+
+                func handleRefreshAttempt(_ metrics: AgentTranscriptRefreshAttemptMetrics) {
+                    recorder.duplicates.append(metrics.isConsecutiveDuplicateInput)
+                }
+
+                deinit {
+                    recorder.enabledOnRelease.append(AgentTranscriptDebugInstrumentation.isEnabled)
+                }
+            }
+
+            let recorder = Recorder()
+            let tabID = UUID()
+            AgentTranscriptDebugInstrumentation.configure(Sink(recorder))
+            AgentTranscriptDebugInstrumentation.emitWorkingSourceItems(
+                .init(transcriptTurnCount: 1, fullTurnCount: 1, itemCount: 3, durationMS: 0)
+            )
+            func refresh() {
+                AgentTranscriptDebugInstrumentation.emitRefreshAttempt(
+                    tabID: tabID, reason: "test", sourceItemsRevision: 1, itemCount: 3, nextSequenceIndex: 3,
+                    runState: "running", selectedAgent: "claudeCode", projectionProtection: "none",
+                    pendingMutationSummary: "none", incrementalPath: "full", inputSignature: "same"
+                )
+            }
+            refresh()
+            refresh()
+            AgentTranscriptDebugInstrumentation.configure(Sink(recorder))
+            refresh()
+            AgentTranscriptDebugInstrumentation.reset()
+            XCTAssertEqual(recorder.itemCounts, [3])
+            XCTAssertEqual(recorder.duplicates, [false, true, false])
+            XCTAssertEqual(recorder.enabledOnRelease, [true, false])
+        }
+
         func testMetricsRemainLazyUntilAHandlerIsConfigured() {
             var evaluationCount = 0
 

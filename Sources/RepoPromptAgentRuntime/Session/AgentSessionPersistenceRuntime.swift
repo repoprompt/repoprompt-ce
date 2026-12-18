@@ -86,7 +86,6 @@ package final class AgentSessionPersistenceRuntime {
     package typealias TabSession = AgentTabSession
     package typealias SessionSaveCommitToken = AgentSessionSaveCommitToken
     package typealias RequiredSavePhase = AgentSessionRequiredSavePhase
-    package typealias Saver = @MainActor (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
 
     /// Existing owner saves resolve their writer normally. A command's required write can only
     /// narrow that authority to the claim captured before any queue or preparation suspension.
@@ -153,7 +152,7 @@ package final class AgentSessionPersistenceRuntime {
     package var composition: (any AgentSessionPersistenceComposition)?
     package var presentation: Presentation?
     package var observeRetainedVisibleDrainStorage: Any?
-    package var retainDetachedFinalSaveFailure: ((_ message: String, _ writer: AgentSessionRuntimeStore.Writer) -> Void)?
+    package var retainDetachedFinalSaveFailure: (@MainActor (_ message: String, _ writer: AgentSessionRuntimeStore.Writer) -> Void)?
     private struct DetachedFinalSaveFailure {
         package let writer: AgentSessionRuntimeStore.WriterIdentity
         package let terminal: AgentRunTerminalCommitRevision
@@ -162,7 +161,7 @@ package final class AgentSessionPersistenceRuntime {
 
     private var detachedFinalSaveFailures: [UUID: DetachedFinalSaveFailure] = [:]
     package var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    package var saver: Saver = { payload, workspace, count in
+    package var saver: AgentSessionPayloadWriter.Saver = { payload, workspace, count in
         try await AgentSessionDataService.shared.saveAgentSession(
             payload,
             for: AgentSessionWorkspaceDescriptor(workspace),

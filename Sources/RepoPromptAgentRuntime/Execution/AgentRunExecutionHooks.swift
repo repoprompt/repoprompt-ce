@@ -245,7 +245,7 @@ package struct AgentRunTerminalSettlementHooks {
         AgentTabSession,
         AgentRunTerminalCommitRevision,
         AgentRunTerminalPublicationResult,
-        @escaping @MainActor () -> Bool
+        @escaping AgentDispatchCondition
     ) -> Void
 
     package init(
@@ -266,7 +266,7 @@ package struct AgentRunTerminalSettlementHooks {
             AgentTabSession,
             AgentRunTerminalCommitRevision,
             AgentRunTerminalPublicationResult,
-            @escaping @MainActor () -> Bool
+            @escaping AgentDispatchCondition
         ) -> Void = { _, _, _, _ in }
     ) {
         self.prepareTerminalPublication = prepareTerminalPublication
@@ -393,23 +393,26 @@ package struct AgentRunCoreHooks {
 #if DEBUG
     @MainActor
     private final class DebugQuietTerminalObservationDelegate: AgentRunTerminalObservationDelegate {
-        private weak var session: AgentTabSession?
+        // Keep the completion check paired with the flush even if a new attempt replaces the hooks.
+        private let flush: (@MainActor () async -> Bool)?
+        private let isComplete: AgentDispatchCondition
 
         init(session: AgentTabSession) {
-            self.session = session
+            flush = session.test_flushQuietToolObservations
+            isComplete = session.test_quietToolObservationsAreComplete
         }
 
         var canFlushQuietToolObservations: Bool {
-            session?.test_flushQuietToolObservations != nil
+            flush != nil
         }
 
         func flushQuietToolObservations() async -> Bool {
-            guard let flush = session?.test_flushQuietToolObservations else { return false }
+            guard let flush else { return false }
             return await flush()
         }
 
         func quietToolObservationsAreComplete() -> Bool {
-            session?.test_quietToolObservationsAreComplete() ?? true
+            isComplete()
         }
     }
 #endif
@@ -426,9 +429,7 @@ private final class AgentRunBoundTerminalSession: AgentRunTerminalSessionBinding
         self.hooks = hooks
         successorFence = AgentRunStartStopFence(session: session)
         #if DEBUG
-            if session.test_flushQuietToolObservations != nil {
-                terminalObservations = DebugQuietTerminalObservationDelegate(session: session)
-            }
+            terminalObservations = DebugQuietTerminalObservationDelegate(session: session)
         #endif
     }
 
