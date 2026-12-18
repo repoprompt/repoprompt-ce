@@ -85,6 +85,11 @@ enum AgentSessionHydrationRuntime {
         else { return .obsolete }
         do {
             let payload = try await dataService.preparePersistedHydration(request)
+            if let entries = payload?.persistedSession.pendingComposerQueueRecovery,
+               entries.count == 1, entries.first?.workflowID != nil, attempt.ownsBinding, !Task.isCancelled
+            {
+                await AgentWorkflowStore.shared.waitForRefresh()
+            }
             guard attempt.ownsBinding else { return .obsolete }
             // Revision drift is interpreted before cancellation/nil. A cancelled drift keeps
             // the local projection without manufacturing a terminal restoration proof.

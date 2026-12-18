@@ -5,6 +5,19 @@ import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 
+private extension MCPIndependentHostCapabilities.HostAgentManageOperation {
+    @MainActor
+    static func prepared(_ args: [String: Value]) async throws -> Self {
+        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
+              let operation = Self(rawValue: raw.lowercased())
+        else {
+            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
+        }
+        if operation == .listWorkflows { try await AgentWorkflowReference.prepareCatalog() }
+        return operation
+    }
+}
+
 extension AgentSessionRuntimeHost {
     /// Install the route's catalog independently of session startup. An activation contributes
     /// its exact root lease; two activations sharing a route can reuse the same catalog, never
@@ -193,11 +206,7 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostAgentManage(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
-              let operation = MCPIndependentHostCapabilities.HostAgentManageOperation(rawValue: raw.lowercased())
-        else {
-            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
-        }
+        let operation = try await MCPIndependentHostCapabilities.HostAgentManageOperation.prepared(args)
         guard let command = await hostInteractionCommand(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
         switch operation {
         case .listWorkflows:

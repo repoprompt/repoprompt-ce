@@ -653,6 +653,9 @@ extension GlobalSettingsStore {
 
     static func installProcessApplicationEventBridge(notificationCenter: NotificationCenter = .default) {
         applicationEventHandler = applicationEventAdapter(notificationCenter: notificationCenter)
+        // Defaults migration and identity configuration have completed. Seed the
+        // process reader before any provider can request a model off the main actor.
+        _ = GlobalSettingsStore.shared
     }
 
     private static func applicationEventAdapter(

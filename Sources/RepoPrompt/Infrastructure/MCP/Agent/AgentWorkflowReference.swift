@@ -57,6 +57,28 @@ enum AgentWorkflowReference: Equatable {
         return nil
     }
 
+    static func isPresent(in args: [String: Value]) -> Bool {
+        args["workflow_id"] != nil || args["workflow_name"] != nil
+    }
+
+    /// Join the initial catalog scan before target authorization or reservation.
+    /// This does not resolve the selector or probe a workflow's existence.
+    @MainActor
+    static func prepareCatalog() async throws {
+        await AgentWorkflowStore.shared.waitForRefresh()
+        try Task.checkCancellation()
+    }
+
+    /// agent_run has no delivery ledger and can resolve both arguments together.
+    @MainActor
+    static func resolve(args: [String: Value]) throws -> AgentWorkflowDefinition? {
+        guard let reference = try parse(args: args) else { return nil }
+        guard let workflow = reference.resolved() else {
+            throw MCPError.invalidParams(reference.notFoundMessage)
+        }
+        return workflow
+    }
+
     /// Canonical selector for an optional reference, so callers do not have to branch on `nil`.
     static func canonicalSelector(for reference: AgentWorkflowReference?) -> String {
         reference?.canonicalSelector ?? noneSelector

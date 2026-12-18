@@ -994,6 +994,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
 
     func remoteCatalog() async -> RemoteCatalogRecord {
         let store = AgentWorkflowStore.shared
+        await store.waitForRefresh()
         let workflows = Self.workflowDescriptors(
             workflows: store.allWorkflows.filter { AgentWorkflowAvailability.current($0) == .available },
             featuredWorkflowIDs: store.featuredWorkflowIDs

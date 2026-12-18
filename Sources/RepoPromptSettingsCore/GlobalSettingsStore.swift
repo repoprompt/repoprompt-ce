@@ -13,6 +13,20 @@ package protocol CodexHookApprovalSettingsProviding {
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool
 }
 
+/// Synchronous provider helpers cannot hop to MainActor. Only the store publishes
+/// here, at the same boundary as an initial load, replacement, or scalar edit.
+package final class ModelOverrideReader: Sendable {
+    private let storage = OSAllocatedUnfairLock(initialState: GlobalScalarPreferences.ModelOverrideSettingsData())
+
+    package var snapshot: GlobalScalarPreferences.ModelOverrideSettingsData {
+        storage.withLock { $0 }
+    }
+
+    fileprivate func install(_ overrides: GlobalScalarPreferences.ModelOverrideSettingsData?) {
+        storage.withLock { $0 = overrides ?? .init() }
+    }
+}
+
 // MARK: - Global Settings Store (Persistent)
 
 /// This is the single source of truth for workspace default settings.
@@ -21,7 +35,9 @@ package protocol CodexHookApprovalSettingsProviding {
 /// Windows use WindowSettingsManager to maintain local overlays.
 @MainActor
 package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding {
-    package static let shared = GlobalSettingsStore()
+    package nonisolated static let sharedModelOverrides = ModelOverrideReader()
+    package static let shared = GlobalSettingsStore(modelOverrideReader: sharedModelOverrides)
+    package nonisolated let modelOverrideReader: ModelOverrideReader
 
     /// App composition installs a synchronous adapter before settings-driven feature work.
     /// Events are emitted at the original memory/write boundary, including commit=false.
@@ -135,6 +151,9 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
     package var scalarPreferences = GlobalScalarPreferences() {
         didSet {
+            if scalarPreferences.modelOverrides != oldValue.modelOverrides {
+                modelOverrideReader.install(scalarPreferences.modelOverrides)
+            }
             let paused = automaticWakesPaused()
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
@@ -160,8 +179,10 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     package init(
         defaults: UserDefaults? = nil,
         fileStore: GlobalSettingsFileStoring = GlobalSettingsFileStore(),
+        modelOverrideReader: ModelOverrideReader? = nil,
         invalidAgentModelsProfileAssertion: @escaping (String) -> Void = { assertionFailure($0) }
     ) {
+        self.modelOverrideReader = modelOverrideReader ?? ModelOverrideReader()
         self.defaults = defaults ?? Self.defaultUserDefaults
         persistence = GlobalSettingsPersistence(fileStore: fileStore)
         self.invalidAgentModelsProfileAssertion = invalidAgentModelsProfileAssertion
@@ -2882,10 +2903,24 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
 
 /// The main actor is the sole submitter. Synchronous mutations drain the queue before
 /// accessing transaction state, preserving their write-through contracts. Deferred writes
-/// use the same transaction state. Snapshot reads are stateless and skip the queue.
+/// coalesce intermediate snapshots to the latest pending document while a disk write is in
+/// flight, using the same transaction state. Snapshot reads are stateless and skip the queue.
 private final class GlobalSettingsPersistence: @unchecked Sendable {
+    typealias SaveCompletion = @MainActor @Sendable (GlobalSettingsPersistenceBlockReason?) -> Void
+
+    private struct PendingSave {
+        let document: GlobalSettingsDocument
+        let completion: SaveCompletion
+    }
+
+    private struct PendingState {
+        var latest: PendingSave?
+        var workerScheduled = false
+    }
+
     let fileStore: GlobalSettingsFileStoring
     private let queue = DispatchQueue(label: "com.repoprompt.settings.profile-saves", qos: .userInitiated)
+    private let pendingState = OSAllocatedUnfairLock(initialState: PendingState())
 
     init(fileStore: GlobalSettingsFileStoring) {
         self.fileStore = fileStore
@@ -2894,16 +2929,43 @@ private final class GlobalSettingsPersistence: @unchecked Sendable {
     @MainActor
     func enqueueSave(
         _ document: GlobalSettingsDocument,
-        completion: @escaping @MainActor @Sendable (GlobalSettingsPersistenceBlockReason?) -> Void
+        completion: @escaping SaveCompletion
     ) {
+        let shouldSchedule = pendingState.withLock { state -> Bool in
+            // Only the newest pending ID may publish a result in completeProfileSave.
+            state.latest = PendingSave(document: document, completion: completion)
+            if state.workerScheduled {
+                return false
+            }
+            state.workerScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
         queue.async { [self] in
+            drainPendingSavesOnQueue()
+        }
+    }
+
+    private func drainPendingSavesOnQueue() {
+        while true {
+            let batch = pendingState.withLock { state -> PendingSave? in
+                guard let pending = state.latest else {
+                    state.workerScheduled = false
+                    return nil
+                }
+                state.latest = nil
+                return pending
+            }
+            guard let batch else { return }
             do {
-                try fileStore.save(document)
+                try fileStore.save(batch.document)
             } catch {
                 print("⚠️ Failed to save global settings JSON at \(fileStore.fileURL.path): \(error)")
             }
             let blockReason = fileStore.blockReason
-            DispatchQueue.main.async { completion(blockReason) }
+            DispatchQueue.main.async { [completion = batch.completion] in
+                completion(blockReason)
+            }
         }
     }
 
