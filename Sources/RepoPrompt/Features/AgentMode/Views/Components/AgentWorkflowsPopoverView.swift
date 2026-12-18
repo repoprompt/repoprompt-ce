@@ -24,10 +24,7 @@ struct AgentWorkflowsPopoverView: View {
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
     @State private var showHiddenBuiltIns = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private enum Layout {
         // Baseline (Normal preset) sizes; scaled by `fontPreset` so the popover

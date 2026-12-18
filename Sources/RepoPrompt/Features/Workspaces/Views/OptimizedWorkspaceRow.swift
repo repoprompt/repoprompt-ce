@@ -20,10 +20,7 @@ struct OptimizedWorkspaceRow: View {
     @State private var isRelocating = false
     @State private var showingDeleteConfirmation = false
     @State private var showingColorPicker = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

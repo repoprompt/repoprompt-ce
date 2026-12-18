@@ -5,7 +5,6 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var viewModel: ContentViewModel
-    @StateObject private var workspaceApprovalManager = WorkspaceApprovalManager.shared
 
     @State private var showWorkspaceSetup = false
 
@@ -30,8 +29,8 @@ struct ContentView: View {
     var body: some View {
         ContentRootShellView(
             viewModel: viewModel,
-            workspaceApprovalManager: workspaceApprovalManager,
-            showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay
+            showWorkspaceSwitchOverlay: $showWorkspaceSwitchOverlay,
+            onWorkspaceApproval: closeAllSheets
         )
         .toolbar {
             ContentViewToolbarContent(
@@ -106,27 +105,11 @@ struct ContentView: View {
                 closeAllSheets()
             }
         }
-        // Close all sheets when a workspace approval request comes in for this window
-        .onChange(of: isWorkspaceApprovalPresentedHere) { _, isPresented in
-            if isPresented {
-                closeAllSheets()
-            }
-        }
         .environmentObject(viewModel.workspaceManager)
     }
 
-    /// Mirrors the shell's presentation scope so an approval targeted at another
-    /// window does not dismiss this window's sheets.
-    private var isWorkspaceApprovalPresentedHere: Bool {
-        workspaceApprovalManager.isApprovalOverlayVisible
-            && workspaceApprovalManager.pendingRequest != nil
-            && WorkspaceApprovalPresentationPolicy.shouldPresent(
-                targetWindowID: workspaceApprovalManager.presentedTargetWindowID,
-                inWindowID: viewModel.state.windowID
-            )
-    }
-
     private func closeAllSheets() {
+        guard showWorkspaceSetup || showCreatePresetSheet || showMCPStatusSheet else { return }
         withAnimation {
             showWorkspaceSetup = false
             showCreatePresetSheet = false

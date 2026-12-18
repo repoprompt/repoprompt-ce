@@ -89,6 +89,17 @@ public final class WorkspaceApprovalManager: ObservableObject {
         Task { await broker.cancel(requestID: requestID) }
     }
 
+    /// The overlay and keyboard actions must agree on which window is blocked.
+    func presentedRequest(inWindowID windowID: Int) -> WorkspaceApprovalRequest? {
+        guard isApprovalOverlayVisible,
+              WorkspaceApprovalPresentationPolicy.shouldPresent(
+                  targetWindowID: presentedTargetWindowID,
+                  inWindowID: windowID
+              )
+        else { return nil }
+        return pendingRequest
+    }
+
     public func resolveApproval(
         requestID: UUID,
         respondingWindowID: Int,

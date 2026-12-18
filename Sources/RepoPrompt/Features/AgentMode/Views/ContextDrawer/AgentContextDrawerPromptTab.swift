@@ -12,7 +12,7 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
     let renderSnapshot: AgentContextExportRenderSnapshot
     let isSwitchBlankingSelectedFiles: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var copyStatus: CopyStatus = .idle
     @State private var fullContextCopyGeneration: UInt = 0
     @State private var showCopyError = false
@@ -64,10 +64,6 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
         PresetPresentation(id: BuiltInCopyPresets.codeReview.id, label: "Review", icon: "checklist"),
         PresetPresentation(id: BuiltInCopyPresets.manual.id, label: "Manual", icon: "slider.horizontal.3")
     ]
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     var body: some View {
         let state = makeRenderState()

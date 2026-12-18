@@ -582,12 +582,8 @@ private struct AgentSelectedFilesPopover: View {
     let onRemove: (AgentContextExportRow, AgentContextExportModel) -> Void
     let onClear: (AgentContextExportModel) -> Void
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @StateObject private var previewCoordinator = AgentSelectedFilePreviewLoadCoordinator()
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -728,11 +724,7 @@ private struct AgentSelectedFileRow: View, AgentSelectedFilePresenting {
     @State var copyTask: Task<Void, Never>?
     @State var isCopying = false
     @State private var isHovered = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var disabledRemoveExplanation: String? {
         if !row.canRemove {

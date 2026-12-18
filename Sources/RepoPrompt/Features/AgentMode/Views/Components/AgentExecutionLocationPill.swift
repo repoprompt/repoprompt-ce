@@ -54,10 +54,7 @@ struct AgentExecutionLocationPill: View {
     @State private var pendingConfirmedChoice: AgentModeViewModel.InitialStartLocation?
     @State private var pendingConfirmation: AgentModeViewModel.ExecutionLocationChangeConfirmation?
     @State private var showLocationChangeConfirmation = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var popoverWidth: CGFloat {
         AgentExecutionLocationPickerLayout.popoverWidth(for: fontPreset)

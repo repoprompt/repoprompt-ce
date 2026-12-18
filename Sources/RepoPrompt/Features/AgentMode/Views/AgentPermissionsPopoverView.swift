@@ -21,10 +21,7 @@ struct AgentPermissionsPopoverView: View {
     let windowID: Int
 
     @StateObject private var subagentVM = AgentSubagentPermissionsSettingsViewModel()
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

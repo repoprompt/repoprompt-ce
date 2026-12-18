@@ -271,10 +271,7 @@ struct AgentSessionRow: View {
         )
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var rowMinHeight: CGFloat {
         fontPreset.scaledClamped(28, min: 28, max: 38)

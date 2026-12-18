@@ -5,30 +5,22 @@ import SwiftUI
 
 struct ContentRootShellView: View {
     @ObservedObject var viewModel: ContentViewModel
-    @ObservedObject var workspaceApprovalManager: WorkspaceApprovalManager
     @Binding var showWorkspaceSwitchOverlay: Bool
+    let onWorkspaceApproval: () -> Void
     @StateObject private var agentNavigationHUD = AgentNavigationHUDViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var agentNavigationHUDCommands = AgentNavigationHUDCommandDeduplicator()
 
-    /// A workspace approval is only this window's business when it targets this
-    /// window (or targets none). The manager is a process-wide singleton, so every
-    /// consumer of its pending request must apply this same scope.
-    private var presentedWorkspaceApprovalRequest: WorkspaceApprovalRequest? {
-        guard let request = workspaceApprovalManager.pendingRequest,
-              workspaceApprovalManager.isApprovalOverlayVisible,
-              WorkspaceApprovalPresentationPolicy.shouldPresent(
-                  targetWindowID: workspaceApprovalManager.presentedTargetWindowID,
-                  inWindowID: viewModel.state.windowID
-              )
-        else { return nil }
-        return request
+    /// Read the live approval even before the leaf has rendered the overlay.
+    private var isBlockingOverlayVisible: Bool {
+        showWorkspaceSwitchOverlay || viewModel.isMCPApprovalPresentedHere
+            || WorkspaceApprovalManager.shared.presentedRequest(inWindowID: viewModel.state.windowID) != nil
     }
 
-    private var isBlockingOverlayVisible: Bool {
-        showWorkspaceSwitchOverlay
-            || viewModel.isMCPApprovalPresentedHere
-            || presentedWorkspaceApprovalRequest != nil
+    private func dismissHUDForOverlay() {
+        guard agentNavigationHUD.isPresented else { return }
+        recordHUDCommandIgnored("overlayBecameVisible")
+        animateHUD { agentNavigationHUD.dismiss() }
     }
 
     var body: some View {
@@ -77,17 +69,13 @@ struct ContentRootShellView: View {
                 .zIndex(1000)
             }
 
-            // Workspace Operation Approval Overlay
-            if let request = presentedWorkspaceApprovalRequest {
-                WorkspaceApprovalOverlayView(
-                    approvalManager: workspaceApprovalManager,
-                    request: request,
-                    respondingWindowID: viewModel.state.windowID
-                )
-                .id(request.id)
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
-                .zIndex(1001)
+            // Workspace Operation Approval Overlay (isolated leaf observer so approval
+            // ticks never invalidate the routed workspace or toolbar hierarchy).
+            WorkspaceApprovalOverlayPresenter(windowID: viewModel.state.windowID) {
+                dismissHUDForOverlay()
+                onWorkspaceApproval()
             }
+            .zIndex(1001)
         }
         .modifier(AgentRunningSessionTranscriptSheet(
             store: viewModel.state.agentModeViewModel.ui.runningSessionTranscript,
@@ -131,18 +119,19 @@ struct ContentRootShellView: View {
             agentNavigationHUD.refreshOversightRoles(from: owner)
         }
         .onReceive(NotificationCenter.default.publisher(for: .selectAgentNavigationHUDResult)) { note in
-            guard noteTargetsCurrentWindow(note), agentNavigationHUD.isPresented else { return }
+            guard noteTargetsCurrentWindow(note) else { return }
+            let blocked = isBlockingOverlayVisible
+            guard blocked || agentNavigationHUD.isPresented else { return }
+            // Consume blocked shortcuts so the caller cannot fall back to switching a tab.
             (note.userInfo?[AgentNavigationHUDNotificationUserInfoKey.handledRequest] as? AgentNavigationHUDHandledRequest)?.handled = true
-            guard let index = note.userInfo?[AgentNavigationHUDNotificationUserInfoKey.resultIndex] as? Int else { return }
+            guard !blocked, let index = note.userInfo?[AgentNavigationHUDNotificationUserInfoKey.resultIndex] as? Int else { return }
             Task {
+                guard agentNavigationHUD.isPresented, !isBlockingOverlayVisible else { return }
                 await agentNavigationHUD.selectItem(atDisplayIndex: index, currentWindow: viewModel.state)
             }
         }
-        .onChange(of: isBlockingOverlayVisible) { _, isVisible in
-            if isVisible {
-                recordHUDCommandIgnored("overlayBecameVisible")
-                animateHUD { agentNavigationHUD.dismiss() }
-            }
+        .onChange(of: showWorkspaceSwitchOverlay || viewModel.isMCPApprovalPresentedHere) { _, isVisible in
+            if isVisible { dismissHUDForOverlay() }
         }
         .onChange(of: viewModel.state.promptManager.activeComposeTabID) { _, _ in
             if agentNavigationHUD.isPresented, !agentNavigationHUD.isRouting {
@@ -237,6 +226,30 @@ private struct CodeStructureSettlementLimitNoticeBanner: View {
             )
             .accessibilityElement(children: .combine)
             .accessibilityLabel("\(notice.title). \(notice.message)")
+        }
+    }
+}
+
+struct WorkspaceApprovalOverlayPresenter: View {
+    let windowID: Int
+    let onPresented: () -> Void
+    @ObservedObject private var approvalManager = WorkspaceApprovalManager.shared
+
+    var body: some View {
+        let request = approvalManager.presentedRequest(inWindowID: windowID)
+        ZStack {
+            if let request {
+                WorkspaceApprovalOverlayView(
+                    approvalManager: approvalManager,
+                    request: request,
+                    respondingWindowID: windowID
+                )
+                .id(request.id)
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+        }
+        .onChange(of: request?.id, initial: true) { _, id in
+            if id != nil { onPresented() }
         }
     }
 }

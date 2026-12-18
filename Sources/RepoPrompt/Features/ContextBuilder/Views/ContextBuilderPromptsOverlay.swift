@@ -221,10 +221,7 @@ struct ContextBuilderPromptsOverlay: View {
 
     @State private var showPromptEditor = false
     @State private var editingPrompt: ContextBuilderPrompt?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var panelWidth: CGFloat {
         480 * fontPreset.scaleFactor
@@ -390,10 +387,7 @@ struct ContextBuilderPromptRow: View {
     @State private var isRowHovering = false
     @State private var isCopying = false
     @State private var hoveringButton: String?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         HStack {
@@ -512,10 +506,7 @@ struct ContextBuilderPromptEditor: View {
     @State private var title: String = ""
     @State private var content: String = ""
     @State private var externalUpdateTick: Int = 0
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(spacing: 16) {
@@ -602,10 +593,7 @@ struct ContextBuilderPromptsButton: View {
     @Binding var selectedPromptIDs: Set<UUID>
     @Binding var showOverlay: Bool
     @ObservedObject var storage: ContextBuilderPromptStorage = .shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var selectedCount: Int {
         // Only count IDs that still exist in storage

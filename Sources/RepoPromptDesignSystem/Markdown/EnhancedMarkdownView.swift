@@ -17,10 +17,7 @@ struct EnhancedMarkdownView: View {
     let isFinalized: Bool
     let allowTextSelection: Bool
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @State private var attributedString: NSAttributedString?
     @State private var renderTask: Task<Void, Never>?
@@ -33,7 +30,7 @@ struct EnhancedMarkdownView: View {
             .onChange(of: text) { _, _ in
                 generateAttributedString()
             }
-            .onChange(of: fontScale.preset) { _, _ in
+            .onChange(of: fontPreset) { _, _ in
                 generateAttributedString()
             }
     }
@@ -881,10 +878,10 @@ struct EnhancedCodeBlock: View {
     @State private var highlightedCode: NSAttributedString?
     @State private var isCopyHovering = false
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
     private var scaledCodeFontSize: CGFloat {
         let baseFontSize: CGFloat = 12.0
-        return baseFontSize * fontScale.preset.scaleFactor
+        return baseFontSize * fontPreset.scaleFactor
     }
 
     // NEW: extract the copy button so it can be reused in overlay
@@ -923,7 +920,7 @@ struct EnhancedCodeBlock: View {
             .onChange(of: code) { _, _ in
                 if isFinalized { generateHighlightedCode() }
             }
-            .onChange(of: fontScale.preset) { _, _ in
+            .onChange(of: fontPreset) { _, _ in
                 if isFinalized { generateHighlightedCode() }
             }
     }

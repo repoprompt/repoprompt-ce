@@ -6,10 +6,7 @@ import SwiftUI
 
 struct ToolMarkdownExpandedContent: View {
     let item: AgentChatItem
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var maxHeight: CGFloat {
         fontPreset.scaledClamped(200, max: 320)
@@ -43,11 +40,11 @@ struct ToolMarkdownExpandedContent: View {
 struct ToolScrollableMarkdownTextView: View {
     let text: String
     let maxHeight: CGFloat
-    @ObservedObject private var fontScale = FontScaleManager.shared
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Use the codeFont size (rawValue - 2) for a tighter fit in tool cards
     private var fontSize: Double {
-        max(Double(fontScale.preset.rawValue) - 2, 9)
+        max(Double(fontPreset.rawValue) - 2, 9)
     }
 
     var textKitView: TextKitView {

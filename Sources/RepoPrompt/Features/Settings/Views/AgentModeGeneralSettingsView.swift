@@ -88,11 +88,7 @@ struct AgentModeGeneralSettingsView: View {
     // Observes GlobalSettingsStore so the workflow summary reflects cleanup-guidance
     // changes made on the Agent Workflows page or through the `app_settings` MCP tool.
     @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var currentSubagentPolicy: AgentSubagentPermissionPolicy {
         _ = subagentPolicyRevision

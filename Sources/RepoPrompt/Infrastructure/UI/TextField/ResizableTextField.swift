@@ -464,10 +464,7 @@ struct ResizableTextField: View {
         presetIndex(forVisibleLineFragmentCount: lineFragmentCount, preset: .normal)
     }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     @FocusState private var isFocused: Bool
     @State private var currentHeightPresetIndex: Int = 0
@@ -555,10 +552,7 @@ struct CustomTextField: NSViewRepresentable {
     /// Callback for height changes
     var onHeightChange: (CGFloat) -> Void = { _ in }
 
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     static func shouldApplyTextSynchronization(
         isFirstResponder: Bool,

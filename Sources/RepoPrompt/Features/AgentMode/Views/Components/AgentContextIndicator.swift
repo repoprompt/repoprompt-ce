@@ -13,10 +13,7 @@ struct AgentContextIndicator: View {
     let sourceLabel: String?
     let awaitingPostCompactionUsage: Bool
     let style: Style
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     init(contextUsage: AgentContextUsage?, style: Style = .compact) {
         contextWindowTokens = contextUsage?.modelContextWindow

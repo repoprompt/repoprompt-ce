@@ -172,10 +172,7 @@ class VersionManager: ObservableObject {
 
 struct VersionPopupView: View {
     @Binding var isPresented: Bool
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 15) { // Adjusted spacing
@@ -228,10 +225,7 @@ struct VersionPopupView: View {
 struct WelcomeView: View {
     @Binding var isPresented: Bool
     @ObservedObject var versionManager: VersionManager
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {

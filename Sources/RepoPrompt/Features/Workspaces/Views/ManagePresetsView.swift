@@ -37,10 +37,7 @@ struct ManagePresetsView: View {
     @State private var presetBeingRenamed: WorkspacePreset?
     @State private var renameField: String = ""
     @State private var refreshTrigger = UUID()
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     /// Get the current workspace from workspaceManager to ensure we have the latest data
     private var currentWorkspace: WorkspaceModel? {

@@ -90,11 +90,7 @@ struct AgentContextSelectedFileCard: View, AgentSelectedFilePresenting {
     @State var copyTask: Task<Void, Never>?
     @State var isCopying = false
     @State private var isHovered = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var disabledRemoveExplanation: String? {
         if !row.canRemove {

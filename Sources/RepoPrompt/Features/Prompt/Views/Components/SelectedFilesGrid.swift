@@ -45,10 +45,7 @@ struct SelectedFilesGrid: View {
 
     @State private var activeTab: Tab = .files
     @State private var hoveredTab: Tab?
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private enum Tab {
         case files
@@ -250,10 +247,7 @@ private struct PromptFileTagRow: View {
     @State private var hoveringPreview = false
     @State private var hoveringCopy = false
     @State private var hoveringRemove = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     private var accentColor: Color {
         kind.accentColor

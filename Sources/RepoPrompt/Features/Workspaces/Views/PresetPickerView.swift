@@ -2,13 +2,10 @@ import RepoPromptDesignSystem
 import SwiftUI
 
 struct PresetPickerView: View {
-    @StateObject var workspaceManager: WorkspaceManagerViewModel
+    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
     @Binding var isPresented: Bool
     @State private var newPresetName = ""
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         // Safely unwrap the currently-active workspace from the manager

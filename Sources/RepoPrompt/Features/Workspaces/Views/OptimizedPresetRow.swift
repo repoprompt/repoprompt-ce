@@ -13,10 +13,7 @@ struct OptimizedPresetRow: View {
     let onSwitch: () -> Void
     let onRename: () -> Void
     let onDelete: () -> Void
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -87,10 +84,7 @@ struct OptimizedPresetRow: View {
 struct PresetFileListPreview: View {
     let filePaths: [String]
     private let maxFiles = 3
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
+    @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
     var body: some View {
         if !filePaths.isEmpty {
