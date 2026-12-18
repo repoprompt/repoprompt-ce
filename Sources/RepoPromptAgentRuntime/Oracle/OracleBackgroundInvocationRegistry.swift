@@ -705,11 +705,11 @@ package final class OracleBackgroundInvocationRegistry {
     /// registry ownership of the worker, exact-query cleanup and composition remains intact.
     package nonisolated static func awaitDrain(_ drain: Task<Void, Never>, timeout: TimeInterval) async -> Bool {
         let signal = AgentSessionLinkStopSignal<Bool>()
-        let timer = Task.detached(priority: .utility) {
+        let timer = Task {
             do { try await Task.sleep(for: .seconds(max(0, timeout))) } catch { return }
             signal.finish(false)
         }
-        Task.detached(priority: .utility) {
+        Task {
             await drain.value
             signal.finish(true)
         }

@@ -271,25 +271,28 @@ package struct WorkspaceReadableFileService {
                 return .folder(displayPath: displayPath)
             }
 
-            if let externalFolderPath = resolveAlwaysReadableExternalFolderDisplayPath(path) {
-                return .folder(displayPath: externalFolderPath)
-            }
-            guard path.hasPrefix("/") else { return .noCandidate }
-            return resolveAlwaysReadableExternalFile(atAbsolutePath: path).map(WorkspaceReadableFileResolution.external)
-                ?? .noCandidate
+            return try await resolveExternalPath(path)
         }
     }
 
-    func resolveAlwaysReadableExternalFolderDisplayPath(_ userPath: String) -> String? {
-        let normalized = normalizedInput(userPath)
-        guard normalized.hasPrefix("/"), isAlwaysReadableExternalPath(normalized) else { return nil }
-        let absolutePath = normalizedAlwaysReadableAbsolutePath(for: normalized)
-        guard isAlwaysReadableExternalPath(absolutePath) else { return nil }
+    /// File and folder fallback share one canonicalization and type lookup. A later read
+    /// still validates the opened descriptor against the allowed directories.
+    @concurrent
+    private func resolveExternalPath(_ path: String) async throws -> WorkspaceReadableFileResolution {
+        try Task.checkCancellation()
+        let normalized = normalizedInput(path)
+        guard normalized.hasPrefix("/"), isAlwaysReadableExternalPath(normalized) else { return .noCandidate }
+        let absolutePath = Self.canonicalizedExternalReadPath(normalized)
+        guard isAlwaysReadableExternalPath(absolutePath) else { return .noCandidate }
         var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: absolutePath, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return nil
+        guard FileManager.default.fileExists(atPath: absolutePath, isDirectory: &isDirectory) else {
+            return .noCandidate
         }
-        return displayPath(forExternalPath: absolutePath)
+        try Task.checkCancellation()
+        let displayPath = displayPath(forExternalPath: absolutePath)
+        if isDirectory.boolValue { return .folder(displayPath: displayPath) }
+        guard path.hasPrefix("/") else { return .noCandidate }
+        return .external(WorkspaceExternalReadableFile(absolutePath: absolutePath, displayPath: displayPath))
     }
 
     package func displayPath(forExternalPath userPath: String) -> String {
@@ -398,20 +401,6 @@ package struct WorkspaceReadableFileService {
         }
     }
 
-    func resolveAlwaysReadableExternalFile(atAbsolutePath path: String) -> WorkspaceExternalReadableFile? {
-        guard isAlwaysReadableExternalPath(path) else { return nil }
-        let absolutePath = normalizedAlwaysReadableAbsolutePath(for: path)
-        guard isAlwaysReadableExternalPath(absolutePath) else { return nil }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: absolutePath, isDirectory: &isDirectory), !isDirectory.boolValue else {
-            return nil
-        }
-        return WorkspaceExternalReadableFile(
-            absolutePath: absolutePath,
-            displayPath: displayPath(forExternalPath: absolutePath)
-        )
-    }
-
     private static func canonicalizedExternalReadPath(_ path: String) -> String {
         AgentSupportDirectoryCatalog.normalizedPath(
             for: URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
@@ -435,16 +424,6 @@ package struct WorkspaceReadableFileService {
         #else
             throw FileSystemError.failedToReadFile
         #endif
-    }
-
-    private func normalizedAlwaysReadableAbsolutePath(for path: String) -> String {
-        let normalized = AgentSupportDirectoryCatalog.normalizedPath(for: path)
-        if FileManager.default.fileExists(atPath: normalized) {
-            return AgentSupportDirectoryCatalog.normalizedPath(
-                for: URL(fileURLWithPath: normalized).resolvingSymlinksInPath().standardizedFileURL.path
-            )
-        }
-        return normalized
     }
 
     private func normalizedInput(_ path: String) -> String {

@@ -187,7 +187,7 @@ package struct AgentContextWindowCapacity: Codable, Equatable {
 }
 
 /// Persisted agent mode session containing the chat transcript and configuration
-package struct AgentSession: Codable, Identifiable {
+package struct AgentSession: Codable, Identifiable, Equatable {
     // 9 adds the granular observer-session Auto-wake target UUID set.
     //
     // Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and

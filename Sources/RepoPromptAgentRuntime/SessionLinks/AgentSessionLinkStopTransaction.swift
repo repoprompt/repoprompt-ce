@@ -79,7 +79,7 @@ package enum AgentSessionLinkStopAdmission: Equatable {
 
 /// App-owned completion signal. A timed-out MCP waiter never cancels the cleanup task.
 /// Lock-backed so callers and timeout timers can finish or await off `@MainActor`.
-package final class AgentSessionLinkStopSignal<Value>: @unchecked Sendable {
+package final class AgentSessionLinkStopSignal<Value: Sendable>: Sendable {
     private struct State {
         var result: Value?
         var continuations: [CheckedContinuation<Value, Never>] = []
@@ -103,10 +103,7 @@ package final class AgentSessionLinkStopSignal<Value>: @unchecked Sendable {
     }
 
     package func value() async -> Value {
-        if let existing = state.withLock({ $0.result }) {
-            return existing
-        }
-        return await withCheckedContinuation { continuation in
+        await withCheckedContinuation { continuation in
             let immediate: Value? = state.withLock { state in
                 if let existing = state.result {
                     return existing

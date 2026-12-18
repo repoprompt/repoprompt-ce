@@ -64,21 +64,20 @@ package enum AgentSessionSaveRuntime {
     package static func prepare(
         payload: AgentSession, session: AgentTabSession,
         creation: AgentSessionCreationSave?
-    ) throws -> PreparedWrite {
+    ) async throws -> PreparedWrite {
         guard let binding = session.currentRestorationBindingToken,
               payload.id == binding.bindingIdentity.sessionID,
               payload.composeTabID == session.tabID,
               payload.workspaceID == binding.bindingIdentity.workspaceID,
               payload.workspaceID != nil
         else { throw PreparationFailure(message: "The payload does not match the session's exact storage binding.") }
+        let sourceRevision = session.sourceItemsRevision
+        let mutationGeneration = session.persistenceMutationGeneration
+        let requestGeneration = session.saveRequestGeneration
         let stamp: Data?
         switch creation {
-        case let .configured(handle):
-            let candidate = try AgentSessionPayloadBuilder.creationConfigurationStamp(for: payload)
-            guard session.markCreationReady(handle, configurationStamp: candidate) else {
-                throw PreparationFailure(message: "Initial session configuration changed after it was prepared. Create a new session instead of retrying this save.")
-            }
-            stamp = candidate
+        case .configured:
+            stamp = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: payload)
         case .recovery:
             guard payload.pendingHandoffExecutionLocationFailure != nil else {
                 throw PreparationFailure(message: "An incomplete session can only save an explicitly blocked recovery payload.")
@@ -90,45 +89,9 @@ package enum AgentSessionSaveRuntime {
         return PreparedWrite(
             payload: payload, creation: creation, configurationStamp: stamp,
             sessionIdentity: ObjectIdentifier(session), binding: binding,
-            sourceItemsRevision: session.sourceItemsRevision,
-            persistenceMutationGeneration: session.persistenceMutationGeneration,
-            saveRequestGeneration: session.saveRequestGeneration
-        )
-    }
-
-    /// Async counterpart to `prepare(payload:session:creation:)` that computes the configured
-    /// creation stamp off `@MainActor` while re-validating binding and revision currency afterward.
-    package static func prepareAsync(
-        payload: AgentSession, session: AgentTabSession,
-        creation: AgentSessionCreationSave?
-    ) async throws -> PreparedWrite {
-        guard case let .configured(handle) = creation else {
-            return try prepare(payload: payload, session: session, creation: creation)
-        }
-        guard let binding = session.currentRestorationBindingToken,
-              payload.id == binding.bindingIdentity.sessionID,
-              payload.composeTabID == session.tabID,
-              payload.workspaceID == binding.bindingIdentity.workspaceID,
-              payload.workspaceID != nil
-        else { throw PreparationFailure(message: "The payload does not match the session's exact storage binding.") }
-        let capturedSourceItemsRevision = session.sourceItemsRevision
-        let capturedPersistenceMutationGeneration = session.persistenceMutationGeneration
-        let capturedSaveRequestGeneration = session.saveRequestGeneration
-        let candidate = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: payload)
-        guard session.currentRestorationBindingToken == binding,
-              session.sourceItemsRevision == capturedSourceItemsRevision,
-              session.persistenceMutationGeneration == capturedPersistenceMutationGeneration,
-              session.saveRequestGeneration == capturedSaveRequestGeneration
-        else { throw PreparationFailure(message: "The session changed while its initial configuration stamp was being prepared.") }
-        guard session.markCreationReady(handle, configurationStamp: candidate) else {
-            throw PreparationFailure(message: "Initial session configuration changed after it was prepared. Create a new session instead of retrying this save.")
-        }
-        return PreparedWrite(
-            payload: payload, creation: creation, configurationStamp: candidate,
-            sessionIdentity: ObjectIdentifier(session), binding: binding,
-            sourceItemsRevision: capturedSourceItemsRevision,
-            persistenceMutationGeneration: capturedPersistenceMutationGeneration,
-            saveRequestGeneration: capturedSaveRequestGeneration
+            sourceItemsRevision: sourceRevision,
+            persistenceMutationGeneration: mutationGeneration,
+            saveRequestGeneration: requestGeneration
         )
     }
 
@@ -156,7 +119,19 @@ package enum AgentSessionSaveRuntime {
         let outcome = try await AgentSessionPayloadWriter.write(
             payload, workspace: workspace, canonicalItemCount: canonicalItemCount,
             writer: writer, token: token, creationHandle: prepared.creation?.handle,
-            storageIsCurrent: storageIsCurrent, observingPhase: observingPhase, saver: saver
+            storageIsCurrent: storageIsCurrent,
+            prepareForWrite: {
+                // Hashing does not grant a retry handle. Seal only after the writer,
+                // captured revision and storage placement have all been revalidated.
+                guard case let .configured(handle) = prepared.creation else { return }
+                guard let stamp = prepared.configurationStamp,
+                      AgentSessionPayloadBuilder.creationConfigurationMatches(prepared.payload, session: session, name: currentName()),
+                      session.markCreationReady(handle, configurationStamp: stamp)
+                else {
+                    throw PreparationFailure(message: "Initial session configuration changed after it was prepared. Create a new session instead of retrying this save.")
+                }
+            },
+            observingPhase: observingPhase, saver: saver
         )
         switch outcome {
         case .rejectedBeforeWrite:
@@ -166,20 +141,13 @@ package enum AgentSessionSaveRuntime {
         case let .written(fileURL):
             payload.fileURL = fileURL
         }
-        let binding = AgentSessionRestorationBindingToken(
-            bindingIdentity: token.binding,
-            bindingTransitionGeneration: token.bindingTransitionGeneration
-        )
+        let binding = prepared.binding
+        guard writer.isCurrent, token.matches(session, creationHandle: prepared.creation?.handle) else {
+            return .deferred("The session binding changed after persistence committed.", requestFreshSave: true)
+        }
         var acknowledgedCreation = false
         if case let .configured(handle) = prepared.creation, let stamp = prepared.configurationStamp {
-            var current = payload
-            AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: currentName(), payload: &current)
-            let refreshedStamp = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: current)
-            guard session.currentRestorationBindingToken == binding,
-                  session.sourceItemsRevision == token.sourceItemsRevision,
-                  session.persistenceMutationGeneration == token.persistenceMutationGeneration,
-                  session.saveRequestGeneration == token.saveRequestGeneration,
-                  refreshedStamp == stamp,
+            guard AgentSessionPayloadBuilder.creationConfigurationMatches(payload, session: session, name: currentName()),
                   session.acknowledgeConfiguredCreationSave(handle, configurationStamp: stamp)
             else {
                 return .deferred("The prepared session configuration changed while its initial payload was saving.", requestFreshSave: false)

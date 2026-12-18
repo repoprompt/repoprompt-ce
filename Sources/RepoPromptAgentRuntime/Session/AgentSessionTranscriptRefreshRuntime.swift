@@ -21,6 +21,30 @@ package enum AgentSessionTranscriptRefreshRuntime {
         package let shouldRefreshPresentation: Bool
     }
 
+    /// Only immutable values cross the actor boundary. Keep session membership, binding and
+    /// publication with the original writer. The same calculation also handles synchronous saves.
+    private struct SaveInput {
+        let state: AgentDerivedTranscriptSyncState
+        let items: [AgentChatItem]
+        let transcript: AgentTranscript
+        let viewport: AgentTranscriptViewportState
+        let mutationGeneration: UInt64
+        let transcriptRevision: UInt64
+        let active: Bool
+        let cached: Bool
+        let previous: AgentBuiltTranscriptPresentation?
+        let inputs: AgentSessionLinkRetainedLocalInputIndex
+        let ephemeral: AgentEphemeralToolResultPayloadStore
+        let compressedHistoryRevealed: Bool
+        let quiet: AgentRunQuietDisplayCandidate?
+    }
+
+    private struct SaveResult {
+        let snapshot: AgentPersistableTranscriptSnapshot
+        let presentation: AgentBuiltTranscriptPresentation?
+        let reconciledItems: [AgentChatItem]?
+    }
+
     package static func prepareSave(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,
@@ -28,168 +52,71 @@ package enum AgentSessionTranscriptRefreshRuntime {
         diagnosticPresentationID: @autoclosure () -> String,
         didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
     ) -> SavePreparation {
-        let tabID = session.tabID
-        var workingItemsSnapshot = session.items
-        var shouldRefreshAfterPreparation = false
-        let existingTranscript = session.transcript
-        let previousBaseProjection = session.baseTranscriptProjection
-        let previousProjection = session.transcriptProjection
-        let previousProjectionProtection = session.transcriptProjectionProtection
-        if !session.runState.isActive {
-            let repairedCount = AgentTranscriptIO.finalizePendingToolCalls(
-                in: &workingItemsSnapshot,
-                terminalState: session.runState,
-                includeExplicitRepoPromptToolCalls: session.selectedAgent == .codexExec || session.selectedAgent.acpProviderID != nil,
-                nonToolBoundary: Self.pendingToolFinalizationNonToolBoundary
-            )
-            if repairedCount > 0 {
-                session.setItemsSilentlyForPendingToolFinalizationRepair(workingItemsSnapshot)
-                session.isDirty = true
-                refreshDerivedTranscriptState(for: session, reason: .saveSession)
-                didRefreshDerivedState(session)
-                #if DEBUG
-                    perfRecorder.increment("save.session.localPendingToolRepair", tabID: tabID)
-                    perfRecorder.event(
-                        "save.session.localPendingToolRepair",
-                        tabID: tabID,
-                        fields: [
-                            "activeOwned": String(isActiveOwnedForSave),
-                            "repairedCount": String(repairedCount)
-                        ]
-                    )
-                #endif
-            }
-        }
-        var projectionProtection = transcriptProjectionProtection(
-            for: session,
-            transcript: session.transcript
+        let input = captureSaveInput(
+            for: session, isActiveOwnedForSave: isActiveOwnedForSave, perfRecorder: perfRecorder,
+            didRefreshDerivedState: didRefreshDerivedState
         )
-        let importPolicy = AgentTranscriptImportPolicy.liveSession(
-            hidePendingQuestionToolCall: session.hasPendingQuestionUI
+        return applySaveResult(
+            buildSaveResult(input), input: input, to: session, perfRecorder: perfRecorder, diagnosticPresentationID: diagnosticPresentationID
         )
-        if !isActiveOwnedForSave,
-           session.derivedTranscriptRefreshTask != nil || session.pendingDerivedTranscriptRefreshReason != nil
-        {
-            let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
-            refreshDerivedTranscriptState(for: session, reason: scheduledReason)
-            didRefreshDerivedState(session)
-            projectionProtection = transcriptProjectionProtection(
-                for: session,
-                transcript: session.transcript
-            )
-        }
-        let canReusePresentation = !shouldRefreshAfterPreparation
-            && canReuseDerivedTranscriptForSave(
-                for: session,
-                projectionProtection: projectionProtection
-            )
-        let builtPresentation: AgentBuiltTranscriptPresentation?
-        let persistableSnapshot: AgentPersistableTranscriptSnapshot
-        if canReusePresentation {
-            let reusedPresentation = builtTranscriptPresentationSnapshot(for: session)
-            builtPresentation = reusedPresentation
-            persistableSnapshot = AgentPersistableTranscriptSnapshot(
-                transcript: reusedPresentation.transcript,
-                projectionCounts: reusedPresentation.projectionCounts,
-                canonicalVisibleRowCount: reusedPresentation.canonicalVisibleRowCount,
-                lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: reusedPresentation.transcript)
-                    ?? AgentTranscriptIO.lastUserInteractionDate(in: workingItemsSnapshot)
-            )
-        } else if isActiveOwnedForSave {
-            let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                existingTranscript: existingTranscript,
-                workingItems: workingItemsSnapshot,
-                terminalState: session.runState,
-                nextSequenceIndex: session.nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
-            )
-            let appliedPresentation = applyTranscriptPresentation(
-                transcriptSnapshot,
-                sourceItems: workingItemsSnapshot,
-                to: session
-            )
-            builtPresentation = appliedPresentation
-            persistableSnapshot = AgentPersistableTranscriptSnapshot(
-                transcript: appliedPresentation.transcript,
-                projectionCounts: appliedPresentation.projectionCounts,
-                canonicalVisibleRowCount: appliedPresentation.canonicalVisibleRowCount,
-                lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: appliedPresentation.transcript)
-                    ?? AgentTranscriptIO.lastUserInteractionDate(in: workingItemsSnapshot)
-            )
-        } else {
-            builtPresentation = nil
-            persistableSnapshot = persistableTranscriptSnapshot(
-                for: session,
-                workingItems: workingItemsSnapshot,
-                existingTranscript: existingTranscript,
-                importPolicy: importPolicy,
-                projectionProtection: projectionProtection
-            )
-            #if DEBUG
-                perfRecorder.increment("save.session.persistenceOnlySnapshot", tabID: tabID)
-                perfRecorder.event(
-                    "save.session.persistenceOnlySnapshot",
-                    tabID: tabID,
-                    fields: [
-                        "currentTabID": diagnosticPresentationID(),
-                        "sourceItemsRevision": String(session.sourceItemsRevision)
-                    ]
-                )
-            #endif
-        }
-        let presentationChanged = isActiveOwnedForSave && !canReusePresentation && builtPresentation != nil && (
-            session.transcript != existingTranscript
-                || session.baseTranscriptProjection != previousBaseProjection
-                || session.transcriptProjection != previousProjection
-                || session.transcriptProjectionProtection != previousProjectionProtection
-        )
-        if isActiveOwnedForSave, let builtPresentation {
-            let shouldReconcileWorkingItems = session.items == workingItemsSnapshot
-                && (
-                    AgentTranscriptIO.containsExcludedLegacyItems(workingItemsSnapshot, policy: importPolicy)
-                        || AgentTranscriptIO.fullDetailTurnEnvelopeChanged(
-                            from: existingTranscript,
-                            to: builtPresentation.transcript
-                        )
-                        || (!canReusePresentation && builtPresentation.sanitizedActivityCount > 0)
-                )
-            if shouldReconcileWorkingItems {
-                let trimmedWorkingItems = AgentTranscriptIO.workingSourceItems(
-                    from: builtPresentation.transcript, preservingLiveInputFrom: workingItemsSnapshot
-                )
-                if trimmedWorkingItems != session.items {
-                    session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
-                    markDerivedTranscriptSynchronized(
-                        for: session,
-                        projectionProtection: builtPresentation.projectionProtection
-                    )
-                    workingItemsSnapshot = trimmedWorkingItems
-                    shouldRefreshAfterPreparation = true
-                }
-            } else if session.items != workingItemsSnapshot {
-                workingItemsSnapshot = session.items
-            }
-        } else if session.items != workingItemsSnapshot {
-            workingItemsSnapshot = session.items
-        }
-        if presentationChanged {
-            shouldRefreshAfterPreparation = true
-        }
-        return SavePreparation(snapshot: persistableSnapshot, shouldRefreshPresentation: shouldRefreshAfterPreparation)
     }
 
-    /// Async counterpart to `prepareSave` that runs expensive transcript compaction, sanitization,
-    /// and projection rebuilds off `@MainActor` when cached derived state cannot be reused.
-    /// Re-validates session revisions after the await and falls back to synchronous `prepareSave`
-    /// if the session mutated concurrently.
     package static func prepareSaveAsync(
+        for session: AgentTabSession,
+        isActiveOwnedForSave: () -> Bool,
+        perfRecorder: any AgentModePerfRecording,
+        diagnosticPresentationID: () -> String,
+        admissionIsCurrent: () -> Bool,
+        didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
+    ) async -> SavePreparation? {
+        let binding = session.currentRestorationBindingToken
+        let input = captureSaveInput(
+            for: session, isActiveOwnedForSave: isActiveOwnedForSave(), perfRecorder: perfRecorder,
+            didRefreshDerivedState: didRefreshDerivedState
+        )
+        let result: SaveResult
+        if input.cached {
+            result = buildSaveResult(input)
+        } else {
+            result = await buildSaveResultOffMain(input)
+            // Never install a computed projection, trim source rows or run a fallback for
+            // an owner that lost admission while compaction was in flight.
+            guard admissionIsCurrent(), session.currentRestorationBindingToken == binding else { return nil }
+            let active = isActiveOwnedForSave()
+            guard active == input.active, matchesSaveInput(input, session: session) else {
+                // An admitted save must still complete if the stream advanced or the user
+                // scrolled. Take one fresh, atomic snapshot instead of chasing a moving target.
+                return prepareSave(
+                    for: session, isActiveOwnedForSave: active, perfRecorder: perfRecorder,
+                    diagnosticPresentationID: diagnosticPresentationID(), didRefreshDerivedState: didRefreshDerivedState
+                )
+            }
+        }
+        return applySaveResult(result, input: input, to: session, perfRecorder: perfRecorder, diagnosticPresentationID: diagnosticPresentationID)
+    }
+
+    private static func matchesSaveInput(_ input: SaveInput, session: AgentTabSession) -> Bool {
+        let protection = transcriptProjectionProtection(for: session)
+        guard session.persistenceMutationGeneration == input.mutationGeneration,
+              AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: protection) == input.state,
+              session.transcriptViewportState == input.viewport,
+              session.remoteTranscriptMutationRevision == input.transcriptRevision,
+              session.items == input.items
+        else { return false }
+        guard input.active else { return true }
+        return session.isCompressedHistoryRevealed == input.compressedHistoryRevealed
+            && session.quietDisplayCandidate == input.quiet
+            && session.localInputIndex.epoch == input.inputs.epoch
+            && session.localInputIndex.revision == input.inputs.revision
+            && session.ephemeralToolResultPayloads == input.ephemeral
+    }
+
+    private static func captureSaveInput(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,
         perfRecorder: any AgentModePerfRecording,
-        diagnosticPresentationID: () -> String,
-        didRefreshDerivedState: (AgentTabSession) -> Void = { _ in }
-    ) async -> SavePreparation {
+        didRefreshDerivedState: (AgentTabSession) -> Void
+    ) -> SaveInput {
         let tabID = session.tabID
         var workingItemsSnapshot = session.items
         if !session.runState.isActive {
@@ -217,207 +144,115 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 #endif
             }
         }
-        var projectionProtection = transcriptProjectionProtection(
-            for: session,
-            transcript: session.transcript
-        )
         if !isActiveOwnedForSave,
            session.derivedTranscriptRefreshTask != nil || session.pendingDerivedTranscriptRefreshReason != nil
         {
-            let scheduledReason = session.pendingDerivedTranscriptRefreshReason ?? .liveMutation
-            refreshDerivedTranscriptState(for: session, reason: scheduledReason)
+            refreshDerivedTranscriptState(for: session, reason: session.pendingDerivedTranscriptRefreshReason ?? .liveMutation)
             didRefreshDerivedState(session)
-            projectionProtection = transcriptProjectionProtection(
-                for: session,
-                transcript: session.transcript
-            )
         }
-        if canReuseDerivedTranscriptForSave(for: session, projectionProtection: projectionProtection) {
-            return prepareSave(
-                for: session,
-                isActiveOwnedForSave: isActiveOwnedForSave,
-                perfRecorder: perfRecorder,
-                diagnosticPresentationID: diagnosticPresentationID(),
-                didRefreshDerivedState: didRefreshDerivedState
-            )
-        }
-
-        let capturedSourceItemsRevision = session.sourceItemsRevision
-        let capturedPersistenceMutationGeneration = session.persistenceMutationGeneration
-        let capturedRunState = session.runState
-        let capturedNextSequenceIndex = session.nextSequenceIndex
-        let capturedHasPendingQuestionUI = session.hasPendingQuestionUI
-        let capturedSelectedAgent = session.selectedAgent
-        let existingTranscript = session.transcript
-        let importPolicy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: capturedHasPendingQuestionUI)
-
-        if !isActiveOwnedForSave {
-            let capturedItems = workingItemsSnapshot
-            let capturedProtection = projectionProtection
-            let persistableSnapshot = await Self.buildPersistableTranscriptSnapshotOffMain(
-                workingItems: capturedItems,
-                existingTranscript: existingTranscript,
-                terminalState: capturedRunState,
-                nextSequenceIndex: capturedNextSequenceIndex,
-                importPolicy: importPolicy,
-                projectionProtection: capturedProtection
-            )
-            guard session.sourceItemsRevision == capturedSourceItemsRevision,
-                  session.persistenceMutationGeneration == capturedPersistenceMutationGeneration,
-                  session.runState == capturedRunState,
-                  session.hasPendingQuestionUI == capturedHasPendingQuestionUI,
-                  session.transcript == existingTranscript
-            else {
-                return prepareSave(
-                    for: session,
-                    isActiveOwnedForSave: isActiveOwnedForSave,
-                    perfRecorder: perfRecorder,
-                    diagnosticPresentationID: diagnosticPresentationID(),
-                    didRefreshDerivedState: didRefreshDerivedState
-                )
-            }
-            #if DEBUG
-                perfRecorder.increment("save.session.persistenceOnlySnapshot", tabID: tabID)
-                perfRecorder.event(
-                    "save.session.persistenceOnlySnapshot",
-                    tabID: tabID,
-                    fields: [
-                        "currentTabID": diagnosticPresentationID(),
-                        "sourceItemsRevision": String(session.sourceItemsRevision)
-                    ]
-                )
-            #endif
-            return SavePreparation(snapshot: persistableSnapshot, shouldRefreshPresentation: false)
-        }
-
-        let previousBaseProjection = session.baseTranscriptProjection
-        let previousProjection = session.transcriptProjection
-        let previousTurnProjectionCaches = session.turnProjectionCaches
-        let previousProjectionProtection = session.transcriptProjectionProtection
-        let previousPerformanceSnapshot = session.transcriptPerformanceSnapshot
-        let trackedLocalInputIDs = Set(session.localInputIndex.records.map(\.itemID))
-        let isCompressedHistoryRevealed = session.isCompressedHistoryRevealed
-        let quietDisplayCandidate = session.quietDisplayCandidate
-        let ephemeralPayloads = session.ephemeralToolResultPayloadByItemID
-        let ephemeralRevisions = session.ephemeralToolResultPayloadRevisionByItemID
-        let capturedItems = workingItemsSnapshot
-        let capturedProtection = projectionProtection
-
-        let computed = await Task.detached(priority: .userInitiated) { () -> (
-            presentation: AgentBuiltTranscriptPresentation,
-            snapshot: AgentPersistableTranscriptSnapshot,
-            reconciledWorkingItems: [AgentChatItem]?
-        ) in
-            let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                existingTranscript: existingTranscript,
-                workingItems: capturedItems,
-                terminalState: capturedRunState,
-                nextSequenceIndex: capturedNextSequenceIndex,
-                policy: importPolicy,
-                protection: capturedProtection
-            )
-            let builtPresentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
-                from: transcriptSnapshot,
-                sourceItems: capturedItems,
-                precomputedEphemeralPayloadByItemID: ephemeralPayloads,
-                precomputedEphemeralPayloadRevisionByItemID: ephemeralRevisions,
-                selectedAgent: capturedSelectedAgent,
-                previousPerformanceSnapshot: previousPerformanceSnapshot,
-                trackedLocalInputIDs: trackedLocalInputIDs,
-                previousSanitizedTranscript: existingTranscript,
-                previousBaseProjection: previousBaseProjection,
-                previousTurnProjectionCaches: previousTurnProjectionCaches,
-                previousProjectionProtection: previousProjectionProtection,
-                projectionProtection: capturedProtection,
-                isCompressedHistoryRevealed: isCompressedHistoryRevealed,
-                isColdLoad: false,
-                quietDisplayCandidate: quietDisplayCandidate
-            )
-            let snapshot = AgentPersistableTranscriptSnapshot(
-                transcript: builtPresentation.transcript,
-                projectionCounts: builtPresentation.projectionCounts,
-                canonicalVisibleRowCount: builtPresentation.canonicalVisibleRowCount,
-                lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: builtPresentation.transcript)
-                    ?? AgentTranscriptIO.lastUserInteractionDate(in: capturedItems)
-            )
-            let shouldReconcile = AgentTranscriptIO.containsExcludedLegacyItems(capturedItems, policy: importPolicy)
-                || AgentTranscriptIO.fullDetailTurnEnvelopeChanged(
-                    from: existingTranscript,
-                    to: builtPresentation.transcript
-                )
-                || builtPresentation.sanitizedActivityCount > 0
-            let reconciledItems: [AgentChatItem]? = shouldReconcile
-                ? AgentTranscriptIO.workingSourceItems(
-                    from: builtPresentation.transcript,
-                    preservingLiveInputFrom: capturedItems
-                )
-                : nil
-            return (builtPresentation, snapshot, reconciledItems)
-        }.value
-
-        guard session.sourceItemsRevision == capturedSourceItemsRevision,
-              session.persistenceMutationGeneration == capturedPersistenceMutationGeneration,
-              session.runState == capturedRunState,
-              session.hasPendingQuestionUI == capturedHasPendingQuestionUI,
-              session.transcript == existingTranscript,
-              session.isCompressedHistoryRevealed == isCompressedHistoryRevealed,
-              session.items == capturedItems
-        else {
-            return prepareSave(
-                for: session,
-                isActiveOwnedForSave: isActiveOwnedForSave,
-                perfRecorder: perfRecorder,
-                diagnosticPresentationID: diagnosticPresentationID(),
-                didRefreshDerivedState: didRefreshDerivedState
-            )
-        }
-
-        applyBuiltTranscriptPresentation(
-            computed.presentation,
-            sourceItems: capturedItems,
-            to: session
+        let state = AgentSessionTranscriptRuntime.syncState(
+            for: session, projectionProtection: transcriptProjectionProtection(for: session)
         )
-        let presentationChanged = session.transcript != existingTranscript
-            || session.baseTranscriptProjection != previousBaseProjection
-            || session.transcriptProjection != previousProjection
-            || session.transcriptProjectionProtection != previousProjectionProtection
-        var shouldRefreshAfterPreparation = presentationChanged
-        if let trimmedWorkingItems = computed.reconciledWorkingItems,
-           trimmedWorkingItems != session.items
-        {
-            session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
-            markDerivedTranscriptSynchronized(
-                for: session,
-                projectionProtection: computed.presentation.projectionProtection
-            )
-            shouldRefreshAfterPreparation = true
-        }
-        return SavePreparation(snapshot: computed.snapshot, shouldRefreshPresentation: shouldRefreshAfterPreparation)
+        let cached = session.derivedTranscriptSyncState == state
+        return SaveInput(
+            state: state, items: session.items, transcript: session.transcript, viewport: session.transcriptViewportState,
+            mutationGeneration: session.persistenceMutationGeneration, transcriptRevision: session.remoteTranscriptMutationRevision,
+            active: isActiveOwnedForSave, cached: cached,
+            previous: cached || isActiveOwnedForSave ? builtTranscriptPresentationSnapshot(for: session) : nil,
+            inputs: session.localInputIndex, ephemeral: session.ephemeralToolResultPayloads,
+            compressedHistoryRevealed: session.isCompressedHistoryRevealed, quiet: session.quietDisplayCandidate
+        )
     }
 
-    package nonisolated static func buildPersistableTranscriptSnapshotOffMain(
-        workingItems: [AgentChatItem],
-        existingTranscript: AgentTranscript,
-        terminalState: AgentSessionRunState,
-        nextSequenceIndex: Int,
-        importPolicy: AgentTranscriptImportPolicy,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) async -> AgentPersistableTranscriptSnapshot {
-        await Task.detached(priority: .userInitiated) {
-            let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                existingTranscript: existingTranscript,
-                workingItems: workingItems,
-                terminalState: terminalState,
-                nextSequenceIndex: nextSequenceIndex,
-                policy: importPolicy,
-                protection: projectionProtection
+    @concurrent
+    private nonisolated static func buildSaveResultOffMain(_ input: SaveInput) async -> SaveResult {
+        buildSaveResult(input)
+    }
+
+    private nonisolated static func buildSaveResult(_ input: SaveInput) -> SaveResult {
+        let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: input.state.hidePendingQuestionToolCall)
+        let presentation: AgentBuiltTranscriptPresentation
+        if input.cached, let previous = input.previous {
+            presentation = previous
+        } else {
+            let transcript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                existingTranscript: input.transcript, workingItems: input.items, terminalState: input.state.runState,
+                nextSequenceIndex: input.state.nextSequenceIndex, policy: policy, protection: input.state.projectionProtection
             )
-            return Self.persistableSnapshot(
-                from: transcriptSnapshot,
-                previousSanitizedTranscript: existingTranscript,
-                workingItems: workingItems
+            guard let previous = input.previous else {
+                let snapshot = persistableSnapshot(
+                    from: transcript, previousSanitizedTranscript: input.transcript, workingItems: input.items
+                )
+                return SaveResult(snapshot: snapshot, presentation: nil, reconciledItems: nil)
+            }
+            presentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+                from: transcript,
+                sourceItems: input.items,
+                precomputedEphemeralPayloadByItemID: input.ephemeral.payloadByItemID,
+                precomputedEphemeralPayloadRevisionByItemID: input.ephemeral.revisionByItemID,
+                selectedAgent: input.state.selectedAgent,
+                previousPerformanceSnapshot: previous.performanceSnapshot,
+                trackedLocalInputIDs: Set(input.inputs.records.map(\.itemID)),
+                previousSanitizedTranscript: input.transcript,
+                previousBaseProjection: previous.baseProjection,
+                previousTurnProjectionCaches: previous.turnProjectionCaches,
+                previousProjectionProtection: previous.projectionProtection,
+                projectionProtection: transcriptProjectionProtection(for: transcript, viewportState: input.viewport),
+                isCompressedHistoryRevealed: input.compressedHistoryRevealed,
+                isColdLoad: false,
+                quietDisplayCandidate: input.quiet
             )
-        }.value
+        }
+
+        let snapshot = AgentPersistableTranscriptSnapshot(
+            transcript: presentation.transcript,
+            projectionCounts: presentation.projectionCounts,
+            canonicalVisibleRowCount: presentation.canonicalVisibleRowCount,
+            lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: presentation.transcript)
+                ?? AgentTranscriptIO.lastUserInteractionDate(in: input.items)
+        )
+        let shouldReconcile = input.active && (
+            AgentTranscriptIO.containsExcludedLegacyItems(input.items, policy: policy)
+                || AgentTranscriptIO.fullDetailTurnEnvelopeChanged(from: input.transcript, to: presentation.transcript)
+                || (!input.cached && presentation.sanitizedActivityCount > 0)
+        )
+        return SaveResult(
+            snapshot: snapshot,
+            presentation: input.active && !input.cached ? presentation : nil,
+            reconciledItems: shouldReconcile
+                ? AgentTranscriptIO.workingSourceItems(from: presentation.transcript, preservingLiveInputFrom: input.items)
+                : nil
+        )
+    }
+
+    private static func applySaveResult(
+        _ result: SaveResult,
+        input: SaveInput,
+        to session: AgentTabSession,
+        perfRecorder: any AgentModePerfRecording,
+        diagnosticPresentationID: () -> String
+    ) -> SavePreparation {
+        var changed = false
+        if let presentation = result.presentation, let previous = input.previous {
+            applyBuiltTranscriptPresentation(presentation, sourceItems: input.items, to: session)
+            changed = session.transcript != previous.transcript
+                || session.baseTranscriptProjection != previous.baseProjection
+                || session.transcriptProjection != previous.projection
+                || session.transcriptProjectionProtection != previous.projectionProtection
+        } else if !input.active, !input.cached {
+            #if DEBUG
+                perfRecorder.increment("save.session.persistenceOnlySnapshot", tabID: session.tabID)
+                perfRecorder.event("save.session.persistenceOnlySnapshot", tabID: session.tabID, fields: [
+                    "currentTabID": diagnosticPresentationID(), "sourceItemsRevision": String(session.sourceItemsRevision)
+                ])
+            #endif
+        }
+        if let reconciled = result.reconciledItems, reconciled != session.items {
+            session.setItemsSilentlyForRetentionCompaction(reconciled)
+            markDerivedTranscriptSynchronized(for: session, projectionProtection: session.transcriptProjectionProtection)
+            changed = true
+        }
+        return SavePreparation(snapshot: result.snapshot, shouldRefreshPresentation: changed)
     }
 
     private nonisolated static func logCodexDebug(_ message: @autoclosure () -> String) {
@@ -956,28 +791,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             canonicalVisibleRowCount: projectionCounts.canonicalVisibleRowCount,
             lastUserMessageAt: AgentTranscriptIO.lastUserInteractionDate(in: sanitizedTranscript)
                 ?? AgentTranscriptIO.lastUserInteractionDate(in: workingItems)
-        )
-    }
-
-    package static func persistableTranscriptSnapshot(
-        for session: AgentTabSession,
-        workingItems: [AgentChatItem],
-        existingTranscript: AgentTranscript,
-        importPolicy: AgentTranscriptImportPolicy,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) -> AgentPersistableTranscriptSnapshot {
-        let transcriptSnapshot = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-            existingTranscript: existingTranscript,
-            workingItems: workingItems,
-            terminalState: session.runState,
-            nextSequenceIndex: session.nextSequenceIndex,
-            policy: importPolicy,
-            protection: projectionProtection
-        )
-        return Self.persistableSnapshot(
-            from: transcriptSnapshot,
-            previousSanitizedTranscript: existingTranscript,
-            workingItems: workingItems
         )
     }
 
