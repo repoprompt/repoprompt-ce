@@ -14,7 +14,7 @@ import SwiftUI
 /// SEARCH-HELPER: Agent Mode sidebar bottom bar, Models popover button,
 /// Permissions popover button, Agent Mode settings gear, sidebar roots bottom bar
 struct AgentWorkspaceRootsSectionView: View {
-    @ObservedObject var rootsStore: AgentWorkspaceRootsSidebarStore
+    let rootsStore: AgentWorkspaceRootsSidebarStore
     let promptManager: PromptViewModel
     /// Plain `let` — the roots section forwards the reference into the Models
     /// popover, which reads availability lazily when its menu is opened. The

@@ -735,7 +735,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(wrongWorkspace)
     }
 
-    func testAggregateOraclePillCountAndLabelsUseConfiguredOrLatestRequest() {
+    func testAggregateOraclePillCountAndLabelsUseSelectedRequest() throws {
         let historical = ChatSession(
             oracleGroupID: UUID(),
             oracleLaneIndex: 0,
@@ -770,34 +770,38 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             savedAt: Date(timeIntervalSince1970: 400)
         )
 
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(
-                configuredAdditionalCount: 2,
-                sessions: [historical, latestSingle]
-            ),
-            1
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(
-                configuredAdditionalCount: 4,
-                sessions: [historical, staleSiblingProjection, latestProjected]
-            ),
-            4
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 2, sessions: []),
-            3
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 0, sessions: [invalidProjected]),
-            5
-        )
+        let single = try XCTUnwrap(AgentOraclePillLogic.latestSession(in: [historical, latestSingle], streamingSessionIDs: []))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: single), 1)
+        let group = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+            in: [historical, staleSiblingProjection, latestProjected],
+            streamingSessionIDs: []
+        ))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: group), 4)
+        XCTAssertNil(AgentOraclePillLogic.latestSession(in: [], streamingSessionIDs: []))
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: invalidProjected), 5)
         XCTAssertFalse(AgentOraclePillLogic.canCopyAll(latestSingle))
         XCTAssertTrue(AgentOraclePillLogic.canCopyAll(latestProjected))
         XCTAssertEqual(
             (0 ... 4).map(OracleConversationExecution.oracleLabel(laneIndex:)),
             ["Oracle", "Oracle 2", "Oracle 3", "Oracle 4", "Oracle 5"]
         )
+    }
+
+    func testStreamingOracleGroupKeepsItsCountWhenANewerSingleSessionExists() throws {
+        let group = ChatSession(
+            oracleGroupID: UUID(),
+            oracleLaneIndex: 0,
+            oracleGroupSize: 3,
+            name: "Streaming",
+            savedAt: Date(timeIntervalSince1970: 100)
+        )
+        let later = ChatSession(name: "Settled", savedAt: Date(timeIntervalSince1970: 200))
+        let selected = try XCTUnwrap(AgentOraclePillLogic.latestSession(
+            in: [group, later],
+            streamingSessionIDs: [group.id]
+        ))
+        XCTAssertEqual(selected.id, group.id)
+        XCTAssertEqual(AgentOraclePillLogic.aggregateOracleCount(for: selected), 3)
     }
 
     func testAggregateOraclePillCountUsesPrimaryOnlyRequestInsteadOfConfiguredOracles() {
@@ -809,7 +813,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            AgentOraclePillLogic.aggregateOracleCount(configuredAdditionalCount: 2, sessions: [primaryOnly]),
+            AgentOraclePillLogic.aggregateOracleCount(for: primaryOnly),
             1
         )
     }

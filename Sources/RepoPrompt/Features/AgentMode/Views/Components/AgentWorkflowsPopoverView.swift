@@ -13,9 +13,9 @@ import SwiftUI
 /// - Model: `AgentWorkflowDefinition` in `Models/Agent/AgentWorkflow.swift`
 /// - Store: `AgentWorkflowStore` in `Services/AgentMode/AgentWorkflowStore.swift`
 struct AgentWorkflowsPopoverView: View {
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var workflowStore: AgentWorkflowStore
-    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
+    var settingsStore: GlobalSettingsStore = .shared
     @Binding var isPresented: Bool
 
     @Binding var showConfigureSheet: Bool

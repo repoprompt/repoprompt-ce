@@ -187,6 +187,86 @@ final class SettingsCoreContractTests: XCTestCase {
         }
     }
 
+    func testObservedScalarPreferencesStartWithPersistedValues() throws {
+        try withStore { store, fileStore in
+            var ui = GlobalScalarPreferences.UISettings()
+            ui.fileMentionPickerStyle = "compact"
+            fileStore.document.scalarPreferences?.ui = ui
+            fileStore.document.scalarPreferences?.agentMode = .init(
+                autoWorkflowEnabled: true,
+                automaticWakesPaused: true,
+                claudeWakeCompactionThresholdPercent: 75
+            )
+            let loaded = GlobalSettingsStore(defaults: store.defaults, fileStore: fileStore)
+            XCTAssertTrue(loaded.automaticWakesPaused())
+            XCTAssertEqual(loaded.claudeWakeCompactionThresholdPercent(), 75)
+            XCTAssertEqual(loaded.fileMentionPickerStyleRaw(), "compact")
+            XCTAssertTrue(loaded.autoWorkflowEnabled())
+            XCTAssertEqual(fileStore.saveAttempts, 0)
+        }
+    }
+
+    func testObservedScalarPreferencesTrackTargetedFieldsWithoutCrossInvalidation() throws {
+        try withStore { store, fileStore in
+            /// Observation stops after the first change. Arm all four separately before each edit.
+            @MainActor
+            func expectChanges(_ expected: Set<String>, line: UInt = #line, during edit: () -> Void) {
+                let changed = OSAllocatedUnfairLock(initialState: Set<String>())
+                withObservationTracking {
+                    _ = store.automaticWakesPaused()
+                } onChange: {
+                    changed.withLock { _ = $0.insert("paused") }
+                }
+                withObservationTracking {
+                    _ = store.claudeWakeCompactionThresholdPercent()
+                } onChange: {
+                    changed.withLock { _ = $0.insert("threshold") }
+                }
+                withObservationTracking {
+                    _ = store.fileMentionPickerStyleRaw()
+                } onChange: {
+                    changed.withLock { _ = $0.insert("style") }
+                }
+                withObservationTracking {
+                    _ = store.autoWorkflowEnabled()
+                } onChange: {
+                    changed.withLock { _ = $0.insert("workflow") }
+                }
+                edit()
+                XCTAssertEqual(changed.withLock { $0 }, expected, line: line)
+            }
+
+            expectChanges([]) {
+                store.setShowTooltips(false, commit: false)
+                store.setShowDatesInMessageTimestamps(true, commit: false)
+                store.updateAgentModeScalar(commit: false) { $0.claudeWakeCompactionThresholdPercent = 65 }
+            }
+            XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 80)
+            expectChanges(["paused"]) { store.setAutomaticWakesPaused(true, commit: false) }
+            XCTAssertTrue(store.automaticWakesPaused())
+            expectChanges(["style"]) { store.updateUIScalar(commit: false) { $0.fileMentionPickerStyle = "compact" } }
+            XCTAssertEqual(store.fileMentionPickerStyleRaw(), "compact")
+            expectChanges(["workflow"]) { store.setAutoWorkflowEnabled(true, commit: false) }
+            XCTAssertTrue(store.autoWorkflowEnabled())
+            expectChanges(["threshold"]) {
+                store.updateAgentModeScalar(commit: false) { $0.claudeWakeCompactionThresholdPercent = 75 }
+            }
+            XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 75)
+            expectChanges([]) {
+                store.updateAgentModeScalar(commit: false) { $0.claudeWakeCompactionThresholdPercent = 75 }
+                store.updateUIScalar(commit: false) { $0.fileMentionPickerStyle = "compact" }
+            }
+
+            expectChanges(["paused", "threshold", "style", "workflow"]) { XCTAssertTrue(store.reloadFromDisk()) }
+            XCTAssertFalse(store.automaticWakesPaused())
+            XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 80)
+            XCTAssertNil(store.fileMentionPickerStyleRaw())
+            XCTAssertFalse(store.autoWorkflowEnabled())
+            expectChanges([]) { _ = store.reloadFromDisk() }
+            XCTAssertEqual(fileStore.saveAttempts, 0)
+        }
+    }
+
     func testDiskFontScaleReloadUsesHostNormalizationWithoutSaving() throws {
         try withStore { store, fileStore in
             var ui = GlobalScalarPreferences.UISettings()

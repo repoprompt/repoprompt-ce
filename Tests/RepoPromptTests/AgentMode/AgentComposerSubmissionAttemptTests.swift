@@ -309,15 +309,11 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(session.selectedAgent, .claudeCode)
         XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
 
-        let namePublished = expectation(description: "Composer shows the newly selected routing service")
-        let observation = viewModel.ui.composer.$props
-            .filter { $0.automaticRouterServiceName == "Decisions by OpenAI" }
-            .prefix(1)
-            .sink { _ in namePublished.fulfill() }
         store.setModelRouterBackend(.openAIDecisions)
         await viewModel.modelRouterRuntime?.reconcileDemand()
-        await fulfillment(of: [namePublished], timeout: 5)
-        withExtendedLifetime(observation) {}
+        try await AsyncTestWait.waitUntil("composer publishes the new routing service", timeout: 5) {
+            viewModel.ui.composer.props.automaticRouterServiceName == "Decisions by OpenAI"
+        }
         let decisionsProps = viewModel.ui.composer.props
         XCTAssertTrue(decisionsProps.isGlobalModelRouterControllingFreshTask)
         XCTAssertEqual(decisionsProps.automaticRouterServiceName, "Decisions by OpenAI")

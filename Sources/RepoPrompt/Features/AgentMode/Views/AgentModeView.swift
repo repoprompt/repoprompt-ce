@@ -22,7 +22,7 @@ struct AgentModeView: View {
 
     @ObservedObject private var sharedSession: AgentWindowSessionStore
     @StateObject private var navigationController: AgentModeNavigationController
-    @StateObject private var rootsSidebarStore: AgentWorkspaceRootsSidebarStore
+    private let rootsSidebarStore: AgentWorkspaceRootsSidebarStore
     @State private var currentTabID: UUID?
     @State private var activeWorkspaceID: UUID?
     @State private var containerWidthBucket: CGFloat = 1200
@@ -42,25 +42,27 @@ struct AgentModeView: View {
         _navigationController = StateObject(wrappedValue: AgentModeNavigationController())
         _currentTabID = State(initialValue: promptManager.activeComposeTabID)
         _activeWorkspaceID = State(initialValue: windowState.workspaceManager.activeWorkspace?.id)
-        _rootsSidebarStore = StateObject(wrappedValue: AgentWorkspaceRootsSidebarStore(
-            rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
-            rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
-            gitContextLookup: { promptManager.gitViewModel.gitWorktreeContext(forStandardizedRootPath: $0) },
-            gitContextChanges: promptManager.gitViewModel.gitWorktreeContextChanges,
-            codemapStatusLookup: { windowState.workspaceFilesViewModel.codemapRootStatus(rootID: $0) },
-            codemapStatusChanges: windowState.workspaceFilesViewModel.codemapRootStatusesChangedPublisher,
-            setCodemapSuspended: { rootID, suspended in
-                await windowState.workspaceFilesViewModel.setCodemapGenerationSuspended(
-                    rootID: rootID,
-                    suspended: suspended
-                )
-            },
-            retryCodemapGraphIndex: { rootID in
-                await windowState.workspaceFilesViewModel.prioritizeCodemapGraphIndexNow(rootID: rootID)
-            },
-            workspaceManager: windowState.workspaceManager,
-            windowID: windowState.windowID
-        ))
+        rootsSidebarStore = agentModeVM.ui.rootsSidebarStore {
+            AgentWorkspaceRootsSidebarStore(
+                rootProjections: { windowState.workspaceFilesViewModel.visibleRootShellProjections },
+                rootChanges: windowState.workspaceFilesViewModel.rootShellProjectionsChangedPublisher,
+                gitContextLookup: { promptManager.gitViewModel.gitWorktreeContext(forStandardizedRootPath: $0) },
+                gitContextChanges: promptManager.gitViewModel.gitWorktreeContextChanges,
+                codemapStatusLookup: { windowState.workspaceFilesViewModel.codemapRootStatus(rootID: $0) },
+                codemapStatusChanges: windowState.workspaceFilesViewModel.codemapRootStatusesChangedPublisher,
+                setCodemapSuspended: { rootID, suspended in
+                    await windowState.workspaceFilesViewModel.setCodemapGenerationSuspended(
+                        rootID: rootID,
+                        suspended: suspended
+                    )
+                },
+                retryCodemapGraphIndex: { rootID in
+                    await windowState.workspaceFilesViewModel.prioritizeCodemapGraphIndexNow(rootID: rootID)
+                },
+                workspaceManager: windowState.workspaceManager,
+                windowID: windowState.windowID
+            )
+        }
     }
 
     var body: some View {
@@ -262,7 +264,7 @@ struct AgentModeView: View {
 struct AgentModeChatDetailView: View {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var transcriptUI: AgentTranscriptUIStore
-    @ObservedObject var runInteractionUI: AgentRunInteractionUIStore
+    let runInteractionUI: AgentRunInteractionUIStore
     let statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
@@ -707,7 +709,7 @@ struct AgentModeChatDetailView: View {
         ) {
             self.agentModeVM = agentModeVM
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
-            _runInteractionUI = ObservedObject(wrappedValue: runInteractionUI)
+            self.runInteractionUI = runInteractionUI
             self.statusPillsUI = statusPillsUI
             self.openContextDrawerFiles = openContextDrawerFiles
             self.contextBuilderAgentVM = contextBuilderAgentVM
@@ -742,7 +744,7 @@ struct AgentModeChatDetailView: View {
         ) {
             self.agentModeVM = agentModeVM
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
-            _runInteractionUI = ObservedObject(wrappedValue: runInteractionUI)
+            self.runInteractionUI = runInteractionUI
             self.statusPillsUI = statusPillsUI
             self.openContextDrawerFiles = openContextDrawerFiles
             self.contextBuilderAgentVM = contextBuilderAgentVM

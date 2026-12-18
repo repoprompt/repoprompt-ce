@@ -1092,26 +1092,61 @@ final class AgentSessionActivationFocusTests: XCTestCase {
         XCTAssertNil(store.takePendingCardFocus(tabID: tabID))
     }
 
+    private func approval(_ requestID: Int) -> AgentApprovalRequest {
+        AgentApprovalRequest(
+            requestID: .codex(.fixture(.int(requestID))),
+            method: "item/commandExecution/requestApproval",
+            kind: .commandExecution,
+            threadID: "thread",
+            turnID: "turn",
+            itemID: "item",
+            reason: nil,
+            command: "ls",
+            cwd: nil,
+            details: []
+        )
+    }
+
+    func testPendingQuestionFocusSurvivesHydrationButNotAnInterveningApproval() {
+        let store = AgentRunInteractionUIStore()
+        let tabID = UUID()
+        store.requestPendingCardFocus(tabID: tabID)
+        var question = AgentRunInteractionUISnapshot.empty
+        question.currentTabID = tabID
+        question.pendingAskUser = .init(interaction: .init(questions: []))
+        store.update(question)
+        XCTAssertNotNil(store.takePendingCardFocus(tabID: tabID))
+        let generation = store.pendingCardFocusGeneration
+
+        question.runningStatusText = "Working"
+        store.update(question)
+        XCTAssertEqual(store.pendingCardFocusGeneration, generation)
+
+        var approvalOnTop = question
+        approvalOnTop.pendingApproval = approval(7)
+        store.update(approvalOnTop)
+        XCTAssertNil(store.snapshot.pendingQuestionFocusKey)
+        let approvalGeneration = store.pendingCardFocusGeneration
+        approvalOnTop.pendingAskUser = nil
+        store.update(approvalOnTop)
+        XCTAssertEqual(store.pendingCardFocusGeneration, approvalGeneration, "A change behind the visible card preserves its handoff")
+        store.update(question)
+        XCTAssertNotEqual(store.pendingCardFocusGeneration, generation, "Even a coalesced approval must invalidate deferred focus")
+
+        store.requestPendingCardFocus(tabID: tabID)
+        XCTAssertNotNil(store.takePendingCardFocus(tabID: tabID))
+        let nextGeneration = store.pendingCardFocusGeneration
+        question.currentTabID = UUID()
+        store.update(question)
+        XCTAssertNotEqual(store.pendingCardFocusGeneration, nextGeneration)
+    }
+
     func testOnlyQuestionsClaimFocusAndEachApprovalHasItsOwnKey() {
         XCTAssertNil(AgentRunInteractionUISnapshot.empty.pendingQuestionFocusKey)
         XCTAssertTrue(AgentRunInteractionUISnapshot.isQuestionFocusKey("askUser:1"))
         XCTAssertTrue(AgentRunInteractionUISnapshot.isQuestionFocusKey("input:1"))
         XCTAssertFalse(AgentRunInteractionUISnapshot.isQuestionFocusKey("approvalInput:1"))
         XCTAssertFalse(AgentRunInteractionUISnapshot.isQuestionFocusKey("approval:1"))
-        func approval(_ requestID: Int) -> AgentApprovalRequest {
-            AgentApprovalRequest(
-                requestID: .codex(.fixture(.int(requestID))),
-                method: "item/commandExecution/requestApproval",
-                kind: .commandExecution,
-                threadID: "thread",
-                turnID: "turn",
-                itemID: "item",
-                reason: nil,
-                command: "ls",
-                cwd: nil,
-                details: []
-            )
-        }
         var first = AgentRunInteractionUISnapshot.empty
         first.pendingApproval = approval(1)
         var second = AgentRunInteractionUISnapshot.empty

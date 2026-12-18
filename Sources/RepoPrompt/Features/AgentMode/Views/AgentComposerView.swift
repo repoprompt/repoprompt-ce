@@ -33,7 +33,7 @@ struct AgentComposerView: View, Equatable {
     var repromptViewModel: AgentModeViewModel?
     var subject = AgentComposerSubject.currentTab
     @ObservedObject var repromptStore = AgentRepromptUIStore()
-    @ObservedObject var pendingSubmissionStore = AgentComposerUIStore()
+    let pendingSubmissionStore: AgentComposerUIStore
 
     @Binding var resetTextFieldTrigger: Bool
     @Binding var composerBottomInset: CGFloat
@@ -72,7 +72,7 @@ struct AgentComposerView: View, Equatable {
         self.repromptViewModel = repromptViewModel
         self.subject = subject
         _repromptStore = ObservedObject(wrappedValue: repromptStore)
-        _pendingSubmissionStore = ObservedObject(wrappedValue: pendingSubmissionStore)
+        self.pendingSubmissionStore = pendingSubmissionStore
         _resetTextFieldTrigger = resetTextFieldTrigger
         _composerBottomInset = composerBottomInset
         _transcriptBottomClearance = transcriptBottomClearance
@@ -92,55 +92,56 @@ struct AgentComposerView: View, Equatable {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
-        let store = repromptViewModel.ui.runInteraction
-        store.clearPendingCardFocus()
-        guard repromptViewModel.hasPendingQuestionForFocus(tabID: tabID) else {
-            composerFocusActivationRequest = .init(overridableTextEntry: overridable)
-            return
+        repromptViewModel.ui.runInteraction.clearPendingCardFocus()
+        let requested = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID, excepting: overridable)
+        composerFocusActivationRequest = requested ? nil : .init(overridableTextEntry: overridable)
+    }
+
+    /// Bind focus to the live question. SwiftUI may not have observed a replacement yet,
+    /// and a user can start typing between the request and the card's layout pass.
+    private func requestPendingQuestionFocus(
+        in model: AgentModeViewModel, tabID: UUID, excepting overridable: ObjectIdentifier? = nil
+    ) -> Bool {
+        guard let key = model.pendingQuestionFocusKey(tabID: tabID) else { return false }
+        model.ui.runInteraction.requestPendingCardFocus(tabID: tabID) { [weak model, editor = nativeComposerEditor] in
+            model?.pendingQuestionFocusKey(tabID: tabID) == key
+                && !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
         }
-        composerFocusActivationRequest = nil
-        // The composer is reused across sessions, so an automated switch must also count it as
-        // live: moving someone typing there onto a card would interrupt them.
-        store.requestPendingCardFocus(tabID: tabID, mayDeliver: { [editor = nativeComposerEditor] in
-            !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
-        })
+        return true
     }
 
     /// Answering a card hands focus on: to the next pending card, or back to the composer. Both
     /// are polite, so resolving a card never pulls focus from something else the user moved to.
-    func handlePendingInteractionChange(_ snapshot: AgentRunInteractionUISnapshot) {
+    func handlePendingInteractionChange(_ focusState: AgentRunInteractionUIStore.PendingInteractionFocusState) {
         let previous = lastPendingInteractions
-        let keys = snapshot.pendingInteractionFocusKeys
-        lastPendingInteractions = (snapshot.currentTabID, keys)
-        guard previous.tabID == snapshot.currentTabID, let tabID = snapshot.currentTabID, tabID == currentTabID,
-              previous.keys != keys else { return }
+        let keys = focusState.keys
+        lastPendingInteractions = (focusState.tabID, keys)
+        guard previous.tabID == focusState.tabID, let tabID = focusState.tabID, tabID == currentTabID,
+              let repromptViewModel, let previousTop = previous.keys.first, previousTop != keys.first else { return }
         // A focus request for a card that has since changed must not fire later on another card.
-        let store = repromptViewModel?.ui.runInteraction
-        store?.clearPendingCardFocus()
+        repromptViewModel.ui.runInteraction.clearPendingCardFocus()
         pendingInteractionHandoffTask?.cancel()
         let handoff = AgentPendingInteractionFocusHandoff.evaluate(previousKeys: previous.keys, keys: keys)
         guard handoff != .none else { return }
+        let generation = repromptViewModel.ui.runInteraction.pendingCardFocusGeneration
         let editor = nativeComposerEditor
-        pendingInteractionHandoffTask = Task { @MainActor in
+        pendingInteractionHandoffTask = Task { @MainActor [weak repromptViewModel] in
             // The answered card's own field may still be attached; a field the user moved to
             // instead is a different entry and is left alone below.
             await editor.waitForOtherTextEntryToDepart()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let repromptViewModel,
+                  repromptViewModel.currentTabID == tabID,
+                  repromptViewModel.ui.runInteraction.pendingCardFocusGeneration == generation,
+                  repromptViewModel.makeRunInteractionUISnapshot().pendingInteractionFocusKeys.first == keys.first else { return }
             switch handoff {
             case .none:
                 break
             case .returnToComposer:
                 composerFocusRestoreRequest = UUID()
             case .focusNextCard:
-                store?.requestPendingCardFocus(tabID: tabID, mayDeliver: {
-                    !editor.isTextEntryActive(includingEditor: true)
-                })
+                _ = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID)
             }
         }
-    }
-
-    var pendingInteractionSnapshots: AnyPublisher<AgentRunInteractionUISnapshot, Never> {
-        subject.isCurrent ? (repromptViewModel?.ui.runInteraction.$snapshot.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) : Empty().eraseToAnyPublisher()
     }
 
     func flushDraftOnDeparture(tabID: UUID) {
@@ -181,7 +182,7 @@ struct AgentComposerView: View, Equatable {
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
     @Environment(\.repoPromptFontScalePreset) var fontPreset
-    @ObservedObject var globalSettings = GlobalSettingsStore.shared
+    let globalSettings = GlobalSettingsStore.shared
     @Environment(\.agentAttachmentDropController) var attachmentDropController
     @Environment(\.agentAttachmentDropHandler) var attachmentDropHandler
 
@@ -503,7 +504,11 @@ struct AgentComposerView: View, Equatable {
                   let tabID = notification.userInfo?["tabID"] as? UUID else { return }
             routeActivationFocus(tabID: tabID, overridesLiveText: true)
         }
-        .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
+        .background {
+            if subject.isCurrent, let store = repromptViewModel?.ui.runInteraction {
+                AgentComposerPendingInteractionObserver(store: store, onChange: handlePendingInteractionChange)
+            }
+        }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
             if draftSubmissionPending, newValue == draftSubmittedText,
@@ -937,5 +942,22 @@ struct AgentComposerView: View, Equatable {
         if case let .blocked(message) = result, !message.isEmpty {
             showSteeringUnsupportedNotice(message)
         }
+    }
+}
+
+/// Isolated zero-layout observer tracking only `AgentRunInteractionUIStore.pendingInteractionFocusState`
+/// so streaming status text updates never invalidate `AgentComposerView`.
+private struct AgentComposerPendingInteractionObserver: View {
+    let store: AgentRunInteractionUIStore
+    let onChange: (AgentRunInteractionUIStore.PendingInteractionFocusState) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: store.pendingInteractionFocusState, initial: true) { _, newValue in
+                onChange(newValue)
+            }
     }
 }

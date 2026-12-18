@@ -1,7 +1,6 @@
 import AppKit
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
-import RepoPromptSettingsCore
 import SwiftUI
 
 // MARK: - Oracle Pill
@@ -131,12 +130,9 @@ enum AgentOraclePillLogic {
         session.oracleGroupID != nil && (session.oracleGroupSize ?? 1) > 1
     }
 
-    static func aggregateOracleCount(configuredAdditionalCount: Int, sessions: [ChatSession]) -> Int {
-        guard let latest = sessions.max(by: { $0.savedAt < $1.savedAt }) else {
-            return 1 + configuredAdditionalCount
-        }
-        guard latest.oracleGroupID != nil else { return 1 }
-        return min(max(latest.oracleGroupSize ?? 1, 1), 5)
+    static func aggregateOracleCount(for session: ChatSession) -> Int {
+        guard session.oracleGroupID != nil else { return 1 }
+        return min(max(session.oracleGroupSize ?? 1, 1), 5)
     }
 
     static func latestStreamingSession(
@@ -232,7 +228,6 @@ struct AgentOraclePill: View {
     @State private var autoScrollEnabled = false
     @State private var openRequestGeneration: UInt64 = 0
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
-    @ObservedObject private var settingsStore = GlobalSettingsStore.shared
 
     private var eligibleTabSessions: [ChatSession] {
         guard let tabID = currentTabID else { return [] }
@@ -256,25 +251,13 @@ struct AgentOraclePill: View {
         currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
     }
 
-    private var oracleCount: Int {
-        let workspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let configuredAdditional = settingsStore
-            .effectiveAgentModelsProfile(workspaceID: workspaceID)
-            .additionalOracleModelRaws.count
-        return AgentOraclePillLogic.aggregateOracleCount(
-            configuredAdditionalCount: configuredAdditional,
-            sessions: currentTabSessions
-        )
-    }
-
-    private var isStreaming: Bool {
-        guard let latestTabSession else { return false }
-        if let groupID = latestTabSession.oracleGroupID {
+    private func isSessionStreaming(_ session: ChatSession) -> Bool {
+        if let groupID = session.oracleGroupID {
             return currentTabSessions.contains {
                 $0.oracleGroupID == groupID && oracleViewModel.streamingSessions.contains($0.id)
             }
         }
-        return oracleViewModel.streamingSessions.contains(latestTabSession.id)
+        return oracleViewModel.streamingSessions.contains(session.id)
     }
 
     private func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {
@@ -309,17 +292,15 @@ struct AgentOraclePill: View {
         }
     }
 
-    private var hasAnySessions: Bool {
-        latestTabSession != nil
-    }
-
     var body: some View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.statusPills.oracle")
         #endif
         let presentation = presentedPopover
         Group {
-            if hasAnySessions {
+            if let latestTabSession {
+                let oracleCount = AgentOraclePillLogic.aggregateOracleCount(for: latestTabSession)
+                let isStreaming = isSessionStreaming(latestTabSession)
                 let cornerRadius = AgentPillMetrics.cornerRadius()
                 Button {
                     openPopover(chatID: nil)

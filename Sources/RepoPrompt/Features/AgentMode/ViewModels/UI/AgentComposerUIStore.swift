@@ -1,15 +1,16 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptInstrumentation
 
 @MainActor
-final class AgentComposerUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var props: AgentComposerProps
-    private(set) var revision: UInt64 = 0
+@Observable
+final class AgentComposerUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    private(set) var props: AgentComposerProps
+    @ObservationIgnored private(set) var revision: UInt64 = 0
     /// Presentation only: admission continues to belong to activeComposerSubmitAttempt.
-    @Published var isConfiguring = false
-    @Published var pendingSubmissions: [UUID: AgentComposerPendingSubmission] = [:]
+    var isConfiguring = false
+    var pendingSubmissions: [UUID: AgentComposerPendingSubmission] = [:]
 
     init(props: AgentComposerProps = .empty) {
         self.props = props

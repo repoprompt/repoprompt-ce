@@ -1316,14 +1316,10 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             primaryStream.finish()
             let primaryAnswer = try await oracle.waitForContextBuilderCompletion(XCTUnwrap(queries[0]).queryID)
             XCTAssertEqual(primaryAnswer, "before primary answer")
-            let renderedIdleStop = expectation(description: "natural parent completion publishes background Stop")
-            renderedIdleStop.assertForOverFulfill = false
-            let observation = viewModel.ui.composer.$props.sink { props in
-                if props.backgroundStopTarget(inputText: "") != nil { renderedIdleStop.fulfill() }
-            }
             await viewModel.runService.test_publishNaturalCompletion(session)
-            await fulfillment(of: [renderedIdleStop], timeout: 3)
-            observation.cancel()
+            try await AsyncTestWait.waitUntil("natural parent completion publishes background Stop", timeout: 3) {
+                viewModel.ui.composer.props.backgroundStopTarget(inputText: "") != nil
+            }
             XCTAssertEqual(session.runState, .completed)
             XCTAssertNotNil(viewModel.ui.composer.props.backgroundStopTarget(inputText: ""), "Real terminal publication must refresh the visible composer")
             XCTAssertNil(session.activeRunAttemptID)

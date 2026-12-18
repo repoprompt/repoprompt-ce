@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -104,14 +104,36 @@ struct AgentStatusPillsSnapshot: Equatable {
     )
 }
 
+/// Status pills can still describe the old tab while the new one is being presented.
+struct AgentContextDrawerSession: Equatable {
+    let tabID: UUID?
+    let sessionID: UUID?
+
+    func sessionID(for presentedTabID: UUID?) -> UUID? {
+        guard let presentedTabID, tabID == presentedTabID else { return nil }
+        return sessionID
+    }
+}
+
+extension AgentStatusPillsSnapshot {
+    var drawerSession: AgentContextDrawerSession {
+        AgentContextDrawerSession(tabID: currentTabID, sessionID: activeAgentSessionID)
+    }
+}
+
 @MainActor
-final class AgentStatusPillsUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot: AgentStatusPillsSnapshot
-    private(set) var revision: UInt64 = 0
+@Observable
+final class AgentStatusPillsUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    private(set) var snapshot: AgentStatusPillsSnapshot
+    /// Narrow drawer-session slice updated only when the tab/session pair changes,
+    /// so the presented context drawer never invalidates on unrelated pill updates.
+    private(set) var drawerSession: AgentContextDrawerSession
+    @ObservationIgnored private(set) var revision: UInt64 = 0
 
     init(snapshot: AgentStatusPillsSnapshot = .empty) {
         self.snapshot = snapshot
+        drawerSession = snapshot.drawerSession
     }
 
     func update(_ nextSnapshot: AgentStatusPillsSnapshot) {
@@ -122,6 +144,9 @@ final class AgentStatusPillsUIStore: ObservableObject {
             return
         }
         snapshot = nextSnapshot
+        if drawerSession != nextSnapshot.drawerSession {
+            drawerSession = nextSnapshot.drawerSession
+        }
         revision &+= 1
         #if DEBUG
             perfRecorder.recordStoreUpdate(

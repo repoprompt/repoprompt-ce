@@ -3,7 +3,7 @@ import SwiftUI
 /// An admitted send is visible immediately, while routing/worktree preparation runs.
 /// This is deliberately not a transcript item: it has not reached the agent yet.
 struct AgentPendingComposerSubmissionView: View {
-    @ObservedObject var composerUI: AgentComposerUIStore
+    let composerUI: AgentComposerUIStore
     let tabID: UUID?
     let onCancel: (UUID) -> Void
 

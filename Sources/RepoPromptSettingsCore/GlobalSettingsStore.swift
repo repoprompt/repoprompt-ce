@@ -30,10 +30,14 @@ package final class ModelOverrideReader: Sendable {
 
 // MARK: - Global Settings Store (Persistent)
 
-/// The store keeps this private so timestamp views observe only the date preference.
+/// The store keeps this private so views observe only the exact scalar preference they read.
 @Observable
-private final class MessageTimestampPreferences {
+private final class ObservedScalarPreferences {
     var showDates = false
+    var automaticWakesPaused = false
+    var claudeWakeCompactionThresholdPercent = 80
+    var fileMentionPickerStyleRaw: String?
+    var autoWorkflowEnabled = false
 }
 
 /// This is the single source of truth for workspace default settings.
@@ -153,7 +157,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         automaticWakePauseSubject.eraseToAnyPublisher()
     }
 
-    private let timestampPreferences = MessageTimestampPreferences()
+    private let observedScalarPreferences = ObservedScalarPreferences()
 
     private let optionalToolbarButtonsSubject = PassthroughSubject<Set<OptionalToolbarButton>, Never>()
     package private(set) lazy var optionalToolbarButtonChanges = optionalToolbarButtonsSubject.eraseToAnyPublisher()
@@ -163,10 +167,27 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             if scalarPreferences.modelOverrides != oldValue.modelOverrides {
                 modelOverrideReader.install(scalarPreferences.modelOverrides)
             }
-            let paused = automaticWakesPaused()
             let showDates = scalarPreferences.ui?.showDatesInMessageTimestamps ?? false
-            if showDates != (oldValue.ui?.showDatesInMessageTimestamps ?? false) {
-                timestampPreferences.showDates = showDates
+            if observedScalarPreferences.showDates != showDates {
+                observedScalarPreferences.showDates = showDates
+            }
+            let paused = scalarPreferences.agentMode?.automaticWakesPaused ?? false
+            if observedScalarPreferences.automaticWakesPaused != paused {
+                observedScalarPreferences.automaticWakesPaused = paused
+            }
+            let threshold = Self.normalizedClaudeWakeCompactionThresholdPercent(
+                scalarPreferences.agentMode?.claudeWakeCompactionThresholdPercent
+            )
+            if observedScalarPreferences.claudeWakeCompactionThresholdPercent != threshold {
+                observedScalarPreferences.claudeWakeCompactionThresholdPercent = threshold
+            }
+            let fileMentionStyleRaw = scalarPreferences.ui?.fileMentionPickerStyle
+            if observedScalarPreferences.fileMentionPickerStyleRaw != fileMentionStyleRaw {
+                observedScalarPreferences.fileMentionPickerStyleRaw = fileMentionStyleRaw
+            }
+            let autoWorkflow = scalarPreferences.agentMode?.autoWorkflowEnabled == true
+            if observedScalarPreferences.autoWorkflowEnabled != autoWorkflow {
+                observedScalarPreferences.autoWorkflowEnabled = autoWorkflow
             }
             if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
                 automaticWakePauseSubject.send(paused)
@@ -731,7 +752,11 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package func showDatesInMessageTimestamps() -> Bool {
-        timestampPreferences.showDates
+        observedScalarPreferences.showDates
+    }
+
+    package func fileMentionPickerStyleRaw() -> String? {
+        observedScalarPreferences.fileMentionPickerStyleRaw
     }
 
     package func setShowDatesInMessageTimestamps(_ enabled: Bool, commit: Bool = true) {
@@ -1286,7 +1311,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package func autoWorkflowEnabled() -> Bool {
-        scalarPreferences.agentMode?.autoWorkflowEnabled == true
+        observedScalarPreferences.autoWorkflowEnabled
     }
 
     package func setAutoWorkflowEnabled(_ enabled: Bool, commit: Bool = true) {
@@ -1555,7 +1580,7 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     }
 
     package func automaticWakesPaused() -> Bool {
-        scalarPreferences.agentMode?.automaticWakesPaused ?? false
+        observedScalarPreferences.automaticWakesPaused
     }
 
     package func setAutomaticWakesPaused(_ paused: Bool, commit: Bool = true) {
@@ -1563,10 +1588,14 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         updateAgentModeScalar(commit: commit) { $0.automaticWakesPaused = paused }
     }
 
+    private static func normalizedClaudeWakeCompactionThresholdPercent(_ raw: Int?) -> Int {
+        let percent = raw ?? 80
+        return percent == 0 || (70 ... 90).contains(percent) ? percent : 80
+    }
+
     /// Zero disables proactive compaction. Invalid persisted values fall back to the default.
     package func claudeWakeCompactionThresholdPercent() -> Int {
-        let percent = scalarPreferences.agentMode?.claudeWakeCompactionThresholdPercent ?? 80
-        return percent == 0 || (70 ... 90).contains(percent) ? percent : 80
+        observedScalarPreferences.claudeWakeCompactionThresholdPercent
     }
 
     package func setClaudeWakeCompactionThresholdPercent(_ percent: Int) {

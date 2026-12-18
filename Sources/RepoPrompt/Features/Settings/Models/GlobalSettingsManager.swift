@@ -93,7 +93,7 @@ enum AgentModelsSettingsNotification {
 /// Runtime catalogs, UI projections, and application side effects remain app-owned.
 extension GlobalSettingsStore {
     func fileMentionPickerStyle() -> FileMentionPickerStyle {
-        FileMentionPickerStyle.normalized(rawValue: scalarPreferences.ui?.fileMentionPickerStyle)
+        FileMentionPickerStyle.normalized(rawValue: fileMentionPickerStyleRaw())
     }
 
     func fileMentionPickerConfiguration() -> FileMentionPickerConfiguration {

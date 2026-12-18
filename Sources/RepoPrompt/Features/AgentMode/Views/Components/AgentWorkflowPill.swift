@@ -11,9 +11,9 @@ import SwiftUI
 /// Clicking opens a popover with workflow options (two-pane when custom workflows exist).
 struct AgentWorkflowPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     @ObservedObject var workflowStore: AgentWorkflowStore = .shared
-    @ObservedObject var settingsStore: GlobalSettingsStore = .shared
+    var settingsStore: GlobalSettingsStore = .shared
     let windowID: Int
     let availability: (AgentWorkflowDefinition) -> AgentWorkflowAvailability
     let selectWorkflow: (AgentWorkflowDefinition?) -> Void
