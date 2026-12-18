@@ -49,45 +49,17 @@ extension AgentSessionRuntimeHost {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let input = scope.providerInput(skillCatalog: skillCatalog, perfRecorder: perfRecorder)
-        let runtime = scope.makeLinkExecution(routeID: routeID, commands: .init(
-            isAvailable: { [route] in activation.isCurrent && !route.isClosing },
-            modelAvailability: { activation.modelAvailability },
-            workspaceID: { [weak scope] session in
-                guard scope?.sessions[session.tabID] === session, activation.isCurrent else { return nil }
-                return activation.key.owner.workspaceID
-            },
-            input: input,
-            // Canonical WorkspaceSource supplies request-local roots, including slash-skill input.
-            // This compatibility projection is never used to resolve a canonical workspace.
-            workspacePaths: { [] },
-            inputWorkspace: { [weak self] session, command in
-                guard let self else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-                return try await captureCanonicalInput(session: session, command: command).workspace
-            },
-            initialThreadInput: { [weak self] session, command in
-                guard let self else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-                return try await captureCanonicalInput(session: session, command: command)
-            },
-            modelDisplayName: { session in
-                guard let availability = activation.modelAvailability else { return session.selectedModelRaw }
-                return AgentModelCatalog.displayName(
-                    for: session.selectedModelRaw, agentKind: session.selectedAgent,
-                    availability: availability, includeEffortSuffix: false
-                )
-            },
-            start: { [weak self] command, text, attachments, options, outcome, preparation in
-                guard let self else {
-                    outcome?.recordStartFailure(message: "The originating execution host is unavailable.")
-                    return nil
-                }
-                return await startCanonicalRequest(
-                    command: command, message: text, attachments: attachments, options: options, outcome: outcome,
-                    providerSwitchPreparation: preparation
-                )
-            },
-            managedInputEnvironment: { [weak self] session in self?.canonicalInputEnvironment(for: session) },
-            workspaceCaptureOrder: .beforeSkillExpansion
-        ), diagnostics: diagnostics)
+        let runtime = scope.makeLinkExecution(
+            routeID: routeID,
+            commands: CanonicalHostLinkExecutionCommands(
+                host: self,
+                scope: scope,
+                route: route,
+                activation: activation,
+                input: input
+            ),
+            diagnostics: diagnostics
+        )
         runtime.codexCoordinator = codexCoordinator
         runtime.perfRecorder = perfRecorder
         runtime.activeMCPToolProbe = { [tools = route.toolExecutionRuntime] in tools.hasActiveToolExecutions(runID: $0) }
@@ -126,5 +98,96 @@ extension AgentSessionRuntimeHost {
                 return try await resources.captureProviderLaunchInput(for: command)
             }
         )
+    }
+}
+
+@MainActor
+private final class CanonicalHostLinkExecutionCommands: AgentSessionLinkExecutionCommands {
+    private weak var host: AgentSessionRuntimeHost?
+    private weak var scope: AgentSessionRuntimeStore.Scope?
+    private let route: MCPHostRouteResources
+    private let activation: AgentSessionHostWorkspaceActivation
+    let input: AgentSessionProviderInputRuntime
+    var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder {
+        .beforeSkillExpansion
+    }
+
+    init(
+        host: AgentSessionRuntimeHost,
+        scope: AgentSessionRuntimeStore.Scope,
+        route: MCPHostRouteResources,
+        activation: AgentSessionHostWorkspaceActivation,
+        input: AgentSessionProviderInputRuntime
+    ) {
+        self.host = host
+        self.scope = scope
+        self.route = route
+        self.activation = activation
+        self.input = input
+    }
+
+    func isAvailable() -> Bool {
+        activation.isCurrent && !route.isClosing
+    }
+
+    func modelAvailability() -> AgentModelCatalog.AvailabilityContext? {
+        activation.modelAvailability
+    }
+
+    func workspaceID(_ session: AgentTabSession) -> UUID? {
+        guard scope?.sessions[session.tabID] === session, activation.isCurrent else { return nil }
+        return activation.key.owner.workspaceID
+    }
+
+    func inputWorkspace(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? {
+        guard let host else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        return try await host.captureCanonicalInput(session: session, command: command).workspace
+    }
+
+    func initialThreadInput(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
+        guard let host else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        return try await host.captureCanonicalInput(session: session, command: command)
+    }
+
+    func modelDisplayName(_ session: AgentTabSession) -> String {
+        guard let availability = activation.modelAvailability else { return session.selectedModelRaw }
+        return AgentModelCatalog.displayName(
+            for: session.selectedModelRaw,
+            agentKind: session.selectedAgent,
+            availability: availability,
+            includeEffortSuffix: false
+        )
+    }
+
+    func start(
+        _ command: AgentSessionRuntimeStore.Command,
+        _ initialMessage: String,
+        _ attachments: [AgentFileAttachment],
+        _ directStartOptions: AgentDirectRunStartOptions,
+        _ startOutcome: AgentRunStartOutcomeRecorder?,
+        _ providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+        guard let host else {
+            startOutcome?.recordStartFailure(message: "The originating execution host is unavailable.")
+            return nil
+        }
+        return await host.startCanonicalRequest(
+            command: command,
+            message: initialMessage,
+            attachments: attachments,
+            options: directStartOptions,
+            outcome: startOutcome,
+            providerSwitchPreparation: providerSwitchPreparation
+        )
+    }
+
+    func managedInputEnvironment(_ session: AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment? {
+        host?.canonicalInputEnvironment(for: session)
     }
 }

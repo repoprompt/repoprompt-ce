@@ -783,32 +783,37 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         session.selectedAgent = .claudeCode
         scope.replaceSessions([session.tabID: session])
         let tools = MCPToolExecutionRuntime()
-        let links = scope.makeLinkExecution(routeID: MCPRouteIdentityAllocator.allocateHost().routeID, commands: .init(
-            isAvailable: { true }, modelAvailability: { .init() }, workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { session, command in
-                XCTAssertTrue(command?.writer.session === session)
-                XCTAssertTrue(command?.isCurrent == true)
-                return try await inputWorkspace(session)
-            }, initialThreadInput: { session, command in
-                XCTAssertTrue(command?.writer.session === session)
-                XCTAssertTrue(command?.isCurrent == true)
-                return try await initialThreadInput(session)
-            },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { _, _, _, _, _, _ in XCTFail("Active managed input must not call the legacy start adapter")
-                return nil
-            },
-            managedInputEnvironment: { _ in
-                .init(
-                    workspaceID: workspaceID,
-                    resourcesAreCurrent: inputResourcesAreCurrent,
-                    settings: .shared,
-                    tools: tools,
-                    validateResources: validateInputResources
-                )
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let links = scope.makeLinkExecution(
+            routeID: MCPRouteIdentityAllocator.allocateHost().routeID,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                inputWorkspace: { session, command in
+                    XCTAssertTrue(command?.writer.session === session)
+                    XCTAssertTrue(command?.isCurrent == true)
+                    return try await inputWorkspace(session)
+                },
+                initialThreadInput: { session, command in
+                    XCTAssertTrue(command?.writer.session === session)
+                    XCTAssertTrue(command?.isCurrent == true)
+                    return try await initialThreadInput(session)
+                },
+                managedInputEnvironment: { _ in
+                    .init(
+                        workspaceID: workspaceID,
+                        resourcesAreCurrent: inputResourcesAreCurrent,
+                        settings: .shared,
+                        tools: tools,
+                        validateResources: validateInputResources
+                    )
+                },
+                start: { _, _, _, _, _, _ in
+                    XCTFail("Active managed input must not call the legacy start adapter")
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
         let candidate = AgentSessionLinkEndpointCandidate(
             windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,

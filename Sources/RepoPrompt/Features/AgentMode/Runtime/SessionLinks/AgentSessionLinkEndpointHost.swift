@@ -130,6 +130,14 @@ struct AgentSessionLinkStatusProjection: Equatable {
 ///
 // MARK: - Endpoint host
 
+/// Per-observer Auto-wake configuration snapshot returned by `AgentSessionLinkRuntimeHost`.
+struct AgentSessionLinkAutoWakeSelection: Equatable {
+    let enabled: Bool
+    let targetSessionIDs: Set<UUID>
+
+    static let disabled = Self(enabled: false, targetSessionIDs: [])
+}
+
 /// The narrow app-side surface the bridge needs. Keeping it a protocol means the bridge never
 /// imports `WindowState`/`AgentModeViewModel`, and the whole lifecycle can be exercised in tests
 /// without constructing windows.
@@ -271,9 +279,6 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
     ) -> Bool
 
-    /// Count independent compose-tab bindings without hydration.
-    func agentSessionLinkBindingCount(sessionID: UUID) -> Int
-
     func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
     func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
     func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool
@@ -285,11 +290,6 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     func agentSessionLinkLaneProvenance(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UUID?
-
-    func agentSessionLinkHasActiveChildSessions(parentSessionID: UUID) -> Bool
-
-    /// Active descendants across all workspace scopes; uncertain disk state blocks retirement.
-    func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool
 
     /// Pure exact-binding lookup paired synchronously with the snapshot's own captured status.
     func agentSessionLinkRunFacts(
@@ -314,47 +314,20 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
     ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity]
 
-    /// The exact observer session's persisted **Auto-wake on updates** setting.
+    /// The exact observer session's persisted **Auto-wake on updates** configuration.
     ///
     /// Session configuration, not runtime state: it survives relaunch with the session, and it is
     /// read here rather than mirrored into the bridge so a rebind or session switch cannot leave the
     /// dashboard rendering a value the session no longer holds.
-    func agentSessionLinkAutoWakeOnUpdatesEnabled(
+    func agentSessionLinkAutoWakeSelection(
         for candidate: AgentSessionLinkEndpointCandidate
-    ) -> Bool
+    ) -> AgentSessionLinkAutoWakeSelection
 
-    func agentSessionLinkAutoWakeTargetSessionIDs(
-        for candidate: AgentSessionLinkEndpointCandidate
-    ) -> Set<UUID>
-
-    /// Writes that setting to one exact observer incarnation, returning `false` when the endpoint no
-    /// longer resolves to a live hydrated session.
+    /// Writes one wake-policy setting change to one exact observer incarnation, returning `false`
+    /// when the endpoint no longer resolves to a live hydrated session.
     @discardableResult
-    func agentSessionLinkSetAutoWakeOnUpdatesEnabled(
-        _ enabled: Bool,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool
-
-    @discardableResult
-    func agentSessionLinkSetAutoWakeTargetSessionIDs(
-        _ targetSessionIDs: Set<UUID>,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool
-
-    /// Writes this observer's minimum routine wake interval to one exact incarnation.
-    ///
-    /// Observer configuration, like the Auto-wake selection: it polls no target, mints no capability,
-    /// moves no authority, and starts no turn.
-    @discardableResult
-    func agentSessionLinkSetRoutineWakeInterval(
-        enabled: Bool,
-        seconds: Int,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool
-
-    @discardableResult
-    func agentSessionLinkSetPeriodicIdleWake(
-        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
+    func agentSessionLinkSetWakePolicy(
+        _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool
 
@@ -581,6 +554,53 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     ) async -> AgentSessionLinkInteractionResponseOutcome
 }
 
+extension AgentSessionLinkRuntimeHost {
+    func agentSessionLinkAutoWakeOnUpdatesEnabled(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Bool {
+        agentSessionLinkAutoWakeSelection(for: candidate).enabled
+    }
+
+    func agentSessionLinkAutoWakeTargetSessionIDs(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Set<UUID> {
+        agentSessionLinkAutoWakeSelection(for: candidate).targetSessionIDs
+    }
+
+    @discardableResult
+    func agentSessionLinkSetAutoWakeOnUpdatesEnabled(
+        _ enabled: Bool,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        agentSessionLinkSetWakePolicy(.automaticUpdates(enabled), for: endpoint)
+    }
+
+    @discardableResult
+    func agentSessionLinkSetAutoWakeTargetSessionIDs(
+        _ targetSessionIDs: Set<UUID>,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        agentSessionLinkSetWakePolicy(.selectedTargets(targetSessionIDs), for: endpoint)
+    }
+
+    @discardableResult
+    func agentSessionLinkSetRoutineWakeInterval(
+        enabled: Bool,
+        seconds: Int,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        agentSessionLinkSetWakePolicy(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
+    }
+
+    @discardableResult
+    func agentSessionLinkSetPeriodicIdleWake(
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        agentSessionLinkSetWakePolicy(.periodicIdle(change), for: endpoint)
+    }
+}
+
 /// Composed host surface for `AgentSessionLinkRuntimeBridge` and test doubles.
 @MainActor
 protocol AgentSessionLinkEndpointHost: AgentSessionLinkPresentationHost, AgentSessionLinkRuntimeHost {}
@@ -596,16 +616,16 @@ extension AgentSessionLinkEndpointHost {
 
     func agentSessionLinkWillActivate(_: DomainAgentSessionLinkEndpointIdentity) async {}
 
-    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        agentSessionLinkBindingCount(sessionID: endpoint.sessionID) == 1
+    func agentSessionLinkRetirementBindingIsUnique(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        false
     }
 
-    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        agentSessionLinkHasActiveChildSessions(parentSessionID: endpoint.sessionID)
+    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        true
     }
 
-    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
-        await agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: endpoint.sessionID)
+    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint _: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+        true
     }
 
     func agentSessionLinkClaimLaneRetirement(endpoint _: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
@@ -656,14 +676,6 @@ extension AgentSessionLinkEndpointHost {
         false
     }
 
-    func agentSessionLinkHasActiveChildSessions(parentSessionID _: UUID) -> Bool {
-        true
-    }
-
-    func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID _: UUID) async -> Bool {
-        true
-    }
-
     func agentSessionLinkPublishCreatorNames(_: [UUID: String]) {}
 
     func agentSessionLinkLaneCreatorLabel(
@@ -674,10 +686,6 @@ extension AgentSessionLinkEndpointHost {
 
     func agentSessionLinkSheetWindow(windowID _: Int) -> NSWindow? {
         nil
-    }
-
-    func agentSessionLinkBindingCount(sessionID _: UUID) -> Int {
-        .max
     }
 
     /// Hosts without a native command path refuse rather than sending prose.
@@ -777,50 +785,15 @@ extension AgentSessionLinkEndpointHost {
     /// A host that does not model per-session settings reports it as off and refuses to write it,
     /// which is the conservative answer in both directions: no host can opt a session into automatic
     /// turns by omission.
-    func agentSessionLinkAutoWakeOnUpdatesEnabled(
+    func agentSessionLinkAutoWakeSelection(
         for _: AgentSessionLinkEndpointCandidate
-    ) -> Bool {
-        false
-    }
-
-    func agentSessionLinkAutoWakeTargetSessionIDs(
-        for _: AgentSessionLinkEndpointCandidate
-    ) -> Set<UUID> {
-        []
+    ) -> AgentSessionLinkAutoWakeSelection {
+        .disabled
     }
 
     @discardableResult
-    func agentSessionLinkSetAutoWakeOnUpdatesEnabled(
-        _: Bool,
-        for _: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        false
-    }
-
-    @discardableResult
-    func agentSessionLinkSetAutoWakeTargetSessionIDs(
-        _: Set<UUID>,
-        for _: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        false
-    }
-
-    /// Fail-closed defaults for the routine wake interval and `Wake now`.
-    ///
-    /// A host that models no live view model owns no observer policy and can start no turn, so it
-    /// refuses both rather than reporting a success nothing performed.
-    @discardableResult
-    func agentSessionLinkSetRoutineWakeInterval(
-        enabled _: Bool,
-        seconds _: Int,
-        for _: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        false
-    }
-
-    @discardableResult
-    func agentSessionLinkSetPeriodicIdleWake(
-        _: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
+    func agentSessionLinkSetWakePolicy(
+        _: AgentSessionLinkExecutionRuntime.WakePolicyChange,
         for _: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         false

@@ -260,7 +260,7 @@ extension AgentSessionRuntimeStore.Scope {
 
     func makeLinkExecution(
         routeID: Int,
-        commands: AgentSessionLinkExecutionRuntime.Commands,
+        commands: any AgentSessionLinkExecutionCommands,
         diagnostics: any AgentSessionLinkCatalogEventSink
     ) -> AgentSessionLinkExecutionRuntime {
         let services = appServices

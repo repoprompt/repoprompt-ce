@@ -596,18 +596,26 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
     #endif
 
-    func agentSessionLinkRunFacts(
-        for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
-    ) -> AgentRunQuietFacts? {
-        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint) {
-            return runtime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+    private func resolvedModelRoutingRuntime(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkExecutionRuntime? {
+        guard !isTerminating else { return nil }
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime
         }
         #if DEBUG
-            guard !isTerminating, let window = modelRoutingWindow(withID: candidate.windowID), !window.isClosing else { return nil }
-            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
+            return window.agentModeViewModel.linkExecutionRuntime
         #else
             return nil
         #endif
+    }
+
+    func agentSessionLinkRunFacts(
+        for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
+    ) -> AgentRunQuietFacts? {
+        resolvedModelRoutingRuntime(for: candidate.domainEndpoint)?
+            .agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
     }
 
     func agentSessionLinkObservationSnapshot(
@@ -695,68 +703,29 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         ) ?? [:]
     }
 
-    func agentSessionLinkAutoWakeOnUpdatesEnabled(
+    func agentSessionLinkAutoWakeSelection(
         for candidate: AgentSessionLinkEndpointCandidate
-    ) -> Bool {
+    ) -> AgentSessionLinkAutoWakeSelection {
         if let runtime = independentLinkRuntime(for: candidate.domainEndpoint), let command = runtime.admit(candidate) {
-            return command.writer.session.oversight.autoWakeOnUpdates
+            return AgentSessionLinkAutoWakeSelection(
+                enabled: command.writer.session.oversight.autoWakeOnUpdates,
+                targetSessionIDs: command.writer.session.oversight.autoWakeTargetSessionIDs
+            )
         }
         #if DEBUG
-            guard let window = window(withID: candidate.windowID) else { return false }
-            return window.agentModeViewModel.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate)
+            guard let window = window(withID: candidate.windowID) else { return .disabled }
+            let viewModel = window.agentModeViewModel
+            return AgentSessionLinkAutoWakeSelection(
+                enabled: viewModel.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate),
+                targetSessionIDs: viewModel.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
+            )
         #else
-            return false
-        #endif
-    }
-
-    func agentSessionLinkAutoWakeTargetSessionIDs(
-        for candidate: AgentSessionLinkEndpointCandidate
-    ) -> Set<UUID> {
-        if let runtime = independentLinkRuntime(for: candidate.domainEndpoint), let command = runtime.admit(candidate) {
-            return command.writer.session.oversight.autoWakeTargetSessionIDs
-        }
-        #if DEBUG
-            guard let window = window(withID: candidate.windowID) else { return [] }
-            return window.agentModeViewModel.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
-        #else
-            return []
+            return .disabled
         #endif
     }
 
     @discardableResult
-    func agentSessionLinkSetAutoWakeOnUpdatesEnabled(
-        _ enabled: Bool,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        setAgentSessionLinkWakePolicy(.automaticUpdates(enabled), for: endpoint)
-    }
-
-    @discardableResult
-    func agentSessionLinkSetAutoWakeTargetSessionIDs(
-        _ targetSessionIDs: Set<UUID>,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        setAgentSessionLinkWakePolicy(.selectedTargets(targetSessionIDs), for: endpoint)
-    }
-
-    @discardableResult
-    func agentSessionLinkSetRoutineWakeInterval(
-        enabled: Bool,
-        seconds: Int,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        setAgentSessionLinkWakePolicy(.routineInterval(enabled: enabled, seconds: seconds), for: endpoint)
-    }
-
-    @discardableResult
-    func agentSessionLinkSetPeriodicIdleWake(
-        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool {
-        setAgentSessionLinkWakePolicy(.periodicIdle(change), for: endpoint)
-    }
-
-    private func setAgentSessionLinkWakePolicy(
+    func agentSessionLinkSetWakePolicy(
         _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
@@ -1201,34 +1170,15 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
-        if let runtime = independentLinkRuntime(for: endpoint) {
-            return runtime.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
-        }
-        #if DEBUG
-            guard !isTerminating, let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
-            return window.agentModeViewModel.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
-        #else
-            return nil
-        #endif
+        resolvedModelRoutingRuntime(for: endpoint)?.agentSessionLinkLocalInputSnapshot(for: endpoint, includeRecords: includeRecords)
     }
 
     func agentSessionLinkIsExcludedFromOverseerMessages(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard !isTerminating else { return true }
-        if let runtime = independentLinkRuntime(for: endpoint),
-           runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-           let session = runtime.sessions[endpoint.tabID]
-        {
-            return session.isExcludedFromOverseerMessages
-        }
-        #if DEBUG
-            if let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing,
-               window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
-               let session = window.agentModeViewModel.sessions[endpoint.tabID]
-            {
-                return session.isExcludedFromOverseerMessages
-            }
-        #endif
-        return true
+        guard let runtime = resolvedModelRoutingRuntime(for: endpoint),
+              runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              let session = runtime.sessions[endpoint.tabID]
+        else { return true }
+        return session.isExcludedFromOverseerMessages
     }
 
     func agentSessionLinkModelCandidate(
@@ -1246,42 +1196,21 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkCatalogSession(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentTabSession? {
-        guard !isTerminating else { return nil }
-        if let runtime = independentLinkRuntime(for: endpoint) {
-            return runtime.sessions[endpoint.tabID]
-        }
-        #if DEBUG
-            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
-            return window.agentModeViewModel.sessions[endpoint.tabID]
-        #else
-            return nil
-        #endif
+        resolvedModelRoutingRuntime(for: endpoint)?.sessions[endpoint.tabID]
     }
 
     func agentSessionLinkBootstrapState(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapState? {
-        guard !isTerminating else { return nil }
-        if let runtime = independentLinkRuntime(for: endpoint) { return runtime.agentSessionLinkBootstrapState(for: endpoint) }
-        #if DEBUG
-            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
-            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)
-        #else
-            return nil
-        #endif
+        resolvedModelRoutingRuntime(for: endpoint)?.agentSessionLinkBootstrapState(for: endpoint)
     }
 
     func agentSessionLinkBootstrapRefusal(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionOverseerBootstrapRefusal? {
         guard !isTerminating else { return .terminating }
-        if let runtime = independentLinkRuntime(for: endpoint) { return runtime.agentSessionLinkBootstrapRefusal(for: endpoint) }
-        #if DEBUG
-            guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return .notLoaded }
-            return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapRefusal(for: endpoint)
-        #else
-            return .notLoaded
-        #endif
+        guard let runtime = resolvedModelRoutingRuntime(for: endpoint) else { return .notLoaded }
+        return runtime.agentSessionLinkBootstrapRefusal(for: endpoint)
     }
 
     func agentSessionLinkActivateOverseer(
@@ -1315,7 +1244,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
         return await runtime.agentSessionLinkPerformSetModel(
             to: candidate, modelID: modelID, liveness: liveness,
-            availability: runtime.commands.modelAvailability, reauthorize: reauthorize
+            availability: { runtime.commands.modelAvailability() }, reauthorize: reauthorize
         )
     }
 

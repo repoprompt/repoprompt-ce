@@ -4728,21 +4728,22 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             windowID: routeID, workspaceID: workspaceID, tabID: session.tabID, sessionID: sessionID,
             persistentBindingGeneration: binding.generation, bindingTransitionGeneration: session.bindingTransitionGeneration
         )
-        let runtime = scope.linkExecution ?? scope.makeLinkExecution(routeID: endpoint.windowID, commands: .init(
-            isAvailable: isAvailable,
-            modelAvailability: { .init() },
-            workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { _, _ in nil },
-            initialThreadInput: { session, _ in try await initialThreadInput(session) },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { command, text, _, _, outcome, _ in
-                XCTAssertTrue(command.isCurrent)
-                if let start { await start(command.writer.session, text, outcome) }
-                else { XCTFail("This fixture must never launch a provider") }
-                return nil
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let runtime = scope.linkExecution ?? scope.makeLinkExecution(
+            routeID: endpoint.windowID,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                isAvailable: isAvailable,
+                initialThreadInput: { session, _ in try await initialThreadInput(session) },
+                start: { command, text, _, _, outcome, _ in
+                    XCTAssertTrue(command.isCurrent)
+                    if let start { await start(command.writer.session, text, outcome) }
+                    else { XCTFail("This fixture must never launch a provider") }
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         runtime.test_endpointRead = onEndpointRead
         if let workspace {
             scope.persistence.composition = TestPersistenceComposition(

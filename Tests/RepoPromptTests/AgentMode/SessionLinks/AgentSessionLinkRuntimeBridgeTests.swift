@@ -387,9 +387,9 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             laneProvenance.contains { $0.key.sessionID == sessionID && $0.value == creatorSessionID }
         }
 
-        func agentSessionLinkBindingCount(sessionID: UUID) -> Int {
-            candidates.count(where: { $0.sessionID == sessionID })
-                + hiddenBindingsBySessionID[sessionID, default: 0]
+        func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            candidates.count(where: { $0.sessionID == endpoint.sessionID })
+                + hiddenBindingsBySessionID[endpoint.sessionID, default: 0] == 1
         }
 
         func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
@@ -398,12 +398,12 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
 
         func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID) {}
 
-        func agentSessionLinkHasActiveChildSessions(parentSessionID: UUID) -> Bool {
-            activeChildSessionIDsByParent[parentSessionID]?.isEmpty == false
+        func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+            activeChildSessionIDsByParent[endpoint.sessionID]?.isEmpty == false
         }
 
-        func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool {
-            persistedActiveChildSessionIDsByParent[parentSessionID]?.isEmpty == false
+        func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+            persistedActiveChildSessionIDsByParent[endpoint.sessionID]?.isEmpty == false
         }
 
         var snapshotOverrides: [UUID: DomainAgentSessionObservationSnapshot] = [:]
@@ -546,17 +546,21 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             return true
         }
 
-        func agentSessionLinkAutoWakeTargetSessionIDs(
+        func agentSessionLinkAutoWakeSelection(
             for candidate: AgentSessionLinkEndpointCandidate
-        ) -> Set<UUID> {
-            autoWakeTargetsByEndpoint[candidate.domainEndpoint] ?? []
+        ) -> AgentSessionLinkAutoWakeSelection {
+            AgentSessionLinkAutoWakeSelection(
+                enabled: false,
+                targetSessionIDs: autoWakeTargetsByEndpoint[candidate.domainEndpoint] ?? []
+            )
         }
 
-        func agentSessionLinkSetAutoWakeTargetSessionIDs(
-            _ targetSessionIDs: Set<UUID>,
+        func agentSessionLinkSetWakePolicy(
+            _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
             for endpoint: DomainAgentSessionLinkEndpointIdentity
         ) -> Bool {
-            guard candidates.contains(where: { $0.domainEndpoint == endpoint }) else { return false }
+            guard case let .selectedTargets(targetSessionIDs) = change,
+                  candidates.contains(where: { $0.domainEndpoint == endpoint }) else { return false }
             autoWakeTargetsByEndpoint[endpoint] = targetSessionIDs
             return true
         }
