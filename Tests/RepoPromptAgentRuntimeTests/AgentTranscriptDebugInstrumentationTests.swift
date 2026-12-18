@@ -26,8 +26,18 @@
                 activityIDs: block.activityIDs, clusterSummary: block.clusterSummary, groupedHistory: block.groupedHistory,
                 collapsedHistoryRange: block.collapsedHistoryRange, defaultPresentation: block.defaultPresentation
             )
-            var received: [AgentTranscriptProjectionIdentityMetrics] = []
-            AgentTranscriptDebugInstrumentation.configure(.init(projectionIdentityHandler: { received.append($0) }))
+            final class IdentitySink: AgentTranscriptDebugEventSink {
+                var observedEvents: AgentTranscriptDebugEventKind {
+                    .projectionIdentity
+                }
+
+                var received: [AgentTranscriptProjectionIdentityMetrics] = []
+                func handleProjectionIdentity(_ metrics: AgentTranscriptProjectionIdentityMetrics) {
+                    received.append(metrics)
+                }
+            }
+            let sink = IdentitySink()
+            AgentTranscriptDebugInstrumentation.configure(sink)
             let next = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
                 from: transcript, sourceItems: rows, selectedAgent: .claudeCode, previousPerformanceSnapshot: .empty,
                 previousBaseProjection: previous
@@ -36,7 +46,7 @@
             let newRows = next.baseProjection.archivedRows + next.baseProjection.workingRows
             let previousBlocks = previous.archivedBlocks + previous.workingBlocks
             let newBlocks = next.baseProjection.archivedBlocks + next.baseProjection.workingBlocks
-            XCTAssertEqual(received, [.init(
+            XCTAssertEqual(sink.received, [.init(
                 previousRowCount: previousRows.count, newRowCount: newRows.count,
                 previousBlockCount: previousBlocks.count, newBlockCount: newBlocks.count,
                 rowSemanticDigest: AgentTranscriptDebugInstrumentation.itemSemanticSignature(newRows),
@@ -52,6 +62,60 @@
             XCTAssertEqual(next.baseProjection, first.baseProjection)
         }
 
+        func testSinkCanReadInstrumentationWhileFilteringAndOnRelease() {
+            final class Recorder {
+                var itemCounts: [Int] = []
+                var duplicates: [Bool] = []
+                var enabledOnRelease: [Bool] = []
+            }
+
+            final class Sink: AgentTranscriptDebugEventSink {
+                let recorder: Recorder
+
+                init(_ recorder: Recorder) {
+                    self.recorder = recorder
+                }
+
+                var observedEvents: AgentTranscriptDebugEventKind {
+                    AgentTranscriptDebugInstrumentation.isEnabled ? [.workingSourceItems, .refreshAttempt] : []
+                }
+
+                func handleWorkingSourceItems(_ metrics: AgentTranscriptWorkingSourceItemsMetrics) {
+                    recorder.itemCounts.append(metrics.itemCount)
+                }
+
+                func handleRefreshAttempt(_ metrics: AgentTranscriptRefreshAttemptMetrics) {
+                    recorder.duplicates.append(metrics.isConsecutiveDuplicateInput)
+                }
+
+                deinit {
+                    recorder.enabledOnRelease.append(AgentTranscriptDebugInstrumentation.isEnabled)
+                }
+            }
+
+            let recorder = Recorder()
+            let tabID = UUID()
+            AgentTranscriptDebugInstrumentation.configure(Sink(recorder))
+            AgentTranscriptDebugInstrumentation.emitWorkingSourceItems(
+                .init(transcriptTurnCount: 1, fullTurnCount: 1, itemCount: 3, durationMS: 0)
+            )
+            func refresh() {
+                AgentTranscriptDebugInstrumentation.emitRefreshAttempt(
+                    tabID: tabID, reason: "test", sourceItemsRevision: 1, itemCount: 3, nextSequenceIndex: 3,
+                    runState: "running", selectedAgent: "claudeCode", projectionProtection: "none",
+                    pendingMutationSummary: "none", incrementalPath: "full", inputSignature: "same"
+                )
+            }
+            refresh()
+            refresh()
+            AgentTranscriptDebugInstrumentation.configure(Sink(recorder))
+            refresh()
+            AgentTranscriptDebugInstrumentation.reset()
+            XCTAssertEqual(recorder.itemCounts, [3])
+            XCTAssertEqual(recorder.duplicates, [false, true, false])
+            XCTAssertEqual(recorder.enabledOnRelease, [true, false])
+        }
+
         func testMetricsRemainLazyUntilAHandlerIsConfigured() {
             var evaluationCount = 0
 
@@ -60,12 +124,19 @@
                 return .init(transcriptTurnCount: 1, fullTurnCount: 1, itemCount: 1, durationMS: 0)
             }
 
+            final class EmptySink: AgentTranscriptDebugEventSink {}
+            final class WorkingSink: AgentTranscriptDebugEventSink {
+                var observedEvents: AgentTranscriptDebugEventKind {
+                    .workingSourceItems
+                }
+            }
+
             AgentTranscriptDebugInstrumentation.emitWorkingSourceItems(metrics())
-            AgentTranscriptDebugInstrumentation.configure(.init())
+            AgentTranscriptDebugInstrumentation.configure(EmptySink())
             AgentTranscriptDebugInstrumentation.emitWorkingSourceItems(metrics())
             XCTAssertEqual(evaluationCount, 0)
 
-            AgentTranscriptDebugInstrumentation.configure(.init(workingSourceItemsHandler: { _ in }))
+            AgentTranscriptDebugInstrumentation.configure(WorkingSink())
             AgentTranscriptDebugInstrumentation.emitWorkingSourceItems(metrics())
             XCTAssertEqual(evaluationCount, 1)
         }

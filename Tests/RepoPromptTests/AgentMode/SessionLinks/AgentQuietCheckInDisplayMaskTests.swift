@@ -7,6 +7,50 @@ import RepoPromptDomainRuntime
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 
+#if DEBUG
+    final class TestTranscriptDebugEventSink: AgentTranscriptDebugEventSink {
+        let observedEvents: AgentTranscriptDebugEventKind
+        private let onRebuild: ((AgentTranscriptRebuildMetrics) -> Void)?
+        private let onSummaryTraversal: ((AgentTranscriptSummaryTraversalMetrics) -> Void)?
+        private let onProjectionBuild: ((AgentTranscriptProjectionBuildMetrics) -> Void)?
+        private let onRefreshAttempt: ((AgentTranscriptRefreshAttemptMetrics) -> Void)?
+
+        init(
+            rebuild: ((AgentTranscriptRebuildMetrics) -> Void)? = nil,
+            summaryTraversal: ((AgentTranscriptSummaryTraversalMetrics) -> Void)? = nil,
+            projectionBuild: ((AgentTranscriptProjectionBuildMetrics) -> Void)? = nil,
+            refreshAttempt: ((AgentTranscriptRefreshAttemptMetrics) -> Void)? = nil
+        ) {
+            var events: AgentTranscriptDebugEventKind = []
+            if rebuild != nil { events.insert(.rebuild) }
+            if summaryTraversal != nil { events.insert(.summaryTraversal) }
+            if projectionBuild != nil { events.insert(.projectionBuild) }
+            if refreshAttempt != nil { events.insert(.refreshAttempt) }
+            observedEvents = events
+            onRebuild = rebuild
+            onSummaryTraversal = summaryTraversal
+            onProjectionBuild = projectionBuild
+            onRefreshAttempt = refreshAttempt
+        }
+
+        func handleRebuild(_ metrics: AgentTranscriptRebuildMetrics) {
+            onRebuild?(metrics)
+        }
+
+        func handleSummaryTraversal(_ metrics: AgentTranscriptSummaryTraversalMetrics) {
+            onSummaryTraversal?(metrics)
+        }
+
+        func handleProjectionBuild(_ metrics: AgentTranscriptProjectionBuildMetrics) {
+            onProjectionBuild?(metrics)
+        }
+
+        func handleRefreshAttempt(_ metrics: AgentTranscriptRefreshAttemptMetrics) {
+            onRefreshAttempt?(metrics)
+        }
+    }
+#endif
+
 @MainActor
 final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
     private let date = Date(timeIntervalSince1970: 1)
@@ -541,7 +585,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertEqual(saved.transcript?.turns[10].summary?.compactConclusionText, "changed archived conclusion", "Normal saved canonical payload must contain same-ID changed content")
         let revisionBeforeHydration = session.sourceItemsRevision
         var hydrationBuilds = 0
-        AgentTranscriptDebugInstrumentation.configure(.init(projectionBuildHandler: { _ in hydrationBuilds += 1 }))
+        AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(projectionBuild: { _ in hydrationBuilds += 1 }))
         defer { AgentTranscriptDebugInstrumentation.reset() }
         // Exercise the actual persisted replacement writer, without clearing caches or
         // inventing an ID/revision bump: preparePersistedHydration builds without prior
@@ -798,12 +842,12 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 let range = (session.items.count - 4) ... (session.items.count - 1)
                 let expectedIDs = range.map { session.items[$0].id }
                 let metrics = QuietW0TraversalCounts()
-                AgentTranscriptDebugInstrumentation.configure(.init(
-                    summaryTraversalHandler: { value in
+                AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(
+                    summaryTraversal: { value in
                         guard value.turnID == measuredTurnID else { return }
                         metrics.add(value.phase, value.activityCount)
                     },
-                    refreshAttemptHandler: { value in
+                    refreshAttempt: { value in
                         guard value.tabID == tabID else { return }
                         metrics.add("refreshes", 1)
                     }
@@ -866,7 +910,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
             let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
             var transcript = AgentTranscriptIO.buildTranscript(from: ordinary + quietRows(base: 10000, wakeID: id(900)), terminalState: .completed)
             var visits: [String: Int] = [:]
-            AgentTranscriptDebugInstrumentation.configure(.init(summaryTraversalHandler: { value in
+            AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(summaryTraversal: { value in
                 visits[value.phase, default: 0] += value.activityCount
             }))
             defer { AgentTranscriptDebugInstrumentation.reset() }
@@ -1631,9 +1675,9 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         session.turnProjectionCaches.removeAll()
         var projectionBuilds = 0
         var rebuilds = 0
-        AgentTranscriptDebugInstrumentation.configure(.init(
-            rebuildHandler: { _ in rebuilds += 1 },
-            projectionBuildHandler: { _ in projectionBuilds += 1 }
+        AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(
+            rebuild: { _ in rebuilds += 1 },
+            projectionBuild: { _ in projectionBuilds += 1 }
         ))
         defer { AgentTranscriptDebugInstrumentation.reset() }
         let revision = session.sourceItemsRevision

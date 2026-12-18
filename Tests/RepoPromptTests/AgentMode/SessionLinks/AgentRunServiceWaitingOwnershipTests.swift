@@ -43,8 +43,7 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
             await scope.installedInteractions?.teardownApprovalSync(for: session, cleanupScope: false)
             let waitID = UUID()
             let installed = expectation(description: "timeout wait installed")
-            let attachment = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+            let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
                 binding: { _ in if session.instructionWaitID == waitID { installed.fulfill() } }
             ))
             let committing = mode == "terminalInProgress" ? nil : expectation(description: "timeout owns terminal cancellation")

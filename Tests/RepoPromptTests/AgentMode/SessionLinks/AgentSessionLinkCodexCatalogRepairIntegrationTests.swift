@@ -2142,7 +2142,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertTrue(claim.routineQuietCheckIn)
             XCTAssertNotNil(vm.linkExecutionRuntime.agentSessionLinkPrepareAutoWakeDispatch(wakeID: wake, endpoint: endpoint))
             var rebuilds = 0
-            AgentTranscriptDebugInstrumentation.configure(.init(rebuildHandler: { _ in rebuilds += 1 }))
+            AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(rebuild: { _ in rebuilds += 1 }))
             defer { AgentTranscriptDebugInstrumentation.reset() }
             let binding = vm.providerBindingService
             let preferences = binding.preferences

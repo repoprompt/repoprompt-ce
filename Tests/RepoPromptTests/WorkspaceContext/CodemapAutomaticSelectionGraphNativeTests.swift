@@ -855,22 +855,41 @@ final class CodemapAutomaticSelectionGraphNativeTests: XCTestCase {
                     }
                 }
             ),
-            manifestStoreHooks: CodeMapRootManifestStoreHooks(
-                beforePublish: { publications.append(1) },
-                beforeMaintenanceLock: {
-                    XCTAssertNil(WorkspaceCodemapDebugReadContext.manifestWriterID, "writer read identity must not leak into store publication")
-                    if armStoreFence.takeFirst() != nil {
-                        // Keep publication suspended after cancellation removes its writer state.
-                        // The existing detached-fence pattern makes task return an explicit event.
-                        await withTaskCancellationHandler {
-                            await Task.detached { await storeFence.enterAndWait() }.value
-                        } onCancel: {
-                            cancelledStoreWrites.append(1)
-                        }
+            manifestStoreHooks: {
+                struct TestManifestStoreHooks: CodeMapRootManifestStoreHooks {
+                    let onBeforePublish: @Sendable () -> Void
+                    let onBeforeMaintenanceLock: @Sendable () async -> Void
+                    let onScanStarted: @Sendable () -> Void
+
+                    func beforePublish() {
+                        onBeforePublish()
                     }
-                },
-                scanStarted: { scans.append(1) }
-            ),
+
+                    func beforeMaintenanceLock() async {
+                        await onBeforeMaintenanceLock()
+                    }
+
+                    func scanStarted() {
+                        onScanStarted()
+                    }
+                }
+                return TestManifestStoreHooks(
+                    onBeforePublish: { publications.append(1) },
+                    onBeforeMaintenanceLock: {
+                        XCTAssertNil(WorkspaceCodemapDebugReadContext.manifestWriterID, "writer read identity must not leak into store publication")
+                        if armStoreFence.takeFirst() != nil {
+                            // Keep publication suspended after cancellation removes its writer state.
+                            // The existing detached-fence pattern makes task return an explicit event.
+                            await withTaskCancellationHandler {
+                                await Task.detached { await storeFence.enterAndWait() }.value
+                            } onCancel: {
+                                cancelledStoreWrites.append(1)
+                            }
+                        }
+                    },
+                    onScanStarted: { scans.append(1) }
+                )
+            }(),
             globalCodeMapsDisabled: {
                 let value = disabled.values.last ?? false
                 if let writerID = WorkspaceCodemapDebugReadContext.manifestWriterID,

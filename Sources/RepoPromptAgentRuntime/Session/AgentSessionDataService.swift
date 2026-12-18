@@ -38,10 +38,10 @@ package actor AgentSessionDataService {
 
     private nonisolated let restorePerfRecorderSlot = WorkspaceRestorePerfRecorderBox()
     private nonisolated let perfRecorderSlot = AgentModePerfRecorderBox()
-    private let runtimeHooksOverride: AgentSessionDataServiceRuntimeHooks?
+    private let runtimeDelegateOverride: (any AgentSessionDataServiceRuntimeDelegate)?
 
-    var resolvedRuntimeHooks: AgentSessionDataServiceRuntimeHooks {
-        runtimeHooksOverride ?? AgentSessionDataServiceRuntimeHooks.current
+    var resolvedRuntimeDelegate: any AgentSessionDataServiceRuntimeDelegate {
+        runtimeDelegateOverride ?? AgentSessionDataServiceRuntimeRegistry.current
     }
 
     package nonisolated func installPerfRecorder(_ recorder: any AgentModePerfRecording) {
@@ -89,10 +89,10 @@ package actor AgentSessionDataService {
     /// App composition supplies the bounded coalescing window; tests can gate that same path.
     package init(
         metadataIndexUpdateDelay: (@Sendable () async throws -> Void)? = nil,
-        runtimeHooks: AgentSessionDataServiceRuntimeHooks? = nil
+        runtimeDelegate: (any AgentSessionDataServiceRuntimeDelegate)? = nil
     ) {
         self.metadataIndexUpdateDelay = metadataIndexUpdateDelay
-        runtimeHooksOverride = runtimeHooks
+        runtimeDelegateOverride = runtimeDelegate
     }
 
     struct MetadataPublication {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAIContracts
 
 /// Opaque durable-deletion attempt token bridged between `AgentSessionDataService`
@@ -11,94 +12,94 @@ package struct AgentSessionDurableDeletionToken {
     }
 }
 
-/// Process-composition callbacks injected into `AgentSessionDataService` so the
+/// Process-composition delegate injected into `AgentSessionDataService` so the
 /// persistence actor remains app-free in `RepoPromptAgentRuntime`.
-package struct AgentSessionDataServiceRuntimeHooks {
-    package let normalizePersistedSelection: @Sendable (_ agentRaw: String?, _ modelRaw: String?) -> AgentNormalizedSelection
-    package let defaultWorktreeMergeReconciliationHooks: @Sendable () -> AgentSessionWorktreeMergeReconciliationHooks
-    package let beginDurableDeletion: @Sendable (
-        _ sessionID: UUID,
-        _ origin: AgentSessionDeletionOrigin,
-        _ admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
+package protocol AgentSessionDataServiceRuntimeDelegate: Sendable {
+    func normalizePersistedSelection(agentRaw: String?, modelRaw: String?) -> AgentNormalizedSelection
+    func defaultWorktreeMergeReconciliationHooks() -> AgentSessionWorktreeMergeReconciliationHooks
+    func beginDurableDeletion(
+        sessionID: UUID,
+        origin: AgentSessionDeletionOrigin,
+        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
     ) async throws -> AgentSessionDurableDeletionToken
-    package let didFailDurableDeletion: @Sendable (_ token: AgentSessionDurableDeletionToken) async -> Void
-    package let didCommitDurableDeletion: @Sendable (_ token: AgentSessionDurableDeletionToken, _ fileRemoved: Bool?) async -> Void
-    package let isOracleIdleForDeletion: @MainActor @Sendable (_ sessionID: UUID) -> Bool
-    package let closeAllOracleInvocations: @MainActor @Sendable (_ sessionID: UUID) -> Task<Void, Never>
-    package let removeIdleDeletedOracleSession: @MainActor @Sendable (_ sessionID: UUID) -> Void
-    package let removeSettledOracleSession: @MainActor @Sendable (_ sessionID: UUID) -> Void
+    func didFailDurableDeletion(_ token: AgentSessionDurableDeletionToken) async
+    func didCommitDurableDeletion(_ token: AgentSessionDurableDeletionToken, fileRemoved: Bool?) async
+    @MainActor
+    func isOracleIdleForDeletion(_ sessionID: UUID) -> Bool
+    @MainActor
+    func closeAllOracleInvocations(_ sessionID: UUID) -> Task<Void, Never>
+    @MainActor
+    func removeIdleDeletedOracleSession(_ sessionID: UUID)
+    @MainActor
+    func removeSettledOracleSession(_ sessionID: UUID)
+}
 
-    package init(
-        normalizePersistedSelection: @escaping @Sendable (_ agentRaw: String?, _ modelRaw: String?) -> AgentNormalizedSelection = { agentRaw, modelRaw in
-            AgentNormalizedSelection(
-                agent: agentRaw.flatMap(AgentProviderKind.init(rawValue:)) ?? .claudeCode,
-                modelRaw: modelRaw ?? ""
+package extension AgentSessionDataServiceRuntimeDelegate {
+    func normalizePersistedSelection(agentRaw: String?, modelRaw: String?) -> AgentNormalizedSelection {
+        AgentNormalizedSelection(
+            agent: agentRaw.flatMap(AgentProviderKind.init(rawValue:)) ?? .claudeCode,
+            modelRaw: modelRaw ?? ""
+        )
+    }
+
+    func defaultWorktreeMergeReconciliationHooks() -> AgentSessionWorktreeMergeReconciliationHooks {
+        AgentSessionWorktreeMergeReconciliationHooks { _ in
+            AgentSessionWorktreeMergeReconciliationInspection(
+                targetMergeInProgress: false,
+                targetHead: nil,
+                conflictFiles: [],
+                previewArtifactsAvailable: false,
+                previewFingerprintsMatch: true
             )
-        },
-        defaultWorktreeMergeReconciliationHooks: @escaping @Sendable () -> AgentSessionWorktreeMergeReconciliationHooks = {
-            AgentSessionWorktreeMergeReconciliationHooks { _ in
-                AgentSessionWorktreeMergeReconciliationInspection(
-                    targetMergeInProgress: false,
-                    targetHead: nil,
-                    conflictFiles: [],
-                    previewArtifactsAvailable: false,
-                    previewFingerprintsMatch: true
-                )
-            }
-        },
-        beginDurableDeletion: @escaping @Sendable (
-            _ sessionID: UUID,
-            _ origin: AgentSessionDeletionOrigin,
-            _ admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
-        ) async throws -> AgentSessionDurableDeletionToken = { _, _, admissionIsCurrent in
-            if let admissionIsCurrent {
-                let current = try await MainActor.run { try admissionIsCurrent() }
-                if !current { throw AgentSessionDestructiveCommitRefused() }
-            }
-            return AgentSessionDurableDeletionToken(UUID())
-        },
-        didFailDurableDeletion: @escaping @Sendable (_ token: AgentSessionDurableDeletionToken) async -> Void = { _ in },
-        didCommitDurableDeletion: @escaping @Sendable (_ token: AgentSessionDurableDeletionToken, _ fileRemoved: Bool?) async -> Void = { _, _ in },
-        isOracleIdleForDeletion: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Bool = { _ in true },
-        closeAllOracleInvocations: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Task<Void, Never> = { _ in Task {} },
-        removeIdleDeletedOracleSession: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Void = { _ in },
-        removeSettledOracleSession: @escaping @MainActor @Sendable (_ sessionID: UUID) -> Void = { _ in }
-    ) {
-        self.normalizePersistedSelection = normalizePersistedSelection
-        self.defaultWorktreeMergeReconciliationHooks = defaultWorktreeMergeReconciliationHooks
-        self.beginDurableDeletion = beginDurableDeletion
-        self.didFailDurableDeletion = didFailDurableDeletion
-        self.didCommitDurableDeletion = didCommitDurableDeletion
-        self.isOracleIdleForDeletion = isOracleIdleForDeletion
-        self.closeAllOracleInvocations = closeAllOracleInvocations
-        self.removeIdleDeletedOracleSession = removeIdleDeletedOracleSession
-        self.removeSettledOracleSession = removeSettledOracleSession
-    }
-
-    private static let storage = Storage()
-
-    package static var current: Self {
-        storage.snapshot()
-    }
-
-    package static func install(_ hooks: Self) {
-        storage.install(hooks)
-    }
-
-    private final class Storage: @unchecked Sendable {
-        private let lock = NSLock()
-        private var hooks = AgentSessionDataServiceRuntimeHooks()
-
-        func snapshot() -> AgentSessionDataServiceRuntimeHooks {
-            lock.lock()
-            defer { lock.unlock() }
-            return hooks
         }
+    }
 
-        func install(_ hooks: AgentSessionDataServiceRuntimeHooks) {
-            lock.lock()
-            self.hooks = hooks
-            lock.unlock()
+    func beginDurableDeletion(
+        sessionID _: UUID,
+        origin _: AgentSessionDeletionOrigin,
+        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)?
+    ) async throws -> AgentSessionDurableDeletionToken {
+        if let admissionIsCurrent {
+            let current = try await MainActor.run { try admissionIsCurrent() }
+            if !current { throw AgentSessionDestructiveCommitRefused() }
         }
+        return AgentSessionDurableDeletionToken(UUID())
+    }
+
+    func didFailDurableDeletion(_: AgentSessionDurableDeletionToken) async {}
+
+    func didCommitDurableDeletion(_: AgentSessionDurableDeletionToken, fileRemoved _: Bool?) async {}
+}
+
+@MainActor
+package extension AgentSessionDataServiceRuntimeDelegate {
+    func isOracleIdleForDeletion(_: UUID) -> Bool {
+        true
+    }
+
+    func closeAllOracleInvocations(_: UUID) -> Task<Void, Never> {
+        Task {}
+    }
+
+    func removeIdleDeletedOracleSession(_: UUID) {}
+
+    func removeSettledOracleSession(_: UUID) {}
+}
+
+package struct DefaultAgentSessionDataServiceRuntimeDelegate: AgentSessionDataServiceRuntimeDelegate {
+    package init() {}
+}
+
+package enum AgentSessionDataServiceRuntimeRegistry {
+    private static let storage = OSAllocatedUnfairLock<any AgentSessionDataServiceRuntimeDelegate>(
+        initialState: DefaultAgentSessionDataServiceRuntimeDelegate()
+    )
+
+    package static var current: any AgentSessionDataServiceRuntimeDelegate {
+        storage.withLock { $0 }
+    }
+
+    package static func install(_ delegate: any AgentSessionDataServiceRuntimeDelegate) {
+        storage.withLock { $0 = delegate }
     }
 }

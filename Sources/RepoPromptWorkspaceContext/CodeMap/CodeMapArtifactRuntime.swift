@@ -28,7 +28,7 @@ package final class CodeMapArtifactRuntime: @unchecked Sendable {
         locatorStorePolicy: GitBlobCodeMapLocatorStorePolicy = .default,
         locatorStoreHooks: GitBlobCodeMapLocatorStoreHooks = .none,
         manifestStorePolicy: CodeMapRootManifestStorePolicy = .default,
-        manifestStoreHooks: CodeMapRootManifestStoreHooks = .none,
+        manifestStoreHooks: any CodeMapRootManifestStoreHooks = DefaultCodeMapRootManifestStoreHooks(),
         globalCodeMapsDisabled: @escaping @Sendable () async -> Bool = { false },
         builder: CodeMapArtifactBuilderClient = CodeMapArtifactBuilderClient(),
         coordinatorPolicy: CodeMapArtifactBuildCoordinatorPolicy = .default,

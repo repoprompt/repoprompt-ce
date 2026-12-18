@@ -51,8 +51,7 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         let (scope, session, command) = boundFixture()
         let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
         var published = false
-        let attachment = scope.presentation.attach(session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
             composerClaim: { candidate in
                 guard candidate.activeComposerSubmitAttempt != nil else { return }
                 published = true

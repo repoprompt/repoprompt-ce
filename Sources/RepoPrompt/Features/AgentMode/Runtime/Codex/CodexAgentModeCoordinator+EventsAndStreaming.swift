@@ -898,35 +898,19 @@ extension CodexAgentModeCoordinator {
         } else {
             .deleteFiles
         }
-        var terminalBinding = terminalSessionBinder(session)
+        let terminalBinding = terminalSessionBinder(session)
         #if DEBUG
             let usesInjectedCut = session.test_flushQuietToolObservations != nil
         #else
             let usesInjectedCut = false
         #endif
         if !usesInjectedCut {
-            terminalBinding.hooks.flushQuietToolObservations = { [weak self, weak session] in
-                guard let self, let session, let runID = expectedRunID,
-                      session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
-                      session.quietLedger.acceptedDeclarationInvocationID(owner: ownership) != nil,
-                      !activeToolQuery(runID),
-                      !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID),
-                      let tracker = toolTrackingByTabID[session.tabID] else { return false }
-                // Host-call identity may itself be waiting in this already-enqueued FIFO. Exact
-                // native result and complete host association remain mandatory at the second cut.
-                await tracker.waitForPendingEventDeliveries()
-                return true
-            }
-            terminalBinding.hooks.quietToolObservationsAreComplete = { [weak self, weak session] in
-                guard let self, let session, let runID = expectedRunID,
-                      session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
-                      let id = session.quietLedger.acceptedDeclarationInvocationID(owner: ownership),
-                      !activeToolQuery(runID),
-                      !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: windowID, runID: runID) else { return false }
-                return session.quietLedger.codexAssociationIsComplete(
-                    owner: ownership, hostID: id, runID: runID, threadID: session.codexConversationID
-                ) && session.quietLedger.declarationMaySeal(owner: ownership, canonicalInvocations: [id])
-            }
+            terminalBinding.terminalObservations = CodexTerminalObservationDelegate(
+                coordinator: self,
+                session: session,
+                ownership: ownership,
+                expectedRunID: expectedRunID
+            )
         }
         let request = AgentRunTerminalCommitBarrier.Request(
             binding: terminalBinding,
@@ -1762,5 +1746,53 @@ extension CodexAgentModeCoordinator {
                 )
             }
         #endif
+    }
+}
+
+@MainActor
+private final class CodexTerminalObservationDelegate: AgentRunTerminalObservationDelegate {
+    private weak var coordinator: CodexAgentModeCoordinator?
+    private weak var session: AgentTabSession?
+    private let ownership: AgentRunOwnership
+    private let expectedRunID: UUID?
+
+    init(
+        coordinator: CodexAgentModeCoordinator,
+        session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        expectedRunID: UUID?
+    ) {
+        self.coordinator = coordinator
+        self.session = session
+        self.ownership = ownership
+        self.expectedRunID = expectedRunID
+    }
+
+    var canFlushQuietToolObservations: Bool {
+        true
+    }
+
+    func flushQuietToolObservations() async -> Bool {
+        guard let coordinator, let session, let runID = expectedRunID,
+              session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
+              session.quietLedger.acceptedDeclarationInvocationID(owner: ownership) != nil,
+              !coordinator.activeToolQuery(runID),
+              !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: coordinator.windowID, runID: runID),
+              let tracker = coordinator.toolTrackingByTabID[session.tabID] else { return false }
+        // Host-call identity may itself be waiting in this already-enqueued FIFO. Exact
+        // native result and complete host association remain mandatory at the second cut.
+        await tracker.waitForPendingEventDeliveries()
+        return true
+    }
+
+    func quietToolObservationsAreComplete() -> Bool {
+        guard let coordinator, let session, let runID = expectedRunID,
+              session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: runID),
+              let id = session.quietLedger.acceptedDeclarationInvocationID(owner: ownership),
+              !coordinator.activeToolQuery(runID),
+              !ServerNetworkManager.shared.hasPendingToolCardObservations(windowID: coordinator.windowID, runID: runID) else { return false }
+        return session.quietLedger.codexAssociationIsComplete(
+            owner: ownership, hostID: id, runID: runID, threadID: session.codexConversationID
+        ) && session.quietLedger.declarationMaySeal(owner: ownership, canonicalInvocations: [id])
     }
 }

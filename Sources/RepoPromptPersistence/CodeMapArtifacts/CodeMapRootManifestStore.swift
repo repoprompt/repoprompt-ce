@@ -125,53 +125,46 @@ package struct CodeMapRootManifestStorePolicy: Equatable {
     }
 }
 
-package struct CodeMapRootManifestStoreHooks {
-    package var afterReadAdmission: @Sendable () async -> Void
-    package var afterWriteShardAdmission: @Sendable () -> Void
-    package var beforePublish: @Sendable () -> Void
-    package var afterPublishRename: @Sendable () -> Void
-    package var beforeMaintenanceLock: @Sendable () async -> Void
-    package var beforeTerminalAuthorityCheck: @Sendable (CodeMapRootManifestStoreTerminalOperation) -> Void
-    package var onManifestScanInspection: @Sendable (String) -> Void
-    package var scanStarted: @Sendable () -> Void
-    package var committedMaintenanceRetrySleep: @Sendable (UInt64) async -> Void
-    package var faultAction: @Sendable (CodeMapRootManifestStoreFaultPoint) -> CodeMapRootManifestStoreFaultAction
-    package var waitForRegenerationBackpressure: @Sendable (UInt64) async throws -> Void
+package protocol CodeMapRootManifestStoreHooks: Sendable {
+    func afterReadAdmission() async
+    func afterWriteShardAdmission()
+    func beforePublish()
+    func afterPublishRename()
+    func beforeMaintenanceLock() async
+    func beforeTerminalAuthorityCheck(_ operation: CodeMapRootManifestStoreTerminalOperation)
+    func onManifestScanInspection(_ manifestName: String)
+    func scanStarted()
+    func committedMaintenanceRetrySleep(_ nanoseconds: UInt64) async
+    func faultAction(_ point: CodeMapRootManifestStoreFaultPoint) -> CodeMapRootManifestStoreFaultAction
+    func waitForRegenerationBackpressure(_ seconds: UInt64) async throws
+}
 
-    package init(
-        afterReadAdmission: @escaping @Sendable () async -> Void = {},
-        afterWriteShardAdmission: @escaping @Sendable () -> Void = {},
-        beforePublish: @escaping @Sendable () -> Void = {},
-        afterPublishRename: @escaping @Sendable () -> Void = {},
-        beforeMaintenanceLock: @escaping @Sendable () async -> Void = {},
-        beforeTerminalAuthorityCheck: @escaping @Sendable (CodeMapRootManifestStoreTerminalOperation) ->
-            Void = { _ in },
-        onManifestScanInspection: @escaping @Sendable (String) -> Void = { _ in },
-        scanStarted: @escaping @Sendable () -> Void = {},
-        committedMaintenanceRetrySleep: @escaping @Sendable (UInt64) async -> Void = { nanoseconds in
-            try? await Task.sleep(nanoseconds: nanoseconds)
-        },
-        faultAction: @escaping @Sendable (CodeMapRootManifestStoreFaultPoint) ->
-            CodeMapRootManifestStoreFaultAction = { _ in .proceed },
-        waitForRegenerationBackpressure: @escaping @Sendable (UInt64) async throws -> Void = { seconds in
-            let (nanoseconds, overflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
-            try await Task.sleep(nanoseconds: overflow ? UInt64.max : nanoseconds)
-        }
-    ) {
-        self.afterReadAdmission = afterReadAdmission
-        self.afterWriteShardAdmission = afterWriteShardAdmission
-        self.beforePublish = beforePublish
-        self.afterPublishRename = afterPublishRename
-        self.beforeMaintenanceLock = beforeMaintenanceLock
-        self.beforeTerminalAuthorityCheck = beforeTerminalAuthorityCheck
-        self.onManifestScanInspection = onManifestScanInspection
-        self.scanStarted = scanStarted
-        self.committedMaintenanceRetrySleep = committedMaintenanceRetrySleep
-        self.faultAction = faultAction
-        self.waitForRegenerationBackpressure = waitForRegenerationBackpressure
+package extension CodeMapRootManifestStoreHooks {
+    func afterReadAdmission() async {}
+    func afterWriteShardAdmission() {}
+    func beforePublish() {}
+    func afterPublishRename() {}
+    func beforeMaintenanceLock() async {}
+    func beforeTerminalAuthorityCheck(_: CodeMapRootManifestStoreTerminalOperation) {}
+    func onManifestScanInspection(_: String) {}
+    func scanStarted() {}
+
+    func committedMaintenanceRetrySleep(_ nanoseconds: UInt64) async {
+        try? await Task.sleep(nanoseconds: nanoseconds)
     }
 
-    package static let none = CodeMapRootManifestStoreHooks()
+    func faultAction(_: CodeMapRootManifestStoreFaultPoint) -> CodeMapRootManifestStoreFaultAction {
+        .proceed
+    }
+
+    func waitForRegenerationBackpressure(_ seconds: UInt64) async throws {
+        let (nanoseconds, overflow) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        try await Task.sleep(nanoseconds: overflow ? UInt64.max : nanoseconds)
+    }
+}
+
+package struct DefaultCodeMapRootManifestStoreHooks: CodeMapRootManifestStoreHooks {
+    package init() {}
 }
 
 package enum CodeMapRootManifestLoadResult: Equatable {
@@ -506,7 +499,7 @@ package actor CodeMapRootManifestStore {
 
     package nonisolated let rootURL: URL
     private let policy: CodeMapRootManifestStorePolicy
-    private let hooks: CodeMapRootManifestStoreHooks
+    private let hooks: any CodeMapRootManifestStoreHooks
     private let globalCodeMapsDisabled: @Sendable () async -> Bool
     private let lockAnchor: ManifestDirectoryDescriptor
     /// Per-root lock target (`rootURL` itself) so distinct flavor runtimes sharing the same
@@ -550,7 +543,7 @@ package actor CodeMapRootManifestStore {
     package init(
         rootURL: URL,
         policy: CodeMapRootManifestStorePolicy = .default,
-        hooks: CodeMapRootManifestStoreHooks = .none,
+        hooks: any CodeMapRootManifestStoreHooks = DefaultCodeMapRootManifestStoreHooks(),
         globalCodeMapsDisabled: @escaping @Sendable () async -> Bool = { false },
         accessEpochSeconds: @escaping @Sendable () -> UInt64 = {
             UInt64(max(0, Date().timeIntervalSince1970))
@@ -1996,9 +1989,9 @@ package actor CodeMapRootManifestStore {
         let attempt = previousAttempt + 1
         let exponent = min(attempt - 1, 2)
         let delay = Self.committedMaintenanceRetryBaseNanoseconds << exponent
-        let sleep = hooks.committedMaintenanceRetrySleep
+        let hooks = hooks
         let task = Task { [weak self] in
-            await sleep(delay)
+            await hooks.committedMaintenanceRetrySleep(delay)
             guard !Task.isCancelled else { return }
             await self?.runCommittedMaintenanceRetry(work: work, attempt: attempt)
         }
