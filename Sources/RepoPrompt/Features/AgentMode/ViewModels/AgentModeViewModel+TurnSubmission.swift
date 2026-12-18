@@ -59,6 +59,7 @@ extension AgentModeViewModel {
         text: String,
         target: AgentComposerSubmitTarget,
         draftOrigin: AgentComposerSubmitAttempt.DraftOrigin = .session,
+        peerInput: (any AgentPeerComposerInput)? = nil,
         createAndActivateSessionTab: (() async -> UUID?)? = nil
     ) async -> UserTurnSubmissionResult {
         let attempt = AgentComposerSubmitAttempt(
@@ -70,6 +71,7 @@ extension AgentModeViewModel {
         )
         switch claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) {
         case let .claimed(claim):
+            if draftOrigin == .peerWindow { claim.cancellation.peerInput = peerInput }
             return await executeComposerSubmitAttempt(
                 text: text,
                 claim: claim,
@@ -137,6 +139,9 @@ extension AgentModeViewModel {
                     if claim.cancellation.isWithdrawn { return .blocked(message: "") }
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? Self.staleComposerSubmitTargetMessage)
                 }
+            }
+            guard claim.cancellation.peerInput?.isCurrent(for: preparedSession) != false else {
+                return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let message = preparedSession.operationAdmissionFailureMessage {
                 return .blocked(message: message)

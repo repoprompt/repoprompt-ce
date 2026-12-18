@@ -1013,6 +1013,7 @@ import XCTest
                     let viewModel = window.agentModeViewModel
                     _ = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
                     fixture.ownAgentHostForCleanup(viewModel.runtimeHost)
+                    viewModel.setAgentModeActive(true)
                     let store = viewModel.ui.runningSessionTranscript
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
@@ -1099,6 +1100,23 @@ import XCTest
                         return pending == approval
                     }
                     // Resolving the approval in-pane delegates directly to the writer's interaction runtime.
+                    let carriers = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                    let duplicate = ComposeTabState(name: "Stash", activeAgentSessionID: sessionID)
+                    XCTAssertTrue(window.workspaceManager.replaceComposeTabCarriers(
+                        workspaceID: workspace.id, composeTabs: carriers.composeTabs,
+                        stashedTabs: carriers.stashedTabs + [StashedTab(tab: duplicate)]
+                    ))
+                    XCTAssertFalse(AgentWindowSessionProjection.canPresent(viewModel, tabID: lane.id, expectedSessionID: sessionID))
+                    sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
+                    XCTAssertEqual(writer.session.pendingApproval?.id, approval.id)
+                    XCTAssertTrue(window.workspaceManager.replaceComposeTabCarriers(
+                        workspaceID: workspace.id, composeTabs: carriers.composeTabs, stashedTabs: carriers.stashedTabs
+                    ))
+                    let resolver = viewModel.ui.sharedSession.resolveActions
+                    viewModel.ui.sharedSession.resolveActions = { _, _ in nil }
+                    sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
+                    XCTAssertEqual(writer.session.pendingApproval?.id, approval.id)
+                    viewModel.ui.sharedSession.resolveActions = resolver
                     sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .accept)
                     try await AsyncTestWait.waitUntil("in-pane approval decision clears the pending approval") {
                         writer.session.pendingApproval == nil && reader.snapshot?.pendingInteraction == nil && reader.snapshot?.runState == .running
@@ -1127,6 +1145,175 @@ import XCTest
                         reader.snapshot?.workingRows.last?.text == prefix + suffix && reader.snapshot?.runState == .completed
                     }
                     releasedWriter = true
+                }
+            }
+        }
+
+        func testSharedSubagentQuestionOpensAcrossWorkspacesAndDraftFollowsTheExactSuccessor() async throws {
+            try await verifySharedSessionHandoff(lateCleanup: false)
+            try await verifySharedSessionHandoff(lateCleanup: true)
+        }
+
+        /// Deliver the real release notification while the visit is suspended, then simulate
+        /// a cleanup deadline. The writer and the handoff still use the production registry.
+        private final class LateCleanupVisit: PreparedAgentSessionRuntimeRegistry {
+            let manager = WindowStatesManager.shared
+            let transcript: AgentRunningSessionTranscript
+            var endedPreparation = false
+            var sawRelease = false
+
+            init(_ reader: AgentWindowSessionProjection) {
+                transcript = reader.transcript
+            }
+
+            func hasPreparedRuntime(_ id: UUID) -> Bool {
+                manager.hasPreparedRuntime(id)
+            }
+
+            func claimPreparedRuntimeVisit(_ id: UUID) -> Bool {
+                manager.claimPreparedRuntimeVisit(id)
+            }
+
+            func finishPreparedRuntimeVisit(_ id: UUID) {
+                manager.finishPreparedRuntimeVisit(id)
+            }
+
+            func beginPreparedOversightPreparation(_ id: UUID) {
+                manager.beginPreparedOversightPreparation(id)
+            }
+
+            func endPreparedOversightPreparation(_ id: UUID) {
+                manager.endPreparedOversightPreparation(id)
+            }
+
+            func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool) async -> Bool {
+                guard !endedPreparation, sessionID == transcript.sessionID, !preparingReplacement else {
+                    return await manager.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: preparingReplacement)
+                }
+                endedPreparation = true
+                XCTAssertNotNil(transcript.snapshot)
+                manager.endPreparedOversightPreparation(sessionID)
+                _ = await manager.releasePreparedOversightOwnerForVisit(sessionID: sessionID)
+                do {
+                    try await AsyncTestWait.waitUntil("writer release delivered during handoff") {
+                        self.transcript.snapshot == nil && !self.manager.hasPreparedRuntime(sessionID)
+                    }
+                    sawRelease = true
+                } catch {
+                    XCTFail("Missing release while the visit was waiting. \(error)")
+                }
+                return false
+            }
+
+            func queuePreparedRuntimeVisit(_ id: UUID, resume: @escaping @MainActor () async -> Void) {
+                manager.queuePreparedRuntimeVisit(id, resume: resume)
+            }
+
+            func prepareScopedSavedTarget(_ id: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool {
+                await manager.prepareScopedSavedTarget(id, isStillAuthorized: isStillAuthorized)
+            }
+        }
+
+        private func verifySharedSessionHandoff(lateCleanup: Bool) async throws {
+            let foreground = ComposeTabState(name: "Foreground")
+            let sessionID = UUID()
+            let lane = ComposeTabState(name: "Child", activeAgentSessionID: sessionID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Child workspace")
+            workspace.composeTabs = [foreground, lane]
+            workspace.activeComposeTabID = foreground.id
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
+                try await fixture.withScopedRuntime {
+                    let first = fixture.makeWindow()
+                    let second = fixture.makeWindow()
+                    for window in [first, second] {
+                        await window.workspaceManager.awaitInitialized()
+                        try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                    }
+                    let switched = await first.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                    let active = try XCTUnwrap(first.workspaceManager.activeWorkspace)
+                    XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, workspace.id)
+                    let original = AgentChatItem(kind: .user, text: "Question from a saved agent", sequenceIndex: 0)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: sessionID, workspaceID: workspace.id, composeTabID: lane.id, name: lane.name,
+                        items: [AgentChatItemPersist(from: original)]
+                    ), for: active)
+                    let manager = WindowStatesManager.shared
+                    manager.beginPreparedOversightPreparation(sessionID)
+                    var held = true
+                    var visit: LateCleanupVisit?
+                    defer {
+                        first.agentModeViewModel.preparedSessionRuntimes = manager
+                        if held, visit?.endedPreparation != true { manager.endPreparedOversightPreparation(sessionID) }
+                    }
+                    let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                    try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
+                    let originalRun = UUID()
+                    writer.session.installRunID(originalRun)
+                    writer.session.runState = .running
+                    defer {
+                        if writer.session.runID == originalRun {
+                            writer.session.clearPendingApprovals()
+                            _ = writer.session.clearRunID(ifCurrent: originalRun)
+                            writer.session.runState = .completed
+                        }
+                    }
+                    let approval = AgentApprovalRequest(
+                        requestID: .acp("shared-approval"), method: "session/request_permission",
+                        kind: .commandExecution, threadID: "t", turnID: "turn", itemID: "tool", plainApproveAvailable: true
+                    )
+                    writer.session.enqueuePendingApproval(approval)
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(writer.session)
+                    let route = AgentSessionDeepLinkRoute(
+                        workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID, interactionID: approval.id
+                    )
+                    for window in [first, second] {
+                        let model = window.agentModeViewModel
+                        model.setAgentModeActive(true)
+                        let routed = await window.routeToAgentSession(route, validatedWorkspace: active)
+                        fixture.ownAgentHostForCleanup(model.runtimeHost)
+                        XCTAssertEqual(routed, .routed)
+                        XCTAssertTrue(model.isAgentSessionDisplayed(tabID: lane.id, sessionID: sessionID))
+                        XCTAssertNil(model.sessions[lane.id])
+                    }
+                    let activeReader = try XCTUnwrap(first.agentModeViewModel.ui.sharedSession.current)
+                    let hidden = second.agentModeViewModel
+                    let oldReader = try XCTUnwrap(hidden.ui.sharedSession.current)
+                    activeReader.draft.text = "first reader"
+                    oldReader.draft.text = "second reader"
+                    hidden.setAgentModeActive(false)
+                    oldReader.submitApprovalDecision(requestID: approval.id, decision: .decline)
+                    XCTAssertEqual(writer.session.pendingApproval?.id, approval.id)
+                    let inactiveSend = await oldReader.send("second reader")
+                    guard case .blocked = inactiveSend else { return XCTFail("A hidden reader must not send") }
+                    if lateCleanup {
+                        visit = LateCleanupVisit(activeReader)
+                        first.agentModeViewModel.preparedSessionRuntimes = visit
+                    }
+                    activeReader.submitApprovalDecision(requestID: approval.id, decision: .accept)
+                    XCTAssertNil(writer.session.pendingApproval)
+                    _ = writer.session.clearRunID(ifCurrent: originalRun)
+                    writer.session.runState = .completed
+                    writer.scope.presentation.runStateChanged(writer.session)
+                    if !lateCleanup {
+                        manager.endPreparedOversightPreparation(sessionID)
+                        held = false
+                    }
+                    try await AsyncTestWait.waitUntil("visible reader takes over after release", timeout: 15) {
+                        first.agentModeViewModel.sessions[lane.id]?.hasLoadedPersistedState == true
+                            && first.agentModeViewModel.draftRuntime.text(for: lane.id) == "first reader"
+                    }
+                    if lateCleanup { XCTAssertEqual(visit?.sawRelease, true) }
+                    XCTAssertNil(hidden.sessions[lane.id])
+                    hidden.setAgentModeActive(true)
+                    let successor = try XCTUnwrap(hidden.ui.sharedSession.current)
+                    XCTAssertFalse(successor === oldReader)
+                    XCTAssertTrue(successor.isCurrent())
+                    XCTAssertFalse(oldReader.isCurrent())
+                    XCTAssertFalse(successor.isRetainedSession)
+                    XCTAssertEqual(successor.draft.text, "second reader")
+                    XCTAssertEqual(first.agentModeViewModel.draftRuntime.text(for: lane.id), "first reader")
+                    XCTAssertNil(hidden.sessions[lane.id])
                 }
             }
         }

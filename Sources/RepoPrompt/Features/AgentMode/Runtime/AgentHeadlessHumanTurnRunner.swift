@@ -1,6 +1,70 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+
+/// The local composer and a shared reader must identify the same run before Stop is admitted.
+struct AgentRunCancelTarget: Equatable {
+    let tabID: UUID
+    let expectedRunID: UUID?
+    let expectedActiveAgentSessionID: UUID?
+    let expectedRunAttemptID: UUID?
+    let expectedPendingUserInputReceipt: CodexServerRequestReceipt?
+    var expectedPendingComposerAttemptID: UUID?
+    var expectedPendingComposerSession: ObjectIdentifier?
+
+    @MainActor
+    static func capture(
+        tabID: UUID,
+        session: AgentTabSession,
+        expectedPendingUserInputReceipt: CodexServerRequestReceipt? = nil
+    ) -> Self {
+        AgentRunCancelTarget(
+            tabID: tabID,
+            expectedRunID: session.runID,
+            expectedActiveAgentSessionID: session.activeAgentSessionID,
+            expectedRunAttemptID: session.activeRunAttemptID,
+            expectedPendingUserInputReceipt: expectedPendingUserInputReceipt,
+            expectedPendingComposerAttemptID: session.composerStartCancellation?.canWithdraw(on: session) == true
+                ? session.composerStartCancellation?.attemptID : nil,
+            expectedPendingComposerSession: session.composerStartCancellation?.canWithdraw(on: session) == true
+                ? ObjectIdentifier(session) : nil
+        )
+    }
+}
+
+/// Captured with the displayed transcript, before a button schedules any asynchronous work.
+struct AgentSharedTurnTarget: Equatable {
+    let cancellation: AgentRunCancelTarget
+    let fence: AgentRunStartStopFence
+    let provider: AgentProviderKind
+    let model: String
+    let state: AgentSessionRunState
+
+    @MainActor
+    init(_ session: AgentTabSession) {
+        cancellation = .capture(
+            tabID: session.tabID, session: session,
+            expectedPendingUserInputReceipt: session.pendingUserInputRequest?.receipt
+        )
+        fence = AgentRunStartStopFence(session: session)
+        provider = session.selectedAgent
+        model = session.selectedModelRaw
+        state = session.runState
+    }
+
+    @MainActor
+    func permitsSubmission(to session: AgentTabSession) -> Bool {
+        // The new claim may install its own pending start. Its identity is checked by submissions.
+        fence.permitsStart(of: session) && fence == AgentRunStartStopFence(session: session)
+            && provider == session.selectedAgent && model == session.selectedModelRaw
+            && cancellation.expectedRunID == session.runID
+            && cancellation.expectedRunAttemptID == session.activeRunAttemptID
+            && cancellation.expectedActiveAgentSessionID == session.activeAgentSessionID
+            && cancellation.expectedPendingUserInputReceipt == session.pendingUserInputRequest?.receipt
+            && state == session.runState && !session.terminalCommitInProgress
+    }
+}
 
 /// Submits, steers, or cancels a human turn directly on a headless canonical
 /// `AgentSessionRuntimeHost` (such as an independent subagent host) without
@@ -15,13 +79,15 @@ enum AgentHeadlessHumanTurnRunner {
     static func submit(
         text: String,
         writer: AgentSessionRuntimeStore.Writer,
-        host: AgentSessionRuntimeHost
+        host: AgentSessionRuntimeHost,
+        peerInput: (any AgentPeerComposerInput)?
     ) async -> SubmissionResult {
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else { return .blocked(message: "") }
         let scope = host.scope
-        guard !Task.isCancelled,
-              writer.scope === scope,
+        guard !Task.isCancelled, peerInput?.isCurrent(for: writer.session) != false,
+              writer.scope === scope, writer.currentCanonicalHost === host, writer.hasDetachedCanonicalHost,
+              host.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID,
               writer.isCurrent,
               let activation = host.workspaceActivation, activation.isCurrent,
               !host.route.isClosing,
@@ -33,23 +99,10 @@ enum AgentHeadlessHumanTurnRunner {
         guard session.hasLoadedPersistedState, !session.terminalCommitInProgress else {
             return .blocked(message: "Session is still loading. Try again in a moment.")
         }
-        if let message = session.operationAdmissionFailureMessage {
-            return .blocked(message: message)
+        if let refusal = refusal(for: session, text: trimmedText, host: host) {
+            return .blocked(message: refusal)
         }
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
-        }
-        let availability = activation.modelAvailability ?? .current
-        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: availability) else {
-            return .blocked(message: "\(session.selectedAgent.displayName) is currently unavailable.")
-        }
-        if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity) {
-            return .blocked(message: "Stopping this run…")
-        }
-        if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
-            return .blocked(message: CodexManagedSessionFence.blockedMessage)
-        }
-
+        let turn = AgentSharedTurnTarget(session)
         guard let target = scope.submissions.programmaticTarget(command) else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
@@ -65,11 +118,11 @@ enum AgentHeadlessHumanTurnRunner {
             attempt,
             command: command,
             foregroundDraftCarrier: nil,
-            publishesPresentation: false,
             awaitsExecutor: true
         ) else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
+        claim.cancellation.peerInput = peerInput
         defer { scope.submissions.release(claim) }
         guard claim.cancellation.beginExecution(), scope.submissions.isCurrent(claim) else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
@@ -84,24 +137,15 @@ enum AgentHeadlessHumanTurnRunner {
             )
         }
 
-        guard !Task.isCancelled,
-              scope.submissions.isCurrent(claim),
-              writer.isCurrent,
-              !host.route.isClosing
+        guard !Task.isCancelled, peerInput?.isCurrent(for: writer.session) != false,
+              scope.submissions.isCurrent(claim), writer.isCurrent,
+              writer.currentCanonicalHost === host, writer.hasDetachedCanonicalHost,
+              host.workspaceActivation === activation, turn.permitsSubmission(to: session)
         else {
             return .blocked(message: AgentSessionComposerSubmitRuntime.staleTargetMessage)
         }
-        if let message = session.operationAdmissionFailureMessage {
-            return .blocked(message: message)
-        }
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
-            return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
-        }
-        if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity) {
-            return .blocked(message: "Stopping this run…")
-        }
-        if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
-            return .blocked(message: CodexManagedSessionFence.blockedMessage)
+        if let refusal = refusal(for: session, text: trimmedText, host: host) {
+            return .blocked(message: refusal)
         }
 
         let bubbleWorkflow = scope.installedProviderInput?
@@ -132,7 +176,7 @@ enum AgentHeadlessHumanTurnRunner {
                 skipsSlashExpansion: false,
                 registersLocalComposerOrigin: true,
                 consumesPreparedAttachments: false,
-                stopFence: nil,
+                stopFence: turn.fence,
                 providerSwitchPreparation: nil
             ),
             claim: claim,
@@ -146,19 +190,49 @@ enum AgentHeadlessHumanTurnRunner {
         }
     }
 
+    private static func refusal(for session: AgentTabSession, text: String, host: AgentSessionRuntimeHost) -> String? {
+        if let message = session.operationAdmissionFailureMessage { return message }
+        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+            return AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
+        }
+        if session.pendingHandoff.providerSwitchDelivery != nil,
+           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
+        {
+            return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
+        }
+        if AgentSessionProviderInputRuntime.nativeCodexCommand(in: text, provider: session.selectedAgent) != nil {
+            return "This Codex command needs the original session composer."
+        }
+        let availability = host.workspaceActivation?.modelAvailability ?? .current
+        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: availability) else {
+            return "\(session.selectedAgent.displayName) is currently unavailable."
+        }
+        if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity) {
+            return "Stopping this run…"
+        }
+        if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
+            return CodexManagedSessionFence.blockedMessage
+        }
+        return nil
+    }
+
     @discardableResult
     static func cancelRun(
+        target: AgentRunCancelTarget,
         writer: AgentSessionRuntimeStore.Writer,
         host: AgentSessionRuntimeHost
     ) async -> Bool {
         let scope = host.scope
-        guard writer.scope === scope,
-              writer.isCurrent,
+        guard !Task.isCancelled, writer.scope === scope, writer.hasDetachedCanonicalHost,
+              writer.isCurrent, writer.currentCanonicalHost === host,
+              host.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID,
+              AgentSharedTurnTarget(writer.session).cancellation == target,
               let activation = host.workspaceActivation, activation.isCurrent,
               !host.route.isClosing
         else { return false }
         let session = writer.session
-        if let start = session.composerStartCancellation,
+        if let expected = target.expectedPendingComposerAttemptID,
+           let start = session.composerStartCancellation, start.attemptID == expected,
            start.canWithdraw(on: session),
            let links = scope.linkExecution,
            let interactions = scope.installedInteractions
@@ -168,7 +242,8 @@ enum AgentHeadlessHumanTurnRunner {
             _ = await interactions.awaitOracleBackgroundDrain(for: session)
             return true
         }
-        guard session.runState.isActive, let execution = scope.execution else { return false }
+        guard target.expectedPendingComposerAttemptID == nil, target.expectedRunID != nil,
+              session.runState.isActive, let execution = scope.execution else { return false }
         await execution.cancelRun(
             tabID: session.tabID,
             session: session,

@@ -28,10 +28,11 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         let providerDisplayName: String
         let modelDisplayName: String
         let effortDisplayName: String?
+        let turn: AgentSharedTurnTarget
         let isStopping: Bool
         let isMCPControlled: Bool
         let canHandOffToLocalTab: Bool
-        let pendingInteraction: PendingInteraction?
+        var pendingInteraction: PendingInteraction?
     }
 
     let id = UUID()
@@ -46,24 +47,18 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
     var onWriterReleased: (@MainActor () -> Void)?
 
-    init(
-        writer: AgentSessionRuntimeStore.Writer,
-        title: String,
-        onSnapshotUpdated: (@MainActor (Snapshot) -> Void)? = nil,
-        onWriterReleased: (@MainActor () -> Void)? = nil
-    ) {
+    init(writer: AgentSessionRuntimeStore.Writer, title: String) {
         self.title = title
         sessionID = writer.identity.sessionID
         let activation = writer.currentCanonicalHost?.workspaceActivation
         let retained = activation?.retainedCarrierSessionID == writer.identity.sessionID
         isRetainedSession = retained
         isSubagent = retained && activation?.savedCarrierSessionID == nil
-        self.onSnapshotUpdated = onSnapshotUpdated
-        self.onWriterReleased = onWriterReleased
         isDetached = writer.hasDetachedCanonicalHost
         isLoading = !writer.session.hasLoadedPersistedState || writer.session.terminalCommitInProgress
         snapshot = isLoading ? nil : Self.makeSnapshot(writer)
         let identity = writer.identity
+        // The projection installs its callbacks after initialization. Resolve them at delivery time.
         observation = writer.scope.presentation.transcriptChanges(for: writer.session)
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self, weak scope = writer.scope, weak session = writer.session] _ in
@@ -90,11 +85,17 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                 }
                 if isLoading { isLoading = false }
                 let updated = Self.makeSnapshot(current)
-                if snapshot != updated {
-                    snapshot = updated
-                    onSnapshotUpdated?(updated)
-                }
+                if snapshot != updated { snapshot = updated }
+                // The preparation gate can open without changing any displayed values.
+                onSnapshotUpdated?(updated)
             }
+    }
+
+    /// Keep input feedback independent of the throttled transcript rows.
+    func publishAnswers(_ pending: AgentAskUserPendingState?) {
+        guard let pending, case let .askUser(displayed)? = snapshot?.pendingInteraction,
+              displayed.interaction.id == pending.interaction.id, displayed != pending else { return }
+        snapshot?.pendingInteraction = .askUser(pending)
     }
 
     private static func makeSnapshot(_ writer: AgentSessionRuntimeStore.Writer) -> Snapshot {
@@ -113,14 +114,13 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         )
         let effortDisplayName = effortLabel(for: session)
         let isRetained = activation?.retainedCarrierSessionID == writer.identity.sessionID
-        let canHandOff: Bool
-        if isRetained {
-            canHandOff = host != nil
+        let canHandOff: Bool = if isRetained {
+            host != nil
                 && host?.retainedControlRegistration == nil
                 && session.mcpControlContext == nil
                 && writer.scope.settlement(for: session).canJoinHostDrain
         } else {
-            canHandOff = writer.hasDetachedCanonicalHost
+            writer.hasDetachedCanonicalHost
         }
         let runningStatus = session.runningStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return Snapshot(
@@ -132,6 +132,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
             providerDisplayName: session.selectedAgent.displayName,
             modelDisplayName: modelDisplayName,
             effortDisplayName: effortDisplayName,
+            turn: AgentSharedTurnTarget(session),
             isStopping: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
             isMCPControlled: session.mcpControlContext != nil || host?.retainedControlRegistration != nil,
             canHandOffToLocalTab: canHandOff,

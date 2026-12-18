@@ -1,3 +1,4 @@
+import Combine
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import SwiftUI
@@ -144,47 +145,50 @@ private struct AgentSessionTranscriptRows: View {
             if !hasRows, !hasInteractiveTail {
                 ContentUnavailableView("No messages yet", systemImage: "text.bubble")
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if !snapshot.archivedRows.isEmpty {
-                            TranscriptRowStack(rows: snapshot.archivedRows, spacing: 12) { row in
-                                AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
-                            }
-                        }
-                        if !snapshot.workingRows.isEmpty {
-                            TranscriptRowStack(rows: snapshot.workingRows, spacing: 12) { row in
-                                AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
-                            }
-                        }
-                        if let projection {
-                            if snapshot.runState == .running {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text(snapshot.runningStatusText ?? "Running…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !snapshot.archivedRows.isEmpty {
+                                TranscriptRowStack(rows: snapshot.archivedRows, spacing: 12) { row in
+                                    AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
                                 }
-                                .padding(.top, 4)
                             }
-                            DelegationApprovalSlot(
-                                windowID: windowID,
-                                tabID: projection.tabID,
-                                sessionID: projection.sessionID,
-                                runtime: AgentSessionLinkRuntimeBridge.shared.delegationScopes
-                            )
-                            if let pending = snapshot.pendingInteraction {
-                                AgentSharedSessionPendingInteractionView(
-                                    pending: pending,
-                                    projection: projection
-                                )
+                            if !snapshot.workingRows.isEmpty {
+                                TranscriptRowStack(rows: snapshot.workingRows, spacing: 12) { row in
+                                    AgentMessageBubble(item: row, windowID: windowID, isReadOnly: true)
+                                }
+                            }
+                            if let projection {
+                                if snapshot.runState == .running {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text(snapshot.runningStatusText ?? "Running…")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.top, 4)
+                                }
+                                // Delegation approvals belong to the loaded requester window only.
+                                if let pending = snapshot.pendingInteraction {
+                                    AgentSharedSessionPendingInteractionView(
+                                        pending: pending,
+                                        target: snapshot.turn.cancellation,
+                                        projection: projection
+                                    )
+                                    .id(projection.id)
+                                }
                             }
                         }
+                        .padding()
                     }
-                    .padding()
+                    .defaultScrollAnchor(.bottom)
+                    .accessibilityIdentifier("agentRunningSessionTranscript")
+                    .onReceive(projection?.revealRequests ?? Empty<UUID, Never>().eraseToAnyPublisher()) { tabID in
+                        guard let projection, projection.tabID == tabID, snapshot.pendingInteraction != nil else { return }
+                        proxy.scrollTo(projection.id, anchor: .bottom)
+                    }
                 }
-                .defaultScrollAnchor(.bottom)
-                .accessibilityIdentifier("agentRunningSessionTranscript")
             }
         } else if transcript.isLoading {
             ProgressView("Loading session…")
@@ -196,6 +200,7 @@ private struct AgentSessionTranscriptRows: View {
 
 private struct AgentSharedSessionPendingInteractionView: View {
     let pending: AgentRunningSessionTranscript.PendingInteraction
+    let target: AgentRunCancelTarget
     let projection: AgentWindowSessionProjection
 
     var body: some View {
@@ -264,7 +269,7 @@ private struct AgentSharedSessionPendingInteractionView: View {
                     projection.submitUserInputResponse(requestID: request.id, response: response)
                 },
                 onStop: {
-                    Task { _ = await projection.stop() }
+                    Task { _ = await projection.stop(target) }
                 }
             )
             .id("sharedPendingUserInput:\(request.id)")
@@ -292,6 +297,9 @@ private struct AgentSharedSessionPendingInteractionView: View {
                 },
                 onUserActivity: {
                     projection.noteAskUserCardActivity(interactionID: pendingAskUser.interaction.id)
+                },
+                latestDraft: { questionID in
+                    projection.latestAnswer(interactionID: pendingAskUser.interaction.id, questionID: questionID)
                 }
             )
             .id("sharedPendingAskUser:\(pendingAskUser.id)")
@@ -380,8 +388,9 @@ struct AgentSharedSessionView: View {
             AgentSharedSessionComposerBar(
                 projection: projection,
                 draft: draft,
+                turn: snapshot?.turn,
                 canSend: projection.canSend,
-                isActive: snapshot?.runState.isActive == true,
+                isActive: snapshot?.runState.isActive == true || snapshot?.turn.cancellation.expectedPendingComposerAttemptID != nil,
                 isStopping: snapshot?.isStopping == true
             )
         }
@@ -393,6 +402,7 @@ struct AgentSharedSessionView: View {
 private struct AgentSharedSessionComposerBar: View {
     let projection: AgentWindowSessionProjection
     @ObservedObject var draft: AgentWindowSessionDraft
+    let turn: AgentSharedTurnTarget?
     let canSend: Bool
     let isActive: Bool
     let isStopping: Bool
@@ -447,16 +457,16 @@ private struct AgentSharedSessionComposerBar: View {
 
     private func send() {
         let text = draft.text
-        guard canSend, !sending, !stopping, !isStopping,
+        guard let turn, canSend, !sending, !stopping, !isStopping,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
         sending = true
         notice = nil
         Task {
             defer { sending = false }
-            switch await projection.send(text) {
+            switch await projection.send(text, expected: turn) {
             case .submitted:
-                if draft.text == text { draft.text = "" }
+                break
             case let .blocked(message):
                 notice = message
             }
@@ -464,12 +474,12 @@ private struct AgentSharedSessionComposerBar: View {
     }
 
     private func stopRun() {
-        guard isActive, !stopping, !isStopping else { return }
+        guard let target = turn?.cancellation, isActive, !stopping, !isStopping else { return }
         stopping = true
         notice = nil
         Task {
             defer { stopping = false }
-            _ = await projection.stop()
+            _ = await projection.stop(target)
         }
     }
 }
