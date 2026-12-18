@@ -2,7 +2,7 @@ import RepoPromptDomainRuntime
 import SwiftUI
 
 struct AgentRunningSessionTranscriptSheet: ViewModifier {
-    @ObservedObject var store: AgentRunningSessionTranscriptStore
+    @Bindable var store: AgentRunningSessionTranscriptStore
     let windowID: Int
 
     func body(content: Content) -> some View {

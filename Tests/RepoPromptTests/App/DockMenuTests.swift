@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -567,7 +568,7 @@ final class CommandCenterTests: XCTestCase {
         let disabled = expectation(description: "disabling clears the observed projection")
         var didOpen = false
         var didDisable = false
-        let token = model.$snapshot.sink { value in
+        let token = SnapshotObservationToken.observe(model) { value in
             if !didOpen, value.sessions.count == 1 { didOpen = true
                 opened.fulfill()
             }
@@ -843,7 +844,7 @@ final class CommandCenterTests: XCTestCase {
         var firstDone = false
         var gapDone = false
         var inventoryDone = false
-        let token = model.$snapshot.sink { value in
+        let token = SnapshotObservationToken.observe(model) { value in
             latest = value
             if !firstDone, value.workspaces.contains(where: { $0.id == self.workspaceID }) { firstDone = true
                 first.fulfill()
@@ -876,6 +877,35 @@ final class CommandCenterTests: XCTestCase {
         XCTAssertTrue(model.snapshot.workspaces.isEmpty)
         stream.continuation.finish()
         token.cancel()
+    }
+}
+
+@MainActor
+private final class SnapshotObservationToken {
+    private var cancelled = false
+
+    func cancel() {
+        cancelled = true
+    }
+
+    static func observe(
+        _ model: CommandCenterReadModel,
+        handler: @escaping @MainActor (CommandCenterSnapshot) -> Void
+    ) -> SnapshotObservationToken {
+        let token = SnapshotObservationToken()
+        @MainActor func track() {
+            guard !token.cancelled else { return }
+            let value = withObservationTracking {
+                model.snapshot
+            } onChange: {
+                Task { @MainActor in
+                    track()
+                }
+            }
+            handler(value)
+        }
+        track()
+        return token
     }
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -8,14 +9,15 @@ package extension EnvironmentValues {
 }
 
 @MainActor
-package final class MessageTimestampBoundaryClock: ObservableObject {
+@Observable
+package final class MessageTimestampBoundaryClock {
     package static let shared = MessageTimestampBoundaryClock()
 
-    @Published package private(set) var now: Date
+    package private(set) var now: Date
 
-    private let notificationCenter: NotificationCenter
-    private var notificationTokens: [NSObjectProtocol] = []
-    private var timer: Timer?
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private var notificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private var timer: Timer?
 
     package init(now: Date = .now, notificationCenter: NotificationCenter = .default) {
         self.now = now
@@ -70,17 +72,23 @@ package final class MessageTimestampBoundaryClock: ObservableObject {
 }
 
 private struct MessageTimestampEnvironmentModifier: ViewModifier {
-    @ObservedObject private var clock = MessageTimestampBoundaryClock.shared
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    private let clock = MessageTimestampBoundaryClock.shared
+    @State private var showDatesInMessageTimestamps = GlobalSettingsStore.shared.showDatesInMessageTimestamps()
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
 
     func body(content: Content) -> some View {
         content
-            .environment(\.showDatesInMessageTimestamps, globalSettings.showDatesInMessageTimestamps())
+            .environment(\.showDatesInMessageTimestamps, showDatesInMessageTimestamps)
             .environment(\.messageTimestampNow, clock.now)
             .environment(\.calendar, calendar)
             .environment(\.locale, locale)
+            .onReceive(GlobalSettingsStore.shared.objectWillChange) { _ in
+                let next = GlobalSettingsStore.shared.showDatesInMessageTimestamps()
+                if showDatesInMessageTimestamps != next {
+                    showDatesInMessageTimestamps = next
+                }
+            }
     }
 }
 

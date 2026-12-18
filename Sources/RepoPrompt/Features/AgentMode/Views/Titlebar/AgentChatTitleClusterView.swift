@@ -1,8 +1,10 @@
 import AppKit
+import Observation
 import SwiftUI
 
 @MainActor
-final class AgentChatTitleClusterModel: ObservableObject {
+@Observable
+final class AgentChatTitleClusterModel {
     struct State: Equatable {
         var title: String
         var showsChatOptions: Bool
@@ -13,8 +15,8 @@ final class AgentChatTitleClusterModel: ObservableObject {
         var copiedNotice: String?
     }
 
-    @Published private(set) var state: State
-    private var copiedNoticeGeneration: UInt64 = 0
+    private(set) var state: State
+    @ObservationIgnored private var copiedNoticeGeneration: UInt64 = 0
 
     init(title: String) {
         state = State(title: title, showsChatOptions: false, copiedNotice: nil)
@@ -45,7 +47,7 @@ final class AgentChatTitleClusterModel: ObservableObject {
 }
 
 struct AgentChatTitleClusterView: View {
-    @ObservedObject var model: AgentChatTitleClusterModel
+    let model: AgentChatTitleClusterModel
     let workspaceAccent: WorkspaceAccentModel
     let menuSnapshot: () -> AgentChatOptionsMenuSnapshot?
     let menuActions: AgentChatOptionsMenuActions
