@@ -619,9 +619,9 @@ package extension AgentSessionDataService {
 
             let persistedRunState = agentSession.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))
             let normalizedRunState = AgentSessionRestoreSupport.normalizeColdRestoredRunState(persistedRunState)
-            let normalizedSelection = resolvedRuntimeHooks.normalizePersistedSelection(
-                agentSession.agentKind,
-                agentSession.agentModel
+            let normalizedSelection = resolvedRuntimeDelegate.normalizePersistedSelection(
+                agentRaw: agentSession.agentKind,
+                modelRaw: agentSession.agentModel
             )
             let transcriptPolicy = AgentTranscriptImportPolicy.liveSession(
                 hidePendingQuestionToolCall: request.hasPendingQuestionUI

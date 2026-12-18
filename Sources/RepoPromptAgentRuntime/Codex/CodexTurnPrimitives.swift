@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package enum CodexTurnKind: String, Equatable {
     case user
@@ -84,55 +85,88 @@ package enum CodexFallbackOrigin: Equatable {
     }
 }
 
-/// MainActor-serialized FIFO ticket gate for Codex turn dispatches.
-@MainActor
-package final class CodexDispatchSerialGate {
-    private var nextTicket: UInt64 = 0
-    private var servingTicket: UInt64 = 0
-    private var cancelledTickets: Set<UInt64> = []
-    private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+/// Lock-serialized FIFO ticket gate for Codex turn dispatches.
+package final class CodexDispatchSerialGate: Sendable {
+    private struct State {
+        var nextTicket: UInt64 = 0
+        var servingTicket: UInt64 = 0
+        var cancelledTickets: Set<UInt64> = []
+        var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+
+        var admitted = false
+
+        func isPending(_ ticket: UInt64) -> Bool {
+            ticket >= servingTicket && ticket < nextTicket
+                && !(ticket == servingTicket && admitted)
+                && !cancelledTickets.contains(ticket)
+        }
+
+        /// Only the queue head consumes cancellation markers. A late waiter must
+        /// not clear a future skip while its predecessor still owns the gate.
+        mutating func advance() -> CheckedContinuation<Bool, Never>? {
+            servingTicket += 1
+            while cancelledTickets.remove(servingTicket) != nil {
+                servingTicket += 1
+            }
+            let next = waiters.removeValue(forKey: servingTicket)
+            admitted = next != nil
+            return next
+        }
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
 
+    #if DEBUG
+        package var test_waitingTicketCount: Int {
+            state.withLock { $0.waiters.count }
+        }
+    #endif
+
     package func issueTicket() -> UInt64 {
-        defer { nextTicket &+= 1 }
-        return nextTicket
+        state.withLock { state in
+            defer { state.nextTicket &+= 1 }
+            return state.nextTicket
+        }
     }
 
     package func awaitTurn(_ ticket: UInt64) async -> Bool {
-        if cancelledTickets.remove(ticket) != nil {
-            advancePastCancelledTickets()
-            return false
-        }
-        if ticket == servingTicket {
-            return true
-        }
-        return await withCheckedContinuation { continuation in
-            waiters[ticket] = continuation
+        await withCheckedContinuation { continuation in
+            let immediateResult = state.withLock { state -> Bool? in
+                guard state.isPending(ticket), state.waiters[ticket] == nil else { return false }
+                if ticket == state.servingTicket {
+                    state.admitted = true
+                    return true
+                }
+                state.waiters[ticket] = continuation
+                return nil
+            }
+            if let immediateResult {
+                continuation.resume(returning: immediateResult)
+            }
         }
     }
 
     package func finish(_ ticket: UInt64) {
-        guard ticket == servingTicket else { return }
-        servingTicket &+= 1
-        advancePastCancelledTickets()
-        waiters.removeValue(forKey: servingTicket)?.resume(returning: true)
+        let nextWaiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
+            guard ticket == state.servingTicket, ticket < state.nextTicket else { return nil }
+            return state.advance()
+        }
+        nextWaiter?.resume(returning: true)
     }
 
     package func cancel(_ ticket: UInt64) {
-        if let waiter = waiters.removeValue(forKey: ticket) {
-            waiter.resume(returning: false)
+        let (cancelledWaiter, nextWaiter) = state.withLock { state -> (CheckedContinuation<Bool, Never>?, CheckedContinuation<Bool, Never>?) in
+            guard state.isPending(ticket) else { return (nil, nil) }
+            if ticket == state.servingTicket {
+                return (nil, state.advance())
+            }
+            state.cancelledTickets.insert(ticket)
+            return (state.waiters.removeValue(forKey: ticket), nil)
         }
-        cancelledTickets.insert(ticket)
-        guard ticket == servingTicket else { return }
-        advancePastCancelledTickets()
-        waiters.removeValue(forKey: servingTicket)?.resume(returning: true)
-    }
-
-    private func advancePastCancelledTickets() {
-        while cancelledTickets.remove(servingTicket) != nil {
-            servingTicket &+= 1
-        }
+        cancelledWaiter?.resume(returning: false)
+        nextWaiter?.resume(returning: true)
     }
 }
 

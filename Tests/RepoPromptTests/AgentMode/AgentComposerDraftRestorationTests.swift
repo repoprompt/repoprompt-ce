@@ -215,8 +215,7 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         let original = AgentTabSession(tabID: UUID())
         scope.replaceSessions([original.tabID: original])
         var delivered = 0
-        let attachment = scope.presentation.attach(original, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        let attachment = scope.presentation.attach(original, presenter: TestAgentSessionPresenter(
             draftRestored: { _, _ in delivered += 1 }
         ))
         let hooks = scope.drafts.makeRunHooks()
@@ -242,15 +241,13 @@ final class AgentComposerDraftRestorationTests: XCTestCase {
         replacement.draftText = "replacement typing"
         scope.replaceSessions([original.tabID: original])
         var restoredEvents = 0
-        _ = scope.presentation.attach(original, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        _ = scope.presentation.attach(original, presenter: TestAgentSessionPresenter(
             draftChanged: { [weak scope] _, _ in
                 scope?.replaceSessions([replacement.tabID: replacement])
             },
             draftRestored: { _, _ in restoredEvents += 1 }
         ))
-        _ = scope.presentation.attach(replacement, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in },
+        _ = scope.presentation.attach(replacement, presenter: TestAgentSessionPresenter(
             draftRestored: { _, _ in restoredEvents += 1 }
         ))
         scope.drafts.makeRunHooks().restoreDraftText(original, "originating work", "Stopped", .prependAlways)

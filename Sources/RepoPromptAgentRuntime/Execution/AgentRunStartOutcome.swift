@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -247,19 +248,18 @@ package final class AgentDispatchFence: Equatable {
 
 /// An idle external submission observes the existing provider admission boundary, not
 /// the earlier transfer of a task to the session. Every provider-owned producer settles it.
-@MainActor
-package final class AgentRunDispatchObservation {
+package final class AgentRunDispatchObservation: Sendable {
     package enum Outcome: Equatable {
         case dispatched, queued, notAttempted, unconfirmed
     }
 
     private let sink = AgentSessionLinkManagedSteerSink()
-    private var attempted = false
+    private let attempted = OSAllocatedUnfairLock(initialState: false)
 
     package init() {}
 
     package func beginAttempt() {
-        attempted = true
+        attempted.withLock { $0 = true }
     }
 
     package func confirmDispatch() {
@@ -272,7 +272,7 @@ package final class AgentRunDispatchObservation {
     }
 
     package func finish() {
-        if attempted {
+        if attempted.withLock({ $0 }) {
             sink.resolve(.unconfirmed(message: "Initial provider dispatch was not confirmed."))
         } else {
             confirmNotAttempted()

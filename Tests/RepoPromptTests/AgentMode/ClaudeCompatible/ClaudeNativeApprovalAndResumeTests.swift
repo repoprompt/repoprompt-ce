@@ -2862,7 +2862,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertNil(before)
         sessions.removeValue(forKey: other.tabID)
         writer.scope.replaceSessions(sessions)
-        let attachment = writer.scope.presentation.attach(f.session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }))
+        let attachment = writer.scope.presentation.attach(f.session, presenter: TestAgentSessionPresenter())
         writer.scope.presentation.detach(attachment)
         let prepared = await writer.scope.mcp.prepareClaudeProviderEpoch(command: command, fence: .init(session: f.session))
         XCTAssertTrue(prepared, "Runtime epoch preparation does not require a presentation sink")
@@ -3762,7 +3762,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(history.compactionFrontier?.frozenPrefixTurnCount, 9999)
         XCTAssertEqual(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history), 70)
         print("C2 compacted setup=\(setupStarted.duration(to: .now)) seededItems=20000 turns=\(history.turns.count) workingRows=\(AgentTranscriptIO.workingSourceItems(from: history).count) frozenPrefix=\(history.compactionFrontier?.frozenPrefixTurnCount ?? 0) workingUnits=\(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history))")
-        AgentTranscriptDebugInstrumentation.configure(.init(refreshAttemptHandler: { metrics in
+        AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(refreshAttempt: { metrics in
             print("C2 refresh tab=\(metrics.tabID) state=\(metrics.runState) path=\(metrics.incrementalPath)")
         }))
         defer { AgentTranscriptDebugInstrumentation.reset() }

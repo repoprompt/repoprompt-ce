@@ -4,7 +4,6 @@ import RepoPromptDomainRuntime
 
 /// Owned by one live source binding. The existing lifecycle facade remains the attempt authority;
 /// this value never looks up a session, repairs history, publishes, persists, or starts work.
-@MainActor
 package struct AgentRunQuietLedger {
     package struct Seal: Equatable {
         package let ownership: AgentRunOwnership
@@ -155,7 +154,7 @@ package struct AgentRunQuietLedger {
 
     /// Exact correlation-string validation shared by quiet check-in native tool-use checks
     /// (matches `ToolInvocationContext.correlationString` without importing `MCP`).
-    package nonisolated static func isValidCorrelationString(_ raw: String?) -> Bool {
+    package static func isValidCorrelationString(_ raw: String?) -> Bool {
         guard let raw, !raw.isEmpty,
               raw == raw.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })

@@ -1787,6 +1787,8 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         if scenario == .reacquiredDuringWrite || scenario == .reacquiredDuringPreparation {
             let attempt = session.codexSteerAckTracker.beginAttempt()
             session.codexSteerAckTracker.authorizeDispatch(attemptID: attempt)
+            let authorized = await session.codexSteerAckTracker.awaitDispatchAuthorization(attemptID: attempt)
+            XCTAssertTrue(authorized)
             fallback = .init(
                 queueID: UUID(), providerText: "ordinary steer", attachments: [], taggedFileAttachments: [],
                 draftText: "", optimisticUserItemID: nil, origin: .mcp(attemptID: attempt), dispatchTicket: nil, stopFence: fence
@@ -2135,6 +2137,106 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), png)
     }
+
+    #if DEBUG
+        func testCancelledMCPDispatchWaitingForSerialGateWithdrawsRowAndAdmitsNextSteer() async throws {
+            try await checkCancelledDispatch(cancelAtReadiness: false)
+        }
+
+        func testMCPDispatchExpiringDuringRouteProofDoesNotWriteOrQueue() async throws {
+            try await checkCancelledDispatch(cancelAtReadiness: true)
+        }
+
+        func testRejectedMCPGoalAuthorizationRestoresProgress() async throws {
+            let fixture = try makeFixture()
+            let session = fixture.session
+            // A /goal status request is only admitted on an existing thread.
+            session.codexConversationID = "monitor-thread"
+            let initial = session.runState
+            let status = session.runningStatusText
+            let tracker = session.codexSteerAckTracker
+            let id = tracker.beginAttempt()
+            let result = fixture.viewModel.submitUserTurn(
+                text: "/goal", tabID: fixture.tabID, codexAttemptID: id, isLocalComposerInput: false
+            )
+            XCTAssertEqual(result, .submitted)
+            XCTAssertNotNil(session.nativeControlProgressID)
+            tracker.cancel(attemptID: id)
+            try await AsyncTestWait.waitUntil("rejected control request restores progress") {
+                session.nativeControlProgressID == nil
+            }
+            XCTAssertEqual(session.runState, initial)
+            XCTAssertEqual(session.runningStatusText, status)
+            XCTAssertTrue(fixture.controller.startedTurns.isEmpty)
+            XCTAssertTrue(fixture.controller.steeredTurns.isEmpty)
+        }
+
+        private func checkCancelledDispatch(cancelAtReadiness: Bool) async throws {
+            let fixture = try makeFixture()
+            let session = fixture.session
+            let controller = fixture.controller
+            await fixture.inventory.publishCodex(revision: 1, targetCount: 1)
+            let owner = session.beginRunAttempt(source: "test.codex.cancelledQueuedSteer")
+            let prime = await fixture.coordinator.test_sendCodexNativeMessage(
+                session: session, ownership: owner, text: "prime", attachments: []
+            )
+            XCTAssertEqual(prime, .sent)
+            controller.markActiveTurn(id: "turn-1")
+            await fixture.coordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "turn-1"), session: session, sourceController: controller
+            )
+            let started = controller.startedTurns
+            let gate = session.codexDispatchSerialGate
+            let blocker = gate.issueTicket()
+            let held = await gate.awaitTurn(blocker)
+            XCTAssertTrue(held)
+            defer { gate.finish(blocker) }
+            let tracker = session.codexSteerAckTracker
+            func enqueue(_ text: String) throws -> UUID {
+                let attempt = tracker.beginAttempt()
+                let result = fixture.viewModel.submitUserTurn(
+                    text: text, tabID: fixture.tabID, codexAttemptID: attempt, isLocalComposerInput: false
+                )
+                guard result == .submitted else {
+                    tracker.cancel(attemptID: attempt)
+                    XCTFail("Unexpected submission result for \(text): \(result)")
+                    throw CancellationError()
+                }
+                tracker.authorizeDispatch(attemptID: attempt)
+                return attempt
+            }
+
+            let cancelled = try enqueue("withdraw before delivery")
+            try await AsyncTestWait.waitUntil("authorized steer queued behind its predecessor") {
+                gate.test_waitingTicketCount == 1 && tracker.canDispatch(attemptID: cancelled)
+            }
+            let withdrawn = try XCTUnwrap(session.items.last { $0.kind == .user && $0.text == "withdraw before delivery" })
+            if cancelAtReadiness {
+                fixture.viewModel.test_agentSessionLinkAfterProviderInputRouteReadiness = {
+                    tracker.resolve(attemptID: cancelled, state: .timedOut)
+                }
+            } else {
+                tracker.cancel(attemptID: cancelled)
+            }
+            defer { fixture.viewModel.test_agentSessionLinkAfterProviderInputRouteReadiness = nil }
+            gate.finish(blocker)
+            try await AsyncTestWait.waitUntil("withdraw cancelled optimistic row") {
+                !session.items.contains { $0.id == withdrawn.id }
+            }
+            let result = await tracker.awaitTerminalState(attemptID: cancelled, timeoutSeconds: 5)
+            XCTAssertEqual(result, cancelAtReadiness ? .timedOut : .cancelled)
+            XCTAssertTrue(controller.steeredTurns.isEmpty)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            fixture.viewModel.test_agentSessionLinkAfterProviderInputRouteReadiness = nil
+            let next = try enqueue("deliver the successor")
+            let receipt = await tracker.awaitTerminalState(attemptID: next, timeoutSeconds: 5)
+            XCTAssertEqual(receipt, .steerAccepted)
+            XCTAssertFalse(session.items.contains { $0.id == withdrawn.id })
+            XCTAssertEqual(controller.startedTurns, started)
+            XCTAssertEqual(controller.steeredTurns.count, 1)
+            XCTAssertTrue(try XCTUnwrap(controller.steeredTurns.first).contains("deliver the successor"))
+        }
+    #endif
 
     func testQueuedResetWithdrawsControlledRequest() async throws {
         try await checkQueuedReset(.controlled)

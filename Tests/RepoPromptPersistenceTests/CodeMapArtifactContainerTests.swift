@@ -790,11 +790,17 @@ private extension NSLock {
             // Probe from inside the critical section. Taking the parent first would hang
             // this test indefinitely if publication ever started locking it again.
             let probed = expectation(description: "Checked shared parent during publication")
-            let hooks = CodeMapRootManifestStoreHooks(beforePublish: {
-                XCTAssertEqual(flock(parentFD, LOCK_EX | LOCK_NB), 0)
-                _ = flock(parentFD, LOCK_UN)
-                probed.fulfill()
-            })
+            struct BeforePublishProbeHooks: CodeMapRootManifestStoreHooks {
+                let parentFD: Int32
+                let probed: XCTestExpectation
+
+                func beforePublish() {
+                    XCTAssertEqual(flock(parentFD, LOCK_EX | LOCK_NB), 0)
+                    _ = flock(parentFD, LOCK_UN)
+                    probed.fulfill()
+                }
+            }
+            let hooks = BeforePublishProbeHooks(parentFD: parentFD, probed: probed)
             let isolatedStore = try CodeMapRootManifestStore(rootURL: fixture.root, hooks: hooks)
             _ = try await fixture.publish(using: isolatedStore)
             await fulfillment(of: [probed], timeout: 2)

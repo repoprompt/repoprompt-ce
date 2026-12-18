@@ -510,11 +510,7 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
             command = try runtime.codexHookCommand(for: session)
             unresolved = try Self.inventory(status: .untrusted)
             trusted = try Self.inventory(status: .trusted)
-            scope.persistence.composition = .init(
-                workspace: { nil }, workspaceWithID: { _ in nil }, displayName: { _ in "Hook runtime" },
-                isSuppressed: { false }, bypassesSuppression: { false }, isPreparedSavedHost: { true },
-                saveAdmission: { _ in nil }, creationIsCurrent: { _ in false }, admitBinding: { _ in nil }
-            )
+            scope.persistence.composition = TestPersistenceComposition(displayName: "Hook runtime")
             controller = Controller(list: { [unowned self] in
                 listCalls += 1
                 await beforeList?()
@@ -529,11 +525,11 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
                 return trusted
             })
             session.codexController = controller
-            _ = scope.presentation.attach(session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { [weak self] _, _, _ in
+            _ = scope.presentation.attach(session, presenter: TestAgentSessionPresenter(
+                refresh: { [weak self] _, _, _ in
                     self?.refreshes += 1
                     self?.onRefresh?()
-                }, turnComplete: { _ in }, turnFailed: { _, _ in },
+                },
                 interaction: { [weak self] _ in self?.interactionRefreshes += 1 }
             ))
         }

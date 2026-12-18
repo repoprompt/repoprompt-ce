@@ -248,10 +248,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let runtime = fixture.viewModel.linkExecutionRuntime
         let command = try XCTUnwrap(runtime.admit(fixture.candidate))
         let presentation = command.writer.scope.presentation
-        let attachment = presentation.attach(fixture.session, sink: .init(
-            activityChanged: { _, _ in }, refresh: { _, _, _ in },
-            turnComplete: { _ in }, turnFailed: { _, _ in }
-        ))
+        let attachment = presentation.attach(fixture.session, presenter: TestAgentSessionPresenter())
         presentation.detach(attachment)
         let projectedModel = fixture.viewModel.selectedModelRaw
         let modelID = advertiseModel()
@@ -1376,9 +1373,8 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let persistence = scope.persistence
             let staged = expectation(description: "attributed row staged before required-save queue wait")
             var observedRow = false
-            let attachment = scope.presentation.attach(fixture.session, sink: .init(
-                activityChanged: { _, _ in }, refresh: { _, _, _ in },
-                turnComplete: { _ in }, turnFailed: { _, _ in }, binding: { session in
+            let attachment = scope.presentation.attach(fixture.session, presenter: TestAgentSessionPresenter(
+                binding: { session in
                     if !observedRow, session.items.contains(where: { $0.crossSessionAttribution != nil }) {
                         observedRow = true
                         staged.fulfill()

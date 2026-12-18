@@ -73,7 +73,7 @@ package final class AgentRunTerminalCommitBarrier {
         // This request carries no concrete app session class. Its domain command values
         // carry no settlement authority; the exact-object binding applies them
         // through host-owned capabilities.
-        let binding: AgentRunTerminalSessionBinding
+        let binding: any AgentRunTerminalSessionBinding
         let ownership: AgentRunOwnership
         let expectedRunID: UUID?
         let terminalState: AgentSessionRunState
@@ -95,7 +95,7 @@ package final class AgentRunTerminalCommitBarrier {
         let postCommit: (_ revision: AgentRunTerminalCommitRevision, _ publicationResult: AgentRunTerminalPublicationResult) -> Void
 
         package init(
-            binding: AgentRunTerminalSessionBinding,
+            binding: any AgentRunTerminalSessionBinding,
             ownership: AgentRunOwnership,
             expectedRunID: UUID?,
             terminalState: AgentSessionRunState,
@@ -190,9 +190,10 @@ package final class AgentRunTerminalCommitBarrier {
            validatesOwnership(request),
            binding.providerDrainGeneration == request.providerDrainGeneration,
            request.providerBuffersAreDrained(),
-           let flush = binding.hooks.flushQuietToolObservations
+           let observations = binding.terminalObservations,
+           observations.canFlushQuietToolObservations
         {
-            observationCutAllowsQuiet = await flush()
+            observationCutAllowsQuiet = await observations.flushQuietToolObservations()
         }
         guard !lifecycle.terminalCommitInProgress else {
             recordRejection("commit_in_progress", request: request)
@@ -205,9 +206,9 @@ package final class AgentRunTerminalCommitBarrier {
             if lifecycle.lastTerminalPublicationResult?.isResolved != true {
                 // Duplicate retry: records a result while no terminal commit is
                 // in progress; the facade operation is intentionally unguarded.
-                let retriedResult = await binding.hooks.publishTerminalCommit(
-                    existingRevision,
-                    existingRevision.successorKind
+                let retriedResult = await binding.publishTerminalCommit(
+                    revision: existingRevision,
+                    successorKind: existingRevision.successorKind
                 )
                 lifecycle.recordTerminalPublicationResult(retriedResult)
             }
@@ -216,7 +217,7 @@ package final class AgentRunTerminalCommitBarrier {
                 revision: existingRevision,
                 publicationResult: lifecycle.lastTerminalPublicationResult
             ) {
-                binding.hooks.startFollowUpRun(followUpInstruction)
+                binding.startFollowUpRun(followUpInstruction)
             }
             if let providerSuccessor = request.providerSuccessor,
                providerSuccessor.id == existingRevision.providerSuccessorID,
@@ -230,7 +231,7 @@ package final class AgentRunTerminalCommitBarrier {
                 )
             }
             if let result = lifecycle.lastTerminalPublicationResult {
-                binding.hooks.onSelfCompactTerminalSettled(existingRevision, result) { [weak self] in
+                binding.onSelfCompactTerminalSettled(revision: existingRevision, publicationResult: result) { [weak self] in
                     guard let self else { return false }
                     return terminalTeardownTasks[existingRevision.ownership] == nil
                 }
@@ -259,7 +260,7 @@ package final class AgentRunTerminalCommitBarrier {
         let acquiredTerminalCommitPhase = lifecycle.beginTerminalCommit()
         assert(acquiredTerminalCommitPhase, "Terminal commit phase acquisition must succeed after the in-progress guard")
         recordTerminalBarrierState(true, request: request)
-        binding.hooks.flushPendingAssistantDelta()
+        binding.flushPendingAssistantDelta()
         guard validatesOwnership(request) else {
             lifecycle.abortTerminalCommit()
             recordTerminalBarrierState(false, request: request)
@@ -279,10 +280,10 @@ package final class AgentRunTerminalCommitBarrier {
             return nil
         }
 
-        binding.hooks.finalizeStreamingItems()
-        binding.hooks.finalizePendingToolCalls(request.terminalState)
+        binding.finalizeStreamingItems()
+        binding.finalizePendingToolCalls(request.terminalState)
         if request.finalizeNonCodexUsage {
-            binding.hooks.finalizeNonCodexTurnUsage()
+            binding.finalizeNonCodexTurnUsage()
         }
 
         let queuedInstruction = request.terminalState == .completed && request.supportsFollowUp
@@ -313,10 +314,10 @@ package final class AgentRunTerminalCommitBarrier {
         default:
             "Run finished"
         }
-        binding.hooks.cancelPendingInteractions(reviewCancellationReason)
-        binding.hooks.finalizeAttachments(
-            request.attachmentReservationID,
-            request.attachmentDisposition
+        binding.cancelPendingInteractions(reviewReason: reviewCancellationReason)
+        binding.finalizeAttachments(
+            reservationID: request.attachmentReservationID,
+            disposition: request.attachmentDisposition
         )
 
         if let errorText = request.errorText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -341,10 +342,13 @@ package final class AgentRunTerminalCommitBarrier {
             return nil
         }
 
-        binding.hooks.sealQuietCheckIn(
-            request.ownership, request.terminalState,
-            request.classifiesQuietCheckIn && observationCutAllowsQuiet && binding.hooks.quietToolObservationsAreComplete(),
-            queuedInstruction != nil || providerSuccessor != nil
+        binding.sealQuietCheckIn(
+            owner: request.ownership,
+            terminalState: request.terminalState,
+            normal: request.classifiesQuietCheckIn
+                && observationCutAllowsQuiet
+                && (binding.terminalObservations?.quietToolObservationsAreComplete() ?? true),
+            hasSuccessor: queuedInstruction != nil || providerSuccessor != nil
         )
         let attemptTeardown = lifecycle.claimTerminalTeardown(
             ownership: request.ownership,
@@ -364,8 +368,8 @@ package final class AgentRunTerminalCommitBarrier {
             terminalState: request.terminalState,
             source: request.source
         )
-        binding.hooks.setAgentRunInactive()
-        binding.hooks.prepareTerminalPublication()
+        binding.setAgentRunInactive()
+        binding.prepareTerminalPublication()
         if let runID = request.expectedRunID, let terminalTurnID {
             binding.retainProcessRunIdentity(runID, terminalTurnID: terminalTurnID)
         }
@@ -387,28 +391,28 @@ package final class AgentRunTerminalCommitBarrier {
             sourceItemsRevision: binding.sourceItemsRevision,
             assistantDeltaFlushGeneration: binding.assistantDeltaFlushGeneration,
             providerDrainGeneration: request.providerDrainGeneration,
-            mcpPublicationEnvelope: binding.hooks.makeTerminalPublicationEnvelope(
-                request.ownership,
-                request.terminalState,
-                request.expectedRunID,
-                failureReason
+            mcpPublicationEnvelope: binding.makeTerminalPublicationEnvelope(
+                ownership: request.ownership,
+                terminalState: request.terminalState,
+                expectedRunID: request.expectedRunID,
+                failureReason: failureReason
             ),
             successorKind: successorKind,
             providerSuccessorID: providerSuccessor?.id
         )
         lifecycle.stageTerminalRevision(revision)
 
-        binding.hooks.updateBindings()
+        binding.updateBindings()
         if request.notifyTurnComplete {
-            binding.hooks.notifyAgentTurnComplete()
+            binding.notifyAgentTurnComplete()
         } else if request.terminalState == .failed {
             // Successors and queued follow-ups only exist for completed turns, so a failure is final.
-            binding.hooks.notifyAgentTurnFailed(request.errorText ?? binding.latestFailureText)
+            binding.notifyAgentTurnFailed(request.errorText ?? binding.latestFailureText)
         }
-        binding.hooks.scheduleSave()
-        let publicationResult = await binding.hooks.publishTerminalCommit(
-            revision,
-            successorKind
+        binding.scheduleSave()
+        let publicationResult = await binding.publishTerminalCommit(
+            revision: revision,
+            successorKind: successorKind
         )
         lifecycle.recordTerminalPublicationResult(publicationResult)
         let followUpInstruction = takeQueuedFollowUpIfReady(
@@ -436,9 +440,9 @@ package final class AgentRunTerminalCommitBarrier {
         request.postCommit(revision, publicationResult)
 
         if let followUpInstruction {
-            binding.hooks.startFollowUpRun(followUpInstruction)
+            binding.startFollowUpRun(followUpInstruction)
         }
-        binding.hooks.onSelfCompactTerminalSettled(revision, publicationResult) { [weak self] in
+        binding.onSelfCompactTerminalSettled(revision: revision, publicationResult: publicationResult) { [weak self] in
             guard let self else { return false }
             return terminalTeardownTasks[revision.ownership] == nil
         }
@@ -462,7 +466,7 @@ package final class AgentRunTerminalCommitBarrier {
     /// settled error text the publication snapshot projects today.
     private func resolveTerminalFailureReason(
         request: Request,
-        binding: AgentRunTerminalSessionBinding
+        binding: any AgentRunTerminalSessionBinding
     ) -> DomainAgentRunSnapshot.FailureReason? {
         switch request.terminalState {
         case .cancelled:
@@ -480,12 +484,12 @@ package final class AgentRunTerminalCommitBarrier {
 
     private func notifyProviderSuccessor(
         _ providerSuccessor: ProviderSuccessor,
-        binding: AgentRunTerminalSessionBinding,
+        binding: any AgentRunTerminalSessionBinding,
         revision: AgentRunTerminalCommitRevision,
         publicationResult: AgentRunTerminalPublicationResult
     ) {
         if case .accepted = publicationResult {
-            guard binding.hooks.permitsTerminalSuccessor(revision, publicationResult) else { return }
+            guard binding.permitsTerminalSuccessor(revision: revision, publicationResult: publicationResult) else { return }
             guard !consumedProviderSuccessorIDs.contains(providerSuccessor.id) else {
                 return
             }
@@ -504,7 +508,7 @@ package final class AgentRunTerminalCommitBarrier {
     }
 
     private func takeQueuedFollowUpIfReady(
-        binding: AgentRunTerminalSessionBinding,
+        binding: any AgentRunTerminalSessionBinding,
         revision: AgentRunTerminalCommitRevision,
         publicationResult: AgentRunTerminalPublicationResult?
     ) -> AgentRunPendingInstruction? {
@@ -516,7 +520,7 @@ package final class AgentRunTerminalCommitBarrier {
         else { return nil }
         switch publicationResult {
         case let .accepted(successorEpoch):
-            guard binding.hooks.permitsTerminalSuccessor(revision, publicationResult) else { return nil }
+            guard binding.permitsTerminalSuccessor(revision: revision, publicationResult: publicationResult) else { return nil }
             if revision.mcpPublicationEnvelope != nil, successorEpoch == nil {
                 return nil
             }
@@ -537,7 +541,7 @@ package final class AgentRunTerminalCommitBarrier {
             binding.setFollowUpPending(false)
             return nil
         }
-        if binding.hooks.deferQueuedFollowUp(revision) { return nil }
+        if binding.terminalObservations?.deferQueuedFollowUp(revision) == true { return nil }
         return binding.removeFirstQueuedFollowUp()
     }
 

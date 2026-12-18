@@ -5,7 +5,6 @@ import RepoPromptDomainRuntime
 /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state
 /// for an `AgentTabSession`. Explicitly separated from authoritative runtime, persistence, and
 /// oversight state.
-@MainActor
 package struct AgentTabSessionUIState {
     // MARK: - Viewport & Expansion
 
@@ -88,7 +87,6 @@ package struct AgentTabSessionUIState {
     }
 }
 
-@MainActor
 package extension AgentTabSession {
     var transcriptViewportState: AgentTranscriptViewportState {
         get { uiState.transcriptViewportState }

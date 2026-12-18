@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import OSLog
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -502,78 +503,90 @@ package struct AgentConversationReplaySerialization: Equatable {
         }
     }
 
-    package enum AgentTranscriptDebugInstrumentation {
-        package struct Handlers {
-            package let protectedTailScanHandler: ((AgentTranscriptProtectedTailScanMetrics) -> Void)?
-            package let compactionHandler: ((AgentTranscriptCompactionMetrics) -> Void)?
-            package let workingSourceItemsHandler: ((AgentTranscriptWorkingSourceItemsMetrics) -> Void)?
-            package let rebuildHandler: ((AgentTranscriptRebuildMetrics) -> Void)?
-            package let summaryTraversalHandler: ((AgentTranscriptSummaryTraversalMetrics) -> Void)?
-            package let projectionBuildHandler: ((AgentTranscriptProjectionBuildMetrics) -> Void)?
-            package let refreshAttemptHandler: ((AgentTranscriptRefreshAttemptMetrics) -> Void)?
-            package let presentationPublishHandler: ((AgentTranscriptPresentationPublishMetrics) -> Void)?
-            package let sessionItemsReplacementHandler: ((AgentTranscriptSessionItemsReplacementMetrics) -> Void)?
-            package let projectionIdentityHandler: ((AgentTranscriptProjectionIdentityMetrics) -> Void)?
+    package struct AgentTranscriptDebugEventKind: OptionSet {
+        package let rawValue: UInt16
 
-            package init(
-                protectedTailScanHandler: ((AgentTranscriptProtectedTailScanMetrics) -> Void)? = nil,
-                compactionHandler: ((AgentTranscriptCompactionMetrics) -> Void)? = nil,
-                workingSourceItemsHandler: ((AgentTranscriptWorkingSourceItemsMetrics) -> Void)? = nil,
-                rebuildHandler: ((AgentTranscriptRebuildMetrics) -> Void)? = nil,
-                summaryTraversalHandler: ((AgentTranscriptSummaryTraversalMetrics) -> Void)? = nil,
-                projectionBuildHandler: ((AgentTranscriptProjectionBuildMetrics) -> Void)? = nil,
-                refreshAttemptHandler: ((AgentTranscriptRefreshAttemptMetrics) -> Void)? = nil,
-                presentationPublishHandler: ((AgentTranscriptPresentationPublishMetrics) -> Void)? = nil,
-                sessionItemsReplacementHandler: ((AgentTranscriptSessionItemsReplacementMetrics) -> Void)? = nil,
-                projectionIdentityHandler: ((AgentTranscriptProjectionIdentityMetrics) -> Void)? = nil
-            ) {
-                self.protectedTailScanHandler = protectedTailScanHandler
-                self.compactionHandler = compactionHandler
-                self.workingSourceItemsHandler = workingSourceItemsHandler
-                self.rebuildHandler = rebuildHandler
-                self.summaryTraversalHandler = summaryTraversalHandler
-                self.projectionBuildHandler = projectionBuildHandler
-                self.refreshAttemptHandler = refreshAttemptHandler
-                self.presentationPublishHandler = presentationPublishHandler
-                self.sessionItemsReplacementHandler = sessionItemsReplacementHandler
-                self.projectionIdentityHandler = projectionIdentityHandler
-            }
+        package init(rawValue: UInt16) {
+            self.rawValue = rawValue
         }
 
+        package static let protectedTailScan = Self(rawValue: 1 << 0)
+        package static let compaction = Self(rawValue: 1 << 1)
+        package static let workingSourceItems = Self(rawValue: 1 << 2)
+        package static let rebuild = Self(rawValue: 1 << 3)
+        package static let summaryTraversal = Self(rawValue: 1 << 4)
+        package static let projectionBuild = Self(rawValue: 1 << 5)
+        package static let refreshAttempt = Self(rawValue: 1 << 6)
+        package static let presentationPublish = Self(rawValue: 1 << 7)
+        package static let sessionItemsReplacement = Self(rawValue: 1 << 8)
+        package static let projectionIdentity = Self(rawValue: 1 << 9)
+    }
+
+    package protocol AgentTranscriptDebugEventSink: AnyObject {
+        var observedEvents: AgentTranscriptDebugEventKind { get }
+        func handleProtectedTailScan(_ metrics: AgentTranscriptProtectedTailScanMetrics)
+        func handleCompaction(_ metrics: AgentTranscriptCompactionMetrics)
+        func handleWorkingSourceItems(_ metrics: AgentTranscriptWorkingSourceItemsMetrics)
+        func handleRebuild(_ metrics: AgentTranscriptRebuildMetrics)
+        func handleSummaryTraversal(_ metrics: AgentTranscriptSummaryTraversalMetrics)
+        func handleProjectionBuild(_ metrics: AgentTranscriptProjectionBuildMetrics)
+        func handleRefreshAttempt(_ metrics: AgentTranscriptRefreshAttemptMetrics)
+        func handlePresentationPublish(_ metrics: AgentTranscriptPresentationPublishMetrics)
+        func handleSessionItemsReplacement(_ metrics: AgentTranscriptSessionItemsReplacementMetrics)
+        func handleProjectionIdentity(_ metrics: AgentTranscriptProjectionIdentityMetrics)
+    }
+
+    package extension AgentTranscriptDebugEventSink {
+        var observedEvents: AgentTranscriptDebugEventKind {
+            []
+        }
+
+        func handleProtectedTailScan(_: AgentTranscriptProtectedTailScanMetrics) {}
+        func handleCompaction(_: AgentTranscriptCompactionMetrics) {}
+        func handleWorkingSourceItems(_: AgentTranscriptWorkingSourceItemsMetrics) {}
+        func handleRebuild(_: AgentTranscriptRebuildMetrics) {}
+        func handleSummaryTraversal(_: AgentTranscriptSummaryTraversalMetrics) {}
+        func handleProjectionBuild(_: AgentTranscriptProjectionBuildMetrics) {}
+        func handleRefreshAttempt(_: AgentTranscriptRefreshAttemptMetrics) {}
+        func handlePresentationPublish(_: AgentTranscriptPresentationPublishMetrics) {}
+        func handleSessionItemsReplacement(_: AgentTranscriptSessionItemsReplacementMetrics) {}
+        func handleProjectionIdentity(_: AgentTranscriptProjectionIdentityMetrics) {}
+    }
+
+    package enum AgentTranscriptDebugInstrumentation {
         private struct State {
             var isEnabled = false
-            var handlers = Handlers()
+            var sink: (any AgentTranscriptDebugEventSink)?
             var lastRefreshInputSignatureByTabID: [UUID: String] = [:]
         }
 
-        private final class LockedState: @unchecked Sendable {
-            private let lock = NSLock()
-            private var value = State()
-
-            func withLock<T>(_ body: (inout State) -> T) -> T {
-                lock.lock()
-                defer { lock.unlock() }
-                return body(&value)
-            }
-        }
-
-        private static let state = LockedState()
+        private static let state = OSAllocatedUnfairLock(uncheckedState: State())
 
         package static var isEnabled: Bool {
-            state.withLock { $0.isEnabled }
+            state.withLockUnchecked { $0.isEnabled }
         }
 
-        package static func configure(_ handlers: Handlers) {
-            state.withLock { $0 = State(isEnabled: true, handlers: handlers) }
+        package static func configure(_ sink: (any AgentTranscriptDebugEventSink)? = nil) {
+            replaceState(State(isEnabled: true, sink: sink))
         }
 
         package static func reset() {
-            state.withLock { $0 = State() }
+            replaceState(State())
+        }
+
+        private static func replaceState(_ next: State) {
+            // Sink getters, callbacks and deinitializers can read instrumentation state.
+            let previous = state.withLockUnchecked { current in
+                let previous = current.sink
+                current = next
+                return previous
+            }
+            withExtendedLifetime(previous) {}
         }
 
         package static func removeRefreshInputSignatures(for tabIDs: Set<UUID>) {
             guard !tabIDs.isEmpty else { return }
-            state.withLock { state in
+            state.withLockUnchecked { state in
                 for tabID in tabIDs {
                     state.lastRefreshInputSignatureByTabID.removeValue(forKey: tabID)
                 }
@@ -597,14 +610,14 @@ package struct AgentConversationReplaySerialization: Equatable {
             incrementalPath: String,
             inputSignature: String
         ) {
-            let emission: (((AgentTranscriptRefreshAttemptMetrics) -> Void)?, String?)? = state.withLock {
+            let emission: ((any AgentTranscriptDebugEventSink)?, String?)? = state.withLockUnchecked {
                 guard $0.isEnabled else { return nil }
                 let previous = $0.lastRefreshInputSignatureByTabID[tabID]
                 $0.lastRefreshInputSignatureByTabID[tabID] = inputSignature
-                return ($0.handlers.refreshAttemptHandler, previous)
+                return ($0.sink, previous)
             }
-            guard let emission else { return }
-            emission.0?(.init(
+            guard let emission, let sink = emission.0, sink.observedEvents.contains(.refreshAttempt) else { return }
+            sink.handleRefreshAttempt(.init(
                 tabID: tabID,
                 reason: reason,
                 sourceItemsRevision: sourceItemsRevision,
@@ -622,53 +635,51 @@ package struct AgentConversationReplaySerialization: Equatable {
         }
 
         package static func emitProtectedTailScan(_ metrics: @autoclosure () -> AgentTranscriptProtectedTailScanMetrics) {
-            emit(\.protectedTailScanHandler, metrics)
+            emit(.protectedTailScan, metrics) { $0.handleProtectedTailScan($1) }
         }
 
         package static func emitCompaction(_ metrics: @autoclosure () -> AgentTranscriptCompactionMetrics) {
-            emit(\.compactionHandler, metrics)
+            emit(.compaction, metrics) { $0.handleCompaction($1) }
         }
 
         package static func emitWorkingSourceItems(_ metrics: @autoclosure () -> AgentTranscriptWorkingSourceItemsMetrics) {
-            emit(\.workingSourceItemsHandler, metrics)
+            emit(.workingSourceItems, metrics) { $0.handleWorkingSourceItems($1) }
         }
 
         package static func emitSummaryTraversal(_ metrics: @autoclosure () -> AgentTranscriptSummaryTraversalMetrics) {
-            emit(\.summaryTraversalHandler, metrics)
+            emit(.summaryTraversal, metrics) { $0.handleSummaryTraversal($1) }
         }
 
         package static func emitRebuild(_ metrics: @autoclosure () -> AgentTranscriptRebuildMetrics) {
-            emit(\.rebuildHandler, metrics)
+            emit(.rebuild, metrics) { $0.handleRebuild($1) }
         }
 
         package static func emitProjectionBuild(_ metrics: @autoclosure () -> AgentTranscriptProjectionBuildMetrics) {
-            emit(\.projectionBuildHandler, metrics)
+            emit(.projectionBuild, metrics) { $0.handleProjectionBuild($1) }
         }
 
         package static func emitPresentationPublish(_ metrics: @autoclosure () -> AgentTranscriptPresentationPublishMetrics) {
-            emit(\.presentationPublishHandler, metrics)
+            emit(.presentationPublish, metrics) { $0.handlePresentationPublish($1) }
         }
 
         package static func emitSessionItemsReplacement(
             _ metrics: @autoclosure () -> AgentTranscriptSessionItemsReplacementMetrics
         ) {
-            emit(\.sessionItemsReplacementHandler, metrics)
+            emit(.sessionItemsReplacement, metrics) { $0.handleSessionItemsReplacement($1) }
         }
 
         package static func emitProjectionIdentity(_ metrics: @autoclosure () -> AgentTranscriptProjectionIdentityMetrics) {
-            emit(\.projectionIdentityHandler, metrics)
+            emit(.projectionIdentity, metrics) { $0.handleProjectionIdentity($1) }
         }
 
         private static func emit<Metrics>(
-            _ handlerKeyPath: KeyPath<Handlers, ((Metrics) -> Void)?>,
-            _ metrics: () -> Metrics
+            _ kind: AgentTranscriptDebugEventKind,
+            _ metrics: () -> Metrics,
+            deliver: (any AgentTranscriptDebugEventSink, Metrics) -> Void
         ) {
-            let handler: ((Metrics) -> Void)? = state.withLock {
-                guard $0.isEnabled else { return nil }
-                return $0.handlers[keyPath: handlerKeyPath]
-            }
-            guard let handler else { return }
-            handler(metrics())
+            let sink = state.withLockUnchecked { $0.isEnabled ? $0.sink : nil }
+            guard let sink, sink.observedEvents.contains(kind) else { return }
+            deliver(sink, metrics())
         }
 
         package static func stableDigest(_ values: [String]) -> String {

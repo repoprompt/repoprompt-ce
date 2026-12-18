@@ -1,4 +1,3 @@
-import CoreGraphics
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -946,7 +945,7 @@ package struct DetachedViewportAuthority: Equatable {
     package let anchor: AgentTranscriptAnchor?
     package let sequenceIndex: Int?
     package let blockID: String?
-    package let viewportMinY: CGFloat?
+    package let viewportMinY: Double?
 
     package var family: AgentDetachedAuthorityFamily? {
         agentDetachedAuthorityFamily(for: anchor)
@@ -982,7 +981,7 @@ package struct DetachedViewportAuthority: Equatable {
         anchor: AgentTranscriptAnchor?,
         sequenceIndex: Int?,
         blockID: String?,
-        viewportMinY: CGFloat?
+        viewportMinY: Double?
     ) {
         self.targetID = targetID
         self.anchor = anchor
@@ -1010,15 +1009,15 @@ package func preferredDetachedPersistenceAuthority(
 package struct AgentDetachedRebaseDecisionContext {
     package let storedFamily: AgentDetachedAuthorityFamily?
     package let liveFamily: AgentDetachedAuthorityFamily?
-    package let deltaY: CGFloat?
-    package let viewportHeight: CGFloat
+    package let deltaY: Double?
+    package let viewportHeight: Double
     package let missingLiveAuthorityCount: Int
 
     package init(
         storedFamily: AgentDetachedAuthorityFamily?,
         liveFamily: AgentDetachedAuthorityFamily?,
-        deltaY: CGFloat?,
-        viewportHeight: CGFloat,
+        deltaY: Double?,
+        viewportHeight: Double,
         missingLiveAuthorityCount: Int
     ) {
         self.storedFamily = storedFamily

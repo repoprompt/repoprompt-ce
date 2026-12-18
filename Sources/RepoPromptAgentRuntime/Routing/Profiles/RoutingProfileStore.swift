@@ -2,8 +2,7 @@ import Foundation
 
 /// Provides the immutable bundled profile snapshot used by routing candidate capture.
 /// Remote activation and mutable publication are intentionally not part of this store.
-@MainActor
-package final class RoutingProfileStore {
+package final class RoutingProfileStore: Sendable {
     private let bundledSnapshot: RoutingModelProfileSnapshot
 
     package init(bundledSnapshot: RoutingModelProfileSnapshot = .bundled) {

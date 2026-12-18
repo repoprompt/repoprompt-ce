@@ -723,7 +723,13 @@ extension CodexAgentModeCoordinator {
         }
 
         @MainActor func ownsPhysicalSendAfterProof(allowSelfNote: Bool) -> Bool {
-            writerReceipt.disposition(for: session) == .current
+            // The submitting MCP task can time out or cancel independently of this producer.
+            if case let .mcp(attemptID) = fallbackContext?.origin,
+               !session.codexSteerAckTracker.canDispatch(attemptID: attemptID)
+            {
+                return false
+            }
+            return writerReceipt.disposition(for: session) == .current
                 && inputResourcesAreCurrent() && !Task.isCancelled && effectiveStopFence.permitsStart(of: session)
                 && session.runID == sendRunID && session.activeRunAttemptID == sendRunAttemptIDAtEntry
                 && session.codexController.map(ObjectIdentifier.init) == expectedControllerID

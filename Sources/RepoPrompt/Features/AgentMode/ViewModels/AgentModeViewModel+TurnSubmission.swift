@@ -815,15 +815,12 @@ extension AgentModeViewModel {
                     workflow: activeWorkflow,
                     composerOrigin: isLocalComposerInput && codexAttemptID == nil ? composerOrigin : nil
                 )
-                Task { [weak self] in
+                Task { [weak self, bindingToken = session.currentRestorationBindingToken] in
                     guard let self else { return }
-                    if let codexAttemptID {
-                        guard await session.codexSteerAckTracker.awaitDispatchAuthorization(
-                            attemptID: codexAttemptID
-                        ) else { return }
-                    }
                     let result = await submitNativeSlashCommandAfterHydration(
-                        tabID: tabID,
+                        session: session,
+                        bindingToken: bindingToken,
+                        codexAttemptID: codexAttemptID,
                         invocation: nativeSlashCommand,
                         selectedWorkflowForGoal: activeWorkflow,
                         progressRestoreState: progressRestoreState

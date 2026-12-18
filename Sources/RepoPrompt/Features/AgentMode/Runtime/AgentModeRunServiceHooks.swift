@@ -237,7 +237,7 @@ extension AgentModeRunService.Hooks {
     @MainActor
     func bindTerminalSession(
         _ session: AgentTabSession
-    ) -> AgentRunTerminalSessionBinding {
+    ) -> any AgentRunTerminalSessionBinding {
         core.bindTerminalSession(session)
     }
 }
