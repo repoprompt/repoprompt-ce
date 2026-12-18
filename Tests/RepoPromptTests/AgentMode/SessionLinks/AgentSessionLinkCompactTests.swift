@@ -11,6 +11,97 @@ import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
 
+@MainActor
+final class TestLinkExecutionCommands: AgentSessionLinkExecutionCommands {
+    let input: AgentSessionProviderInputRuntime
+    private let workspaceIDValue: UUID?
+    private let isAvailableCheck: @MainActor () -> Bool
+    private let inputWorkspaceHandler: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?)?
+    private let initialThreadInputHandler: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?)?
+    private let startHandler: @MainActor (
+        AgentSessionRuntimeStore.Command,
+        String,
+        [AgentFileAttachment],
+        AgentDirectRunStartOptions,
+        AgentRunStartOutcomeRecorder?,
+        AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+    private let managedInputEnvironmentHandler: (@MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?)?
+
+    init(
+        scope: AgentSessionRuntimeStore.Scope,
+        workspaceID: UUID?,
+        isAvailable: @escaping @MainActor () -> Bool = { true },
+        inputWorkspace: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?)? = nil,
+        initialThreadInput: (@MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?)? = nil,
+        managedInputEnvironment: (@MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment?)? = nil,
+        start: @escaping @MainActor (
+            AgentSessionRuntimeStore.Command,
+            String,
+            [AgentFileAttachment],
+            AgentDirectRunStartOptions,
+            AgentRunStartOutcomeRecorder?,
+            AgentProviderSwitchSendPreparation?
+        ) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+    ) {
+        input = scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder())
+        workspaceIDValue = workspaceID
+        isAvailableCheck = isAvailable
+        inputWorkspaceHandler = inputWorkspace
+        initialThreadInputHandler = initialThreadInput
+        managedInputEnvironmentHandler = managedInputEnvironment
+        startHandler = start
+    }
+
+    func isAvailable() -> Bool {
+        isAvailableCheck()
+    }
+
+    func modelAvailability() -> AgentModelCatalog.AvailabilityContext? {
+        .init()
+    }
+
+    func workspaceID(_: AgentTabSession) -> UUID? {
+        workspaceIDValue
+    }
+
+    func inputWorkspace(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? {
+        try await inputWorkspaceHandler?(session, command)
+    }
+
+    func initialThreadInput(
+        _ session: AgentTabSession,
+        _ command: AgentSessionRuntimeStore.Command?
+    ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
+        try await initialThreadInputHandler?(session, command)
+    }
+
+    func start(
+        _ command: AgentSessionRuntimeStore.Command,
+        _ initialMessage: String,
+        _ attachments: [AgentFileAttachment],
+        _ directStartOptions: AgentDirectRunStartOptions,
+        _ startOutcome: AgentRunStartOutcomeRecorder?,
+        _ providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+        await startHandler(
+            command,
+            initialMessage,
+            attachments,
+            directStartOptions,
+            startOutcome,
+            providerSwitchPreparation
+        )
+    }
+
+    func managedInputEnvironment(_ session: AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment? {
+        managedInputEnvironmentHandler?(session)
+    }
+}
+
 /// Live-view-model coverage for the overseer `compact` transaction.
 ///
 /// Compaction reuses the send contract — the same readiness gate, composer claim, commit fence, and
@@ -376,15 +467,18 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         session.installRunID(UUID())
         session.runState = .running
         scope.replaceSessions([session.tabID: session])
-        let links = scope.makeLinkExecution(routeID: 401, commands: .init(
-            isAvailable: { true }, modelAvailability: { .init() }, workspaceID: { _ in workspaceID },
-            input: scope.providerInput(skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder()),
-            workspacePaths: { [] }, inputWorkspace: { _, _ in nil }, initialThreadInput: { _, _ in nil },
-            modelDisplayName: { $0.selectedModelRaw },
-            start: { _, _, _, _, _, _ in XCTFail("A refused terminal must not start a provider")
-                return nil
-            }
-        ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
+        let links = scope.makeLinkExecution(
+            routeID: 401,
+            commands: TestLinkExecutionCommands(
+                scope: scope,
+                workspaceID: workspaceID,
+                start: { _, _, _, _, _, _ in
+                    XCTFail("A refused terminal must not start a provider")
+                    return nil
+                }
+            ),
+            diagnostics: NoopAgentSessionLinkCatalogEventSink()
+        )
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
         let ownership = session.beginRunAttempt(source: "test.runtimeOnlySelfCompact")
         guard case .scheduled = try links.agentSelfCompactSchedule(

@@ -41,23 +41,15 @@ extension AgentModeViewModel {
     /// activation replaces `workspaceHostBinding.host` with an independent canonical host.
     /// Never wires VM-bound run execution, coordinators, or workspace mutations.
     func installBootstrapPlaceholderLinkExecution() {
-        let runtime = runtimeSessionStore.makeLinkExecution(routeID: windowID, commands: .init(
-            isAvailable: { false },
-            modelAvailability: { [weak apiSettings = promptManager?.apiSettingsViewModel] in apiSettings?.agentAvailability },
-            workspaceID: { _ in nil },
-            input: providerInputRuntime,
-            workspacePaths: { [] },
-            inputWorkspace: { _, _ in nil },
-            initialThreadInput: { _, _ in nil },
-            modelDisplayName: { [weak self] session in
-                self?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent) ?? session.selectedModelRaw
-            },
-            start: { _, _, _, _, outcome, _ in
-                outcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
-                return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
-            },
-            managedInputEnvironment: { _ in nil }
-        ), diagnostics: catalogDiagnosticsSink)
+        let runtime = runtimeSessionStore.makeLinkExecution(
+            routeID: windowID,
+            commands: BootstrapPlaceholderLinkExecutionCommands(
+                viewModel: self,
+                apiSettings: promptManager?.apiSettingsViewModel,
+                input: providerInputRuntime
+            ),
+            diagnostics: catalogDiagnosticsSink
+        )
         runtimeSessionStore.worktrees.terminalContinuationLauncher = { _, _, _, outcome in
             outcome.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
         }
@@ -73,38 +65,15 @@ extension AgentModeViewModel {
             _ = attachmentRuntime
             _ = mcpRuntime
             _ = draftRuntime
-            let runtime = runtimeSessionStore.makeLinkExecution(routeID: windowID, commands: .init(
-                isAvailable: { [weak self] in self != nil },
-                modelAvailability: { [weak apiSettings = promptManager?.apiSettingsViewModel] in apiSettings?.agentAvailability },
-                workspaceID: { [weak self] session in
-                    guard let self, sessions[session.tabID] === session else { return nil }
-                    return workspaceManager?.activeWorkspaceID
-                },
-                input: providerInputRuntime,
-                workspacePaths: { [weak self] in self?.runtimeInputWorkspacePaths() ?? [] },
-                inputWorkspace: { [weak self] session, _ in self?.runtimeInputWorkspaceSource(session: session) },
-                initialThreadInput: { [weak self] session, _ in
-                    guard let self else { return nil }
-                    return captureInitialThreadInput(tabID: session.tabID, workspace: runtimeInputWorkspaceSource(session: session))
-                },
-                modelDisplayName: { [weak self] session in
-                    self?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent) ?? session.selectedModelRaw
-                },
-                start: { [weak self] command, text, attachments, options, outcome, preparation in
-                    let session = command.writer.session
-                    guard let self, command.writer.scope === runtimeSessionStore,
-                          command.isCurrent, sessions[session.tabID] === session else { return nil }
-                    return await startAgentRun(
-                        tabID: session.tabID,
-                        initialMessage: text,
-                        attachments: attachments,
-                        directStartOptions: options,
-                        startOutcome: outcome,
-                        providerSwitchPreparation: preparation
-                    )
-                },
-                managedInputEnvironment: { [weak self] _ in self?.runtimeInputEnvironmentSource() }
-            ), diagnostics: catalogDiagnosticsSink)
+            let runtime = runtimeSessionStore.makeLinkExecution(
+                routeID: windowID,
+                commands: LegacyAgentModeLinkExecutionCommands(
+                    viewModel: self,
+                    apiSettings: promptManager?.apiSettingsViewModel,
+                    input: providerInputRuntime
+                ),
+                diagnostics: catalogDiagnosticsSink
+            )
             runtime.codexCoordinator = codexCoordinator
             runtime.activeMCPToolProbe = { [tools = runtimeHost.route.toolExecutionRuntime] runID in
                 tools.hasActiveToolExecutions(runID: runID)
@@ -1584,3 +1553,133 @@ extension AgentModeViewModel {
         await releaseSessionWorktreeOwnership(sessionID: sessionID)
     }
 }
+
+@MainActor
+private final class BootstrapPlaceholderLinkExecutionCommands: AgentSessionLinkExecutionCommands {
+    private weak var viewModel: AgentModeViewModel?
+    private weak var apiSettings: APISettingsViewModel?
+    let input: AgentSessionProviderInputRuntime
+
+    init(
+        viewModel: AgentModeViewModel,
+        apiSettings: APISettingsViewModel?,
+        input: AgentSessionProviderInputRuntime
+    ) {
+        self.viewModel = viewModel
+        self.apiSettings = apiSettings
+        self.input = input
+    }
+
+    func isAvailable() -> Bool {
+        false
+    }
+
+    func modelAvailability() -> AgentModelCatalog.AvailabilityContext? {
+        apiSettings?.agentAvailability
+    }
+
+    func workspaceID(_: AgentTabSession) -> UUID? {
+        nil
+    }
+
+    func modelDisplayName(_ session: AgentTabSession) -> String {
+        viewModel?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent)
+            ?? session.selectedModelRaw
+    }
+
+    func start(
+        _: AgentSessionRuntimeStore.Command,
+        _: String,
+        _: [AgentFileAttachment],
+        _: AgentDirectRunStartOptions,
+        _ startOutcome: AgentRunStartOutcomeRecorder?,
+        _: AgentProviderSwitchSendPreparation?
+    ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+        startOutcome?.recordStartFailure(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
+        return .preDispatchRejected(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
+    }
+}
+
+#if DEBUG
+    @MainActor
+    private final class LegacyAgentModeLinkExecutionCommands: AgentSessionLinkExecutionCommands {
+        private weak var viewModel: AgentModeViewModel?
+        private weak var apiSettings: APISettingsViewModel?
+        let input: AgentSessionProviderInputRuntime
+
+        init(
+            viewModel: AgentModeViewModel,
+            apiSettings: APISettingsViewModel?,
+            input: AgentSessionProviderInputRuntime
+        ) {
+            self.viewModel = viewModel
+            self.apiSettings = apiSettings
+            self.input = input
+        }
+
+        func isAvailable() -> Bool {
+            viewModel != nil
+        }
+
+        func modelAvailability() -> AgentModelCatalog.AvailabilityContext? {
+            apiSettings?.agentAvailability
+        }
+
+        func workspaceID(_ session: AgentTabSession) -> UUID? {
+            guard let viewModel, viewModel.sessions[session.tabID] === session else { return nil }
+            return viewModel.workspaceManager?.activeWorkspaceID
+        }
+
+        func workspacePaths() -> [String] {
+            viewModel?.runtimeInputWorkspacePaths() ?? []
+        }
+
+        func inputWorkspace(
+            _ session: AgentTabSession,
+            _: AgentSessionRuntimeStore.Command?
+        ) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource? {
+            viewModel?.runtimeInputWorkspaceSource(session: session)
+        }
+
+        func initialThreadInput(
+            _ session: AgentTabSession,
+            _: AgentSessionRuntimeStore.Command?
+        ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
+            guard let viewModel else { return nil }
+            return viewModel.captureInitialThreadInput(
+                tabID: session.tabID,
+                workspace: viewModel.runtimeInputWorkspaceSource(session: session)
+            )
+        }
+
+        func modelDisplayName(_ session: AgentTabSession) -> String {
+            viewModel?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent)
+                ?? session.selectedModelRaw
+        }
+
+        func start(
+            _ command: AgentSessionRuntimeStore.Command,
+            _ initialMessage: String,
+            _ attachments: [AgentFileAttachment],
+            _ directStartOptions: AgentDirectRunStartOptions,
+            _ startOutcome: AgentRunStartOutcomeRecorder?,
+            _ providerSwitchPreparation: AgentProviderSwitchSendPreparation?
+        ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+            let session = command.writer.session
+            guard let viewModel, command.writer.scope === viewModel.runtimeSessionStore,
+                  command.isCurrent, viewModel.sessions[session.tabID] === session else { return nil }
+            return await viewModel.startAgentRun(
+                tabID: session.tabID,
+                initialMessage: initialMessage,
+                attachments: attachments,
+                directStartOptions: directStartOptions,
+                startOutcome: startOutcome,
+                providerSwitchPreparation: providerSwitchPreparation
+            )
+        }
+
+        func managedInputEnvironment(_: AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment? {
+            viewModel?.runtimeInputEnvironmentSource()
+        }
+    }
+#endif
