@@ -48,66 +48,36 @@ package final class CodexSteerAckTracker: Sendable {
         }
     }
 
+    private enum Dispatch {
+        case pending
+        case waiting(CheckedContinuation<Bool, Never>)
+        case authorized
+        case claimed
+    }
+
     private struct AttemptRecord {
-        var isCancelled = false
-        var isDispatchAuthorized = false
-        var dispatchContinuation: CheckedContinuation<Bool, Never>?
-        var terminalState: TerminalState?
-        var terminalContinuation: CheckedContinuation<TerminalState, Never>?
-        var timeoutTask: Task<Void, Never>?
+        var dispatch = Dispatch.pending
+        var observers: [CheckedContinuation<TerminalState, Never>] = []
     }
 
     private struct State {
         var terminalStateTimeoutSeconds = CodexSteerAckTracker.defaultTimeoutSeconds
         var attempts: [UUID: AttemptRecord] = [:]
+        var results: [UUID: TerminalState] = [:]
         var terminalAttemptOrder: [UUID] = []
-        let maxTerminalTombstones = 512
+
         #if DEBUG
             var test_latestAttemptID: UUID?
         #endif
 
-        mutating func pruneTerminalTombstonesIfNeeded() {
-            var index = 0
-            while terminalAttemptOrder.count > maxTerminalTombstones, index < terminalAttemptOrder.count {
-                let expiredID = terminalAttemptOrder[index]
-                if let record = attempts[expiredID],
-                   record.terminalState == nil
-                   || record.dispatchContinuation != nil
-                   || record.terminalContinuation != nil
-                {
-                    // Keep attempts with live waiters tracked so a later prune can still remove them.
-                    index += 1
-                    continue
-                }
-                attempts.removeValue(forKey: expiredID)
-                terminalAttemptOrder.remove(at: index)
+        mutating func settle(_ id: UUID, result: TerminalState) -> AttemptRecord? {
+            guard let record = attempts.removeValue(forKey: id) else { return nil }
+            results[id] = result
+            terminalAttemptOrder.append(id)
+            if terminalAttemptOrder.count > 512 {
+                results.removeValue(forKey: terminalAttemptOrder.removeFirst())
             }
-        }
-
-        mutating func resolveLocked(
-            attemptID: UUID,
-            state targetState: TerminalState
-        ) -> (
-            resolvedState: TerminalState,
-            timeoutTask: Task<Void, Never>?,
-            dispatchContinuation: CheckedContinuation<Bool, Never>?,
-            terminalContinuation: CheckedContinuation<TerminalState, Never>?
-        )? {
-            guard var record = attempts[attemptID],
-                  record.terminalState == nil
-            else { return nil }
-            let resolvedState: TerminalState = record.isCancelled ? .cancelled : targetState
-            record.terminalState = resolvedState
-            let timeoutTask = record.timeoutTask
-            record.timeoutTask = nil
-            let dispatchContinuation = record.dispatchContinuation
-            record.dispatchContinuation = nil
-            let terminalContinuation = record.terminalContinuation
-            record.terminalContinuation = nil
-            attempts[attemptID] = record
-            terminalAttemptOrder.append(attemptID)
-            pruneTerminalTombstonesIfNeeded()
-            return (resolvedState, timeoutTask, dispatchContinuation, terminalContinuation)
+            return record
         }
     }
 
@@ -121,11 +91,11 @@ package final class CodexSteerAckTracker: Sendable {
         }
 
         package var test_openAttemptIDs: [UUID] {
-            state.withLock { state in
-                state.attempts.compactMap { attemptID, record in
-                    record.terminalState == nil ? attemptID : nil
-                }
-            }
+            state.withLock { Array($0.attempts.keys) }
+        }
+
+        func test_observerCount(attemptID: UUID) -> Int {
+            state.withLock { $0.attempts[attemptID]?.observers.count ?? 0 }
         }
 
         @discardableResult
@@ -154,101 +124,68 @@ package final class CodexSteerAckTracker: Sendable {
     }
 
     package func authorizeDispatch(attemptID: UUID) {
-        enum Action {
-            case none
-            case authorize(CheckedContinuation<Bool, Never>?)
-            case resolved(
-                TerminalState,
-                Task<Void, Never>?,
-                CheckedContinuation<Bool, Never>?,
-                CheckedContinuation<TerminalState, Never>?
-            )
-        }
-
-        let action = state.withLock { state -> Action in
-            guard var record = state.attempts[attemptID],
-                  record.terminalState == nil
-            else { return .none }
-            if record.isCancelled {
-                if let settled = state.resolveLocked(attemptID: attemptID, state: .cancelled) {
-                    return .resolved(
-                        settled.resolvedState,
-                        settled.timeoutTask,
-                        settled.dispatchContinuation,
-                        settled.terminalContinuation
-                    )
-                }
-                return .none
+        let waiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
+            guard let record = state.attempts[attemptID] else { return nil }
+            switch record.dispatch {
+            case .pending:
+                state.attempts[attemptID]?.dispatch = .authorized
+                return nil
+            case let .waiting(waiter):
+                state.attempts[attemptID]?.dispatch = .claimed
+                return waiter
+            case .authorized, .claimed:
+                return nil
             }
-            record.isDispatchAuthorized = true
-            let continuation = record.dispatchContinuation
-            record.dispatchContinuation = nil
-            state.attempts[attemptID] = record
-            return .authorize(continuation)
         }
+        waiter?.resume(returning: true)
+    }
 
-        switch action {
-        case .none:
-            break
-        case let .authorize(continuation):
-            continuation?.resume(returning: true)
-        case let .resolved(resolvedState, timeoutTask, dispatchContinuation, terminalContinuation):
-            timeoutTask?.cancel()
-            dispatchContinuation?.resume(returning: false)
-            terminalContinuation?.resume(returning: resolvedState)
+    /// Each attempt admits a single producer. Observers share its terminal receipt.
+    package func awaitDispatchAuthorization(attemptID: UUID) async -> Bool {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let immediate = state.withLock { state -> Bool? in
+                    guard let record = state.attempts[attemptID] else { return false }
+                    switch record.dispatch {
+                    case .pending:
+                        state.attempts[attemptID]?.dispatch = .waiting(continuation)
+                        return nil
+                    case .authorized:
+                        state.attempts[attemptID]?.dispatch = .claimed
+                        return true
+                    case .waiting, .claimed:
+                        return false
+                    }
+                }
+                if let immediate {
+                    continuation.resume(returning: immediate)
+                }
+            }
+        } onCancel: {
+            self.cancel(attemptID: attemptID)
         }
     }
 
-    package func awaitDispatchAuthorization(attemptID: UUID) async -> Bool {
-        let exists = state.withLock { $0.attempts[attemptID] != nil }
-        guard exists else { return false }
-        if Task.isCancelled {
-            cancel(attemptID: attemptID)
+    /// Authorization may have expired while this producer waited for the serial gate.
+    package func canDispatch(attemptID: UUID) -> Bool {
+        state.withLock {
+            if case .claimed? = $0.attempts[attemptID]?.dispatch { return true }
             return false
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let immediateResult = state.withLock { state -> Bool? in
-                    guard var record = state.attempts[attemptID],
-                          record.terminalState == nil
-                    else { return false }
-                    if record.isCancelled { return false }
-                    if record.isDispatchAuthorized { return true }
-                    record.dispatchContinuation = continuation
-                    state.attempts[attemptID] = record
-                    return nil
-                }
-                if let immediateResult {
-                    continuation.resume(returning: immediateResult)
-                }
-            }
-        } onCancel: { [weak self] in
-            self?.cancel(attemptID: attemptID)
         }
     }
 
     package func resolve(attemptID: UUID, state targetState: TerminalState) {
-        let settled = state.withLock { $0.resolveLocked(attemptID: attemptID, state: targetState) }
-        guard let settled else { return }
-        settled.timeoutTask?.cancel()
-        settled.dispatchContinuation?.resume(returning: false)
-        settled.terminalContinuation?.resume(returning: settled.resolvedState)
+        guard let record = state.withLock({ $0.settle(attemptID, result: targetState) }) else { return }
+        if case let .waiting(waiter) = record.dispatch {
+            waiter.resume(returning: false)
+        }
+        for observer in record.observers {
+            observer.resume(returning: targetState)
+        }
     }
 
     package func cancel(attemptID: UUID) {
-        let settled = state.withLock { state -> (
-            resolvedState: TerminalState,
-            timeoutTask: Task<Void, Never>?,
-            dispatchContinuation: CheckedContinuation<Bool, Never>?,
-            terminalContinuation: CheckedContinuation<TerminalState, Never>?
-        )? in
-            state.attempts[attemptID]?.isCancelled = true
-            return state.resolveLocked(attemptID: attemptID, state: .cancelled)
-        }
-        guard let settled else { return }
-        settled.timeoutTask?.cancel()
-        settled.dispatchContinuation?.resume(returning: false)
-        settled.terminalContinuation?.resume(returning: settled.resolvedState)
+        resolve(attemptID: attemptID, state: .cancelled)
     }
 
     package func markStale(attemptID: UUID, reason: String) {
@@ -259,61 +196,31 @@ package final class CodexSteerAckTracker: Sendable {
         attemptID: UUID,
         timeoutSeconds: TimeInterval? = nil
     ) async -> TerminalState {
-        let exists = state.withLock { $0.attempts[attemptID] != nil }
-        guard exists else {
-            return .stale(reason: "Codex dispatch attempt was not registered.")
-        }
-        if Task.isCancelled {
-            cancel(attemptID: attemptID)
-            return .cancelled
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                enum Registration {
-                    case immediate(TerminalState)
-                    case wait(timeout: TimeInterval)
+        await withTaskCancellationHandler {
+            if let result = state.withLock({ $0.results[attemptID] }) { return result }
+            let seconds = timeoutSeconds ?? state.withLock(\.terminalStateTimeoutSeconds)
+            let timeout = Task { [weak self] in
+                let bounded = min(max(0.1, seconds), Double(UInt64.max / 1_000_000_000))
+                try? await Task.sleep(for: .seconds(bounded))
+                guard !Task.isCancelled else { return }
+                self?.resolve(attemptID: attemptID, state: .timedOut)
+            }
+            defer { timeout.cancel() }
+            return await withCheckedContinuation { continuation in
+                let immediate = state.withLock { state -> TerminalState? in
+                    if let result = state.results[attemptID] { return result }
+                    guard state.attempts[attemptID] != nil else {
+                        return .stale(reason: "Codex dispatch attempt was not registered.")
+                    }
+                    state.attempts[attemptID]?.observers.append(continuation)
+                    return nil
                 }
-
-                let registration = state.withLock { state -> Registration in
-                    guard var record = state.attempts[attemptID] else {
-                        return .immediate(.stale(reason: "Codex dispatch attempt was not registered."))
-                    }
-                    if let terminalState = record.terminalState {
-                        return .immediate(terminalState)
-                    }
-                    if record.isCancelled {
-                        return .immediate(.cancelled)
-                    }
-                    record.terminalContinuation = continuation
-                    state.attempts[attemptID] = record
-                    return .wait(timeout: max(0.1, timeoutSeconds ?? state.terminalStateTimeoutSeconds))
-                }
-
-                switch registration {
-                case let .immediate(terminalState):
-                    continuation.resume(returning: terminalState)
-                case let .wait(timeout):
-                    let timeoutTask = Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                        guard !Task.isCancelled else { return }
-                        self?.resolve(attemptID: attemptID, state: .timedOut)
-                    }
-                    let replacedOrShouldCancel = state.withLock { state -> Task<Void, Never>? in
-                        guard var record = state.attempts[attemptID],
-                              record.terminalState == nil
-                        else {
-                            return timeoutTask
-                        }
-                        let previous = record.timeoutTask
-                        record.timeoutTask = timeoutTask
-                        state.attempts[attemptID] = record
-                        return previous
-                    }
-                    replacedOrShouldCancel?.cancel()
+                if let immediate {
+                    continuation.resume(returning: immediate)
                 }
             }
-        } onCancel: { [weak self] in
-            self?.cancel(attemptID: attemptID)
+        } onCancel: {
+            self.cancel(attemptID: attemptID)
         }
     }
 }

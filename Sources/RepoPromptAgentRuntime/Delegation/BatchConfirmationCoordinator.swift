@@ -263,7 +263,9 @@ package final class BatchConfirmationCoordinator {
     }
 
     package func pendingConfirmations(forTab tabID: UUID, sessionID: UUID) -> [PendingBatchConfirmation] {
-        order.compactMap { confirmations[$0] }
+        // Observe the collection even when order is empty so the first card appears.
+        let cards = confirmations
+        return order.compactMap { cards[$0] }
             .filter { $0.granteeTabID == tabID && $0.granteeSessionID == sessionID && $0.state == .pending }
     }
 

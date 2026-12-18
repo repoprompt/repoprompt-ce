@@ -19,6 +19,12 @@ package final class AgentSessionSaveQueue: Sendable {
 
     package init() {}
 
+    #if DEBUG
+        func test_waiterCount(sessionID: UUID) -> Int {
+            state.withLock { $0.completionWaiters[sessionID]?.count ?? 0 }
+        }
+    #endif
+
     package func hasPendingSave(sessionID: UUID) -> Bool {
         state.withLock {
             $0.inFlightSessionIDs.contains(sessionID) || $0.requestedWhileInFlight.contains(sessionID)

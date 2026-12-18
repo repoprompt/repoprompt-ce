@@ -34,12 +34,13 @@ extension CodexAgentModeCoordinator {
         let tabID = session.tabID
         let delayNanos = codexIdleShutdownDelayNanos
         logCodex("[AgentModeVM][CodexIdle] scheduled shutdown in 300s for tab \(tabID) reason=\(reason)")
+        let registration = UUID()
         codexIdleShutdownTasksByTabID.set(
-            tabID,
+            tabID, registration: registration,
             task: Task { [weak self, weak session] in
-                guard let self else { return }
                 try? await Task.sleep(nanoseconds: delayNanos)
-                defer { self.codexIdleShutdownTasksByTabID.remove(tabID) }
+                guard let self else { return }
+                defer { self.codexIdleShutdownTasksByTabID.remove(tabID, matching: registration) }
                 guard !Task.isCancelled else { return }
                 guard let session else { return }
                 guard session.selectedAgent == .codexExec,
@@ -103,27 +104,19 @@ extension CodexAgentModeCoordinator {
     private func ensureCodexStallWatchdog(for session: AgentTabSession) {
         guard !codexStallWatchdogTasksByTabID.hasTask(for: session.tabID) else { return }
         let tabID = session.tabID
+        let registration = UUID()
         codexStallWatchdogTasksByTabID.set(
-            tabID,
-            task: Task { [weak self, weak session] in
-                var removedTaskEntry = false
-                defer {
-                    if let self, !removedTaskEntry {
-                        self.codexStallWatchdogTasksByTabID.remove(tabID)
-                    }
-                }
+            tabID, registration: registration,
+            task: Task { [weak self, weak session, codexStallWatchdogPollIntervalNanos] in
+                defer { self?.codexStallWatchdogTasksByTabID.remove(tabID, matching: registration) }
                 while !Task.isCancelled {
-                    guard let self else { return }
                     try? await Task.sleep(nanoseconds: codexStallWatchdogPollIntervalNanos)
-                    guard !Task.isCancelled else { return }
-                    guard let session else { return }
+                    guard !Task.isCancelled, let self, let session else { return }
                     guard session.selectedAgent == .codexExec,
                           session.codexController != nil,
                           session.runState.isActive,
                           !hasPendingCodexInteraction(for: session)
                     else {
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
                         return
                     }
                     let now = Date()
@@ -143,19 +136,18 @@ extension CodexAgentModeCoordinator {
                     logCodex("[AgentModeVM][CodexWatchdog] probe threshold reached for tab \(tabID); evaluating recovery")
                     let watchdogRunID = session.runID
                     guard let watchdogRunAttemptID = session.activeRunAttemptID else {
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
                         return
                     }
-                    switch await attemptCodexRecovery(
+                    let recovery = await attemptCodexRecovery(
                         session: session,
                         trigger: .stallWatchdog,
                         sourceController: session.codexController,
                         expectedRunAttemptID: watchdogRunAttemptID
-                    ) {
+                    )
+                    guard !Task.isCancelled else { return }
+                    switch recovery {
                     case .recovered, .skipped:
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
+                        guard codexStallWatchdogTasksByTabID.remove(tabID, matching: registration) else { return }
                         updateCodexStallWatchdogState(for: session)
                         return
                     case let .unrecoverable(errorMessage):
@@ -165,8 +157,7 @@ extension CodexAgentModeCoordinator {
                             expectedRunAttemptID: watchdogRunAttemptID,
                             source: "stall-watchdog"
                         ) else {
-                            codexStallWatchdogTasksByTabID.remove(tabID)
-                            removedTaskEntry = true
+                            guard codexStallWatchdogTasksByTabID.remove(tabID, matching: registration) else { return }
                             updateCodexStallWatchdogState(for: session)
                             return
                         }
@@ -178,8 +169,6 @@ extension CodexAgentModeCoordinator {
                             notifyOnCompleted: false,
                             deleteDeferredFilesWhenFailureHasNoInFlight: true
                         )
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
                         return
                     }
                 }

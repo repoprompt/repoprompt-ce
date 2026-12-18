@@ -78,11 +78,13 @@ final class BatchConfirmationCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.confirmations[card.id]?.state, .consumed)
     }
 
-    func testConfirmationsNotifyObservationTrackingOnMutations() {
+    func testPendingCardsObserveFirstRequestAndDenial() {
         let coordinator = BatchConfirmationCoordinator()
+        let tabID = UUID()
+        let sessionID = UUID()
         let notifications = OSAllocatedUnfairLock(initialState: 0)
         withObservationTracking {
-            _ = coordinator.confirmations
+            XCTAssertTrue(coordinator.pendingConfirmations(forTab: tabID, sessionID: sessionID).isEmpty)
         } onChange: {
             notifications.withLock { $0 += 1 }
         }
@@ -90,7 +92,7 @@ final class BatchConfirmationCoordinatorTests: XCTestCase {
         let scope = DomainDelegationScopeRecord(
             grant: DomainDelegationScopeGrant(
                 id: UUID(),
-                granteeSessionID: UUID(),
+                granteeSessionID: sessionID,
                 kind: .allSessions,
                 capabilities: [.observe, .organize, .restructure],
                 guardrails: DomainDelegationScopeGuardrails(),
@@ -104,7 +106,7 @@ final class BatchConfirmationCoordinatorTests: XCTestCase {
             scope: scope,
             operation: .monitorRetireLane,
             idempotencyKey: "obs-1",
-            granteeTabID: nil,
+            granteeTabID: tabID,
             reason: .destructive,
             items: [BatchConfirmationItem(sessionID: UUID(), title: "A", effect: "Retire")],
             argumentsDigest: "digest-obs"
@@ -115,11 +117,12 @@ final class BatchConfirmationCoordinatorTests: XCTestCase {
         XCTAssertEqual(notifications.withLock { $0 }, 1)
 
         withObservationTracking {
-            _ = coordinator.confirmations
+            XCTAssertEqual(coordinator.pendingConfirmations(forTab: tabID, sessionID: sessionID).map(\.id), [card.id])
         } onChange: {
             notifications.withLock { $0 += 1 }
         }
         coordinator.deny(confirmationID: card.id, reason: "Declined")
         XCTAssertEqual(notifications.withLock { $0 }, 2)
+        XCTAssertTrue(coordinator.pendingConfirmations(forTab: tabID, sessionID: sessionID).isEmpty)
     }
 }

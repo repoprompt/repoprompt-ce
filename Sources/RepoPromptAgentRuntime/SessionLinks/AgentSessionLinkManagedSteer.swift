@@ -38,7 +38,7 @@ package final class AgentSessionLinkManagedSteerSink: Sendable {
     private struct State {
         var outcome: AgentSessionLinkManagedSteerOutcome?
         var appendedItemID: UUID?
-        var continuation: CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>?
+        var observers: [CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>] = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -61,22 +61,31 @@ package final class AgentSessionLinkManagedSteerSink: Sendable {
         }
     }
 
-    package func resolve(_ value: AgentSessionLinkManagedSteerOutcome) {
-        let pending = state.withLock { state -> CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>? in
-            guard state.outcome == nil else { return nil }
-            state.outcome = value
-            let continuation = state.continuation
-            state.continuation = nil
-            return continuation
+    #if DEBUG
+        var test_observerCount: Int {
+            state.withLock { $0.observers.count }
         }
-        pending?.resume(returning: value)
+    #endif
+
+    package func resolve(_ value: AgentSessionLinkManagedSteerOutcome) {
+        let pending = state.withLock { state -> [CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>] in
+            guard state.outcome == nil else { return [] }
+            state.outcome = value
+            let observers = state.observers
+            state.observers.removeAll()
+            return observers
+        }
+        for observer in pending {
+            observer.resume(returning: value)
+        }
     }
 
     package func awaitOutcome(timeoutSeconds: TimeInterval?) async -> AgentSessionLinkManagedSteerOutcome {
         if let existing = outcome { return existing }
         let timeout = timeoutSeconds.map { seconds in
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
+                let bounded = min(max(0.1, seconds), Double(UInt64.max / 1_000_000_000))
+                try? await Task.sleep(for: .seconds(bounded))
                 guard !Task.isCancelled else { return }
                 self?.resolve(.unconfirmed(
                     message: "RepoPrompt did not observe the provider accept the steer in time."
@@ -89,7 +98,7 @@ package final class AgentSessionLinkManagedSteerSink: Sendable {
                 if let outcome = state.outcome {
                     return outcome
                 }
-                state.continuation = continuation
+                state.observers.append(continuation)
                 return nil
             }
             if let immediate {

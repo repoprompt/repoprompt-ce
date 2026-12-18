@@ -93,16 +93,36 @@ package final class CodexDispatchSerialGate: Sendable {
         var cancelledTickets: Set<UInt64> = []
         var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
 
-        mutating func advancePastCancelledTickets() {
+        var admitted = false
+
+        func isPending(_ ticket: UInt64) -> Bool {
+            ticket >= servingTicket && ticket < nextTicket
+                && !(ticket == servingTicket && admitted)
+                && !cancelledTickets.contains(ticket)
+        }
+
+        /// Only the queue head consumes cancellation markers. A late waiter must
+        /// not clear a future skip while its predecessor still owns the gate.
+        mutating func advance() -> CheckedContinuation<Bool, Never>? {
+            servingTicket += 1
             while cancelledTickets.remove(servingTicket) != nil {
-                servingTicket &+= 1
+                servingTicket += 1
             }
+            let next = waiters.removeValue(forKey: servingTicket)
+            admitted = next != nil
+            return next
         }
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
+
+    #if DEBUG
+        package var test_waitingTicketCount: Int {
+            state.withLock { $0.waiters.count }
+        }
+    #endif
 
     package func issueTicket() -> UInt64 {
         state.withLock { state in
@@ -114,11 +134,9 @@ package final class CodexDispatchSerialGate: Sendable {
     package func awaitTurn(_ ticket: UInt64) async -> Bool {
         await withCheckedContinuation { continuation in
             let immediateResult = state.withLock { state -> Bool? in
-                if state.cancelledTickets.remove(ticket) != nil {
-                    state.advancePastCancelledTickets()
-                    return false
-                }
+                guard state.isPending(ticket), state.waiters[ticket] == nil else { return false }
                 if ticket == state.servingTicket {
+                    state.admitted = true
                     return true
                 }
                 state.waiters[ticket] = continuation
@@ -132,22 +150,20 @@ package final class CodexDispatchSerialGate: Sendable {
 
     package func finish(_ ticket: UInt64) {
         let nextWaiter = state.withLock { state -> CheckedContinuation<Bool, Never>? in
-            guard ticket == state.servingTicket else { return nil }
-            state.servingTicket &+= 1
-            state.advancePastCancelledTickets()
-            return state.waiters.removeValue(forKey: state.servingTicket)
+            guard ticket == state.servingTicket, ticket < state.nextTicket else { return nil }
+            return state.advance()
         }
         nextWaiter?.resume(returning: true)
     }
 
     package func cancel(_ ticket: UInt64) {
         let (cancelledWaiter, nextWaiter) = state.withLock { state -> (CheckedContinuation<Bool, Never>?, CheckedContinuation<Bool, Never>?) in
-            let cancelled = state.waiters.removeValue(forKey: ticket)
+            guard state.isPending(ticket) else { return (nil, nil) }
+            if ticket == state.servingTicket {
+                return (nil, state.advance())
+            }
             state.cancelledTickets.insert(ticket)
-            guard ticket == state.servingTicket else { return (cancelled, nil) }
-            state.advancePastCancelledTickets()
-            let next = state.waiters.removeValue(forKey: state.servingTicket)
-            return (cancelled, next)
+            return (state.waiters.removeValue(forKey: ticket), nil)
         }
         cancelledWaiter?.resume(returning: false)
         nextWaiter?.resume(returning: true)
