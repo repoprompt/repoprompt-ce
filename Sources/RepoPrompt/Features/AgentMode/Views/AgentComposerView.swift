@@ -92,18 +92,22 @@ struct AgentComposerView: View, Equatable {
             composerFocusActivationRequest = .init(overridableTextEntry: overridable)
             return
         }
-        let store = repromptViewModel.ui.runInteraction
-        store.clearPendingCardFocus()
-        guard repromptViewModel.hasPendingQuestionForFocus(tabID: tabID) else {
-            composerFocusActivationRequest = .init(overridableTextEntry: overridable)
-            return
+        repromptViewModel.ui.runInteraction.clearPendingCardFocus()
+        let requested = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID, excepting: overridable)
+        composerFocusActivationRequest = requested ? nil : .init(overridableTextEntry: overridable)
+    }
+
+    /// Bind focus to the live question. SwiftUI may not have observed a replacement yet,
+    /// and a user can start typing between the request and the card's layout pass.
+    private func requestPendingQuestionFocus(
+        in model: AgentModeViewModel, tabID: UUID, excepting overridable: ObjectIdentifier? = nil
+    ) -> Bool {
+        guard let key = model.pendingQuestionFocusKey(tabID: tabID) else { return false }
+        model.ui.runInteraction.requestPendingCardFocus(tabID: tabID) { [weak model, editor = nativeComposerEditor] in
+            model?.pendingQuestionFocusKey(tabID: tabID) == key
+                && !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
         }
-        composerFocusActivationRequest = nil
-        // The composer is reused across sessions, so an automated switch must also count it as
-        // live: moving someone typing there onto a card would interrupt them.
-        store.requestPendingCardFocus(tabID: tabID, mayDeliver: { [editor = nativeComposerEditor] in
-            !editor.isTextEntryActive(includingEditor: true, excepting: overridable)
-        })
+        return true
     }
 
     /// Answering a card hands focus on: to the next pending card, or back to the composer. Both
@@ -113,28 +117,29 @@ struct AgentComposerView: View, Equatable {
         let keys = focusState.keys
         lastPendingInteractions = (focusState.tabID, keys)
         guard previous.tabID == focusState.tabID, let tabID = focusState.tabID, tabID == currentTabID,
-              previous.keys != keys else { return }
+              let repromptViewModel, let previousTop = previous.keys.first, previousTop != keys.first else { return }
         // A focus request for a card that has since changed must not fire later on another card.
-        let store = repromptViewModel?.ui.runInteraction
-        store?.clearPendingCardFocus()
+        repromptViewModel.ui.runInteraction.clearPendingCardFocus()
         pendingInteractionHandoffTask?.cancel()
         let handoff = AgentPendingInteractionFocusHandoff.evaluate(previousKeys: previous.keys, keys: keys)
         guard handoff != .none else { return }
+        let generation = repromptViewModel.ui.runInteraction.pendingCardFocusGeneration
         let editor = nativeComposerEditor
-        pendingInteractionHandoffTask = Task { @MainActor in
+        pendingInteractionHandoffTask = Task { @MainActor [weak repromptViewModel] in
             // The answered card's own field may still be attached; a field the user moved to
             // instead is a different entry and is left alone below.
             await editor.waitForOtherTextEntryToDepart()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let repromptViewModel,
+                  repromptViewModel.currentTabID == tabID,
+                  repromptViewModel.ui.runInteraction.pendingCardFocusGeneration == generation,
+                  repromptViewModel.makeRunInteractionUISnapshot().pendingInteractionFocusKeys.first == keys.first else { return }
             switch handoff {
             case .none:
                 break
             case .returnToComposer:
                 composerFocusRestoreRequest = UUID()
             case .focusNextCard:
-                store?.requestPendingCardFocus(tabID: tabID, mayDeliver: {
-                    !editor.isTextEntryActive(includingEditor: true)
-                })
+                _ = requestPendingQuestionFocus(in: repromptViewModel, tabID: tabID)
             }
         }
     }

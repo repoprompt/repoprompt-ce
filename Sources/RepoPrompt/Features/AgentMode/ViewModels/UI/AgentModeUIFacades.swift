@@ -12,7 +12,9 @@ final class AgentModeUIFacades {
     let sharedSession = AgentWindowSessionStore()
     let runningSessionTranscript = AgentRunningSessionTranscriptStore()
     let runInteraction = AgentRunInteractionUIStore()
-    private var cachedRootsSidebarStore: AgentWorkspaceRootsSidebarStore?
+
+    /// Mounted views own the store. Its callbacks retain the window that owns this facade.
+    private weak var cachedRootsSidebarStore: AgentWorkspaceRootsSidebarStore?
 
     func rootsSidebarStore(make: () -> AgentWorkspaceRootsSidebarStore) -> AgentWorkspaceRootsSidebarStore {
         if let cachedRootsSidebarStore {

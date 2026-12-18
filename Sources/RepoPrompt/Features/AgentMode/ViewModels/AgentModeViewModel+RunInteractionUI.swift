@@ -31,10 +31,10 @@ extension AgentModeViewModel {
         )
     }
 
-    /// Whether activating `tabID` should focus its pending question instead of the composer.
-    func hasPendingQuestionForFocus(tabID: UUID) -> Bool {
+    /// Activation can precede UI hydration, so use the live interaction rather than a cached card.
+    func pendingQuestionFocusKey(tabID: UUID) -> String? {
         let snapshot = makeRunInteractionUISnapshot()
-        return snapshot.currentTabID == tabID && snapshot.pendingQuestionFocusKey != nil
+        return snapshot.currentTabID == tabID ? snapshot.pendingQuestionFocusKey : nil
     }
 
     func syncRunInteractionUIState() {

@@ -157,7 +157,7 @@ final class AgentRunInteractionUIStore {
     }
 
     private(set) var pendingCardFocusRequest: PendingCardFocusRequest?
-    /// Changes when a request is issued or withdrawn, which fences any delivery in flight.
+    /// Changes when focus is requested, withdrawn, or its visible destination changes.
     @ObservationIgnored private(set) var pendingCardFocusGeneration = 0
 
     func requestPendingCardFocus(tabID: UUID, mayDeliver: @escaping @MainActor () -> Bool = { true }) {
@@ -213,6 +213,14 @@ final class AgentRunInteractionUIStore {
             keys: snapshot.pendingInteractionFocusKeys
         )
         if pendingInteractionFocusState != nextFocusState {
+            // A consumed request may still be waiting for layout. Fence it synchronously,
+            // before a coalesced view update can hide a tab or card change. Leave a new
+            // tab's unconsumed activation request in place while its snapshot hydrates.
+            if pendingInteractionFocusState.tabID != nextFocusState.tabID
+                || pendingInteractionFocusState.keys.first != nextFocusState.keys.first
+            {
+                pendingCardFocusGeneration += 1
+            }
             pendingInteractionFocusState = nextFocusState
         }
     }

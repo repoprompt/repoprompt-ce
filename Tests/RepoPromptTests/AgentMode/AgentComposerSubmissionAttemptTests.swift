@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import Observation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
@@ -310,28 +309,11 @@ extension AgentComposerSubmissionAttemptTests {
         XCTAssertEqual(session.selectedAgent, .claudeCode)
         XCTAssertEqual(session.selectedModelRaw, AgentModel.claudeHaiku.rawValue)
 
-        let namePublished = expectation(description: "Composer shows the newly selected routing service")
-        var fulfilled = false
-        @MainActor
-        func observeComposerProps() {
-            guard !fulfilled else { return }
-            let matched = withObservationTracking {
-                viewModel.ui.composer.props.automaticRouterServiceName == "Decisions by OpenAI"
-            } onChange: {
-                Task { @MainActor in
-                    observeComposerProps()
-                }
-            }
-            if matched {
-                fulfilled = true
-                namePublished.fulfill()
-            }
-        }
-        observeComposerProps()
         store.setModelRouterBackend(.openAIDecisions)
         await viewModel.modelRouterRuntime?.reconcileDemand()
-        await fulfillment(of: [namePublished], timeout: 5)
-        fulfilled = true
+        try await AsyncTestWait.waitUntil("composer publishes the new routing service", timeout: 5) {
+            viewModel.ui.composer.props.automaticRouterServiceName == "Decisions by OpenAI"
+        }
         let decisionsProps = viewModel.ui.composer.props
         XCTAssertTrue(decisionsProps.isGlobalModelRouterControllingFreshTask)
         XCTAssertEqual(decisionsProps.automaticRouterServiceName, "Decisions by OpenAI")
