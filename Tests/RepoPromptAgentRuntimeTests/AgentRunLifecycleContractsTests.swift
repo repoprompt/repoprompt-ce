@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentRunLifecycleContractsTests: XCTestCase {
@@ -86,55 +87,148 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
         let providerDrainGeneration: UInt64 = 7
         var publicationCount = 0
         var selfCompactTerminalObservations = 0
-        let hooks = AgentRunTerminalSessionBinding.Hooks(
-            flushPendingAssistantDelta: {},
-            finalizeStreamingItems: {},
-            finalizePendingToolCalls: { _ in },
-            finalizeNonCodexTurnUsage: {},
-            cancelPendingInteractions: { _ in },
-            finalizeAttachments: { _, _ in },
-            setAgentRunInactive: {},
-            prepareTerminalPublication: {},
-            makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
-            updateBindings: {},
-            notifyAgentTurnComplete: {},
-            scheduleSave: {},
-            publishTerminalCommit: { _, _ in
-                publicationCount += 1
+        final class TestTerminalBinding: AgentRunTerminalSessionBinding {
+            let tabID: UUID
+            let lifecycle: AgentRunAttemptLifecycle
+            var terminalObservations: (any AgentRunTerminalObservationDelegate)?
+            let providerDrainGeneration: UInt64
+            let preserve: Bool?
+            let enqueue: Bool
+            let expected: AgentRunTerminalPublicationResult
+            var onPublish: () -> Void
+            var onStartFollowUp: () -> Void
+            var onSelfCompactSettled: (AgentRunTerminalPublicationResult, @escaping AgentDispatchCondition) -> Void
+            var onSetFollowUpPending: (Bool) -> Void
+            var onRemoveFollowUp: () -> AgentRunPendingInstruction?
+
+            init(
+                tabID: UUID,
+                lifecycle: AgentRunAttemptLifecycle,
+                providerDrainGeneration: UInt64,
+                preserve: Bool?,
+                enqueue: Bool,
+                expected: AgentRunTerminalPublicationResult,
+                onPublish: @escaping () -> Void,
+                onStartFollowUp: @escaping () -> Void,
+                onSelfCompactSettled: @escaping (AgentRunTerminalPublicationResult, @escaping AgentDispatchCondition) -> Void,
+                onSetFollowUpPending: @escaping (Bool) -> Void,
+                onRemoveFollowUp: @escaping () -> AgentRunPendingInstruction?
+            ) {
+                self.tabID = tabID
+                self.lifecycle = lifecycle
+                self.providerDrainGeneration = providerDrainGeneration
+                self.preserve = preserve
+                self.enqueue = enqueue
+                self.expected = expected
+                self.onPublish = onPublish
+                self.onStartFollowUp = onStartFollowUp
+                self.onSelfCompactSettled = onSelfCompactSettled
+                self.onSetFollowUpPending = onSetFollowUpPending
+                self.onRemoveFollowUp = onRemoveFollowUp
+            }
+
+            func validatesOwnership(_ candidate: AgentRunOwnership, expectedRunID: UUID?) -> Bool {
+                lifecycle.isCurrentAttempt(candidate, expectedRunID: expectedRunID)
+            }
+
+            var terminalTurnID: UUID? {
+                nil
+            }
+
+            var queuedFollowUp: AgentRunPendingInstruction? {
+                preserve != nil || enqueue ? "queued" : nil
+            }
+
+            func setFollowUpPending(_ value: Bool) {
+                onSetFollowUpPending(value)
+            }
+
+            func removeFirstQueuedFollowUp() -> AgentRunPendingInstruction? {
+                onRemoveFollowUp()
+            }
+
+            var preservesStaleQueuedInput: Bool {
+                preserve == true
+            }
+
+            func appendError(_: String) {}
+            func finishActiveState(ownership candidate: AgentRunOwnership, terminalState _: AgentSessionRunState, source _: String) {
+                _ = lifecycle.endAttempt(ifCurrent: candidate)
+            }
+
+            func retainProcessRunIdentity(_: UUID, terminalTurnID _: UUID) {}
+            var sourceItemsRevision: Int {
+                3
+            }
+
+            var assistantDeltaFlushGeneration: UInt64 {
+                5
+            }
+
+            var latestFailureText: String? {
+                nil
+            }
+
+            func flushPendingAssistantDelta() {}
+            func finalizeStreamingItems() {}
+            func finalizePendingToolCalls(_: AgentSessionRunState) {}
+            func finalizeNonCodexTurnUsage() {}
+            func cancelPendingInteractions(reviewReason _: String) {}
+            func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
+            func setAgentRunInactive() {}
+            func prepareTerminalPublication() {}
+            func makeTerminalPublicationEnvelope(
+                ownership _: AgentRunOwnership,
+                terminalState _: AgentSessionRunState,
+                expectedRunID _: UUID?,
+                failureReason _: DomainAgentRunSnapshot.FailureReason?
+            ) -> AgentRunTerminalPublicationEnvelope? {
+                nil
+            }
+
+            func updateBindings() {}
+            func notifyAgentTurnComplete() {}
+            func scheduleSave() {}
+            func publishTerminalCommit(
+                revision _: AgentRunTerminalCommitRevision,
+                successorKind _: AgentRunEpochTransitionKind?
+            ) async -> AgentRunTerminalPublicationResult {
+                onPublish()
                 return expected
-            },
-            startFollowUpRun: { _ in starts += 1 },
-            onSelfCompactTerminalSettled: { _, result, teardownSettled in
+            }
+
+            func startFollowUpRun(_: AgentRunPendingInstruction) {
+                onStartFollowUp()
+            }
+
+            func onSelfCompactTerminalSettled(
+                revision _: AgentRunTerminalCommitRevision,
+                publicationResult result: AgentRunTerminalPublicationResult,
+                teardownSettled: @escaping AgentDispatchCondition
+            ) {
+                onSelfCompactSettled(result, teardownSettled)
+            }
+        }
+        let binding = TestTerminalBinding(
+            tabID: tabID,
+            lifecycle: lifecycle,
+            providerDrainGeneration: providerDrainGeneration,
+            preserve: preserve,
+            enqueue: enqueue,
+            expected: expected,
+            onPublish: { publicationCount += 1 },
+            onStartFollowUp: { starts += 1 },
+            onSelfCompactSettled: { result, teardownSettled in
                 XCTAssertEqual(result, expected)
                 XCTAssertFalse(lifecycle.terminalCommitInProgress)
                 XCTAssertTrue(teardownSettled())
                 selfCompactTerminalObservations += 1
-            }
-        )
-        let binding = AgentRunTerminalSessionBinding(
-            tabID: tabID,
-            lifecycle: lifecycle,
-            hooks: hooks,
-            validatesOwnership: { candidate, expectedRunID in
-                lifecycle.isCurrentAttempt(candidate, expectedRunID: expectedRunID)
             },
-            providerDrainGeneration: { providerDrainGeneration },
-            terminalTurnID: { nil },
-            queuedFollowUp: { preserve != nil || enqueue ? "queued" : nil },
-            setFollowUpPending: { pending = $0 },
-            removeFirstQueuedFollowUp: {
+            onSetFollowUpPending: { pending = $0 },
+            onRemoveFollowUp: {
                 removed += 1
                 return enqueue ? "queued" : nil
-            },
-            preservesStaleQueuedInput: { preserve == true },
-            appendError: { _ in },
-            finishActiveState: { candidate, _, _ in
-                _ = lifecycle.endAttempt(ifCurrent: candidate)
-            },
-            retainProcessRunIdentity: { _, _ in },
-            sourceItemsRevision: { 3 },
-            assistantDeltaFlushGeneration: { 5 },
-            latestFailureText: { nil }
+            }
         )
         let barrier = AgentRunTerminalCommitBarrier()
 

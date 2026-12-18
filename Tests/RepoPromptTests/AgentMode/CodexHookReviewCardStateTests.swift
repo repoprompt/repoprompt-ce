@@ -510,11 +510,7 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
             command = try runtime.codexHookCommand(for: session)
             unresolved = try Self.inventory(status: .untrusted)
             trusted = try Self.inventory(status: .trusted)
-            scope.persistence.composition = .init(
-                workspace: { nil }, workspaceWithID: { _ in nil }, displayName: { _ in "Hook runtime" },
-                isSuppressed: { false }, bypassesSuppression: { false }, isPreparedSavedHost: { true },
-                saveAdmission: { _ in nil }, creationIsCurrent: { _ in false }, admitBinding: { _ in nil }
-            )
+            scope.persistence.composition = TestPersistenceComposition(displayName: "Hook runtime")
             controller = Controller(list: { [unowned self] in
                 listCalls += 1
                 await beforeList?()

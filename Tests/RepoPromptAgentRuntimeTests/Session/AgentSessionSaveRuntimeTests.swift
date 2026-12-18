@@ -293,11 +293,57 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let workspace = f.workspace
         let sessionID = f.writer.identity.sessionID
         var reads = 0
-        persistence.composition = .init(
-            workspace: { workspace }, workspaceWithID: { _ in workspace }, displayName: { _ in workspace.name },
-            isSuppressed: { false }, bypassesSuppression: { false }, isPreparedSavedHost: { false },
-            creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
-            admitBinding: { _ in .init(sessionID: sessionID, creation: nil) },
+        final class ValidationComposition: AgentSessionPersistenceComposition {
+            let targetWorkspace: any AgentSessionWorkspaceTarget
+            let sessionID: UUID
+            var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+            var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+            init(
+                workspace: any AgentSessionWorkspaceTarget,
+                sessionID: UUID,
+                canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage
+            ) {
+                targetWorkspace = workspace
+                self.sessionID = sessionID
+                self.canonicalStorage = canonicalStorage
+            }
+
+            func workspace() -> (any AgentSessionWorkspaceTarget)? {
+                targetWorkspace
+            }
+
+            func workspaceWithID(_: UUID) -> (any AgentSessionWorkspaceTarget)? {
+                targetWorkspace
+            }
+
+            func displayName(_: UUID) -> String {
+                targetWorkspace.name
+            }
+
+            func isSuppressed() -> Bool {
+                false
+            }
+
+            func bypassesSuppression() -> Bool {
+                false
+            }
+
+            func isPreparedSavedHost() -> Bool {
+                false
+            }
+
+            func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+                handle.session.creationHandleIsCurrent(handle)
+            }
+
+            func admitBinding(_: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+                .init(sessionID: sessionID, creation: nil)
+            }
+        }
+        persistence.composition = ValidationComposition(
+            workspace: workspace,
+            sessionID: sessionID,
             canonicalStorage: .init(workspaceID: workspace.id) { _ in
                 reads += 1
                 return reads == 1 ? workspace : nil

@@ -4748,10 +4748,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
         runtime.test_endpointRead = onEndpointRead
         if let workspace {
-            scope.persistence.composition = .init(
-                workspace: { workspace }, workspaceWithID: { $0 == workspace.id ? workspace : nil },
-                displayName: { _ in "Runtime send" }, isSuppressed: { false }, bypassesSuppression: { false },
-                isPreparedSavedHost: { true }, saveAdmission: { _ in nil },
+            scope.persistence.composition = TestPersistenceComposition(
+                workspace: { workspace },
+                workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                displayName: "Runtime send",
                 creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
                 admitBinding: { $0.activeAgentSessionID.map { .init(sessionID: $0, creation: nil) } }
             )

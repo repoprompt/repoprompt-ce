@@ -1315,38 +1315,120 @@ final class AgentSessionMCPRuntimeTests: XCTestCase {
             let release = TestReleaseFence(name: "barrier domain publication")
             defer { release.release() }
             f.scope.mcp.test_afterDomainTerminalPublication = { await release.enterAndWait() }
-            let hooks = AgentRunTerminalSessionBinding.Hooks(
-                flushPendingAssistantDelta: {}, finalizeStreamingItems: {}, finalizePendingToolCalls: { _ in },
-                finalizeNonCodexTurnUsage: {}, cancelPendingInteractions: { _ in }, finalizeAttachments: { _, _ in },
-                setAgentRunInactive: {}, prepareTerminalPublication: {},
-                makeTerminalPublicationEnvelope: { owner, state, runID, failure in
-                    f.scope.mcp.makeTerminalPublicationEnvelope(for: session, ownership: owner, terminalState: state, providerRunID: runID, failureReason: failure)
-                },
-                updateBindings: {}, notifyAgentTurnComplete: {}, scheduleSave: {},
-                publishTerminalCommit: { revision, successor in
-                    await f.scope.mcp.publishTerminalCommit(revision, successorKind: successor, for: session)
-                },
-                permitsTerminalSuccessor: { revision, result in
-                    f.scope.sessions[session.tabID] === session
-                        && fence.permitsTerminalSuccessor(of: session, revision: revision, publication: result)
-                },
-                startFollowUpRun: { _ in starts += 1 }
-            )
-            let binding = AgentRunTerminalSessionBinding(
-                tabID: session.tabID, lifecycle: session.runLifecycle, hooks: hooks,
-                validatesOwnership: { owner, runID in session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) },
-                providerDrainGeneration: { 0 }, terminalTurnID: { nil },
-                queuedFollowUp: { session.pendingInstructions.first },
-                setFollowUpPending: { session.mcpFollowUpRunPending = $0 },
-                removeFirstQueuedFollowUp: { session.pendingInstructions.isEmpty ? nil : session.pendingInstructions.removeFirst() },
-                appendError: { _ in },
-                finishActiveState: { owner, state, source in
+            final class PublicationFenceBinding: AgentRunTerminalSessionBinding {
+                let session: AgentTabSession
+                let scope: AgentSessionRuntimeStore.Scope
+                let fence: AgentRunStartStopFence
+                let onStartFollowUp: () -> Void
+                var terminalObservations: (any AgentRunTerminalObservationDelegate)?
+
+                init(
+                    session: AgentTabSession,
+                    scope: AgentSessionRuntimeStore.Scope,
+                    fence: AgentRunStartStopFence,
+                    onStartFollowUp: @escaping () -> Void
+                ) {
+                    self.session = session
+                    self.scope = scope
+                    self.fence = fence
+                    self.onStartFollowUp = onStartFollowUp
+                }
+
+                var tabID: UUID {
+                    session.tabID
+                }
+
+                var lifecycle: AgentRunAttemptLifecycle {
+                    session.runLifecycle
+                }
+
+                func validatesOwnership(_ owner: AgentRunOwnership, expectedRunID: UUID?) -> Bool {
+                    session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: expectedRunID)
+                }
+
+                var providerDrainGeneration: UInt64 {
+                    0
+                }
+
+                var terminalTurnID: UUID? {
+                    nil
+                }
+
+                var queuedFollowUp: AgentRunPendingInstruction? {
+                    session.pendingInstructions.first
+                }
+
+                func setFollowUpPending(_ pending: Bool) {
+                    session.mcpFollowUpRunPending = pending
+                }
+
+                func removeFirstQueuedFollowUp() -> AgentRunPendingInstruction? {
+                    session.pendingInstructions.isEmpty ? nil : session.pendingInstructions.removeFirst()
+                }
+
+                func appendError(_: String) {}
+                func finishActiveState(ownership owner: AgentRunOwnership, terminalState state: AgentSessionRunState, source: String) {
                     _ = session.endRunAttempt(ifCurrent: owner, source: source)
                     session.runState = state
-                },
-                retainProcessRunIdentity: { _, _ in }, sourceItemsRevision: { session.sourceItemsRevision },
-                assistantDeltaFlushGeneration: { session.assistantDeltaFlushGeneration }, latestFailureText: { nil }
-            )
+                }
+
+                func retainProcessRunIdentity(_: UUID, terminalTurnID _: UUID) {}
+                var sourceItemsRevision: Int {
+                    session.sourceItemsRevision
+                }
+
+                var assistantDeltaFlushGeneration: UInt64 {
+                    session.assistantDeltaFlushGeneration
+                }
+
+                var latestFailureText: String? {
+                    nil
+                }
+
+                func flushPendingAssistantDelta() {}
+                func finalizeStreamingItems() {}
+                func finalizePendingToolCalls(_: AgentSessionRunState) {}
+                func finalizeNonCodexTurnUsage() {}
+                func cancelPendingInteractions(reviewReason _: String) {}
+                func finalizeAttachments(reservationID _: UUID?, disposition _: DomainAgentRunAttachmentTurnDisposition) {}
+                func setAgentRunInactive() {}
+                func prepareTerminalPublication() {}
+                func makeTerminalPublicationEnvelope(
+                    ownership owner: AgentRunOwnership,
+                    terminalState state: AgentSessionRunState,
+                    expectedRunID runID: UUID?,
+                    failureReason failure: DomainAgentRunSnapshot.FailureReason?
+                ) -> AgentRunTerminalPublicationEnvelope? {
+                    scope.mcp.makeTerminalPublicationEnvelope(
+                        for: session, ownership: owner, terminalState: state, providerRunID: runID, failureReason: failure
+                    )
+                }
+
+                func updateBindings() {}
+                func notifyAgentTurnComplete() {}
+                func scheduleSave() {}
+                func publishTerminalCommit(
+                    revision: AgentRunTerminalCommitRevision,
+                    successorKind successor: AgentRunEpochTransitionKind?
+                ) async -> AgentRunTerminalPublicationResult {
+                    await scope.mcp.publishTerminalCommit(revision, successorKind: successor, for: session)
+                }
+
+                func permitsTerminalSuccessor(
+                    revision: AgentRunTerminalCommitRevision,
+                    publicationResult result: AgentRunTerminalPublicationResult
+                ) -> Bool {
+                    scope.sessions[session.tabID] === session
+                        && fence.permitsTerminalSuccessor(of: session, revision: revision, publication: result)
+                }
+
+                func startFollowUpRun(_: AgentRunPendingInstruction) {
+                    onStartFollowUp()
+                }
+            }
+            let binding = PublicationFenceBinding(session: session, scope: f.scope, fence: fence) {
+                starts += 1
+            }
             let successor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = providerSpecific ? .init(
                 id: UUID(), transitionKind: .relatedFollowUp,
                 consumeAfterPublication: { _, _ in consumedProviderSuccessors += 1

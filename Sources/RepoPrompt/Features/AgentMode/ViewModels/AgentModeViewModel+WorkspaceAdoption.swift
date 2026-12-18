@@ -1564,22 +1564,7 @@ extension AgentModeViewModel {
     private func installPersistenceComposition(_ runtime: AgentSessionPersistenceRuntime) {
         runtime.perfRecorder = perfRecorder
         runtime.saver = agentSessionSaver
-        runtime.composition = .init(
-            workspace: { [weak self] in self?.workspaceManager?.activeWorkspace },
-            workspaceWithID: { [weak self] id in self?.workspaceManager?.workspace(withID: id) },
-            displayName: { [weak self] id in self?.resolvedSessionDisplayName(for: id) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil) },
-            isSuppressed: { [weak self] in self?.suppressesAgentSessionPersistence ?? false },
-            bypassesSuppression: { [weak self] in self?.bypassesAgentSessionPersistenceSuppressionForTesting ?? false },
-            isPreparedSavedHost: { false },
-            creationIsCurrent: { [weak self] handle in self?.freshSessionCreationIsCurrent(handle) == true },
-            admitBinding: { [weak self] session in
-                guard let self else { return nil }
-                var creation: AgentSessionCreationHandle?
-                guard let id = ensureSessionBoundToTab(session, onCreated: { creation = $0 }) else { return nil }
-                return .init(sessionID: id, creation: creation)
-            },
-            isRestoringConfiguration: { [weak self] in self?.isRestoringState ?? false }
-        )
+        runtime.composition = AgentModePersistenceComposition(viewModel: self)
         runtime.presentation = .init(
             currentTabID: { [weak self] in self?.currentTabID },
             isActivelyPresenting: { [weak self] in self?.canBuildOrPublishActiveTranscriptBindings(for: $0) == true },
@@ -1751,5 +1736,55 @@ extension AgentModeViewModel: WorkspaceSwitchSessionProviderDelegate {
             explicitRunID: explicitRunID,
             reason: reason
         )
+    }
+}
+
+@MainActor
+private final class AgentModePersistenceComposition: AgentSessionPersistenceComposition {
+    private weak var viewModel: AgentModeViewModel?
+    var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+    var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+    init(viewModel: AgentModeViewModel) {
+        self.viewModel = viewModel
+    }
+
+    func workspace() -> (any AgentSessionWorkspaceTarget)? {
+        viewModel?.workspaceManager?.activeWorkspace
+    }
+
+    func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+        viewModel?.workspaceManager?.workspace(withID: id)
+    }
+
+    func displayName(_ tabID: UUID) -> String {
+        viewModel?.resolvedSessionDisplayName(for: tabID) ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+    }
+
+    func isSuppressed() -> Bool {
+        viewModel?.suppressesAgentSessionPersistence ?? false
+    }
+
+    func bypassesSuppression() -> Bool {
+        viewModel?.bypassesAgentSessionPersistenceSuppressionForTesting ?? false
+    }
+
+    func isPreparedSavedHost() -> Bool {
+        false
+    }
+
+    func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+        viewModel?.freshSessionCreationIsCurrent(handle) == true
+    }
+
+    func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+        guard let viewModel else { return nil }
+        var creation: AgentSessionCreationHandle?
+        guard let id = viewModel.ensureSessionBoundToTab(session, onCreated: { creation = $0 }) else { return nil }
+        return .init(sessionID: id, creation: creation)
+    }
+
+    func isRestoringConfiguration() -> Bool {
+        viewModel?.isRestoringState ?? false
     }
 }

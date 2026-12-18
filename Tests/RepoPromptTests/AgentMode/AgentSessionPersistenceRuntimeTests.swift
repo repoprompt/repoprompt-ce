@@ -6,6 +6,66 @@ import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
+final class TestPersistenceComposition: AgentSessionPersistenceComposition {
+    private let workspaceProvider: () -> (any AgentSessionWorkspaceTarget)?
+    private let workspaceByIDProvider: (UUID) -> (any AgentSessionWorkspaceTarget)?
+    private let displayNameProvider: (UUID) -> String
+    private let isPreparedSavedHostFlag: Bool
+    private let creationIsCurrentCheck: (AgentSessionCreationHandle) -> Bool
+    private let admitBindingCheck: (AgentTabSession) -> AgentSessionPersistenceRuntime.Admission?
+    var canonicalStorage: AgentSessionPersistenceRuntime.CanonicalStorage?
+    var canonicalDisplayName: ((any AgentSessionWorkspaceTarget, UUID) -> String?)?
+
+    init(
+        workspace: @escaping () -> (any AgentSessionWorkspaceTarget)? = { nil },
+        workspaceWithID: @escaping (UUID) -> (any AgentSessionWorkspaceTarget)? = { _ in nil },
+        displayName: String,
+        isPreparedSavedHost: Bool = true,
+        creationIsCurrent: @escaping (AgentSessionCreationHandle) -> Bool = { _ in false },
+        admitBinding: @escaping (AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? = { _ in nil }
+    ) {
+        workspaceProvider = workspace
+        workspaceByIDProvider = workspaceWithID
+        displayNameProvider = { _ in displayName }
+        isPreparedSavedHostFlag = isPreparedSavedHost
+        creationIsCurrentCheck = creationIsCurrent
+        admitBindingCheck = admitBinding
+    }
+
+    func workspace() -> (any AgentSessionWorkspaceTarget)? {
+        workspaceProvider()
+    }
+
+    func workspaceWithID(_ id: UUID) -> (any AgentSessionWorkspaceTarget)? {
+        workspaceByIDProvider(id)
+    }
+
+    func displayName(_ tabID: UUID) -> String {
+        displayNameProvider(tabID)
+    }
+
+    func isSuppressed() -> Bool {
+        false
+    }
+
+    func bypassesSuppression() -> Bool {
+        false
+    }
+
+    func isPreparedSavedHost() -> Bool {
+        isPreparedSavedHostFlag
+    }
+
+    func creationIsCurrent(_ handle: AgentSessionCreationHandle) -> Bool {
+        creationIsCurrentCheck(handle)
+    }
+
+    func admitBinding(_ session: AgentTabSession) -> AgentSessionPersistenceRuntime.Admission? {
+        admitBindingCheck(session)
+    }
+}
+
+@MainActor
 final class AgentSessionPersistenceRuntimeTests: XCTestCase {
     func testExternalInputMetadataSurvivesCanonicalDiskSaveAndReload() async throws {
         let fixture = try Fixture(canonicalOnly: true)
@@ -172,7 +232,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             readWorkspace = true
             return workspace
         }
-        persistence.composition?.saveAdmission = { session in
+        (persistence.composition as? SavedHostPersistenceComposition)?.saveAdmissionOverride = { session in
             // Queue a source refresh after the canonical read, with no suspension before save folds it.
             if readWorkspace, pendingRefresh == nil {
                 session.updateLastItem { $0.text = updatedText }
@@ -258,11 +318,11 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         f.scope.observation.install(on: f.session)
         f.session.hasLoadedPersistedState = true
         f.session.isDirty = false
-        f.scope.persistence.composition?.isRestoringConfiguration = { true }
+        (f.scope.persistence.composition as? SavedHostPersistenceComposition)?.isRestoringConfigurationOverride = { true }
         f.session.runState = .running
         XCTAssertFalse(f.session.isDirty)
         XCTAssertNil(f.session.saveDebounceTask)
-        f.scope.persistence.composition?.isRestoringConfiguration = { false }
+        (f.scope.persistence.composition as? SavedHostPersistenceComposition)?.isRestoringConfigurationOverride = { false }
         f.scope.persistence.debounce = {}
         f.scope.beginRetirement()
         f.session.runState = .completed
