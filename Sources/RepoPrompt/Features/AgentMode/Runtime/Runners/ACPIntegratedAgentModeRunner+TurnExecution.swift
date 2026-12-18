@@ -78,11 +78,7 @@ extension ACPIntegratedAgentModeRunner {
         if !carry.exactNote {
             hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
         }
-        // A queued turn still owes the editor its files until the pipe receipt settles.
-        if startOutcome?.onQueuedFileReservation == nil {
-            hooks.attachments.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
-            hooks.attachments.markAttachmentsConsumed(session, attachmentReservationID)
-        }
+        AgentSessionAttachmentRuntime.consumeUnlessQueued(attachments, session: session, reservationID: attachmentReservationID, startOutcome: startOutcome, hooks: hooks.attachments)
 
         // The callers prepare the controller and acquire its event stream before admitting
         // prompt entry. Compose after those awaits and after message construction: membership

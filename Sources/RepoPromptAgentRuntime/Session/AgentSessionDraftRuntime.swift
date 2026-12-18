@@ -13,6 +13,92 @@ package final class AgentSessionDraftRuntime {
         self.scope = scope
     }
 
+    package func canEditQueue(for session: AgentTabSession) -> Bool {
+        guard let scope, !scope.isRetiring, !scope.hasReleasedWriterClaims else { return false }
+        return !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
+            && !session.mcpFollowUpRunPending && !session.isPreparingInitialWorktree
+            && !session.isChangingExecutionLocation && !session.bindingTransitionInProgress
+            && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
+            && session.operationAdmissionFailureMessage == nil && session.pendingHandoff.providerSwitchDelivery == nil
+    }
+
+    @discardableResult
+    package func enqueueComposerTurn(
+        tabID: UUID,
+        session: AgentTabSession,
+        providerText: String,
+        rawDraft: String,
+        trimmedText: String,
+        files: [AgentFileAttachment],
+        taggedFiles: [AgentTaggedFileAttachment],
+        workflow: AgentWorkflowDefinition?,
+        workflowGeneration: UInt64
+    ) -> Bool {
+        let turn = AgentQueuedComposerTurn(
+            displayText: trimmedText, attachments: files, tags: taggedFiles, workflow: workflow, workflowGeneration: workflowGeneration
+        )
+        session.pendingInstructions.append(.init(
+            providerText: providerText, localDraftText: rawDraft, stopFence: AgentRunStartStopFence(session: session),
+            skipsSlashExpansion: workflow != nil, queuedTurn: turn
+        ))
+        session.composerState.recoveredQueue.removeAll()
+        session.noteAcceptedTaskInput()
+        let fileIDs = Set(files.map(\.id))
+        let tagIDs = Set(taggedFiles.map(\.id))
+        session.pendingFileAttachments.removeAll { fileIDs.contains($0.id) }
+        session.pendingTaggedFileAttachments.removeAll { tagIDs.contains($0.id) }
+        let clearedWorkflow = session.userWorkflowSelectionMutationGeneration == workflowGeneration
+        if clearedWorkflow {
+            session.selectedWorkflow = nil
+        }
+        if scope?.sessions[tabID] === session, session.draftText.utf8.elementsEqual(rawDraft.utf8) {
+            store(tabID: tabID, text: "")
+        }
+        return clearedWorkflow
+    }
+
+    @discardableResult
+    package func cancelQueuedTurn(tabID: UUID, id: UUID, session: AgentTabSession) -> Bool {
+        guard let index = session.pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
+              session.pendingInstructions[index].stopFence?.binding == session.persistentSessionBindingIdentity,
+              let turn = session.pendingInstructions[index].queuedTurn else { return false }
+        let instruction = session.pendingInstructions.remove(at: index)
+        restoreRejectedSubmission(
+            session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""),
+            attachments: turn.attachments, taggedFiles: turn.tags,
+            workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration,
+            message: "Returned queued message to the composer"
+        )
+        if !turn.attachments.isEmpty, scope?.sessions[tabID] === session,
+           instruction.stopFence?.binding == session.persistentSessionBindingIdentity
+        {
+            Self.preserveQueuedEditor(session)
+        }
+        return true
+    }
+
+    package static func restoreQueuedFiles(
+        session: AgentTabSession,
+        attachments: [AgentFileAttachment],
+        tags: [AgentTaggedFileAttachment],
+        hooks: AgentRunCoreHooks
+    ) {
+        if restoreAttachments(session: session, attachments: attachments, taggedFiles: tags) {
+            session.isDirty = true
+            hooks.presentation.requestUIRefresh(session, true)
+            hooks.persistence.scheduleSave(session)
+        }
+    }
+
+    package static func preserveRestoredFileQueue(_ session: AgentTabSession, hooks: AgentRunCoreHooks) {
+        guard session.pendingInstructions.contains(where: {
+            $0.queuedTurn?.attachments.isEmpty == false && $0.stopFence?.binding == session.persistentSessionBindingIdentity
+        }) else { return }
+        preserveQueuedEditor(session)
+        hooks.persistence.scheduleSave(session)
+        hooks.presentation.requestUIRefresh(session, true)
+    }
+
     /// A dequeued turn can be refused after the scope has fenced new starts. Put it
     /// ahead of its still-queued siblings and leave the retiring editor untouched.
     @discardableResult

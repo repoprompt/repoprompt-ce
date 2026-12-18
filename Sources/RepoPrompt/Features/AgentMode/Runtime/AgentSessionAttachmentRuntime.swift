@@ -21,6 +21,19 @@ final class AgentSessionAttachmentRuntime {
         }
     }
 
+    static func consumeUnlessQueued(
+        _ attachments: [AgentFileAttachment],
+        session: AgentTabSession,
+        reservationID: UUID?,
+        startOutcome: AgentRunStartOutcomeRecorder?,
+        hooks: AgentRunAttachmentLifecycleHooks
+    ) {
+        // A queued turn still owes the editor its files until the pipe receipt settles.
+        guard startOutcome?.onQueuedFileReservation == nil else { return }
+        hooks.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
+        hooks.markAttachmentsConsumed(session, reservationID)
+    }
+
     struct Configuration {
         let location: (AgentTabSession) -> AgentSessionAttachmentLocation?
         let locationIsCurrent: (AgentSessionAttachmentLocation, AgentTabSession) async -> Bool

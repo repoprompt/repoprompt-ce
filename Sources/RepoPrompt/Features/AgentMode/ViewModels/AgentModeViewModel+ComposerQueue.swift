@@ -28,14 +28,8 @@ extension AgentModeViewModel {
     }
 
     private func canEditQueue(_ session: TabSession) -> Bool {
-        guard !runtimeSessionStore.isRetiring, !runtimeSessionStore.hasReleasedWriterClaims else { return false }
         let rewrite = repromptOperations[session.tabID]?.phase
-        return rewrite?.isBusy != true && rewrite != .clarifying
-            && !session.isComposerSubmissionInFlight && !session.terminalCommitInProgress
-            && !session.mcpFollowUpRunPending && !session.isPreparingInitialWorktree
-            && !session.isChangingExecutionLocation && !session.bindingTransitionInProgress
-            && !session.stopState.isStopping(binding: session.persistentSessionBindingIdentity)
-            && session.operationAdmissionFailureMessage == nil && session.pendingHandoff.providerSwitchDelivery == nil
+        return rewrite?.isBusy != true && rewrite != .clarifying && draftRuntime.canEditQueue(for: session)
     }
 
     func canQueueComposerMessage(for session: TabSession) -> Bool {
@@ -141,25 +135,11 @@ extension AgentModeViewModel {
         )
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
-        let turn = AgentQueuedComposerTurn(
-            displayText: trimmedText, attachments: files, tags: taggedFiles, workflow: activeWorkflow, workflowGeneration: workflowGeneration
-        )
-        session.pendingInstructions.append(.init(
-            providerText: composedBaseText, localDraftText: rawDraft, stopFence: AgentRunStartStopFence(session: session),
-            skipsSlashExpansion: activeWorkflow != nil, queuedTurn: turn
-        ))
-        session.composerState.recoveredQueue.removeAll()
-        session.noteAcceptedTaskInput()
-        let fileIDs = Set(files.map(\.id))
-        let tagIDs = Set(taggedFiles.map(\.id))
-        session.pendingFileAttachments.removeAll { fileIDs.contains($0.id) }
-        session.pendingTaggedFileAttachments.removeAll { tagIDs.contains($0.id) }
-        if session.userWorkflowSelectionMutationGeneration == workflowGeneration {
-            session.selectedWorkflow = nil
-            if currentTabID == tabID { selectedWorkflow = nil }
-        }
-        if sessions[tabID] === session, session.draftText.utf8.elementsEqual(rawDraft.utf8) {
-            storeDraftText(for: tabID, "")
+        if draftRuntime.enqueueComposerTurn(
+            tabID: tabID, session: session, providerText: composedBaseText, rawDraft: rawDraft, trimmedText: trimmedText,
+            files: files, taggedFiles: taggedFiles, workflow: activeWorkflow, workflowGeneration: workflowGeneration
+        ), currentTabID == tabID {
+            selectedWorkflow = nil
         }
         publishQueueChange(session)
         return .queued
@@ -170,19 +150,7 @@ extension AgentModeViewModel {
     @discardableResult
     func cancelQueuedComposerMessage(tabID: UUID, id: UUID) -> Bool {
         guard let session = sessions[tabID], canEditQueue(session),
-              let index = session.pendingInstructions.firstIndex(where: { $0.queuedTurn?.id == id }),
-              session.pendingInstructions[index].stopFence?.binding == session.persistentSessionBindingIdentity,
-              let turn = session.pendingInstructions[index].queuedTurn else { return false }
-        let instruction = session.pendingInstructions.remove(at: index)
-        draftRuntime.restoreRejectedSubmission(
-            session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""), attachments: turn.attachments, taggedFiles: turn.tags,
-            workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration, message: "Returned queued message to the composer"
-        )
-        if !turn.attachments.isEmpty, sessions[tabID] === session,
-           instruction.stopFence?.binding == session.persistentSessionBindingIdentity
-        {
-            AgentSessionDraftRuntime.preserveQueuedEditor(session)
-        }
+              draftRuntime.cancelQueuedTurn(tabID: tabID, id: id, session: session) else { return false }
         if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
         publishQueueChange(session)
         return true
