@@ -1,5 +1,14 @@
 import Foundation
 
+/// A peer editor owns its own text. The writer keeps this receipt until queued input
+/// is handed off or withdrawn. No window or presenter is required for local input.
+@MainActor
+package protocol AgentPeerComposerInput: AnyObject {
+    func isCurrent(for session: AgentTabSession) -> Bool
+    func accepted()
+    func restore()
+}
+
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
 /// or the one exact destination writer installed by the first-send handoff.
 @MainActor
@@ -32,6 +41,7 @@ package struct AgentSessionComposerSubmitClaim {
 
     package func ownsInput(to session: AgentTabSession) -> Bool {
         scope.submissions.isCurrent(self) && cancellation.runTarget === session && scope.sessions[session.tabID] === session
+            && cancellation.peerInput?.isCurrent(for: session) != false
     }
 }
 
@@ -257,7 +267,7 @@ package final class AgentSessionComposerSubmitRuntime {
     package func dispatchCommand(
         for claim: AgentSessionComposerSubmitClaim, on session: AgentTabSession
     ) -> AgentSessionRuntimeStore.Command? {
-        guard isCurrent(claim) else { return nil }
+        guard isCurrent(claim), claim.cancellation.peerInput?.isCurrent(for: session) != false else { return nil }
         let command = claim.command ?? firstSendWriter(for: claim).flatMap { try? $0.admitCommand().get() }
         guard let command, command.writer.session === session,
               session.composerStartCancellation === claim.cancellation, command.isCurrent else { return nil }
@@ -294,6 +304,10 @@ package final class AgentSessionComposerSubmitRuntime {
 
     fileprivate func restoreDraft(_ cancellation: AgentComposerStartCancellation, message: String = "Send cancelled. Your draft was restored.") {
         guard let scope else { return }
+        if let peer = cancellation.peerInput {
+            peer.restore()
+            return
+        }
         // Draft recovery is cleanup, not command admission. Preserve it after a rebind/retirement
         // on the originating object (or in pending-tab storage), never in a recycled tab object.
         if let current = scope.sessions[cancellation.sourceTabID], ObjectIdentifier(current) != cancellation.sourceObjectIdentity { return }
@@ -367,7 +381,7 @@ package final class AgentSessionComposerSubmitRuntime {
 /// One claim's pre-prologue cancellation receipt, not a second run-lifecycle owner. Sessions and
 /// producers share this identity; all back references are weak. Only the real producer's release
 /// acknowledges drain, even when Stop has already withdrawn its visible claim.
-@MainActor
+/// Inherit main actor isolation from AgentComposerStartCancelling.
 package final class AgentComposerStartCancellation: AgentComposerStartCancelling {
     package let attemptID: UUID
     package let sourceTabID: UUID
@@ -384,6 +398,7 @@ package final class AgentComposerStartCancellation: AgentComposerStartCancelling
     fileprivate let sourceWorkflow: AgentWorkflowDefinition?
     fileprivate let sourceWorkflowGeneration: UInt64
     private var owedDraft: String?
+    package var peerInput: (any AgentPeerComposerInput)?
     private var stopFence: AgentRunStartStopFence
     package private(set) var optimisticUserItemID: UUID?
     private var executorEntered: Bool

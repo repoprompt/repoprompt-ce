@@ -140,6 +140,10 @@ package final class AgentSessionPresentationRuntime {
         transcriptChanges.send(ObjectIdentifier(session))
     }
 
+    package func notifyTranscriptReaders() {
+        transcriptChanges.send(nil)
+    }
+
     package func hasPresenter(for session: AgentTabSession) -> Bool {
         presenter(for: session) != nil
     }
@@ -312,8 +316,12 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package func mcpControlChanged(_ session: AgentTabSession, controlled: Bool) {
-        if let presenter = presenter(for: session) { presenter.mcpControl(session, controlled: controlled) }
-        else { refreshDetachedState() }
+        if let presenter = presenter(for: session) {
+            presenter.mcpControl(session, controlled: controlled)
+            transcriptSnapshotChanged(session)
+        } else {
+            refreshDetachedState()
+        }
     }
 
     package func hydrationProjected(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
@@ -328,10 +336,12 @@ package final class AgentSessionPresentationRuntime {
 
     package func permissionsChanged(_ session: AgentTabSession) {
         presenter(for: session)?.permissions(session)
+        transcriptSnapshotChanged(session)
     }
 
     package func worktreeOperationsChanged(_ session: AgentTabSession) {
         presenter(for: session)?.worktreeOperations(session)
+        transcriptSnapshotChanged(session)
     }
 
     package func draftChanged(_ session: AgentTabSession, previousText: String) {
@@ -344,10 +354,12 @@ package final class AgentSessionPresentationRuntime {
 
     package func modelConfigurationChanged(_ session: AgentTabSession, selection: AgentModelCatalogSelection) {
         presenter(for: session)?.modelConfiguration(session, selection: selection)
+        transcriptSnapshotChanged(session)
     }
 
     package func reasoningEffortChanged(_ session: AgentTabSession) {
         presenter(for: session)?.reasoningEffort(session)
+        transcriptSnapshotChanged(session)
     }
 
     package func oversightBindingChanged(_ session: AgentTabSession) {
@@ -381,8 +393,12 @@ package final class AgentSessionPresentationRuntime {
     }
 
     package func interactionChanged(_ session: AgentTabSession) {
-        if let presenter = presenter(for: session) { presenter.interaction(session) }
-        else { refreshDetachedState() }
+        if let presenter = presenter(for: session) {
+            presenter.interaction(session)
+            transcriptSnapshotChanged(session)
+        } else {
+            refreshDetachedState()
+        }
     }
 
     package func derivedTranscriptChanged(_ session: AgentTabSession) {

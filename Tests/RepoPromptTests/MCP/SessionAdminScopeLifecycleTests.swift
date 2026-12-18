@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
@@ -9752,6 +9753,400 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(session.pendingTaggedFileAttachments, [file])
             XCTAssertEqual(vm.draftRuntime.text(for: tab), "owner draft")
             _ = await vm.cancelAgentRun(target: vm.makeRunCancelTarget(tabID: tab, session: session))
+        }
+    }
+
+    private func verifyPendingChildWithdrawal(
+        reader: AgentWindowSessionProjection, owner: AgentSessionRuntimeStore.Writer,
+        actions: AgentWindowSessionActions, window: WindowState
+    ) async throws {
+        let store = window.agentModeViewModel.ui.sharedSession
+        let original = store.resolveActions
+        let session = owner.session
+        let savedDraft = session.draftText
+        var producer: AgentComposerStartCancellation?
+        defer {
+            store.resolveActions = original
+            producer?.releaseProducer()
+        }
+        // Keep a real start claimed without allowing the provider to begin. The reader handles
+        // acceptance and the normal Stop path owns withdrawal and restoration.
+        store.resolveActions = { identity, tabID in
+            guard identity == owner.identity, tabID == session.tabID else { return nil }
+            return AgentWindowSessionActions(submit: { text, editor in
+                guard let editor, editor.isCurrent(for: session),
+                      let command = try? owner.admitCommand().get(),
+                      let target = owner.scope.submissions.programmaticTarget(command)
+                else { return .blocked(message: "Missing start target") }
+                let attempt = AgentComposerSubmitAttempt(
+                    id: UUID(), target: target, inputRevision: 0, noticeRevision: 0,
+                    rawDraftSnapshot: text, draftOrigin: .peerWindow
+                )
+                guard case let .claimed(claim) = owner.scope.submissions.claim(attempt, command: command)
+                else { return .blocked(message: "Start could not claim the writer") }
+                claim.cancellation.peerInput = editor
+                claim.cancellation.admitProducer()
+                producer = claim.cancellation
+                owner.scope.submissions.release(claim)
+                return .submitted
+            }, stop: actions.stop)
+        }
+        reader.draft.text = "Unsent turn"
+        let submitted = await reader.send(reader.draft.text)
+        store.resolveActions = original
+        XCTAssertEqual(submitted, .submitted)
+        XCTAssertTrue(reader.draft.text.isEmpty)
+        let pending = try XCTUnwrap(producer)
+        try await AsyncTestWait.waitUntil("Stop can withdraw the pending turn") {
+            reader.transcript.snapshot?.turn.cancellation.expectedPendingComposerAttemptID == pending.attemptID
+        }
+        reader.draft.text = "Follow up after handoff"
+        let target = try XCTUnwrap(reader.transcript.snapshot?.turn.cancellation)
+        let stopped = await reader.stop(target)
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(pending.isWithdrawn)
+        XCTAssertEqual(reader.draft.text, "Unsent turn\nFollow up after handoff")
+        XCTAssertEqual(session.draftText, savedDraft)
+    }
+
+    func testLiveSubagentChildHostInteractionSendStopQuestionAndAutoHandoff() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let controller = MonitorFakeNativeController()
+            await controller.setSupportsCooperativeSteering(true)
+            let fixture = try await LoadedWindowFixture.make(activeID: UUID(), parentID: nil)
+            addTeardownBlock { @MainActor in await fixture.cleanup() }
+            _ = try await fixture.persistActiveCarriers()
+            let window = fixture.window
+            let vm = window.agentModeViewModel
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted)
+            let parentHost = vm.runtimeHost
+            let parentActivation = try XCTUnwrap(parentHost.workspaceActivation)
+            let parentTabID = try XCTUnwrap(window.promptManager.activeComposeTabID)
+            let settings = window.apiSettingsViewModel
+            let connected = settings.isClaudeCodeConnected, cli = settings.claudeCodeCLIStatus
+            defer {
+                settings.isClaudeCodeConnected = connected
+                settings.test_setClaudeCodeCLIStatus(cli)
+            }
+            settings.isClaudeCodeConnected = true
+            settings.test_setClaudeCodeCLIStatus(.binaryPresent)
+
+            let parentSessionID = try XCTUnwrap(workspace.composeTabs.first(where: { $0.id == parentTabID })?.activeAgentSessionID)
+
+            // Compose a genuine independent child AgentSessionRuntimeHost (retainedChildSessionID == childID, savedCarrierSessionID == nil).
+            let allocation = AgentSessionCreationClaim(workspaceID: workspace.id)
+            let childID = allocation.sessionID
+            let routeResources = try XCTUnwrap(parentHost.route.makeChildExecutionRoute())
+            let executionLease = try XCTUnwrap(routeResources.owner.acquire(.execution))
+            let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
+                FileManager.default.temporaryDirectory.path
+            }
+            let diagnostics = AppAgentSessionLinkCatalogEventSink()
+            let perf = AppAgentModePerfRecorder()
+            let childHost = AgentSessionRuntimeHost(
+                route: routeResources.owner.route,
+                executionRouteLease: executionLease,
+                workspacePath: paths.sessionWorkspacePath,
+                runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
+                connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
+                modelRouterSettingsStore: parentHost.modelRouterSettingsStore,
+                catalogDiagnosticsSink: diagnostics,
+                perfRecorder: perf,
+                providerResources: parentHost.providerResources,
+                claudeControllerFactory: { _, _, _, _ in controller }
+            )
+            await routeResources.owner.requestTerminalDisposal()
+            addTeardownBlock { @MainActor in
+                if !childHost.scope.hasReleasedWriterClaims {
+                    let drain = childHost.beginAuthorizedRetirement()
+                    _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
+                }
+            }
+
+            let childActivation = try await parentActivation.makeChildActivation(
+                routeID: childHost.routeID, workspace: workspace, childSessionID: childID
+            )
+            let storage = AgentSessionStorageInputs(
+                workspaceID: workspace.id,
+                workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                displayName: { _ in "Live Subagent" },
+                isSuppressed: { false },
+                attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
+            )
+            let canonical = AgentSessionPersistenceRuntime.CanonicalStorage(workspaceID: workspace.id) { id in
+                guard let snapshot = await childActivation.authority.canonicalWorkspaceSnapshot(id),
+                      snapshot.document.workspaceID == id, snapshot.health != .removed else { return nil }
+                return try? WorkspaceModel.sessionWorkspace(from: snapshot.document)
+            }
+            childHost.scope.persistence.composition = storage.persistenceComposition(scope: childHost.scope, canonicalStorage: canonical)
+            try await childHost.installWorkspaceActivation(
+                childActivation, attachmentWorkspaceDirectory: FileManager.default.temporaryDirectory,
+                suppressesAttachmentPersistence: false
+            )
+            try await childActivation.retainHostFileResources(rootIDs: [])
+            try childHost.installHostRunExecution(
+                sessionTitle: { _ in "Live Subagent" },
+                settings: parentHost.modelRouterSettingsStore,
+                perf: perf,
+                diagnostics: diagnostics
+            )
+            try await childHost.registerHostCatalog(service: routeResources.transport)
+            childHost.scope.retainExecutableHost()
+
+            let creation = try await AgentHostSessionCreation.publish(
+                on: childHost,
+                allocation: allocation,
+                kind: .child(parentID: parentSessionID),
+                name: "Live Subagent",
+                connectionID: nil,
+                validateSource: { true },
+                sourceIsCurrent: { true },
+                provesSource: { _ in true }
+            )
+            let childSession = creation.command.writer.session
+            childSession.selectedAgent = .claudeCode
+            childSession.selectedModelRaw = "claude-opus-4-6"
+            childSession.selectedClaudeEffortRaw = "high"
+            let committed = try await creation.commitConfiguredCreation()
+            let childWriter = committed.writer
+            let childTabID = childSession.tabID
+            await controller.installOwnedRouteConnector { receipt in
+                _ = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: childTabID)
+            }
+
+            // Refresh the window's workspace projection so the newly published subagent tab is visible in the sidebar.
+            let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+            let refreshed = await bridge.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let updatedWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            XCTAssertTrue(updatedWorkspace.composeTabs.contains { $0.id == childTabID && $0.activeAgentSessionID == childID })
+
+            // Verify live headless actions resolve for the independent child host with no peer window to reveal.
+            let liveActions = try XCTUnwrap(AgentWindowSessionActions.live(childWriter.identity, tabID: childTabID))
+            XCTAssertNil(liveActions.reveal)
+
+            // Mark the subagent as actively running and click it from the sidebar.
+            let initialRunID = UUID()
+            childSession.installRunID(initialRunID)
+            childSession.runState = .running
+            childHost.scope.presentation.runStateChanged(childSession)
+
+            vm.setAgentModeActive(true)
+            let sidebar = AgentSidebarActiveRowActions()
+            sidebar.bind(agentModeVM: vm, promptManager: window.promptManager)
+            let childRow = try XCTUnwrap(vm.agentChatsSidebarSessions(for: updatedWorkspace.composeTabs).first { $0.tabID == childTabID })
+            sidebar.select(.init(
+                session: childRow, workspaceID: workspace.id, isActive: false, runState: .running,
+                attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
+                isInteractionEnabled: true, commandProgressKind: nil
+            ))
+            try await AsyncTestWait.waitUntil("clicking running subagent opens it in-pane") {
+                vm.ui.sharedSession.current?.tabID == childTabID
+            }
+            XCTAssertNil(vm.ui.runningSessionTranscript.transcript, "Running subagent must not open the read-only modal sheet")
+            XCTAssertEqual(window.promptManager.activeComposeTabID, childTabID)
+            XCTAssertNil(vm.sessions[childTabID], "Opening the subagent in-pane must preserve the single writer")
+
+            let projection = try XCTUnwrap(vm.ui.sharedSession.current)
+            XCTAssertTrue(projection.isRetainedSession)
+            XCTAssertTrue(projection.isSubagent)
+            XCTAssertTrue(projection.canSend)
+            XCTAssertEqual(projection.transcript.snapshot?.providerDisplayName, AgentProviderKind.claudeCode.displayName)
+            XCTAssertEqual(projection.transcript.snapshot?.effortDisplayName, "High")
+            XCTAssertEqual(projection.transcript.snapshot?.runState, .running)
+            let originalTurn = try XCTUnwrap(projection.transcript.snapshot?.turn)
+            let resolver = vm.ui.sharedSession.resolveActions
+            vm.ui.sharedSession.resolveActions = { _, _ in nil }
+            let refused = await projection.stop(originalTurn.cancellation)
+            vm.ui.sharedSession.resolveActions = resolver
+            XCTAssertFalse(refused, "A denied resolver must never fall through to the child host")
+            XCTAssertEqual(childSession.runID, initialRunID)
+            projection.draft.text = "Only in this window"
+
+            // Switching away detaches the projection without disturbing the child host's independent lifetime.
+            await window.promptManager.switchComposeTab(parentTabID)
+            XCTAssertNil(vm.ui.sharedSession.current)
+            XCTAssertTrue(childWriter.isCurrent)
+            XCTAssertFalse(childHost.scope.isRetiring)
+            XCTAssertEqual(childSession.runState, .running)
+
+            // Switch back to the subagent tab and answer a pending ask_user question in-pane.
+            await window.promptManager.switchComposeTab(childTabID)
+            let reopened = try XCTUnwrap(vm.ui.sharedSession.current)
+            XCTAssertEqual(reopened.tabID, childTabID)
+            XCTAssertEqual(reopened.draft.text, "Only in this window")
+            /// Reusing a provider request number after a reconnect creates a different Stop target.
+            func pendingQuestion(generation: UInt64) -> AgentRequestUserInputRequest {
+                AgentRequestUserInputRequest(
+                    receipt: .fixture(.int(9), generation: generation), method: "item/tool/requestUserInput",
+                    threadID: "t", turnID: "t", itemID: "i", questions: []
+                )
+            }
+            childSession.pendingUserInputRequest = pendingQuestion(generation: 1)
+            let obsoleteQuestion = AgentSharedTurnTarget(childSession).cancellation
+            childSession.pendingUserInputRequest = pendingQuestion(generation: 2)
+            let stoppedReplacement = await reopened.stop(obsoleteQuestion)
+            XCTAssertFalse(stoppedReplacement)
+            XCTAssertEqual(childSession.pendingUserInputRequest?.receipt, pendingQuestion(generation: 2).receipt)
+            childSession.pendingUserInputRequest = nil
+            let detachedStop = await projection.stop(originalTurn.cancellation)
+            XCTAssertFalse(detachedStop)
+            XCTAssertEqual(childSession.runID, initialRunID)
+
+            let question = AgentAskUserQuestion(
+                id: "q1",
+                header: "Confirm",
+                question: "Proceed with subagent patch?",
+                options: [
+                    AgentAskUserOption(label: "Test", description: "Run tests"),
+                    AgentAskUserOption(label: "Review", description: "Review changes")
+                ],
+                allowsMultiple: true,
+                allowsCustom: false
+            )
+            let askInteraction = AgentAskUserInteraction(
+                id: UUID(),
+                title: "Subagent Question",
+                context: nil,
+                timeoutSeconds: 30,
+                askedAt: Date(),
+                questions: [question]
+            )
+            let childInteractions = try XCTUnwrap(childHost.scope.installedInteractions)
+            let askTask = Task { @MainActor in
+                try await childInteractions.askUser(command: committed, interaction: askInteraction)
+            }
+            defer { askTask.cancel() }
+            try await AsyncTestWait.waitUntil("pending question surfaces in-pane") {
+                if case let .askUser(pending) = reopened.transcript.snapshot?.pendingInteraction {
+                    return pending.interaction.id == askInteraction.id && reopened.transcript.snapshot?.runState == .waitingForQuestion
+                }
+                return false
+            }
+            reopened.updateAskUserDraft(
+                interactionID: askInteraction.id,
+                questionID: "q1",
+                draft: AgentAskUserDraft(selectedOptionLabels: ["Test"], customResponse: "")
+            )
+            // No event-loop turn between edits. The next edit must start with the first selection.
+            var second = try XCTUnwrap(reopened.latestAnswer(interactionID: askInteraction.id, questionID: "q1"))
+            second.selectedOptionLabels.append("Review")
+            reopened.updateAskUserDraft(interactionID: askInteraction.id, questionID: "q1", draft: second)
+            guard case let .askUser(answer)? = reopened.transcript.snapshot?.pendingInteraction else {
+                return XCTFail("Expected immediate answer feedback")
+            }
+            XCTAssertEqual(answer.draftsByQuestionID["q1"]?.selectedOptionLabels, ["Test", "Review"])
+            XCTAssertNil(reopened.latestAnswer(interactionID: UUID(), questionID: "q1"))
+            reopened.resolveAskUserResponse(interactionID: askInteraction.id, skipAll: false)
+            let askResponse = try await askTask.value
+            XCTAssertFalse(askResponse.skipped)
+            XCTAssertFalse(askResponse.timedOut)
+            XCTAssertEqual(askResponse.answersByQuestionID["q1"]?.selectedOptions, ["Test", "Review"])
+
+            // Clear the synthetic run ID and send a real turn through the child host's submission pipeline.
+            _ = childSession.clearRunID(ifCurrent: initialRunID)
+            childSession.runState = .completed
+            // Hold prepared-oversight preparation briefly so we can send & stop before automatic handoff.
+            WindowStatesManager.shared.beginPreparedOversightPreparation(childID)
+            var endedPreparation = false
+            defer {
+                if !endedPreparation {
+                    WindowStatesManager.shared.endPreparedOversightPreparation(childID)
+                }
+            }
+            let staleSend = await reopened.send("late steer", expected: originalTurn)
+            guard case .blocked = staleSend else { return XCTFail("A finished run must reject stale steering") }
+            childSession.pendingHandoff.providerSwitchDelivery = .ready
+            let handoff = await reopened.send("premature provider handoff")
+            childSession.pendingHandoff.providerSwitchDelivery = nil
+            XCTAssertEqual(handoff, .blocked(message: AgentSessionLinkSendFailure.providerHandoverNeedsReview.message))
+            childSession.selectedAgent = .codexExec
+            let control = await reopened.send("/computer-use off")
+            childSession.selectedAgent = .claudeCode
+            guard case .blocked = control else { return XCTFail("Local controls must never reach a provider") }
+            XCTAssertFalse(childSession.items.contains { $0.text.contains("/computer-use off") })
+            XCTAssertEqual(reopened.draft.text, "Only in this window")
+            let sendResult = await reopened.send("start a fresh turn")
+            XCTAssertEqual(sendResult, .submitted)
+            try await AsyncTestWait.waitUntil("subagent turn dispatches through child host", timeout: 15) {
+                await controller.sentCount == 1
+            }
+            let sentMessages = await controller.sentMessages
+            XCTAssertTrue(sentMessages.first?.contains("start a fresh turn") == true)
+            XCTAssertNil(vm.sessions[childTabID])
+
+            try await AsyncTestWait.waitUntil("first turn is live and visible") {
+                childSession.runState.isActive && !childSession.claudeExpectedTurnIDs.isEmpty
+                    && reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+            }
+            let active = try XCTUnwrap(reopened.transcript.snapshot?.turn)
+            let activeRunID = try XCTUnwrap(active.cancellation.expectedRunID)
+            let staleStop = await reopened.stop(originalTurn.cancellation)
+            XCTAssertFalse(staleStop)
+            XCTAssertEqual(childSession.runID, activeRunID)
+            // Stop between the claim and the workspace response must fence even an active steer.
+            var fenced = false
+            let observation = childHost.scope.presentation.transcriptChanges(for: childSession).sink {
+                guard !fenced, childSession.composerStartCancellation != nil else { return }
+                fenced = true
+                childSession.stopState.invalidateScheduledStarts()
+            }
+            let late = await reopened.send("discard this late steer", expected: active)
+            observation.cancel()
+            XCTAssertTrue(fenced)
+            guard case .blocked = late else { return XCTFail("A stopped steer must not publish a row") }
+            XCTAssertFalse(childSession.items.contains { $0.text.contains("discard this late steer") })
+            XCTAssertEqual(childSession.runID, activeRunID)
+            try await AsyncTestWait.waitUntil("reader receives the new Stop generation") {
+                reopened.transcript.snapshot?.turn == AgentSharedTurnTarget(childSession)
+            }
+            let steer = await reopened.send("steer live subagent", expected: reopened.transcript.snapshot?.turn)
+            XCTAssertEqual(steer, .submitted)
+            try await AsyncTestWait.waitUntil("second input reaches the same live provider", timeout: 15) {
+                await controller.sentCount == 2
+            }
+            let deliveries = await controller.sentDeliveries
+            let messages = await controller.sentMessages
+            XCTAssertEqual(deliveries, [.standard, .cooperativeNext])
+            XCTAssertTrue(messages.last?.contains("steer live subagent") == true)
+            XCTAssertEqual(childSession.runID, activeRunID)
+            XCTAssertNil(vm.sessions[childTabID])
+            let stopTarget = try XCTUnwrap(reopened.transcript.snapshot?.turn.cancellation)
+            let stopped = await reopened.stop(stopTarget)
+            XCTAssertTrue(stopped)
+            try await AsyncTestWait.waitUntil("subagent run settles after stop") {
+                !childSession.runState.isActive && childHost.scope.settlement(for: childSession).canJoinHostDrain
+            }
+
+            try await AsyncTestWait.waitUntil("reader sees settlement while preparation holds the writer") {
+                reopened.transcript.snapshot?.canHandOffToLocalTab == true
+            }
+            XCTAssertTrue(vm.ui.sharedSession.current === reopened)
+            // Releasing preparation must automatically move the tab onto the normal local host
+            // without adopting the pinned child host as the window's workspace runtimeHost.
+            try await verifyPendingChildWithdrawal(
+                reader: reopened, owner: childWriter, actions: liveActions, window: window
+            )
+            WindowStatesManager.shared.endPreparedOversightPreparation(childID)
+            endedPreparation = true
+            try await AsyncTestWait.waitUntil("idle child begins retiring after preparation ends") {
+                childHost.scope.isRetiring
+            }
+            try await AsyncTestWait.waitUntil("retiring child releases the sole writer") {
+                childHost.scope.hasReleasedWriterClaims
+            }
+            try await AsyncTestWait.waitUntil("selected tab acquires the exact local writer") {
+                vm.ui.sharedSession.current == nil && vm.sessions[childTabID]?.activeAgentSessionID == childID
+            }
+            try await AsyncTestWait.waitUntil("local session finishes loading") {
+                vm.sessions[childTabID]?.hasLoadedPersistedState == true
+                    && vm.activeSessionLoadInProgressTabID == nil
+            }
+            XCTAssertTrue(vm.sessions[childTabID]?.qualifiedRestorationReadiness.isAuthoritative == true)
+            XCTAssertTrue(vm.runtimeHost === parentHost, "Must never adopt a pinned child host as the window workspace host")
+            XCTAssertEqual(vm.draftRuntime.text(for: childTabID), "Unsent turn\nFollow up after handoff")
         }
     }
 

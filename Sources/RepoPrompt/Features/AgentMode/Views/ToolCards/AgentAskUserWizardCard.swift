@@ -10,6 +10,8 @@ struct AgentAskUserWizardCard: View {
     let onSubmit: () -> Void
     let onSkipAll: () -> Void
     let onUserActivity: () -> Void
+    /// Shared readers can receive multiple edits between two transcript snapshots.
+    var latestDraft: ((String) -> AgentAskUserDraft?)?
     var showsTimeout = true
     var pendingFocusStore: AgentRunInteractionUIStore = .inertFocusSource
     var pendingFocusTabID: UUID?
@@ -282,10 +284,10 @@ struct AgentAskUserWizardCard: View {
     private func customResponseBinding(for question: AgentAskUserQuestion) -> Binding<String> {
         Binding(
             get: {
-                (pending.draftsByQuestionID[question.id] ?? AgentAskUserDraft()).customResponse
+                (latestDraft?(question.id) ?? pending.draftsByQuestionID[question.id] ?? AgentAskUserDraft()).customResponse
             },
             set: { value in
-                var draft = pending.draftsByQuestionID[question.id] ?? AgentAskUserDraft()
+                var draft = latestDraft?(question.id) ?? pending.draftsByQuestionID[question.id] ?? AgentAskUserDraft()
                 draft.customResponse = value
                 draft.skipped = false
                 if !question.allowsMultiple, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -297,8 +299,8 @@ struct AgentAskUserWizardCard: View {
     }
 
     private func toggleOption(_ label: String, for question: AgentAskUserQuestion, draft: AgentAskUserDraft) {
-        guard !draft.skipped else { return }
-        var updated = draft
+        var updated = latestDraft?(question.id) ?? draft
+        guard !updated.skipped else { return }
         if question.allowsMultiple {
             var selected = Set(updated.selectedOptionLabels)
             if selected.contains(label) {

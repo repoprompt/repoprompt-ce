@@ -186,6 +186,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         let count = preparedOversightPreparationInFlight[id, default: 0]
         if count <= 1 {
             preparedOversightPreparationInFlight.removeValue(forKey: id)
+            // An otherwise settled reader may have been waiting for this last preparation.
+            canonicalRetainedHost(id)?.scope.presentation.notifyTranscriptReaders()
             schedulePreparedOversightCleanup()
         } else { preparedOversightPreparationInFlight[id] = count - 1 }
     }

@@ -713,6 +713,7 @@ package final class AgentSessionRuntimeStore {
                 session.pendingInstructions.removeAll { $0.queuedTurn != nil }
                 if changed { session.isDirty = true }
             }
+            presentation.notifyTranscriptReaders()
         }
 
         /// Legacy prepared-owner compatibility. Its existing callers have not installed the

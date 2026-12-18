@@ -425,43 +425,10 @@ extension WindowState {
     func routeToAgentSession(
         _ route: AgentSessionDeepLinkRoute, validatedWorkspace: WorkspaceModel, canReadRunningTranscript: Bool = false
     ) async -> AgentSessionRouteResult {
-        let departure = workspaceManager.activeWorkspaceID
-        func canNavigate() -> Bool {
-            !Task.isCancelled && !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
-                && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
-        }
-        guard canNavigate(), validatedWorkspace.id == route.workspaceID else { return .workspaceUnavailable }
-        let workspace = departure == route.workspaceID ? workspaceManager.activeWorkspace : validatedWorkspace
-        guard let workspace, workspace.id == route.workspaceID,
-              !workspace.composeTabsDecodeWasLossy else { return .workspaceUnavailable }
-        guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: workspace) else { return .tabUnavailable }
-
-        if canReadRunningTranscript, route.interactionID == nil,
-           agentModeViewModel.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace)
-        {
-            focusWindowIfPossible()
-            return .routed
-        }
-
-        focusWindowIfPossible()
-        guard canNavigate(), workspaceManager.activeWorkspaceID == departure else { return .workspaceUnavailable }
-        if departure != route.workspaceID {
-            let switchResult = await requestAgentDeepLinkWorkspaceSwitch(to: workspace)
-            if !switchResult.didSwitch {
-                return .workspaceSwitchBlocked(switchResult.message)
-            }
-        }
-
-        guard canNavigate(), workspaceManager.activeWorkspaceID == route.workspaceID else { return .workspaceUnavailable }
-        let result = await navigateAgentDeepLinkTab(route.tabID, sessionID: route.sessionID, workspaceID: route.workspaceID) { [weak self] in
-            self?.finishAgentRoutePresentation(route)
-        }
-        guard result == .routed else { return result }
-        guard canNavigate(), let activeWorkspace = workspaceManager.activeWorkspace,
-              activeWorkspace.id == route.workspaceID else { return .workspaceUnavailable }
-        guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: activeWorkspace) else { return .tabUnavailable }
-        finishAgentRoutePresentation(route)
-        return .routed
+        await AgentSharedSessionRouter.route(
+            window: self, route: route, validatedWorkspace: validatedWorkspace,
+            canReadRunningTranscript: canReadRunningTranscript
+        )
     }
 
     func finishAgentRoutePresentation(_ route: AgentSessionDeepLinkRoute) {

@@ -1260,13 +1260,9 @@ extension AgentModeViewModel {
         session: TabSession,
         destination: AgentProviderKind? = nil
     ) -> ResolvedNativeSlashCommand? {
-        guard (destination ?? session.selectedAgent) == .codexExec,
-              let token = AgentSessionProviderInputRuntime.extractSlashSkillTokens(from: text).first,
-              !token.name.lowercased().hasPrefix("skill:"),
-              let command = CodexAgentModeCoordinator.NativeSlashCommand(rawValue: token.name.lowercased())
-        else {
-            return nil
-        }
+        guard let (command, token) = AgentSessionProviderInputRuntime.nativeCodexCommand(
+            in: text, provider: destination ?? session.selectedAgent
+        ) else { return nil }
         let argumentsText = (text as NSString)
             .substring(with: token.argumentsRange)
             .trimmingCharacters(in: .whitespacesAndNewlines)

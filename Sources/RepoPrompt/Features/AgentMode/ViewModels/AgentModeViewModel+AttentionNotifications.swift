@@ -88,7 +88,10 @@ extension AgentModeViewModel {
     func isAgentSessionDisplayed(tabID: UUID, sessionID: UUID?) -> Bool {
         guard isAgentModeActive, currentTabID == tabID else { return false }
         guard let sessionID else { return true }
-        return sessions[tabID]?.activeAgentSessionID == sessionID
+        if sessions[tabID]?.activeAgentSessionID == sessionID { return true }
+        guard let projection = ui.sharedSession.current else { return false }
+        return projection.tabID == tabID && projection.sessionID == sessionID
+            && projection.transcript.snapshot != nil && projection.isCurrent()
     }
 
     private static func attentionChangePublisher(for session: TabSession) -> AnyPublisher<Void, Never> {
