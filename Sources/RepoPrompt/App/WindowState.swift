@@ -113,7 +113,7 @@ class WindowState: ObservableObject {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    let routerSettingsViewModel: RouterSettingsViewModel
+    @DeferredRouterSettingsPresentation var routerSettingsViewModel: RouterSettingsViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     #if DEBUG
@@ -672,7 +672,7 @@ class WindowState: ObservableObject {
         promptManager = composition.promptManager
         oracleViewModel = composition.oracleViewModel
         apiSettingsViewModel = composition.apiSettingsViewModel
-        routerSettingsViewModel = composition.routerSettingsViewModel
+        _routerSettingsViewModel = DeferredRouterSettingsPresentation(composition.makeRouterSettingsViewModel)
         contextBuilderAgentViewModel = composition.contextBuilderAgentViewModel
         agentModeViewModel = composition.agentModeViewModel
         #if DEBUG

@@ -90,10 +90,12 @@ enum CodexDynamicModelStore {
     }
 
     static func modelOptions(defaults: UserDefaults = .standard) -> [CodexDynamicModelOption] {
-        modelOptions(defaults: defaults, afterCapture: {})
+        pickerSnapshot(defaults: defaults).options
     }
 
-    private static func modelOptions(defaults: UserDefaults, afterCapture: () -> Void) -> [CodexDynamicModelOption] {
+    static func pickerSnapshot(
+        defaults: UserDefaults = .standard, includeOptions: Bool = true, afterCapture: () -> Void = {}
+    ) -> (data: Data?, records: [CodexDynamicModelRecord], options: [CodexDynamicModelOption]) {
         let locale = Locale.current
         let isStandard = defaults === UserDefaults.standard
         cacheLock.lock()
@@ -102,27 +104,31 @@ enum CodexDynamicModelStore {
         if isStandard {
             input = standardRecordsLocked()
             data = standardCachedData
-            if let cached = standardCachedOptions, cached.locale == locale {
+            if includeOptions, let cached = standardCachedOptions, cached.locale == locale {
                 cacheLock.unlock()
-                return cached.options
+                return (data, input, cached.options)
             }
         } else {
             data = defaults.data(forKey: storageKey)
             input = records(for: data)
-            if let data, let cachedOptions, cachedOptions.data == data, cachedOptions.locale == locale {
+            if includeOptions, let data, let cachedOptions, cachedOptions.data == data, cachedOptions.locale == locale {
                 cacheLock.unlock()
-                return cachedOptions.options
+                return (data, input, cachedOptions.options)
             }
+        }
+        guard includeOptions else {
+            cacheLock.unlock()
+            return (data, input, [])
         }
         cacheLock.unlock()
         afterCapture()
         let result = CodexDynamicModelMapper.options(from: input)
-        guard let data, !input.isEmpty, data.count <= optionsBudget else { return result }
+        guard let data, !input.isEmpty, data.count <= optionsBudget else { return (data, input, result) }
         // Include a conservative per-option allowance plus all variable-length UTF-8 fields.
         let estimatedBytes = result.reduce(data.count) { size, option in
             size + 512 + ([option.id, option.displayName, option.description, option.baseID] + option.supportedReasoningEffortRawValues + [option.defaultReasoningEffortRawValue].compactMap(\.self)).reduce(0) { $0 + $1.utf8.count }
         }
-        guard estimatedBytes <= optionsBudget else { return result }
+        guard estimatedBytes <= optionsBudget else { return (data, input, result) }
         cacheLock.lock()
         if isStandard {
             if standardCacheValid, standardCachedData == data, Locale.current == locale {
@@ -132,12 +138,12 @@ enum CodexDynamicModelStore {
             cachedOptions = (data, locale, result)
         }
         cacheLock.unlock()
-        return result
+        return (data, input, result)
     }
 
     #if DEBUG
         static func test_modelOptions(defaults: UserDefaults, afterCapture: () -> Void) -> [CodexDynamicModelOption] {
-            modelOptions(defaults: defaults, afterCapture: afterCapture)
+            pickerSnapshot(defaults: defaults, afterCapture: afterCapture).options
         }
     #endif
 
@@ -229,25 +235,30 @@ enum CodexDynamicModelStore {
 
 enum CodexAIModelCatalog {
     static func modelsForPicker(staticModels: [AIModel]) -> [AIModel] {
-        let dynamicModels = dynamicModelsFromStore()
+        let snapshot = CodexDynamicModelStore.pickerSnapshot()
+        return modelsForPicker(staticModels: staticModels, options: snapshot.options, records: snapshot.records)
+    }
+
+    static func modelsForPicker(
+        staticModels: [AIModel], options: [CodexDynamicModelOption], records: [CodexDynamicModelRecord]
+    ) -> [AIModel] {
+        let dynamicModels = options.map { AIModel.codexCustom(name: $0.id) }
         if !dynamicModels.isEmpty {
-            let dynamicWithFastVariants = dynamicModels + synthesizedFastAIModels(from: dynamicModels)
-            return backfilledRecommendedModels(primary: dynamicWithFastVariants, fallback: staticModels)
+            let dynamicWithFastVariants = dynamicModels + synthesizedFastAIModels(from: dynamicModels, records: records)
+            return backfilledRecommendedModels(primary: dynamicWithFastVariants, fallback: staticModels, records: records)
         }
         return staticModels
     }
 
-    private static func dynamicModelsFromStore() -> [AIModel] {
-        CodexDynamicModelStore.modelOptions().map { .codexCustom(name: $0.id) }
-    }
-
-    private static func backfilledRecommendedModels(primary: [AIModel], fallback: [AIModel]) -> [AIModel] {
-        guard shouldBackfillRecommendedModels(primary) else { return primary }
+    private static func backfilledRecommendedModels(
+        primary: [AIModel], fallback: [AIModel], records: [CodexDynamicModelRecord]
+    ) -> [AIModel] {
+        var seen = Set(primary.compactMap { codexOptionIdentity(for: $0, records: records) })
+        guard shouldBackfillRecommendedModels(seen) else { return primary }
 
         var merged = primary
-        var seen = Set(primary.compactMap { codexOptionIdentity(for: $0) })
         for model in fallback {
-            guard let identity = codexOptionIdentity(for: model) else { continue }
+            guard let identity = codexOptionIdentity(for: model, records: records) else { continue }
             if seen.insert(identity).inserted {
                 merged.append(model)
             }
@@ -255,8 +266,7 @@ enum CodexAIModelCatalog {
         return merged
     }
 
-    private static func shouldBackfillRecommendedModels(_ models: [AIModel]) -> Bool {
-        let identities = Set(models.compactMap { codexOptionIdentity(for: $0) })
+    private static func shouldBackfillRecommendedModels(_ identities: Set<String>) -> Bool {
         // GPT-6.1 Sol is the recommended default (Codex CLI 0.159.0+). Older live catalogs are
         // backfilled with the static recommended entries so role defaults stay selectable.
         let requiredIdentityGroups: [[String]] = [
@@ -271,22 +281,22 @@ enum CodexAIModelCatalog {
         }
     }
 
-    private static func codexOptionIdentity(for model: AIModel) -> String? {
+    private static func codexOptionIdentity(for model: AIModel, records: [CodexDynamicModelRecord]) -> String? {
         switch model {
         case let .codexCustom(name):
             let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return normalized.isEmpty ? nil : canonicalCodexOptionIdentity(normalized)
+            return normalized.isEmpty ? nil : canonicalCodexOptionIdentity(normalized, records: records)
         default:
             let rawValue = model.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let prefix = "codex_cli_"
             guard rawValue.lowercased().hasPrefix(prefix) else { return nil }
             let identity = String(rawValue.dropFirst(prefix.count)).lowercased()
-            return identity.isEmpty ? nil : canonicalCodexOptionIdentity(identity)
+            return identity.isEmpty ? nil : canonicalCodexOptionIdentity(identity, records: records)
         }
     }
 
-    private static func canonicalCodexOptionIdentity(_ raw: String) -> String {
-        let specifier = CodexModelSpecifier(raw: raw)
+    private static func canonicalCodexOptionIdentity(_ raw: String, records: [CodexDynamicModelRecord]) -> String {
+        let specifier = CodexModelSpecifier(raw: raw, discoveredRecords: records)
         guard let base = specifier.baseModel?.lowercased(), base == "gpt-5.6" else {
             return raw
         }
@@ -294,18 +304,19 @@ enum CodexAIModelCatalog {
         return "gpt-5.6-sol-\(effort.rawValue)"
     }
 
-    private static func synthesizedFastAIModels(from models: [AIModel]) -> [AIModel] {
+    private static func synthesizedFastAIModels(from models: [AIModel], records: [CodexDynamicModelRecord]) -> [AIModel] {
         var synthesized: [AIModel] = []
         var seen = Set(models.map { $0.modelName.lowercased() })
 
         for model in models {
             guard case let .codexCustom(name) = model else { continue }
-            let specifier = CodexModelSpecifier(raw: name)
+            let specifier = CodexModelSpecifier(raw: name, discoveredRecords: records)
             guard specifier.serviceTier == nil,
                   let baseModel = specifier.baseModel,
                   let fastID = CodexServiceTierVariantCatalog.fastVariantID(
                       baseModelID: baseModel,
-                      reasoningEffort: specifier.reasoningEffort
+                      reasoningEffort: specifier.reasoningEffort,
+                      discoveredRecords: records
                   ) else { continue }
             guard seen.insert(fastID.lowercased()).inserted else { continue }
             synthesized.append(.codexCustom(name: fastID))

@@ -1415,6 +1415,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
             keyManager: keyManager,
             loadStoredDataOnInit: false,
             antigravityRuntimeInstalledProvider: { directlyConnectedProviders.contains(.antigravity) },
+            antigravityCLIInstalledProvider: { false },
             devinRuntimeInstalledProvider: { directlyConnectedProviders.contains(.devin) }
         )
         api.isClaudeCodeConnected = directlyConnectedProviders.contains(.claudeCode)
@@ -1423,6 +1424,7 @@ final class RouterSettingsViewModelTests: XCTestCase {
         api.isCursorConnected = directlyConnectedProviders.contains(.cursor)
         api.isGrokBuildConnected = directlyConnectedProviders.contains(.grokBuild)
         api.refreshDirectConnectedCLIProviders()
+        api.refreshAgentAvailability()
         if let verifiedProviders {
             api.test_completeContextBuilderProviderValidation(verifiedProviders: verifiedProviders)
         }
@@ -1864,5 +1866,69 @@ final class SettingsWindowScrollingFixture {
 
     private enum ScrollLayoutFailure: Error {
         case timedOut
+    }
+}
+
+@MainActor
+final class WindowRouterPresentationTests: XCTestCase {
+    func testRouterIsCreatedOnlyForTheWindowThatOpensSettings() async {
+        let first = WindowState(windowStatesManager: .shared)
+        let second = WindowState(windowStatesManager: .shared)
+        defer { first.beginClose(preservingOversightIntent: false) }
+        first.apiSettingsViewModel.setAvailableCodexModels([])
+        XCTAssertEqual(first.$routerSettingsViewModel.presentationCount, 0)
+        XCTAssertEqual(second.$routerSettingsViewModel.presentationCount, 0)
+        let presenter = first.routerSettingsViewModel
+        await presenter.refresh()
+        XCTAssertTrue(first.routerSettingsViewModel === presenter)
+        XCTAssertEqual(first.$routerSettingsViewModel.presentationCount, 1)
+        second.beginClose(preservingOversightIntent: false)
+        XCTAssertEqual(second.$routerSettingsViewModel.presentationCount, 0)
+    }
+
+    private func makeStore() throws -> GlobalSettingsStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let suite = "RouterSettings.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let fileStore = GlobalSettingsFileStore(fileURL: root.appendingPathComponent("settings.json"))
+        try fileStore.save(GlobalSettingsDocument(scalarPreferences: .init(modelRouter: .init(enabled: false, selectedBackendRawValue: nil))))
+        return GlobalSettingsStore(defaults: defaults, fileStore: fileStore)
+    }
+
+    func testBundledRuntimeSelectsDefaultBeforePresentation() async throws {
+        let store = try makeStore()
+        XCTAssertNil(store.modelRouterConfiguration().selectedBackendRawValue)
+        let runtime = AgentTaskRouterRuntime(
+            secureKeys: SecureKeysService(secureStorage: TestSecureStorageBackend()),
+            settingsStore: store
+        )
+        XCTAssertEqual(store.modelRouterConfiguration().selectedBackendRawValue, DecisionServiceID.jev.rawValue)
+        await runtime.teardown()
+    }
+
+    func testDeferredFactoryUsesInjectedRuntimeAndSettings() async throws {
+        let store = try makeStore()
+        let backend = AgentRepromptDecisionBackend()
+        let runtime = try AgentTaskRouterRuntime(registrations: [.init(service: backend, configuration: nil)], demandSource: store)
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -1918,
+            sharedMCPService: WindowState.sharedMCPService,
+            settingsStore: store,
+            keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false,
+            modelRouterRuntime: runtime
+        )
+        XCTAssertNil(store.modelRouterConfiguration().selectedBackendRawValue)
+        let presenter = composition.makeRouterSettingsViewModel()
+        await presenter.refresh()
+        XCTAssertEqual(presenter.serviceRows.map(\.displayName), [backend.displayName])
+        XCTAssertEqual(store.modelRouterConfiguration().selectedBackendRawValue, backend.id.rawValue)
+        composition.apiSettingsViewModel.prepareForWindowClose()
+        await composition.agentModeViewModel.test_retireAndCancelFixture()
+        await runtime.teardown()
     }
 }

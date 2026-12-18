@@ -852,20 +852,8 @@ extension APISettingsViewModel {
             modelSet.formUnion(ClaudeCodeAIModelCatalog.compatibleBackendModelsForPicker(backendID))
         }
 
-        if isCodexConnected {
-            modelSet.formUnion(AIModel.modelsForProvider(.codex))
-        }
-
-        if isOpenCodeConnected {
-            modelSet.formUnion(AIModel.modelsForProvider(.openCode))
-        }
-
         if isCursorConnected {
             modelSet.formUnion(AIModel.modelsForProvider(.cursor))
-        }
-
-        if isGrokBuildConnected {
-            modelSet.formUnion(AIModel.modelsForProvider(.grokBuild))
         }
 
         if isAntigravityCLIInstalled {
@@ -893,14 +881,15 @@ extension APISettingsViewModel {
             modelSet.formUnion(AIModel.modelsForProvider(.ollama))
         }
 
-        let groupedByProvider = Dictionary(grouping: modelSet, by: \.providerType)
-        let sortedProviders = groupedByProvider.keys.sorted {
-            AIProviderType.displayName(for: $0).localizedCaseInsensitiveCompare(AIProviderType.displayName(for: $1)) == .orderedAscending
-        }
-        setAvailableModels(sortedProviders.flatMap { provider in
-            AIModel.sortedForPicker(Array(groupedByProvider[provider] ?? []))
-        })
+        let projection = isCodexConnected || isOpenCodeConnected || isGrokBuildConnected
+            ? CLIPickerProjection.capture(codex: isCodexConnected, openCode: isOpenCodeConnected, grokBuild: isGrokBuildConnected)
+            : nil
+        let standard = codexModelPollingService === CodexModelPollingService.shared && codexSessionFence === CodexManagedSessionFence.shared
+        let groups = projection?.orderedGroups(reusing: standard ? Self.pickerOrder : nil, fence: codexSessionFence) ?? [:]
+        setAvailableModels(CLIPickerProjection.orderedModels(modelSet, cliGroups: groups))
     }
+
+    private static let pickerOrder = CLIPickerProjection.Order()
 
     func updateOllamaModel(_ newModel: String) {
         ollamaModel = newModel
