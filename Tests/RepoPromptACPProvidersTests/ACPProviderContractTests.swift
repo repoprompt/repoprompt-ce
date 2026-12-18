@@ -33,6 +33,21 @@ final class ACPProviderContractTests: XCTestCase {
         XCTAssertNil(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "alias (foreign)"], toolNames: names))
     }
 
+    func testUsageIgnoresUnrepresentableCountsAndPreservesValidSize() {
+        let names = ACPToolNameResolution(
+            isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil },
+            isRepoPromptToolNameWithServerPrefix: { _ in false }
+        )
+        for used in [1e100, -1e100, Double.infinity, .nan, Double(Int.max), 1.5] {
+            let events = ACPDefaultSessionUpdateNormalizer.normalize([
+                "sessionUpdate": "usage_update", "used": used, "size": 1024
+            ], providerID: .antigravity, toolNames: names)
+            guard case let .stream(result) = events.first else { return XCTFail("Missing usage") }
+            XCTAssertNil(result.contextUsedTokens)
+            XCTAssertEqual(result.modelContextWindow, 1024)
+        }
+    }
+
     func testEmptyTerminalOutputKeepsLifecycleCompletion() {
         let names = ACPToolNameResolution(
             isRepoPromptServerIdentifier: { _ in false },

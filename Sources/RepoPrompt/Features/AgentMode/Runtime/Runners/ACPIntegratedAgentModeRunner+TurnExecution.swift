@@ -91,18 +91,9 @@ extension ACPIntegratedAgentModeRunner {
         var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
         defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var inputProof: AgentSessionLinkProviderInputRelease.Proof?
-        func validateQuietProvider() {
-            guard let owner = session.activeRunOwnership, owner.attemptID == runAttemptID,
-                  session.quietLedger.quietMode(owner: owner) != nil else { return }
-            if session.quietLedger.provider(owner: owner) != .init(agentKind: runRequest.agentKind)
-                || controller.providerID != runRequest.agentKind.acpProviderID || session.acpController !== controller
-            {
-                session.quietLedger.noteOccurrence(owner: owner)
-            }
-        }
         // The exact framed note is the whole provider input and must not be decorated.
         if !carry.exactNote {
-            validateQuietProvider()
+            ACPQuietTurnPreflight.validateProvider(session: session, runAttemptID: runAttemptID, runRequest: runRequest, controller: controller)
             let decorated = hooks.providerInput.decoratedAgentMessage(
                 agentMessage,
                 session: session,
@@ -142,7 +133,7 @@ extension ACPIntegratedAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
             }
-            validateQuietProvider()
+            ACPQuietTurnPreflight.validateProvider(session: session, runAttemptID: runAttemptID, runRequest: runRequest, controller: controller)
             guard hooks.providerInput.acquireAgentSessionLinkPhysicalDispatch(
                 session,
                 oversightDispatch
@@ -172,12 +163,15 @@ extension ACPIntegratedAgentModeRunner {
             hooks.persistence.scheduleSave(session)
         }
 
-        if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
-           !antigravityHostIsDrained(runID) || toolTrackingState.tracker(for: session.tabID, ownership: owner, runID: runID)?.isTracking(runID: runID, attemptID: owner.attemptID) != true
-        {
-            session.noteAcceptedTaskInput()
-        }
-        validateQuietProvider()
+        ACPQuietTurnPreflight.validateZeroToolDispatch(
+            session: session,
+            hostIsDrained: { antigravityHostIsDrained(runID) },
+            isTrackingAttempt: {
+                toolTrackingState.tracker(for: session.tabID, ownership: $0, runID: runID)?
+                    .isTracking(runID: runID, attemptID: $0.attemptID) == true
+            }
+        )
+        ACPQuietTurnPreflight.validateProvider(session: session, runAttemptID: runAttemptID, runRequest: runRequest, controller: controller)
         if let owner = session.activeRunOwnership, owner.attemptID == runAttemptID {
             session.quietLedger.noteTokenProviderInputHandoff(owner: owner)
         }
@@ -1021,5 +1015,37 @@ extension ACPIntegratedAgentModeRunner {
                 }
             }
         ))
+    }
+}
+
+@MainActor
+private enum ACPQuietTurnPreflight {
+    static func validateProvider(
+        session: AgentTabSession,
+        runAttemptID: UUID,
+        runRequest: ACPRunRequest,
+        controller: ACPAgentSessionController
+    ) {
+        guard let owner = session.activeRunOwnership, owner.attemptID == runAttemptID,
+              session.quietLedger.quietMode(owner: owner) != nil else { return }
+        if session.quietLedger.provider(owner: owner) != .init(agentKind: runRequest.agentKind)
+            || controller.providerID != runRequest.agentKind.acpProviderID || session.acpController !== controller
+        {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .provider)
+        }
+    }
+
+    static func validateZeroToolDispatch(
+        session: AgentTabSession,
+        hostIsDrained: @MainActor () -> Bool,
+        isTrackingAttempt: @MainActor (AgentRunOwnership) -> Bool
+    ) {
+        guard let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner),
+              session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken else { return }
+        if !hostIsDrained() {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .hostBusy)
+        } else if !isTrackingAttempt(owner) {
+            session.quietLedger.noteOccurrence(owner: owner, reason: .tracker)
+        }
     }
 }

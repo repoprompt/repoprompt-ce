@@ -396,11 +396,11 @@ package enum ACPDefaultSessionUpdateNormalizer {
         case let int as Int:
             int
         case let int64 as Int64:
-            Int(int64)
+            Int(exactly: int64)
         case let double as Double:
-            Int(double)
+            Int(exactly: double)
         case let number as NSNumber:
-            number.intValue
+            Int(exactly: number)
         case let string as String:
             Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
         default:
