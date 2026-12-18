@@ -436,12 +436,10 @@ extension WindowState {
               !workspace.composeTabsDecodeWasLossy else { return .workspaceUnavailable }
         guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: workspace) else { return .tabUnavailable }
 
-        if canReadRunningTranscript, route.interactionID == nil,
-           agentModeViewModel.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace)
-        {
-            focusWindowIfPossible()
-            return .routed
-        }
+        if let shared = await AgentSharedSessionRouter.routeIfEligible(
+            window: self, route: route, workspace: workspace, departureWorkspaceID: departure,
+            canReadRunningTranscript: canReadRunningTranscript, canNavigate: canNavigate
+        ) { return shared }
 
         focusWindowIfPossible()
         guard canNavigate(), workspaceManager.activeWorkspaceID == departure else { return .workspaceUnavailable }

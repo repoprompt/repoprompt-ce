@@ -193,9 +193,11 @@ final class AgentSidebarActiveRowActions {
         guard let agentModeVM, let promptManager else { return }
         Task {
             guard let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == model.workspaceID else { return }
-            if agentModeVM.presentRunningSessionTranscript(
-                tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
-            ) { return }
+            if !AgentWindowSessionProjection.canPresent(agentModeVM, tabID: model.session.tabID, expectedSessionID: model.session.sessionID),
+               agentModeVM.presentRunningSessionTranscript(
+                   tabID: model.session.tabID, expectedSessionID: model.session.sessionID, in: workspace
+               )
+            { return }
             await promptManager.switchComposeTab(model.session.tabID)
         }
     }

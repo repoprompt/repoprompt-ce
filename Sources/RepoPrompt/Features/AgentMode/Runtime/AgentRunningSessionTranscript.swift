@@ -1,29 +1,68 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// A value-only view of the exact writer. The observation never acquires a presenter or writer claim.
 @MainActor
 final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
+    enum PendingInteraction: Equatable {
+        case codexHookReview(AgentCodexHookReviewRequest, isStrictModeEnabled: Bool)
+        case applyEditsReview(PendingApplyEditsReview)
+        case worktreeMergeReview(PendingWorktreeMergeReview)
+        case approval(AgentApprovalRequest, allowsRememberedDecision: Bool)
+        case permissions(AgentPermissionsRequest)
+        case mcpElicitation(AgentMCPElicitationRequest)
+        case userInput(AgentRequestUserInputRequest, allowsRememberedDecision: Bool)
+        case askUser(AgentAskUserPendingState)
+    }
+
     struct Snapshot: Equatable {
         let archivedRows: [AgentChatItem]
         let workingRows: [AgentChatItem]
         let runState: AgentSessionRunState
+        let runningStatusText: String?
+        let selectedAgent: AgentProviderKind
+        let providerDisplayName: String
+        let modelDisplayName: String
+        let effortDisplayName: String?
+        let isStopping: Bool
+        let isMCPControlled: Bool
+        let canHandOffToLocalTab: Bool
+        let pendingInteraction: PendingInteraction?
     }
 
     let id = UUID()
+    let sessionID: UUID
     let title: String
+    let isRetainedSession: Bool
+    let isSubagent: Bool
     @Published private(set) var isLoading = false
     @Published private(set) var isDetached = false
     @Published private(set) var snapshot: Snapshot?
     private var observation: AnyCancellable?
+    var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
+    var onWriterReleased: (@MainActor () -> Void)?
 
-    init(writer: AgentSessionRuntimeStore.Writer, title: String) {
+    init(
+        writer: AgentSessionRuntimeStore.Writer,
+        title: String,
+        onSnapshotUpdated: (@MainActor (Snapshot) -> Void)? = nil,
+        onWriterReleased: (@MainActor () -> Void)? = nil
+    ) {
         self.title = title
+        sessionID = writer.identity.sessionID
+        let activation = writer.currentCanonicalHost?.workspaceActivation
+        let retained = activation?.retainedCarrierSessionID == writer.identity.sessionID
+        isRetainedSession = retained
+        isSubagent = retained && activation?.savedCarrierSessionID == nil
+        self.onSnapshotUpdated = onSnapshotUpdated
+        self.onWriterReleased = onWriterReleased
         isDetached = writer.hasDetachedCanonicalHost
         isLoading = !writer.session.hasLoadedPersistedState || writer.session.terminalCommitInProgress
-        snapshot = isLoading ? nil : Self.makeSnapshot(writer.session)
+        snapshot = isLoading ? nil : Self.makeSnapshot(writer)
         let identity = writer.identity
         observation = writer.scope.presentation.transcriptChanges(for: writer.session)
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
@@ -37,6 +76,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                     isLoading = false
                     snapshot = nil
                     observation?.cancel()
+                    onWriterReleased?()
                     return
                 }
                 let detached = current.hasDetachedCanonicalHost
@@ -49,20 +89,116 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                     return
                 }
                 if isLoading { isLoading = false }
-                let updated = Self.makeSnapshot(session)
-                if snapshot != updated { snapshot = updated }
+                let updated = Self.makeSnapshot(current)
+                if snapshot != updated {
+                    snapshot = updated
+                    onSnapshotUpdated?(updated)
+                }
             }
     }
 
-    private static func makeSnapshot(_ session: AgentTabSession) -> Snapshot {
+    private static func makeSnapshot(_ writer: AgentSessionRuntimeStore.Writer) -> Snapshot {
+        let session = writer.session
         let working = session.workingTranscriptProjection
         let archive = session.archivedTranscriptSnapshot
         let hidden = session.quietLedger.hiddenSourceIDs
+        let host = writer.currentCanonicalHost
+        let activation = host?.workspaceActivation
+        let availability = activation?.modelAvailability ?? .current
+        let modelDisplayName = AgentModelCatalog.displayName(
+            for: session.selectedModelRaw,
+            agentKind: session.selectedAgent,
+            availability: availability,
+            includeEffortSuffix: false
+        )
+        let effortDisplayName = effortLabel(for: session)
+        let isRetained = activation?.retainedCarrierSessionID == writer.identity.sessionID
+        let canHandOff: Bool
+        if isRetained {
+            canHandOff = host != nil
+                && host?.retainedControlRegistration == nil
+                && session.mcpControlContext == nil
+                && writer.scope.settlement(for: session).canJoinHostDrain
+        } else {
+            canHandOff = writer.hasDetachedCanonicalHost
+        }
+        let runningStatus = session.runningStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return Snapshot(
             archivedRows: displayRows(archive.rows, blocks: archive.blocks, anchors: archive.rowAnchorIndex, hidden: hidden),
             workingRows: displayRows(working.workingRows, blocks: working.workingBlocks, anchors: working.rowAnchorIndex, hidden: hidden),
-            runState: session.runState
+            runState: session.runState,
+            runningStatusText: runningStatus?.isEmpty == false ? runningStatus : nil,
+            selectedAgent: session.selectedAgent,
+            providerDisplayName: session.selectedAgent.displayName,
+            modelDisplayName: modelDisplayName,
+            effortDisplayName: effortDisplayName,
+            isStopping: session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
+            isMCPControlled: session.mcpControlContext != nil || host?.retainedControlRegistration != nil,
+            canHandOffToLocalTab: canHandOff,
+            pendingInteraction: pendingInteraction(for: session, interactions: writer.scope.installedInteractions)
         )
+    }
+
+    private static func effortLabel(for session: AgentTabSession) -> String? {
+        if session.selectedAgent.usesClaudeTooling {
+            let raw = session.selectedClaudeEffortRaw ?? session.selectedReasoningEffortRaw
+            if let parsed = ClaudeCodeEffortLevel.parse(raw) {
+                return parsed.displayName
+            }
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed?.isEmpty == false ? trimmed?.capitalized : nil
+        }
+        let raw = session.selectedReasoningEffortRaw
+        if let parsed = CodexReasoningEffort.parse(raw) {
+            return parsed.displayName
+        }
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed?.isEmpty == false ? trimmed?.capitalized : nil
+    }
+
+    private static func pendingInteraction(
+        for session: AgentTabSession,
+        interactions: AgentSessionInteractionRuntime?
+    ) -> PendingInteraction? {
+        if let request = session.pendingCodexHookReview {
+            let strict = interactions?.isCodexHookApprovalStrictModeEnabled(for: session) ?? true
+            return .codexHookReview(request, isStrictModeEnabled: strict)
+        }
+        if let review = session.pendingApplyEditsReview {
+            return .applyEditsReview(review)
+        }
+        if let mergeReview = session.pendingWorktreeMergeReview {
+            return .worktreeMergeReview(mergeReview)
+        }
+        if let approval = session.pendingApproval {
+            let allowsRemembered: Bool = if session.permissionProfile != .mcpSafeDefaults,
+                                            let decision = approval.rememberedDecision
+            {
+                AgentSessionInteractionRuntime.allowsApprovalDecision(
+                    decision,
+                    request: approval,
+                    session: session,
+                    rememberExplicitSessionApproval: true
+                )
+            } else {
+                false
+            }
+            return .approval(approval, allowsRememberedDecision: allowsRemembered)
+        }
+        if let request = session.pendingPermissionsRequest {
+            return .permissions(request)
+        }
+        if let request = session.pendingMCPElicitationRequest {
+            return .mcpElicitation(request)
+        }
+        if let request = session.pendingUserInputRequest {
+            let allowsRemembered = session.codexControllerFeatureState?.computerUseEnabled != true
+            return .userInput(request, allowsRememberedDecision: allowsRemembered)
+        }
+        if let pendingAskUser = session.pendingAskUser {
+            return .askUser(pendingAskUser)
+        }
+        return nil
     }
 
     private static func displayRows(

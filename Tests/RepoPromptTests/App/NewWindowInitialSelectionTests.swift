@@ -1011,6 +1011,8 @@ import XCTest
                     let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
                     try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
                     let viewModel = window.agentModeViewModel
+                    _ = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                    fixture.ownAgentHostForCleanup(viewModel.runtimeHost)
                     let store = viewModel.ui.runningSessionTranscript
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
@@ -1019,17 +1021,34 @@ import XCTest
                     let runID = UUID()
                     writer.session.installRunID(runID)
                     writer.session.runState = .running
+                    writer.session.selectedAgent = .claudeCode
+                    writer.session.selectedModelRaw = "claude-opus-4-6"
+                    writer.session.selectedClaudeEffortRaw = "high"
+                    var releasedWriter = false
                     defer {
-                        writer.session.clearPendingApprovals()
-                        _ = writer.session.clearRunID(ifCurrent: runID)
-                        writer.session.runState = .completed
+                        if !releasedWriter {
+                            writer.session.clearPendingApprovals()
+                            _ = writer.session.clearRunID(ifCurrent: runID)
+                            writer.session.runState = .completed
+                        }
                     }
                     let route = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID)
                     let routed = await window.routeToAgentSession(route, validatedWorkspace: active, canReadRunningTranscript: true)
                     XCTAssertEqual(routed, .routed)
-                    let overseerTranscript = try XCTUnwrap(store.transcript)
-                    XCTAssertEqual(overseerTranscript.snapshot?.workingRows.first?.text, original.text)
-                    store.transcript = nil
+                    XCTAssertNil(store.transcript, "Active-tab retained sessions should open in-pane instead of the read-only modal sheet")
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, lane.id)
+                    let overseerProjection = try XCTUnwrap(viewModel.ui.sharedSession.current)
+                    XCTAssertEqual(overseerProjection.tabID, lane.id)
+                    XCTAssertTrue(overseerProjection.isRetainedSession)
+                    XCTAssertEqual(overseerProjection.transcript.snapshot?.workingRows.first?.text, original.text)
+                    XCTAssertEqual(overseerProjection.transcript.snapshot?.effortDisplayName, "High")
+
+                    // Switching away detaches the projection while leaving the running writer untouched.
+                    await window.promptManager.switchComposeTab(foreground.id)
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, foreground.id)
+                    XCTAssertNil(viewModel.ui.sharedSession.current)
+                    XCTAssertTrue(writer.isCurrent)
+                    XCTAssertEqual(writer.session.runID, runID)
 
                     let sidebar = AgentSidebarActiveRowActions()
                     sidebar.bind(agentModeVM: viewModel, promptManager: window.promptManager)
@@ -1039,11 +1058,15 @@ import XCTest
                         attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
                         isInteractionEnabled: true, commandProgressKind: nil
                     ))
-                    try await AsyncTestWait.waitUntil("sidebar opens the retained transcript") { store.transcript != nil }
-                    let sidebarTranscript = try XCTUnwrap(store.transcript)
-                    XCTAssertEqual(sidebarTranscript.snapshot?.workingRows.first?.text, original.text)
+                    try await AsyncTestWait.waitUntil("sidebar opens the retained session in-pane") {
+                        viewModel.ui.sharedSession.current?.tabID == lane.id
+                    }
+                    XCTAssertNil(store.transcript, "Clicking a running active-tab session in the sidebar must not pop up the read-only modal")
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, lane.id)
+                    let sidebarProjection = try XCTUnwrap(viewModel.ui.sharedSession.current)
+                    XCTAssertEqual(sidebarProjection.transcript.snapshot?.workingRows.first?.text, original.text)
 
-                    let readers = [overseerTranscript, sidebarTranscript]
+                    let reader = sidebarProjection.transcript
                     let prefix = "Reply while"
                     let suffix = " the reader is open"
                     @MainActor func flushAssistantText(_ text: String) {
@@ -1053,27 +1076,34 @@ import XCTest
                     flushAssistantText(prefix)
                     XCTAssertEqual(writer.session.items.last?.text, prefix)
                     XCTAssertEqual(writer.session.items.last?.isStreaming, true)
-                    try await AsyncTestWait.waitUntil("partial assistant text reaches both readers without a run state change") {
-                        readers.allSatisfy {
-                            $0.snapshot?.workingRows.last?.text == prefix && $0.snapshot?.runState == .running
-                        }
+                    try await AsyncTestWait.waitUntil("partial assistant text reaches the in-pane projection without a run state change") {
+                        reader.snapshot?.workingRows.last?.text == prefix && reader.snapshot?.runState == .running
                     }
                     flushAssistantText(suffix)
-                    writer.session.enqueuePendingApproval(AgentApprovalRequest(
+                    let approval = AgentApprovalRequest(
                         requestID: .acp("transcript-approval"),
                         method: "session/request_permission",
                         kind: .commandExecution,
                         threadID: "transcript-thread",
                         turnID: "transcript-turn",
-                        itemID: "transcript-tool"
-                    ))
+                        itemID: "transcript-tool",
+                        plainApproveAvailable: true
+                    )
+                    writer.session.enqueuePendingApproval(approval)
                     AgentSessionInteractionRuntime.reconcileInteractiveRunState(writer.session)
-                    try await AsyncTestWait.waitUntil("the completed chunk and waiting state reach both readers") {
-                        readers.allSatisfy {
-                            $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .waitingForApproval
-                        }
+                    try await AsyncTestWait.waitUntil("the completed chunk and pending approval reach the projection") {
+                        guard reader.snapshot?.workingRows.last?.text == prefix + suffix,
+                              reader.snapshot?.runState == .waitingForApproval,
+                              case let .approval(pending, _) = reader.snapshot?.pendingInteraction
+                        else { return false }
+                        return pending == approval
                     }
-                    XCTAssertEqual(window.promptManager.activeComposeTabID, foreground.id)
+                    // Resolving the approval in-pane delegates directly to the writer's interaction runtime.
+                    sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .accept)
+                    try await AsyncTestWait.waitUntil("in-pane approval decision clears the pending approval") {
+                        writer.session.pendingApproval == nil && reader.snapshot?.pendingInteraction == nil && reader.snapshot?.runState == .running
+                    }
+
                     XCTAssertNil(viewModel.sessions[lane.id])
                     XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
                     XCTAssertFalse(writer.scope.isRetiring)
@@ -1089,14 +1119,14 @@ import XCTest
                     writer.scope.stream.endActiveAssistantSegment(writer.session)
                     XCTAssertEqual(writer.session.items.last?.isStreaming, false)
                     writer.session.clearPendingApprovals()
+                    _ = writer.session.clearRunID(ifCurrent: runID)
                     writer.session.runState = .completed
                     writer.session.runLifecycle.completeTerminalCommit()
                     XCTAssertTrue(publishedAfterBarrier, "The reader must get a fresh event when the terminal barrier releases")
-                    try await AsyncTestWait.waitUntil("both readers see the settled reply and completion") {
-                        readers.allSatisfy {
-                            $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .completed
-                        }
+                    try await AsyncTestWait.waitUntil("reader sees the settled reply and completion") {
+                        reader.snapshot?.workingRows.last?.text == prefix + suffix && reader.snapshot?.runState == .completed
                     }
+                    releasedWriter = true
                 }
             }
         }
