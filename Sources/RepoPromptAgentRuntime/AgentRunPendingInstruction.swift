@@ -4,15 +4,44 @@ import RepoPromptDomainRuntime
 /// Restart recovery contains only local input, never expanded provider instructions.
 package struct AgentQueuedDraft: Codable, Equatable {
     package let text: String
+    package private(set) var attachments: [AgentFileAttachment]
     package let tags: [AgentTaggedFileAttachment]
     package let workflowID: String?
     package let workflowName: String?
 
-    package init(text: String, tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?) {
+    package init(text: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?) {
         self.text = text
+        self.attachments = attachments
         self.tags = tags
         workflowID = workflow?.id
         workflowName = workflow?.displayName
+    }
+
+    package init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        text = try values.decode(String.self, forKey: .text)
+        attachments = try values.decodeIfPresent([AgentFileAttachment].self, forKey: .attachments) ?? []
+        tags = try values.decode([AgentTaggedFileAttachment].self, forKey: .tags)
+        workflowID = try values.decodeIfPresent(String.self, forKey: .workflowID)
+        workflowName = try values.decodeIfPresent(String.self, forKey: .workflowName)
+    }
+
+    /// Persisted paths cannot grant access to files outside the intake directory.
+    package static func unavailableFiles(_ files: [AgentFileAttachment]) -> Set<UUID> {
+        guard !files.isEmpty else { return [] }
+        let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory).resolvingSymlinksInPath()
+        let store = AgentAttachmentStore()
+        return Set(files.compactMap { file -> UUID? in
+            guard case let .localFile(path) = file.source else { return nil }
+            let url = URL(fileURLWithPath: path)
+            guard url.resolvingSymlinksInPath().deletingLastPathComponent().path == root.path,
+                  (try? store.admit(sourceURL: url)) != nil else { return file.id }
+            return nil
+        })
+    }
+
+    package mutating func removeUnavailableFiles(_ ids: Set<UUID>) {
+        attachments.removeAll { ids.contains($0.id) }
     }
 
     /// One editor can select one workflow. Keep any others visible for manual
@@ -25,7 +54,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
 
     package init?(_ instruction: AgentRunPendingInstruction) {
         guard let turn = instruction.queuedTurn, let raw = instruction.localDraftText else { return nil }
-        self.init(text: raw, tags: turn.tags, workflow: turn.workflow)
+        self.init(text: raw, attachments: turn.attachments, tags: turn.tags, workflow: turn.workflow)
     }
 }
 
@@ -33,6 +62,7 @@ package struct AgentQueuedDraft: Codable, Equatable {
 package struct AgentQueuedComposerTurn: Equatable {
     package let id: UUID
     package let displayText: String
+    package let attachments: [AgentFileAttachment]
     package let tags: [AgentTaggedFileAttachment]
     package let workflow: AgentWorkflowDefinition?
     package let workflowGeneration: UInt64
@@ -43,9 +73,10 @@ package struct AgentQueuedComposerTurn: Equatable {
         return AgentQueuedDraft(text: draft, tags: tags, workflow: workflow).reviewText(selecting: canRestore ? workflow?.id : nil)
     }
 
-    package init(displayText: String, tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64) {
+    package init(displayText: String, attachments: [AgentFileAttachment] = [], tags: [AgentTaggedFileAttachment], workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64) {
         id = UUID()
         self.displayText = displayText
+        self.attachments = attachments
         self.tags = tags
         self.workflow = workflow
         self.workflowGeneration = workflowGeneration
@@ -90,7 +121,7 @@ package struct AgentRunPendingInstruction: Equatable, ExpressibleByStringLiteral
     }
 
     package var followUpAttachments: [AgentFileAttachment] {
-        acpManagedContext?.segments.flatMap(\.attachments) ?? []
+        queuedTurn?.attachments ?? acpManagedContext?.segments.flatMap(\.attachments) ?? []
     }
 
     package var followUpTags: [AgentTaggedFileAttachment] {

@@ -2487,8 +2487,18 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 state.active?.phase = .parked
                 session.selfCompactState = state
                 let noteID = try XCTUnwrap(state.parkedNote?.dispatchID)
+                let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let url = root.appendingPathComponent("\(UUID()).txt")
+                try Data("attached".utf8).write(to: url)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let file = AgentFileAttachment(source: .localFile(path: url.path), title: url.lastPathComponent, kind: .text)
+                session.pendingFileAttachments = [file]
                 XCTAssertEqual(vm.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: "pending local work"), .queued)
                 let turn = try XCTUnwrap(session.pendingInstructions.first?.queuedTurn)
+                XCTAssertEqual(turn.attachments, [file])
+                XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+                XCTAssertFalse(session.items.contains { $0.id == turn.id })
 
                 fixture.scheduler.complete(1, stopReason: "end_turn")
                 if cancelBeforeWrite {
@@ -2498,6 +2508,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 } else {
                     let prompt = try await fixture.scheduler.waitForPrompt(2)
                     XCTAssertTrue(prompt.text.contains("pending local work"))
+                    XCTAssertTrue(prompt.text.contains(url.lastPathComponent))
                     XCTAssertTrue(prompt.text.contains(note))
                 }
                 await vm.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted)
@@ -2505,7 +2516,11 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 if cancelBeforeWrite {
                     XCTAssertEqual(session.selfCompactState.parkedNote?.dispatchID, noteID)
                 }
-                XCTAssertEqual(session.items.contains { $0.id == turn.id }, !cancelBeforeWrite)
+                XCTAssertEqual(session.pendingFileAttachments, cancelBeforeWrite ? [file] : [])
+                if cancelBeforeWrite {
+                    XCTAssertEqual(try Data(contentsOf: url), Data("attached".utf8))
+                }
+                XCTAssertEqual(session.items.first { $0.id == turn.id }?.attachments.map(\.id), cancelBeforeWrite ? nil : [file.id])
                 XCTAssertEqual(session.draftText, cancelBeforeWrite ? "pending local work" : "")
                 XCTAssertTrue(session.pendingInstructions.isEmpty)
                 XCTAssertFalse(session.mcpFollowUpRunPending)

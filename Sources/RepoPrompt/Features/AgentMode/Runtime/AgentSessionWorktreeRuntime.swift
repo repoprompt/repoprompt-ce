@@ -312,7 +312,9 @@ final class AgentSessionWorktreeRuntime {
             if ownsOrigin() { presentation?.gateChanged(session) }
         }
         func requireCurrent() throws {
-            guard command.isCurrent, resources.isCurrent(), session.worktreeBindings == previousBindings else {
+            guard command.isCurrent, resources.isCurrent(), session.worktreeBindings == previousBindings,
+                  session.composerState.dispatchingFiles.isEmpty, !scope.attachments.hasUnsettledFiles(for: session)
+            else {
                 throw TransitionError.stale
             }
         }

@@ -404,6 +404,83 @@ package struct AgentSessionAttachmentStore {
         AgentSessionAttachmentStore(agentSessionsFolder: agentSessionsFolder).removeSessionFolder(sessionID: sessionID)
     }
 
+    /// The intake directory is shared across workspaces. Keep only managed basenames
+    /// beside the copies so a sweep needs neither workspace discovery nor hydration.
+    private static let queuePrefix = ".queued-"
+
+    // The session filename includes its UUID, but different stores can contain the same session.
+    package static func queuedFileMarker(for sessionURL: URL, temporaryRoot: URL) -> URL {
+        let folder = sessionURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let owner = folder.appendingPathComponent(sessionURL.lastPathComponent).path
+        return temporaryRoot.appendingPathComponent(queuePrefix + DomainContentDigest.sha256(Data(owner.utf8)))
+    }
+
+    package static func removeQueuedFileProtection(
+        sessionURL: URL,
+        temporaryRoot: URL = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+    ) {
+        let marker = queuedFileMarker(for: sessionURL, temporaryRoot: temporaryRoot)
+        // Never recursively remove a directory substituted for a marker.
+        _ = unlink(marker.path)
+    }
+
+    package static func commitQueuedFiles(
+        _ attachments: [AgentFileAttachment], sessionURL: URL,
+        temporaryRoot: URL = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory),
+        commit: () throws -> Void
+    ) throws {
+        let marker = queuedFileMarker(for: sessionURL, temporaryRoot: temporaryRoot)
+        let names = Set(attachments.compactMap { attachment -> String? in
+            guard case let .localFile(path) = attachment.source else { return nil }
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard url.deletingLastPathComponent().path == temporaryRoot.standardizedFileURL.path else { return nil }
+            return url.lastPathComponent
+        })
+        let exists = FileManager.default.fileExists(atPath: marker.path)
+        guard !names.isEmpty else {
+            try commit()
+            if exists { _ = unlink(marker.path) }
+            return
+        }
+        guard FileManager.default.fileExists(atPath: temporaryRoot.path) else {
+            // The OS already purged the intake directory. Hydration reports missing copies.
+            return try commit()
+        }
+        // An unreadable marker already prevents sweeping. Repair it only after
+        // the replacement commits, so failure cannot uncover the previous draft.
+        guard let previous = exists ? (try? queuedNames(at: marker)) : Set<String>() else {
+            try commit()
+            try? JSONEncoder().encode(names).write(to: marker, options: .atomic)
+            return
+        }
+        let protected = previous.union(names)
+        // A failed or interrupted replacement must leave the old snapshot protected.
+        if protected != previous {
+            try JSONEncoder().encode(protected).write(to: marker, options: .atomic)
+        }
+        do {
+            try commit()
+        } catch {
+            if previous.isEmpty {
+                _ = unlink(marker.path)
+            } else if protected != previous {
+                try? JSONEncoder().encode(previous).write(to: marker, options: .atomic)
+            }
+            throw error
+        }
+        if protected != names {
+            // The transcript is already committed. A stale superset is safe until the next save.
+            try? JSONEncoder().encode(names).write(to: marker, options: .atomic)
+        }
+    }
+
+    private static func queuedNames(at marker: URL) throws -> Set<String> {
+        guard try marker.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return try JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: marker))
+    }
+
     /// Removes session folders whose `AgentSession-<id>.json` no longer exists, and temporary copies
     /// older than `temporaryFileMaxAge` that are not pending in any draft.
     package static func sweep(
@@ -447,10 +524,19 @@ package struct AgentSessionAttachmentStore {
             let fileKeys: [URLResourceKey] = [.isRegularFileKey, .contentModificationDateKey, .addedToDirectoryDateKey]
             let entries = (try? fileManager.contentsOfDirectory(
                 at: temporaryRoot,
-                includingPropertiesForKeys: fileKeys,
-                options: [.skipsHiddenFiles]
+                includingPropertiesForKeys: fileKeys + [.isHiddenKey]
             )) ?? []
+            var queued = Set<String>()
+            for marker in entries where marker.lastPathComponent.hasPrefix(queuePrefix) {
+                guard let names = try? queuedNames(at: marker) else {
+                    // Missing evidence cannot authorize deletion.
+                    return SweepResult(removedSessionFolders: removedFolders, removedTemporaryFiles: [])
+                }
+                queued.formUnion(names)
+            }
             for entry in entries {
+                guard !queued.contains(entry.lastPathComponent),
+                      (try? entry.resourceValues(forKeys: [.isHiddenKey]).isHidden) == false else { continue }
                 let path = temporaryRoot.appendingPathComponent(entry.lastPathComponent).path
                 guard !protected.contains(path) else { continue }
                 let values = try? entry.resourceValues(forKeys: Set(fileKeys))

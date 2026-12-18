@@ -78,6 +78,7 @@ extension AgentModeViewModel {
     /// committed .cancelled run must not count as live forever.
     private func providerSwitchSourceIsSettled(_ session: TabSession) -> Bool {
         !session.runState.isActive && session.agentTask == nil && !session.terminalCommitInProgress && session.activeRunOwnership == nil
+            && session.composerState.dispatchingFiles.isEmpty && !runtimeSessionStore.attachments.hasUnsettledFiles(for: session)
     }
 
     enum ProviderSwitchDeadline: Hashable {

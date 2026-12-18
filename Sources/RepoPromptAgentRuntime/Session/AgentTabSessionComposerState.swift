@@ -40,7 +40,12 @@ package struct AgentTabSessionComposerState {
     package var userWorkflowSelectionMutationGeneration: UInt64 = 0
 
     /// Pending image and tagged-file attachments for the next user turn.
-    package var pendingFileAttachments: [AgentFileAttachment] = []
+    package var pendingFileAttachments: [AgentFileAttachment] = [] {
+        didSet {
+            if pendingFileAttachments != oldValue { updateRecoveredDraft() }
+        }
+    }
+
     package var attachmentNotice: (id: UUID, message: String, generation: UInt64)?
     package var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = [] {
         didSet {
@@ -52,13 +57,15 @@ package struct AgentTabSessionComposerState {
     /// that was never queued does not opt in to transcript persistence.
     private mutating func updateRecoveredDraft() {
         guard !isRetiring, !recoveredQueue.isEmpty else { return }
-        if draftText.isEmpty, pendingTaggedFileAttachments.isEmpty, selectedWorkflow == nil {
+        if draftText.isEmpty, pendingFileAttachments.isEmpty, pendingTaggedFileAttachments.isEmpty, selectedWorkflow == nil {
             recoveredQueue.removeAll()
         } else {
-            recoveredQueue = [.init(text: draftText, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow)]
+            recoveredQueue = [.init(text: draftText, attachments: pendingFileAttachments, tags: pendingTaggedFileAttachments, workflow: selectedWorkflow)]
         }
     }
 
+    /// The barrier popped this turn but the provider has not yet reserved its files.
+    package var dispatchingFiles: [UUID: [AgentFileAttachment]] = [:]
     package var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
     package var attachmentTurnState: AgentAttachmentTurnState = .idle
     /// `AgentSessions/attachments` of the workspace this turn was sent from, captured when its

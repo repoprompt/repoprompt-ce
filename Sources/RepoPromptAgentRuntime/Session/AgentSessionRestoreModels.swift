@@ -97,6 +97,7 @@ package struct AgentSessionHydrationPayload {
     package let sourceWorkspaceID: UUID
     package let sessionID: UUID
     package let persistedSession: AgentSession
+    package let unavailableQueuedFiles: Set<UUID>
     package let canonicalLiveItems: [AgentChatItem]
     package let transcript: AgentTranscript
     package let builtPresentation: AgentBuiltTranscriptPresentation
@@ -112,6 +113,7 @@ package struct AgentSessionHydrationPayload {
         sourceWorkspaceID: UUID,
         sessionID: UUID,
         persistedSession: AgentSession,
+        unavailableQueuedFiles: Set<UUID> = [],
         canonicalLiveItems: [AgentChatItem],
         transcript: AgentTranscript,
         builtPresentation: AgentBuiltTranscriptPresentation,
@@ -126,6 +128,7 @@ package struct AgentSessionHydrationPayload {
         self.sourceWorkspaceID = sourceWorkspaceID
         self.sessionID = sessionID
         self.persistedSession = persistedSession
+        self.unavailableQueuedFiles = unavailableQueuedFiles
         self.canonicalLiveItems = canonicalLiveItems
         self.transcript = transcript
         self.builtPresentation = builtPresentation

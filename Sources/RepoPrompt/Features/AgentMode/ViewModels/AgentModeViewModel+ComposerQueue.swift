@@ -12,9 +12,9 @@ extension AgentTabSession {
         pendingInstructions.compactMap { instruction in
             guard let turn = instruction.queuedTurn else { return nil }
             return AgentQueuedComposerMessageProps(
-                id: turn.id, displayText: turn.displayText, taggedFileCount: turn.tags.count,
+                id: turn.id, displayText: turn.displayText, attachmentCount: turn.attachments.count, taggedFileCount: turn.tags.count,
                 workflowName: turn.workflow?.displayName, isReserved: terminalCommitInProgress || mcpFollowUpRunPending,
-                canPromoteNow: canPromoteUnreserved
+                canPromoteNow: canPromoteUnreserved && turn.attachments.isEmpty
             )
         }
     }
@@ -39,9 +39,12 @@ extension AgentModeViewModel {
     }
 
     func canQueueComposerMessage(for session: TabSession) -> Bool {
-        guard canEditQueue(session),
-              session.runState == .running || session.runState == .waitingForApproval || session.runState == .waitingForQuestion
-        else { return false }
+        guard canEditQueue(session), session.runState.isActive else { return false }
+        if session.runState == .waitingForUser {
+            guard runtimeSessionStore.linkExecution?.inputRouting(
+                for: session, hasImages: !session.pendingFileAttachments.isEmpty
+            ).composer == .followUp else { return false }
+        }
         if session.selectedAgent == .codexExec {
             return !session.isCodexComputerUseArmed && session.codexControllerFeatureState?.computerUseEnabled != true
                 && !codexCoordinator.isCodexCompactionInFlight(session: session)
@@ -73,9 +76,17 @@ extension AgentModeViewModel {
     @discardableResult
     func enqueueComposerMessage(
         tabID: UUID,
-        rawDraftSnapshot: String? = nil
+        rawDraftSnapshot: String? = nil,
+        onlyForFollowUp: Bool = false
     ) -> QueueComposerMessageResult {
         guard let session = sessions[tabID] else { return .notEligible }
+        let files = session.pendingFileAttachments
+        let taggedFiles = session.pendingTaggedFileAttachments
+        if onlyForFollowUp {
+            guard !files.isEmpty || !taggedFiles.isEmpty || session.pendingInstructions.contains(where: { $0.queuedTurn != nil }),
+                  runtimeSessionStore.linkExecution?.inputRouting(for: session, hasImages: !files.isEmpty).composer == .followUp
+            else { return .notEligible }
+        }
         if session.selectedAgent == .codexExec,
            session.runState.isActive,
            session.codexControllerFeatureState?.computerUseEnabled == true
@@ -85,19 +96,21 @@ extension AgentModeViewModel {
         if session.hasDraftIntake {
             return .refused(message: "Wait for the attachment to finish importing before queueing this message.")
         }
-        guard canQueueComposerMessage(for: session) else { return .notEligible }
+        guard canQueueComposerMessage(for: session) else {
+            return onlyForFollowUp ? .refused(message: "Cannot queue this message right now. Your draft is unchanged.") : .notEligible
+        }
         if let reason = composerSubmitDisabledReason(tabID: tabID, session: session) {
             return .refused(message: reason)
         }
 
         let rawDraft = rawDraftSnapshot ?? draftRuntime.text(for: tabID)
         let trimmedText = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !session.pendingFileAttachments.isEmpty {
+        if !files.isEmpty, session.selectedAgent == .codexExec {
             return .refused(
                 message: "Queued messages can't include file attachments yet. Send them after this turn finishes."
             )
         }
-        guard !trimmedText.isEmpty || !session.pendingTaggedFileAttachments.isEmpty || session.selectedWorkflow != nil else {
+        guard !trimmedText.isEmpty || !files.isEmpty || !taggedFiles.isEmpty || session.selectedWorkflow != nil else {
             return .notEligible
         }
         if let nativeSlash = resolvedNativeSlashCommand(in: trimmedText, session: session) {
@@ -126,11 +139,10 @@ extension AgentModeViewModel {
             workflow: activeWorkflow,
             includeBuiltInCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
         )
-        let taggedFiles = session.pendingTaggedFileAttachments
         let workflowGeneration = session.userWorkflowSelectionMutationGeneration
 
         let turn = AgentQueuedComposerTurn(
-            displayText: trimmedText, tags: taggedFiles, workflow: activeWorkflow, workflowGeneration: workflowGeneration
+            displayText: trimmedText, attachments: files, tags: taggedFiles, workflow: activeWorkflow, workflowGeneration: workflowGeneration
         )
         session.pendingInstructions.append(.init(
             providerText: composedBaseText, localDraftText: rawDraft, stopFence: AgentRunStartStopFence(session: session),
@@ -138,12 +150,17 @@ extension AgentModeViewModel {
         ))
         session.composerState.recoveredQueue.removeAll()
         session.noteAcceptedTaskInput()
-        session.pendingTaggedFileAttachments.removeAll()
-        session.selectedWorkflow = nil
-        if currentTabID == tabID {
-            selectedWorkflow = nil
+        let fileIDs = Set(files.map(\.id))
+        let tagIDs = Set(taggedFiles.map(\.id))
+        session.pendingFileAttachments.removeAll { fileIDs.contains($0.id) }
+        session.pendingTaggedFileAttachments.removeAll { tagIDs.contains($0.id) }
+        if session.userWorkflowSelectionMutationGeneration == workflowGeneration {
+            session.selectedWorkflow = nil
+            if currentTabID == tabID { selectedWorkflow = nil }
         }
-        storeDraftText(for: tabID, "")
+        if sessions[tabID] === session, session.draftText.utf8.elementsEqual(rawDraft.utf8) {
+            storeDraftText(for: tabID, "")
+        }
         publishQueueChange(session)
         return .queued
     }
@@ -158,9 +175,14 @@ extension AgentModeViewModel {
               let turn = session.pendingInstructions[index].queuedTurn else { return false }
         let instruction = session.pendingInstructions.remove(at: index)
         draftRuntime.restoreRejectedSubmission(
-            session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""), attachments: [], taggedFiles: turn.tags,
+            session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""), attachments: turn.attachments, taggedFiles: turn.tags,
             workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration, message: "Returned queued message to the composer"
         )
+        if !turn.attachments.isEmpty, sessions[tabID] === session,
+           instruction.stopFence?.binding == session.persistentSessionBindingIdentity
+        {
+            AgentSessionDraftRuntime.preserveQueuedEditor(session)
+        }
         if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
         publishQueueChange(session)
         return true
@@ -174,6 +196,9 @@ extension AgentModeViewModel {
               instruction.stopFence?.permitsStart(of: session) == true,
               let turn = instruction.queuedTurn, let raw = instruction.localDraftText
         else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+        guard turn.attachments.isEmpty else {
+            return .blocked(message: "Messages with files wait for the current turn to finish.")
+        }
         let attempt = AgentComposerSubmitAttempt(
             id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: raw
         )

@@ -1082,6 +1082,15 @@ final class AgentModeRunService {
         }
     }
 
+    private func preserveRestoredFileQueue(_ session: AgentTabSession) {
+        guard session.pendingInstructions.contains(where: {
+            $0.queuedTurn?.attachments.isEmpty == false && $0.stopFence?.binding == session.persistentSessionBindingIdentity
+        }) else { return }
+        AgentSessionDraftRuntime.preserveQueuedEditor(session)
+        hooks.persistence.scheduleSave(session)
+        hooks.presentation.requestUIRefresh(session, true)
+    }
+
     private func restoreAllQueuedDraftsForExecutionLocationChange(
         tabID: UUID,
         session: AgentTabSession,
@@ -1097,10 +1106,11 @@ final class AgentModeRunService {
             claude.map(\.draftText) + acp.map(\.draftText)
                 + restoreLocalFollowUpInputs(session)
         )
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-        guard !drafts.isEmpty else { return }
-        hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
+        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !drafts.isEmpty {
+            hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
+        }
+        preserveRestoredFileQueue(session)
     }
 
     /// Concatenates all queued Claude steering draft texts and restores them to the composer.
@@ -1163,13 +1173,14 @@ final class AgentModeRunService {
                 )
             }
         }
-        let localPending = restoreLocalFollowUpInputs(session)
+        let localPending = restoreLocalFollowUpInputs(session).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !localPending.isEmpty {
             hooks.queuedWorkRecovery.restoreDraftText(
                 session, localPending.joined(separator: "\n"),
                 "Restored local queued instructions after Stop", .prependAlways
             )
         }
+        preserveRestoredFileQueue(session)
         session.pendingInstructions.removeAll()
         session.pendingNonCodexUserInputTokenQueue.removeAll()
         session.pendingSupersedingTurnCompletions = 0

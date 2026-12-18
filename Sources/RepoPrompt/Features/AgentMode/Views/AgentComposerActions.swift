@@ -56,13 +56,20 @@ extension AgentComposerActions {
                 if !active { return false }
                 return agentModeVM.prepareRepromptForComposerSend(target: target, text: text)
             },
-            queueMessage: { tabID, rawDraftSnapshot in
-                guard isCurrent(), cursorSession === agentModeVM.sessions[tabID],
-                      !composerUI.hasPendingSubmission(tabID: tabID) else { return .notEligible }
-                guard cursorSession?.persistentSessionBindingIdentity == queueBinding else {
+            queueMessage: { target, rawDraftSnapshot, onlyForFollowUp in
+                let tabID = target.tabID
+                guard isCurrent(), let cursorSession, cursorSession === agentModeVM.sessions[tabID],
+                      !composerUI.hasPendingSubmission(tabID: tabID),
+                      cursorSession.persistentSessionBindingIdentity == queueBinding,
+                      agentModeVM.makeComposerSubmitTarget(tabID: tabID, session: cursorSession) == target,
+                      cursorSession.draftText.utf8.elementsEqual(rawDraftSnapshot.utf8)
+                else {
                     return .refused(message: AgentModeViewModel.staleComposerSubmitTargetMessage)
                 }
-                return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot)
+                if onlyForFollowUp, agentModeVM.repromptOperations[tabID] != nil || agentModeVM.repromptUIStore.recoveries[tabID] != nil {
+                    return .notEligible
+                }
+                return agentModeVM.enqueueComposerMessage(tabID: tabID, rawDraftSnapshot: rawDraftSnapshot, onlyForFollowUp: onlyForFollowUp)
             },
             cancelQueuedMessage: { tabID, id in
                 guard isCurrent() else { return false }

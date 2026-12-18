@@ -48,7 +48,7 @@ package final class AgentSessionRunContinuationRuntime {
                     guard let owner = scope else { return }
                     let originalMembership = owner.membership(of: session)
                     let launch = prepareSessionLaunch(session)
-                    enqueue(owner: owner, session: session) { [self] in
+                    enqueue(owner: owner, session: session, turn: instruction.queuedTurn) { [self] in
                         guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
                         await performFollowUp(session: session, instruction: instruction, launch: launch)
                     }
@@ -80,11 +80,16 @@ package final class AgentSessionRunContinuationRuntime {
     }
 
     @discardableResult
-    private func enqueue(owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession, operation: @escaping () async -> Void) -> Task<Void, Never> {
+    private func enqueue(
+        owner: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
+        turn: AgentQueuedComposerTurn? = nil, operation: @escaping () async -> Void
+    ) -> Task<Void, Never> {
+        if let turn, !turn.attachments.isEmpty { session.composerState.dispatchingFiles[turn.id] = turn.attachments }
         let identity = ObjectIdentifier(session)
         let id = UUID()
         let task = Task { [self, owner] in
             defer {
+                if let turn { session.composerState.dispatchingFiles[turn.id] = nil }
                 pendingStarts[identity]?.removeValue(forKey: id)
                 if pendingStarts[identity]?.isEmpty == true { pendingStarts.removeValue(forKey: identity) }
                 owner.noteSettlementChanged()
@@ -358,7 +363,7 @@ package final class AgentSessionRunContinuationRuntime {
         guard let owner = scope else { return }
         let instruction = instruction.retainingStopFence(instruction.stopFence ?? AgentRunStartStopFence(session: session))
         let originalMembership = owner.membership(of: session)
-        await enqueue(owner: owner, session: session) { [self] in
+        await enqueue(owner: owner, session: session, turn: instruction.queuedTurn) { [self] in
             guard instruction.queuedTurn == nil || originalMembership?.isCurrent == true else { return }
             await performFollowUp(session: session, instruction: instruction, launch: launch)
         }.value
@@ -426,22 +431,41 @@ package final class AgentSessionRunContinuationRuntime {
                 owner.appHooks.onObservedMCPStateChange(session)
                 return
             }
+            if owner.drafts.recoverFileQueue(session, head: instruction, message: reason ?? "Restored queued messages that could not start") {
+                owner.appHooks.onObservedMCPStateChange(session)
+                return
+            }
             owner.drafts.restoreRejectedSubmission(
                 session: session, draftText: turn.restorationText(for: session, draft: instruction.localDraftText ?? ""),
-                attachments: [], taggedFiles: turn.tags,
+                attachments: turn.attachments, taggedFiles: turn.tags,
                 workflow: turn.workflow, workflowMutationGeneration: turn.workflowGeneration,
                 message: reason ?? "Restored a queued message that could not start"
             )
             owner.appHooks.onObservedMCPStateChange(session)
         }
+        defer { session.composerState.dispatchingFiles[turn.id] = nil }
+        if !turn.attachments.isEmpty {
+            guard session.selectedAgent.usesClaudeNativeRuntime || session.selectedAgent.acpProviderID != nil else {
+                recover("This provider cannot start the queued file turn.")
+                return
+            }
+            session.composerState.dispatchingFiles[turn.id] = turn.attachments
+            let missing = await Task.detached(priority: .userInitiated) { [files = turn.attachments] in
+                AgentQueuedDraft.unavailableFiles(files)
+            }.value
+            guard missing.isEmpty else {
+                recover("A queued file is unavailable. Review your attachments before sending.")
+                return
+            }
+        }
         guard let launch, !Task.isCancelled, !owner.isRetiring, isCurrent(), fence.permitsStart(of: session),
-              !session.runState.isActive, !session.isComposerSubmissionInFlight
+              !session.runState.isActive, !session.isComposerSubmissionInFlight, session.pendingHandoff.providerSwitchDelivery == nil
         else {
             recover()
             return
         }
         let row = AgentChatItem(
-            id: turn.id, kind: .user, text: turn.displayText, taggedFileAttachments: turn.tags,
+            id: turn.id, kind: .user, text: turn.displayText, attachments: turn.attachments, taggedFileAttachments: turn.tags,
             sequenceIndex: session.nextSequenceIndex, workflow: turn.workflow
         )
         let rollback = owner.turnTiming.recordAgentTurnUserAnchor(for: session, userItem: row)
@@ -450,7 +474,15 @@ package final class AgentSessionRunContinuationRuntime {
         let outcome = AgentRunStartOutcomeRecorder(allowsStartup: {
             !Task.isCancelled && !owner.isRetiring && isCurrent() && fence.permitsStart(of: session)
         })
+        var settleFiles: ((Bool) -> Void)?
+        if !turn.attachments.isEmpty {
+            outcome.onQueuedFileReservation = { id in
+                settleFiles = owner.appHooks.protectQueuedFiles(session, id)
+                session.composerState.dispatchingFiles[turn.id] = nil
+            }
+        }
         func settleRow(sent: Bool, reason: String? = nil, producerInstalled: Bool) {
+            defer { settleFiles?(sent) }
             guard isCurrent() else { return }
             session.settleLocalComposerOrigin(candidate, disposition: sent ? .retained : .rolledBack)
             guard !sent else { return }
@@ -472,16 +504,20 @@ package final class AgentSessionRunContinuationRuntime {
             outcome.acpInitialDelivery = .init { sent in
                 settleRow(sent: sent, producerInstalled: true)
             }
+        } else if session.selectedAgent.usesClaudeNativeRuntime {
+            outcome.queuedClaudeDelivery = { sent in
+                settleRow(sent: sent, producerInstalled: true)
+            }
         }
         if outcome.allowsStartup() { await launch.start(session, instruction, outcome) }
-        guard isCurrent() else { return }
-        if outcome.acpInitialDelivery?.installed != true {
+        if outcome.acpInitialDelivery?.installed != true, !outcome.queuedClaudeDeliveryInstalled {
             if case let .startFailed(reason) = outcome.outcome {
                 settleRow(sent: false, reason: reason, producerInstalled: false)
                 return
             }
             settleRow(sent: true, producerInstalled: false)
         }
+        guard isCurrent() else { return }
         session.isDirty = true
         owner.presentation.bindingChanged(session)
         owner.persistence.scheduleSave(for: session)

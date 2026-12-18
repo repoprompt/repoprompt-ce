@@ -88,7 +88,9 @@ package extension AgentTabSession {
             // Recovered queue entries belong to the outgoing saved session. A plain tab draft
             // without that recovery metadata remains owned by the tab.
             var editor = composerState
+            let outgoing = Set(editor.recoveredQueue.flatMap(\.attachments).map(\.id))
             editor.recoveredQueue.removeAll()
+            editor.pendingFileAttachments.removeAll { outgoing.contains($0.id) }
             editor.draftText = ""
             editor.pendingTaggedFileAttachments.removeAll()
             editor.selectedWorkflow = nil

@@ -4799,6 +4799,88 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         #endif
     }
 
+    func testQueuedClaudeFileSettlesAtNativeSendBoundary() async throws {
+        #if DEBUG
+            enum Delivery: CaseIterable { case routeRefusal, rejected, cancelled, sent, uncertain }
+            for delivery in Delivery.allCases {
+                let controller = MonitorFakeNativeController()
+                await controller.setFinishEventsAfterSend(true)
+                await controller.setRejectBeforeWrite(delivery == .rejected || delivery == .cancelled)
+                await controller.setFailSendAfterRecord(delivery == .uncertain)
+                if delivery == .cancelled {
+                    await controller.setSendSuspension { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+                let policies = MonitorRunPolicyInstallRecorder()
+                let fixture = try await makeFixture(
+                    agent: .claudeCode, claudeController: controller, connectionPolicyInstaller: policies.installer
+                )
+                let vm = fixture.viewModel
+                let session = fixture.session
+                let endpoint = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
+                let clientName = try XCTUnwrap(AgentProviderKind.claudeCode.mcpClientNameHint)
+                addTeardownBlock { @MainActor in
+                    await vm.cancelAgentRun(tabID: fixture.tabID)
+                    for runID in Set(policies.installedRunIDs) {
+                        await ServerNetworkManager.shared.revokeClientConnectionPolicy(
+                            for: clientName, windowID: endpoint.windowID, runID: runID
+                        )
+                    }
+                }
+                if delivery == .routeRefusal {
+                    fixture.inventory.publish(revision: 1, targetCount: 1)
+                    vm.test_claudeCoordinator.test_setProviderInputRouteWaitBudget(perWaitSeconds: 0.01, totalSeconds: 0.02)
+                    vm.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in nil }
+                    vm.test_agentSessionLinkAwaitAuthoritativeRunCatalogRouteToken = { _, _, _, _ in nil }
+                }
+                let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                let url = root.appendingPathComponent("\(UUID()).txt")
+                try Data("queued".utf8).write(to: url)
+                defer { try? FileManager.default.removeItem(at: url) }
+                let file = AgentFileAttachment(source: .localFile(path: url.path), kind: .text)
+                let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ClaudeQueue-\(UUID())")
+                try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: workspace) }
+                let tag = AgentTaggedFileAttachment(relativePath: "Feature.swift", displayName: "Feature.swift")
+                try Data("// queued source".utf8).write(to: workspace.appendingPathComponent(tag.relativePath))
+                let prompt = fixture.workspaceManager.promptViewModel
+                vm.promptManager = prompt
+                _ = try await prompt.workspaceFileContextStore.loadRoot(path: workspace.path)
+                let turn = AgentQueuedComposerTurn(displayText: "inspect", attachments: [file], tags: [tag], workflow: nil, workflowGeneration: 0)
+                session.runState = .completed
+                session.mcpFollowUpRunPending = true
+                vm.storeDraftText(for: fixture.tabID, "newer")
+                await vm.startFollowUpRun(for: session, instruction: .init(
+                    providerText: "inspect", localDraftText: "inspect", stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
+                ))
+                await session.agentTask?.value
+                let delivered = delivery == .sent || delivery == .uncertain
+                let sends = await controller.sentCount
+                XCTAssertEqual(sends, delivered ? 1 : 0, "\(delivery)")
+                let refused = await controller.rejectedSendCount
+                XCTAssertEqual(refused, delivery == .rejected || delivery == .cancelled ? 1 : 0, "\(delivery)")
+                XCTAssertEqual(session.items.count(where: { $0.id == turn.id }), delivered ? 1 : 0, "\(delivery)")
+                XCTAssertEqual(session.pendingFileAttachments, delivered ? [] : [file], "\(delivery)")
+                XCTAssertEqual(session.pendingTaggedFileAttachments, delivered ? [] : [tag], "\(delivery)")
+                if delivered {
+                    XCTAssertEqual(session.items.first { $0.id == turn.id }?.taggedFileAttachments, [tag], "\(delivery)")
+                }
+                XCTAssertEqual(session.draftText, delivered ? "newer" : "inspect\nnewer", "\(delivery)")
+                XCTAssertFalse(vm.attachmentRuntime.hasUnsettledFiles(for: session))
+                XCTAssertFalse(session.mcpFollowUpRunPending)
+                if !delivered {
+                    XCTAssertEqual(try Data(contentsOf: url), Data("queued".utf8))
+                    XCTAssertFalse(session.pendingTurnRuntimeAnchors.contains { $0.userItemID == turn.id })
+                }
+                if delivery == .routeRefusal {
+                    XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("[route:unavailable]") })
+                }
+            }
+        #else
+            throw XCTSkip("Catalog route seams require DEBUG helpers.")
+        #endif
+    }
+
     func testClaudeNativeRouteRefusalWithoutSubmissionRowPreservesUnansweredHistory() async throws {
         #if DEBUG
             let controller = MonitorFakeNativeController()
@@ -5668,6 +5750,7 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
     private(set) var inputBoundaryCalls: [String] = []
     private var immediateReplyDuringSend = false
     private var rejectBeforeWrite = false
+    private(set) var rejectedSendCount = 0
     private var cooperativeSteeringSupported = false
 
     func setSupportsCooperativeSteering(_ enabled: Bool) {
@@ -5821,7 +5904,9 @@ actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingC
             throw NativeAgentRuntimeControllerError.cooperativeSteeringUnsupported
         }
         if rejectBeforeWrite {
+            rejectedSendCount += 1
             await sendSuspension?()
+            if Task.isCancelled { throw NativeAgentRuntimeControllerError.cancelledBeforeWrite }
             throw NativeAgentRuntimeControllerError.configurationNotCurrent
         }
         inputBoundaryCalls.append(delivery == .cooperativeNext ? "send:cooperative" : "send")

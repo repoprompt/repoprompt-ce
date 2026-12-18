@@ -2513,6 +2513,36 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         }
     }
 
+    func testQueuedReceiptAfterTerminalLeavesSuccessorReservationIntact() async throws {
+        for sent in [false, true] {
+            let vm = makeViewModel()
+            let root = workspaceDirectory.appendingPathComponent("attachments")
+            vm.sessionAttachmentsRootOverride = { root }
+            let session = vm.session(for: UUID())
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let runtime = vm.attachmentRuntime
+            let url = try writeTemporaryImage()
+            let file = AgentFileAttachment(source: .localFile(path: url.path))
+            session.appendItem(.user("look", attachments: [file]))
+            let id = try XCTUnwrap(runtime.reserveAttachmentsForTurn([file], session: session))
+            let settle = try XCTUnwrap(runtime.protectQueuedFiles(session, reservationID: id))
+            let next = AgentFileAttachment(source: .localFile(path: "/other.png"))
+            session.attachmentsPendingProviderConsumptionCleanup = [file, next]
+            runtime.finalizeAttachmentsForTurn(for: session, reservationID: id, disposition: .deleteFiles)
+            XCTAssertTrue(runtime.sweepProtection.temporaryPaths.contains(url.path))
+            let successor = try XCTUnwrap(runtime.reserveAttachmentsForTurn([next], session: session))
+            settle(sent)
+            await runtime.waitForRetention()
+            XCTAssertEqual(session.attachmentsPendingProviderConsumptionCleanup, [next])
+            guard case let .reserved(current, files) = session.attachmentTurnState else { return XCTFail("Lost successor") }
+            XCTAssertEqual(current, successor)
+            XCTAssertEqual(files, [next])
+            XCTAssertEqual(FileManager.default.fileExists(atPath: url.path), !sent)
+            XCTAssertFalse(runtime.hasUnsettledFiles(for: session))
+            XCTAssertEqual(session.items.last?.attachments.first?.source == file.source, !sent)
+        }
+    }
+
     func testFinishedTurnMovesImagesIntoSessionStorageAndRewritesUserRow() async throws {
         let viewModel = makeViewModel()
         let attachmentsRoot = workspaceDirectory

@@ -401,7 +401,10 @@ package extension AgentSessionDataService {
         #endif
         try ensureSessionWriteAllowed(session.id, fileURL: fileURL)
         let sessionID = session.id
-        let receipt = try await diskWriter.enqueueAndWait(data: encodedData, url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair) {
+        let receipt = try await diskWriter.enqueueAndWait(
+            data: encodedData, url: fileURL, protectsSubscriptionBinding: true, location: location, isLoadRepair: isLoadRepair,
+            queuedFiles: session.pendingComposerQueueRecovery?.flatMap(\.attachments) ?? []
+        ) {
             try location?.validateAgent(sessionID)
             if let repairSource, try Data(contentsOf: fileURL, options: .mappedIfSafe) != repairSource {
                 throw WorkspaceSessionLocation.Failure.unavailable

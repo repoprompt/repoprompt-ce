@@ -134,9 +134,22 @@ final class AppDeepLinkRouter {
             guard let window = self.windowStatesManager.allWindows.first(where: {
                 $0.windowID == route.windowID && !$0.isClosing
             }), window.promptManager.activeComposeTabID == route.tabID else { return }
-            NSApp?.activate(ignoringOtherApps: true)
-            window.focusWindowIfPossible()
+            let background = MCPBackgroundModeCoordinator.shared
+            Self.revealLoadedSession(
+                minimized: window.nsWindow?.isMiniaturized == true,
+                backgrounded: background.backgroundedWindowID == window.windowID,
+                deminiaturize: { window.nsWindow?.deminiaturize(nil) },
+                restore: background.restore, focus: window.focusWindowIfPossible
+            )
         })
+    }
+
+    static func revealLoadedSession(
+        minimized: Bool, backgrounded: Bool,
+        deminiaturize: () -> Void, restore: () -> Void, focus: () -> Void
+    ) {
+        if minimized { deminiaturize() }
+        if backgrounded { restore() } else { focus() }
     }
 
     static func routeLoadedAgentSession(

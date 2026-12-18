@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptVCS
 import XCTest
 
@@ -862,6 +863,28 @@ private actor Issue863TestAsyncGate {
 }
 
 final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
+    func testSessionWriterRepairsAndReleasesQueuedFileProtection() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        var session = fixture.session(name: "Queued")
+        let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("\(UUID()).txt")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("contents".utf8).write(to: file)
+        let attachment = AgentFileAttachment(source: .localFile(path: file.path), kind: .text)
+        session.pendingComposerQueueRecovery = [.init(text: "later", attachments: [attachment], tags: [], workflow: nil)]
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let marker = AgentSessionAttachmentStore.queuedFileMarker(for: url, temporaryRoot: root)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: marker)), [file.lastPathComponent])
+        try Data("invalid".utf8).write(to: marker, options: .atomic)
+        _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: marker)), [file.lastPathComponent])
+        try await fixture.service.deleteAgentSession(id: session.id, for: fixture.workspace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testDelayedFlushCannotOverwriteReassignedWorkspaceIndex() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }

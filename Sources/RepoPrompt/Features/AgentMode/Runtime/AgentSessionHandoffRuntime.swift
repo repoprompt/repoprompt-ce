@@ -516,6 +516,9 @@ final class AgentSessionHandoffRuntime {
         // Every integrity guard is evaluated before any source-liveness classification, so a
         // force can never run its quiesce while a protected state holds.
         // A worktree relocation mutates bindings, not provider state; it stays uninterruptible.
+        if !session.composerState.dispatchingFiles.isEmpty || scope.attachments.hasUnsettledFiles(for: session) {
+            return .hard(AgentSessionLinkSendFailure.targetBusy.message)
+        }
         if session.pendingSelfWorktreeRelocation != nil {
             return .hard("changing_execution_location")
         }

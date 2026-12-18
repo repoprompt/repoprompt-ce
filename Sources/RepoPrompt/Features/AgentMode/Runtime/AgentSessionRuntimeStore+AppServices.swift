@@ -89,6 +89,9 @@ extension AgentSessionRuntimeStore.Scope {
         appHooks.providerSwitchBlocksSave = { [weak resolved] session in
             resolved?.handoff.providerSwitchBlocksSave(for: session) == true
         }
+        appHooks.protectQueuedFiles = { [weak resolved] session, id in
+            resolved?.attachments.protectQueuedFiles(session, reservationID: id)
+        }
         appHooks.pendingAttachmentSweepProtection = { [weak resolved] in
             resolved?.attachments.sweepProtection ?? ([], [])
         }

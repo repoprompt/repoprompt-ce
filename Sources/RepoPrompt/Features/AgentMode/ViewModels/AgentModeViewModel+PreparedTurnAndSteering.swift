@@ -514,6 +514,11 @@ extension AgentModeViewModel {
         if AgentSessionAttachmentRuntime.refusesFiles(attachmentsToSend, for: session, links: canonicalHost?.scope.linkExecution ?? linkExecutionRuntime) {
             return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
         }
+        if !canonicalLocalDispatch, !taggedFilesToSend.isEmpty,
+           (canonicalHost?.scope.linkExecution ?? linkExecutionRuntime).inputRouting(for: session, hasImages: !attachmentsToSend.isEmpty).composer == .followUp
+        {
+            return .blocked(message: AgentSessionAttachmentRuntime.activeSendRefusalMessage)
+        }
         // Original attachments remain on the row and in every recovery snapshot. Only the
         // provider-facing list is consumed: prepared bytes must not be read a second time.
         let providerTaggedFiles = preparedTaggedInput == nil ? taggedFilesToSend : []

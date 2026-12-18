@@ -25,6 +25,47 @@ package final class AgentSessionDraftRuntime {
         return true
     }
 
+    /// Save the merged editor only when it contains input returned from the queue.
+    package static func preserveQueuedEditor(_ session: AgentTabSession) {
+        session.composerState.recoveredQueue = [
+            .init(
+                text: session.draftText,
+                attachments: session.pendingFileAttachments,
+                tags: session.pendingTaggedFileAttachments,
+                workflow: session.selectedWorkflow
+            )
+        ]
+        session.isDirty = true
+    }
+
+    /// A rejected start has no subsequent terminal event to drain its siblings.
+    @discardableResult
+    package func recoverFileQueue(_ session: AgentTabSession, head: AgentRunPendingInstruction? = nil, message: String) -> Bool {
+        guard let scope, !scope.isRetiring, let membership = scope.membership(of: session) else { return false }
+        let binding = session.persistentSessionBindingIdentity
+        let pending = session.pendingInstructions.filter { $0.queuedTurn != nil && $0.stopFence?.binding == binding }
+        let entries = (head.map { [$0] } ?? []) + pending
+        let turns = entries.compactMap(\.queuedTurn)
+        guard turns.contains(where: { !$0.attachments.isEmpty || !$0.tags.isEmpty }) else { return false }
+        let ids = Set(pending.compactMap { $0.queuedTurn?.id })
+        session.pendingInstructions.removeAll { $0.queuedTurn.map { ids.contains($0.id) } == true }
+        let single = turns.count == 1 ? turns.first : nil
+        let text = entries.compactMap { instruction -> String? in
+            guard let draft = AgentQueuedDraft(instruction) else { return nil }
+            return single?.restorationText(for: session, draft: draft.text) ?? draft.reviewText(selecting: nil)
+        }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n")
+        restoreRejectedSubmission(
+            session: session, draftText: text, attachments: turns.flatMap(\.attachments), taggedFiles: turns.flatMap(\.tags),
+            workflow: single?.workflow, workflowMutationGeneration: single?.workflowGeneration, message: message
+        )
+        if membership.isCurrent, session.persistentSessionBindingIdentity == binding {
+            Self.preserveQueuedEditor(session)
+            scope.persistence.scheduleSave(for: session)
+            scope.presentation.requestUIRefresh(for: session, urgent: true)
+        }
+        return true
+    }
+
     package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
         .init(
             restoreDraftText: { [self] session, text, message, strategy in
@@ -52,12 +93,12 @@ package final class AgentSessionDraftRuntime {
             $0.stopFence == nil || $0.stopFence?.binding == session.persistentSessionBindingIdentity
         }
         let turns = pending.compactMap(\.queuedTurn)
-        let segments = pending.flatMap(\.localACPSegments)
+        let files = pending.flatMap { $0.queuedTurn?.attachments ?? $0.localACPSegments.flatMap(\.attachments) }
         let tagged = pending.flatMap { instruction in
             instruction.queuedTurn?.tags ?? instruction.localACPSegments.flatMap(\.taggedFileAttachments)
         }
         if restoreAttachments(
-            session: session, attachments: segments.flatMap(\.attachments), taggedFiles: tagged
+            session: session, attachments: files, taggedFiles: tagged
         ) || !turns.isEmpty {
             session.isDirty = true
         }
@@ -191,7 +232,7 @@ package final class AgentSessionDraftRuntime {
                 rejectedDraftText: operation.rejectedDraftText,
                 draftTextBeforeRestoration: operation.draftTextBeforeRestoration,
                 composedDraftText: operation.composedDraftText,
-                fragments: ledger.append(tabID: tabID, text: operation.rejectedDraftText)
+                fragments: operation.rejectedDraftText.isEmpty ? [] : ledger.append(tabID: tabID, text: operation.rejectedDraftText)
             )
         }
         write(tabID: tabID, text: restoredText)

@@ -395,6 +395,48 @@ final class AgentSessionAttachmentStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.sessionFolderURL(sessionID: kept).path))
     }
 
+    func testPersistedQueueSurvivesSweepBeforeHydrationAndReleasesRemovedCopies() throws {
+        let sessionID = UUID()
+        let session = agentSessionsFolder.appendingPathComponent("AgentSession-\(sessionID).json")
+        let copy = temporaryRoot.appendingPathComponent("queued.txt")
+        let other = temporaryRoot.appendingPathComponent("unowned.txt")
+        for url in [copy, other] {
+            try Data("contents".utf8).write(to: url)
+        }
+        let file = AgentFileAttachment(source: .localFile(path: copy.path), kind: .text)
+        let replacement = AgentFileAttachment(source: .localFile(path: other.path), kind: .text)
+        try AgentSessionAttachmentStore.commitQueuedFiles([file], sessionURL: session, temporaryRoot: temporaryRoot) {
+            try JSONEncoder().encode([file]).write(to: session, options: .atomic)
+        }
+        XCTAssertThrowsError(try AgentSessionAttachmentStore.commitQueuedFiles(
+            [replacement], sessionURL: session, temporaryRoot: temporaryRoot
+        ) { throw CocoaError(.fileWriteUnknown) })
+        /// A different workspace sweeps the shared intake before the saved session opens.
+        func sweep() -> [String] {
+            AgentSessionAttachmentStore.sweep(
+                agentSessionsFolder: baseURL.appendingPathComponent("Other/AgentSessions"),
+                temporaryRoot: temporaryRoot, protectedSessionIDs: [], protectedTemporaryPaths: [],
+                now: Date().addingTimeInterval(8 * 24 * 60 * 60)
+            ).removedTemporaryFiles
+        }
+        // A different durable owner can save or delete the same UUID before this session hydrates.
+        let sibling = baseURL.appendingPathComponent("Other/AgentSessions").appendingPathComponent(session.lastPathComponent)
+        try FileManager.default.createDirectory(at: sibling.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try AgentSessionAttachmentStore.commitQueuedFiles([], sessionURL: sibling, temporaryRoot: temporaryRoot) {
+            try Data("[]".utf8).write(to: sibling, options: .atomic)
+        }
+        XCTAssertEqual(sweep(), [other.standardizedFileURL.path])
+        try FileManager.default.removeItem(at: sibling)
+        AgentSessionAttachmentStore.removeQueuedFileProtection(sessionURL: sibling, temporaryRoot: temporaryRoot)
+        XCTAssertEqual(sweep(), [])
+        XCTAssertEqual(try JSONDecoder().decode([AgentFileAttachment].self, from: Data(contentsOf: session)), [file])
+        XCTAssertEqual(try Data(contentsOf: copy), Data("contents".utf8))
+        try AgentSessionAttachmentStore.commitQueuedFiles([], sessionURL: session, temporaryRoot: temporaryRoot) {
+            try Data("[]".utf8).write(to: session, options: .atomic)
+        }
+        XCTAssertEqual(sweep(), [copy.standardizedFileURL.path])
+    }
+
     func testSweepRemovesOrphanedFoldersAndStaleUnpendingTemporaryFiles() throws {
         let store = AgentSessionAttachmentStore(agentSessionsFolder: agentSessionsFolder)
         // Files are created now and the sweep runs "eight days later": addedToDirectoryDate cannot

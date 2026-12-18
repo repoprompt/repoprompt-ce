@@ -221,6 +221,7 @@ package final class AgentSessionRuntimeStore {
         package var installSessionStateObservation: (AgentTabSession) -> Void = { _ in }
         package var adoptReadyApprovalPayload: (AgentTabSession) -> Void = { _ in }
         package var providerSwitchBlocksSave: (AgentTabSession) -> Bool = { _ in false }
+        package var protectQueuedFiles: (AgentTabSession, UUID) -> ((Bool) -> Void)? = { _, _ in nil }
         package var pendingAttachmentSweepProtection: () -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) = { ([], []) }
         package var hasPendingAttachmentRetention: () -> Bool = { false }
         package var hasPendingAttachmentRetentionForSession: (AgentTabSession) -> Bool = { _ in false }
@@ -422,6 +423,15 @@ package final class AgentSessionRuntimeStore {
             for session in scope.sessions.values {
                 if let sessionID = session.activeAgentSessionID { sessionIDs.insert(sessionID) }
                 var attachments = session.pendingFileAttachments + session.attachmentsPendingProviderConsumptionCleanup
+                attachments += session.pendingInstructions.flatMap(\.followUpAttachments)
+                attachments += session.composerState.recoveredQueue.flatMap(\.attachments)
+                attachments += session.pendingACPSteeringInstructions.flatMap(\.attachments)
+                attachments += session.pendingClaudeSteeringInstructions.flatMap(\.attachments)
+                if let scheduled = session.scheduledACPFollowUp {
+                    attachments += scheduled.instruction.followUpAttachments
+                    attachments += scheduled.queuedInstructions.flatMap(\.instruction.followUpAttachments)
+                }
+                attachments += session.composerState.dispatchingFiles.values.flatMap(\.self)
                 switch session.attachmentTurnState {
                 case .idle: break
                 case let .reserved(_, turnAttachments), let .consumed(_, turnAttachments):

@@ -718,6 +718,7 @@ package extension AgentSessionDataService {
                 sourceWorkspaceID: request.workspace.id,
                 sessionID: request.sessionID,
                 persistedSession: agentSession,
+                unavailableQueuedFiles: AgentQueuedDraft.unavailableFiles(agentSession.pendingComposerQueueRecovery?.flatMap(\.attachments) ?? []),
                 canonicalLiveItems: canonicalLiveItems,
                 transcript: compactedTranscript,
                 builtPresentation: builtPresentation,
