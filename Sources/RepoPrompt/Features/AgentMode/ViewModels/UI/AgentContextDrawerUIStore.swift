@@ -1,4 +1,3 @@
-import Combine
 import Observation
 import RepoPromptWorkspaceContext
 
@@ -21,11 +20,12 @@ final class AgentContextDrawerPresentationStore {
 }
 
 @MainActor
-final class AgentContextDrawerDetailStore: ObservableObject {
-    @Published var activeTab: AgentContextDrawerUIStore.Tab = .files
-    @Published var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
-    @Published var fileFilterText = ""
-    @Published var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
+@Observable
+final class AgentContextDrawerDetailStore {
+    var activeTab: AgentContextDrawerUIStore.Tab = .files
+    var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
+    var fileFilterText = ""
+    var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
 }
 
 @MainActor

@@ -9,7 +9,7 @@ struct AgentStatusPillsRow: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     @State private var shownButtons = GlobalSettingsStore.shared.shownOptionalToolbarButtons
     let agentModeVM: AgentModeViewModel?
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let computerUse: AgentComputerUseComposerProps
     let computerUseTarget: AgentComposerSubmitTarget?
     let toggleComputerUse: (UUID, ObjectIdentifier) async -> Void

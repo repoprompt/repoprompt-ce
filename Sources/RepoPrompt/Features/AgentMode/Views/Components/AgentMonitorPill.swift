@@ -10,7 +10,7 @@ private let automaticWakePauseMessage = "Automatic wakes are paused in Settings.
 
 struct AgentKeepAlivePill: View {
     let props: AgentKeepAlivePillProps?
-    @ObservedObject private var settings = GlobalSettingsStore.shared
+    private let settings = GlobalSettingsStore.shared
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
     @State private var showPopover = false
     @State private var refused = false
@@ -106,7 +106,7 @@ struct AgentKeepAlivePill: View {
 /// that lists both directions and offers Unlink at either end.
 struct AgentMonitorPill: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     @State private var showPopover = false
 
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
@@ -192,8 +192,8 @@ struct AgentMonitorPill: View {
 // MARK: - Popover
 
 struct AgentMonitorPopoverView: View {
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
-    @ObservedObject private var settings = GlobalSettingsStore.shared
+    let statusPillsUI: AgentStatusPillsUIStore
+    private let settings = GlobalSettingsStore.shared
     private var props: AgentMonitorPillProps {
         statusPillsUI.snapshot.monitor
     }

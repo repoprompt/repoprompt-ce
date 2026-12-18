@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Observation
 import RepoPromptFileSystem
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
@@ -416,26 +417,27 @@ struct AgentWorkspaceRootRow: Identifiable, Equatable {
 }
 
 @MainActor
-final class AgentWorkspaceRootsSidebarStore: ObservableObject {
-    @Published private(set) var rootRows: [AgentWorkspaceRootRow] = []
-    @Published private(set) var workspaceLabel = "No Workspace"
-    @Published private(set) var isExitDisabled = true
-    @Published private(set) var codemapActionRootIDs: Set<UUID> = []
+@Observable
+final class AgentWorkspaceRootsSidebarStore {
+    private(set) var rootRows: [AgentWorkspaceRootRow] = []
+    private(set) var workspaceLabel = "No Workspace"
+    private(set) var isExitDisabled = true
+    private(set) var codemapActionRootIDs: Set<UUID> = []
 
-    private let rootProjections: @MainActor () -> [WorkspaceRootShellProjection]
-    private let rootChanges: AnyPublisher<Void, Never>
-    private let gitContextLookup: @MainActor (String) -> GitWorktreeContextSummary?
-    private let gitContextChanges: AnyPublisher<Void, Never>
-    private let codemapStatusLookup: @MainActor (UUID) -> WorkspaceCodemapRootStatusSnapshot?
-    private let codemapStatusChanges: AnyPublisher<Void, Never>
-    private let setCodemapSuspended: @MainActor (UUID, Bool) async -> Void
-    private let retryCodemapGraphIndex: @MainActor (UUID) async -> Void
-    private let workspaceManager: WorkspaceManagerViewModel
-    let windowID: Int
+    @ObservationIgnored private let rootProjections: @MainActor () -> [WorkspaceRootShellProjection]
+    @ObservationIgnored private let rootChanges: AnyPublisher<Void, Never>
+    @ObservationIgnored private let gitContextLookup: @MainActor (String) -> GitWorktreeContextSummary?
+    @ObservationIgnored private let gitContextChanges: AnyPublisher<Void, Never>
+    @ObservationIgnored private let codemapStatusLookup: @MainActor (UUID) -> WorkspaceCodemapRootStatusSnapshot?
+    @ObservationIgnored private let codemapStatusChanges: AnyPublisher<Void, Never>
+    @ObservationIgnored private let setCodemapSuspended: @MainActor (UUID, Bool) async -> Void
+    @ObservationIgnored private let retryCodemapGraphIndex: @MainActor (UUID) async -> Void
+    @ObservationIgnored private let workspaceManager: WorkspaceManagerViewModel
+    @ObservationIgnored let windowID: Int
 
-    private var cancellables: Set<AnyCancellable> = []
-    private var rootRowsResnapshotTask: Task<Void, Never>?
-    private var workspaceMetadataResnapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var cancellables: Set<AnyCancellable> = []
+    @ObservationIgnored private var rootRowsResnapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var workspaceMetadataResnapshotTask: Task<Void, Never>?
 
     var workspaceManagerForPicker: WorkspaceManagerViewModel {
         workspaceManager

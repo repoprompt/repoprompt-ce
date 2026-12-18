@@ -33,7 +33,7 @@ struct AgentComposerView: View, Equatable {
     var repromptViewModel: AgentModeViewModel?
     var subject = AgentComposerSubject.currentTab
     @ObservedObject var repromptStore = AgentRepromptUIStore()
-    @ObservedObject var pendingSubmissionStore = AgentComposerUIStore()
+    let pendingSubmissionStore: AgentComposerUIStore
 
     @Binding var resetTextFieldTrigger: Bool
     @Binding var composerBottomInset: CGFloat
@@ -72,7 +72,7 @@ struct AgentComposerView: View, Equatable {
         self.repromptViewModel = repromptViewModel
         self.subject = subject
         _repromptStore = ObservedObject(wrappedValue: repromptStore)
-        _pendingSubmissionStore = ObservedObject(wrappedValue: pendingSubmissionStore)
+        self.pendingSubmissionStore = pendingSubmissionStore
         _resetTextFieldTrigger = resetTextFieldTrigger
         _composerBottomInset = composerBottomInset
         _transcriptBottomClearance = transcriptBottomClearance
@@ -108,11 +108,11 @@ struct AgentComposerView: View, Equatable {
 
     /// Answering a card hands focus on: to the next pending card, or back to the composer. Both
     /// are polite, so resolving a card never pulls focus from something else the user moved to.
-    func handlePendingInteractionChange(_ snapshot: AgentRunInteractionUISnapshot) {
+    func handlePendingInteractionChange(_ focusState: AgentRunInteractionUIStore.PendingInteractionFocusState) {
         let previous = lastPendingInteractions
-        let keys = snapshot.pendingInteractionFocusKeys
-        lastPendingInteractions = (snapshot.currentTabID, keys)
-        guard previous.tabID == snapshot.currentTabID, let tabID = snapshot.currentTabID, tabID == currentTabID,
+        let keys = focusState.keys
+        lastPendingInteractions = (focusState.tabID, keys)
+        guard previous.tabID == focusState.tabID, let tabID = focusState.tabID, tabID == currentTabID,
               previous.keys != keys else { return }
         // A focus request for a card that has since changed must not fire later on another card.
         let store = repromptViewModel?.ui.runInteraction
@@ -137,10 +137,6 @@ struct AgentComposerView: View, Equatable {
                 })
             }
         }
-    }
-
-    var pendingInteractionSnapshots: AnyPublisher<AgentRunInteractionUISnapshot, Never> {
-        subject.isCurrent ? (repromptViewModel?.ui.runInteraction.$snapshot.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()) : Empty().eraseToAnyPublisher()
     }
 
     func flushDraftOnDeparture(tabID: UUID) {
@@ -181,7 +177,7 @@ struct AgentComposerView: View, Equatable {
     @State var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
 
     @Environment(\.repoPromptFontScalePreset) var fontPreset
-    @ObservedObject var globalSettings = GlobalSettingsStore.shared
+    let globalSettings = GlobalSettingsStore.shared
     @Environment(\.agentAttachmentDropController) var attachmentDropController
     @Environment(\.agentAttachmentDropHandler) var attachmentDropHandler
 
@@ -503,7 +499,11 @@ struct AgentComposerView: View, Equatable {
                   let tabID = notification.userInfo?["tabID"] as? UUID else { return }
             routeActivationFocus(tabID: tabID, overridesLiveText: true)
         }
-        .onReceive(pendingInteractionSnapshots) { handlePendingInteractionChange($0) }
+        .background {
+            if subject.isCurrent, let store = repromptViewModel?.ui.runInteraction {
+                AgentComposerPendingInteractionObserver(store: store, onChange: handlePendingInteractionChange)
+            }
+        }
         .onChange(of: localInputText) { _, newValue in
             isInputEmpty = newValue.isEmpty
             if draftSubmissionPending, newValue == draftSubmittedText,
@@ -937,5 +937,22 @@ struct AgentComposerView: View, Equatable {
         if case let .blocked(message) = result, !message.isEmpty {
             showSteeringUnsupportedNotice(message)
         }
+    }
+}
+
+/// Isolated zero-layout observer tracking only `AgentRunInteractionUIStore.pendingInteractionFocusState`
+/// so streaming status text updates never invalidate `AgentComposerView`.
+private struct AgentComposerPendingInteractionObserver: View {
+    let store: AgentRunInteractionUIStore
+    let onChange: (AgentRunInteractionUIStore.PendingInteractionFocusState) -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: store.pendingInteractionFocusState, initial: true) { _, newValue in
+                onChange(newValue)
+            }
     }
 }

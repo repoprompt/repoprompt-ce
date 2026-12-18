@@ -232,7 +232,7 @@ struct AgentOraclePill: View {
     @State private var autoScrollEnabled = false
     @State private var openRequestGeneration: UInt64 = 0
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
-    @ObservedObject private var settingsStore = GlobalSettingsStore.shared
+    @State private var configuredAdditionalOracleCount: Int?
 
     private var eligibleTabSessions: [ChatSession] {
         guard let tabID = currentTabID else { return [] }
@@ -256,11 +256,15 @@ struct AgentOraclePill: View {
         currentTabID.map(oracleViewModel.sessions(forTabID:)) ?? []
     }
 
-    private var oracleCount: Int {
+    private var currentConfiguredAdditionalOracleCount: Int {
         let workspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
-        let configuredAdditional = settingsStore
+        return GlobalSettingsStore.shared
             .effectiveAgentModelsProfile(workspaceID: workspaceID)
             .additionalOracleModelRaws.count
+    }
+
+    private var oracleCount: Int {
+        let configuredAdditional = configuredAdditionalOracleCount ?? currentConfiguredAdditionalOracleCount
         return AgentOraclePillLogic.aggregateOracleCount(
             configuredAdditionalCount: configuredAdditional,
             sessions: currentTabSessions
@@ -358,6 +362,18 @@ struct AgentOraclePill: View {
                 .animation(.easeInOut(duration: 0.2), value: isStreaming)
             } else {
                 Color.clear.frame(width: 0, height: 0)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .agentModelsSettingsDidChange)) { _ in
+            let nextCount = currentConfiguredAdditionalOracleCount
+            if configuredAdditionalOracleCount != nextCount {
+                configuredAdditionalOracleCount = nextCount
+            }
+        }
+        .onChange(of: oracleViewModel.workspaceManager.activeWorkspaceID) { _, _ in
+            let nextCount = currentConfiguredAdditionalOracleCount
+            if configuredAdditionalOracleCount != nextCount {
+                configuredAdditionalOracleCount = nextCount
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .showAgentOraclePopover)) { note in

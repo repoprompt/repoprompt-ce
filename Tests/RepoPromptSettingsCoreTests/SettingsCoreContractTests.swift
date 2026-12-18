@@ -187,6 +187,98 @@ final class SettingsCoreContractTests: XCTestCase {
         }
     }
 
+    func testObservedScalarPreferencesTrackTargetedFieldsWithoutCrossInvalidation() throws {
+        try withStore { store, fileStore in
+            let pausedChanges = OSAllocatedUnfairLock(initialState: 0)
+            let thresholdChanges = OSAllocatedUnfairLock(initialState: 0)
+            let mentionStyleChanges = OSAllocatedUnfairLock(initialState: 0)
+            let autoWorkflowChanges = OSAllocatedUnfairLock(initialState: 0)
+
+            @MainActor
+            func observeAll() {
+                withObservationTracking {
+                    _ = store.automaticWakesPaused()
+                } onChange: {
+                    pausedChanges.withLock { $0 += 1 }
+                }
+                withObservationTracking {
+                    _ = store.claudeWakeCompactionThresholdPercent()
+                } onChange: {
+                    thresholdChanges.withLock { $0 += 1 }
+                }
+                withObservationTracking {
+                    _ = store.fileMentionPickerStyleRaw()
+                } onChange: {
+                    mentionStyleChanges.withLock { $0 += 1 }
+                }
+                withObservationTracking {
+                    _ = store.autoWorkflowEnabled()
+                } onChange: {
+                    autoWorkflowChanges.withLock { $0 += 1 }
+                }
+            }
+
+            observeAll()
+            // Unrelated scalar edits must not fire any of these targeted observers.
+            store.setShowTooltips(false, commit: false)
+            store.setShowDatesInMessageTimestamps(true, commit: false)
+            XCTAssertEqual(pausedChanges.withLock { $0 }, 0)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 0)
+            XCTAssertEqual(mentionStyleChanges.withLock { $0 }, 0)
+            XCTAssertEqual(autoWorkflowChanges.withLock { $0 }, 0)
+
+            // Updating automaticWakesPaused notifies only its observer.
+            store.setAutomaticWakesPaused(true, commit: false)
+            XCTAssertTrue(store.automaticWakesPaused())
+            XCTAssertEqual(pausedChanges.withLock { $0 }, 1)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 0)
+            XCTAssertEqual(mentionStyleChanges.withLock { $0 }, 0)
+            XCTAssertEqual(autoWorkflowChanges.withLock { $0 }, 0)
+
+            // Updating fileMentionPickerStyle notifies only its observer.
+            store.updateUIScalar(commit: false) { $0.fileMentionPickerStyle = "compact" }
+            XCTAssertEqual(store.fileMentionPickerStyleRaw(), "compact")
+            XCTAssertEqual(pausedChanges.withLock { $0 }, 1)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 0)
+            XCTAssertEqual(mentionStyleChanges.withLock { $0 }, 1)
+            XCTAssertEqual(autoWorkflowChanges.withLock { $0 }, 0)
+
+            // Updating autoWorkflowEnabled notifies only its observer.
+            store.setAutoWorkflowEnabled(true, commit: false)
+            XCTAssertTrue(store.autoWorkflowEnabled())
+            XCTAssertEqual(pausedChanges.withLock { $0 }, 1)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 0)
+            XCTAssertEqual(mentionStyleChanges.withLock { $0 }, 1)
+            XCTAssertEqual(autoWorkflowChanges.withLock { $0 }, 1)
+
+            // Out-of-range threshold values normalize back to 80 and must not spuriously notify.
+            store.updateAgentModeScalar(commit: false) { $0.claudeWakeCompactionThresholdPercent = 65 }
+            XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 80)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 0)
+
+            // Updating claudeWakeCompactionThresholdPercent to an in-range value notifies only its observer.
+            store.updateAgentModeScalar(commit: false) { $0.claudeWakeCompactionThresholdPercent = 75 }
+            XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 75)
+            XCTAssertEqual(pausedChanges.withLock { $0 }, 1)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 1)
+            XCTAssertEqual(mentionStyleChanges.withLock { $0 }, 1)
+            XCTAssertEqual(autoWorkflowChanges.withLock { $0 }, 1)
+
+            // Reloading from disk updates all four back to defaults and notifies each once.
+            observeAll()
+            XCTAssertTrue(store.reloadFromDisk())
+            XCTAssertFalse(store.automaticWakesPaused())
+            XCTAssertEqual(store.claudeWakeCompactionThresholdPercent(), 80)
+            XCTAssertNil(store.fileMentionPickerStyleRaw())
+            XCTAssertFalse(store.autoWorkflowEnabled())
+            XCTAssertEqual(pausedChanges.withLock { $0 }, 2)
+            XCTAssertEqual(thresholdChanges.withLock { $0 }, 2)
+            XCTAssertEqual(mentionStyleChanges.withLock { $0 }, 2)
+            XCTAssertEqual(autoWorkflowChanges.withLock { $0 }, 2)
+            XCTAssertEqual(fileStore.saveAttempts, 0)
+        }
+    }
+
     func testDiskFontScaleReloadUsesHostNormalizationWithoutSaving() throws {
         try withStore { store, fileStore in
             var ui = GlobalScalarPreferences.UISettings()

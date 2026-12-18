@@ -3,7 +3,7 @@ import SwiftUI
 /// Gives a pending question card keyboard focus when its session is activated. Approval cards do
 /// not use this: their action is bound to Return, so taking focus could approve by accident.
 struct AgentPendingCardFocusModifier: ViewModifier {
-    @ObservedObject var store: AgentRunInteractionUIStore
+    let store: AgentRunInteractionUIStore
     let tabID: UUID?
     let focusTarget: () -> Void
 

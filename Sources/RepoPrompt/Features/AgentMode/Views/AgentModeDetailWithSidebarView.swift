@@ -315,47 +315,13 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     }
 }
 
-/// Status pills can still describe the old tab while the new one is being presented.
-struct AgentContextDrawerSession: Equatable {
-    let tabID: UUID?
-    let sessionID: UUID?
-
-    func sessionID(for presentedTabID: UUID?) -> UUID? {
-        guard let presentedTabID, tabID == presentedTabID else { return nil }
-        return sessionID
-    }
-}
-
-private extension AgentStatusPillsSnapshot {
-    var drawerSession: AgentContextDrawerSession {
-        AgentContextDrawerSession(tabID: currentTabID, sessionID: activeAgentSessionID)
-    }
-}
-
 /// Only the presented inspector observes the tab and session pair.
 private struct AgentContextDrawerActiveSessionBridge<Content: View>: View {
     let statusPillsUI: AgentStatusPillsUIStore
     let currentTabID: UUID?
-    let content: (UUID?) -> Content
-    @State private var selection: AgentContextDrawerSession
-
-    init(
-        statusPillsUI: AgentStatusPillsUIStore,
-        currentTabID: UUID?,
-        @ViewBuilder content: @escaping (UUID?) -> Content
-    ) {
-        self.statusPillsUI = statusPillsUI
-        self.currentTabID = currentTabID
-        self.content = content
-        _selection = State(initialValue: statusPillsUI.snapshot.drawerSession)
-    }
+    @ViewBuilder let content: (UUID?) -> Content
 
     var body: some View {
-        content(selection.sessionID(for: currentTabID))
-            .onReceive(statusPillsUI.$snapshot.map(\.drawerSession).removeDuplicates()) { next in
-                if selection != next {
-                    selection = next
-                }
-            }
+        content(statusPillsUI.drawerSession.sessionID(for: currentTabID))
     }
 }

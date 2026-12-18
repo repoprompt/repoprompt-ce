@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -1318,12 +1319,26 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             XCTAssertEqual(primaryAnswer, "before primary answer")
             let renderedIdleStop = expectation(description: "natural parent completion publishes background Stop")
             renderedIdleStop.assertForOverFulfill = false
-            let observation = viewModel.ui.composer.$props.sink { props in
-                if props.backgroundStopTarget(inputText: "") != nil { renderedIdleStop.fulfill() }
+            var observationCancelled = false
+            @MainActor
+            func observeIdleStop() {
+                guard !observationCancelled else { return }
+                let ready = withObservationTracking {
+                    viewModel.ui.composer.props.backgroundStopTarget(inputText: "") != nil
+                } onChange: {
+                    Task { @MainActor in
+                        observeIdleStop()
+                    }
+                }
+                if ready {
+                    observationCancelled = true
+                    renderedIdleStop.fulfill()
+                }
             }
+            observeIdleStop()
             await viewModel.runService.test_publishNaturalCompletion(session)
             await fulfillment(of: [renderedIdleStop], timeout: 3)
-            observation.cancel()
+            observationCancelled = true
             XCTAssertEqual(session.runState, .completed)
             XCTAssertNotNil(viewModel.ui.composer.props.backgroundStopTarget(inputText: ""), "Real terminal publication must refresh the visible composer")
             XCTAssertNil(session.activeRunAttemptID)

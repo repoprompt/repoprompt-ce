@@ -117,8 +117,8 @@ struct AgentProviderSwitchComposerGeometry: Equatable {
 struct AgentInputBar: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel?
-    @ObservedObject var composerUI: AgentComposerUIStore
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let composerUI: AgentComposerUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
     let oracleViewModel: OracleViewModel?
     let promptManager: PromptViewModel?

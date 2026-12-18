@@ -1,5 +1,7 @@
 import AppKit
 import Combine
+import Observation
+import os
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
@@ -1810,35 +1812,132 @@ final class AgentModeRootAndTranscriptInvalidationTests: XCTestCase {
         ) {}
     }
 
-    func testStatusPillsAndComposerStoresEmitObjectWillChangeOncePerUpdate() {
+    func testStatusPillsAndComposerStoresNotifyObservationOncePerUpdate() {
         let statusStore = AgentStatusPillsUIStore()
-        var statusEmits = 0
-        let statusSub = statusStore.objectWillChange.sink { statusEmits += 1 }
-        defer { statusSub.cancel() }
+        let statusEmits = OSAllocatedUnfairLock(initialState: 0)
+        let drawerSessionEmits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = statusStore.snapshot
+        } onChange: {
+            statusEmits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = statusStore.drawerSession
+        } onChange: {
+            drawerSessionEmits.withLock { $0 += 1 }
+        }
 
         var nextStatus = AgentStatusPillsSnapshot.empty
         nextStatus.reprompt.isOn = true
         statusStore.update(nextStatus)
 
-        XCTAssertEqual(statusEmits, 1, "Updating statusPills snapshot must publish objectWillChange exactly once")
+        XCTAssertEqual(statusEmits.withLock { $0 }, 1, "Updating statusPills snapshot must notify observation exactly once")
+        XCTAssertEqual(
+            drawerSessionEmits.withLock { $0 },
+            0,
+            "Unrelated pill updates must not invalidate drawerSession observers"
+        )
         XCTAssertEqual(statusStore.revision, 1)
 
-        // Updating with an identical snapshot must emit zero times.
+        // Updating with an identical snapshot must notify zero times.
+        withObservationTracking {
+            _ = statusStore.snapshot
+        } onChange: {
+            statusEmits.withLock { $0 += 1 }
+        }
         statusStore.update(nextStatus)
-        XCTAssertEqual(statusEmits, 1)
+        XCTAssertEqual(statusEmits.withLock { $0 }, 1)
         XCTAssertEqual(statusStore.revision, 1)
 
         let composerStore = AgentComposerUIStore()
-        var composerEmits = 0
-        let composerSub = composerStore.objectWillChange.sink { composerEmits += 1 }
-        defer { composerSub.cancel() }
+        let composerEmits = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = composerStore.props
+        } onChange: {
+            composerEmits.withLock { $0 += 1 }
+        }
 
         var nextComposer = AgentComposerProps.empty
         nextComposer.submitDisabledReason = "waiting"
         composerStore.update(nextComposer)
 
-        XCTAssertEqual(composerEmits, 1, "Updating composer props must publish objectWillChange exactly once")
+        XCTAssertEqual(composerEmits.withLock { $0 }, 1, "Updating composer props must notify observation exactly once")
         XCTAssertEqual(composerStore.revision, 1)
+
+        withObservationTracking {
+            _ = composerStore.props
+        } onChange: {
+            composerEmits.withLock { $0 += 1 }
+        }
+        composerStore.update(nextComposer)
+        XCTAssertEqual(composerEmits.withLock { $0 }, 1)
+        XCTAssertEqual(composerStore.revision, 1)
+    }
+
+    func testRunInteractionUIStoreIsolatesFocusStateAndCardFocusRequestFromStreamingTicks() {
+        let store = AgentRunInteractionUIStore()
+        let tabA = UUID()
+        let tabB = UUID()
+
+        var initial = AgentRunInteractionUISnapshot.empty
+        initial.currentTabID = tabA
+        store.update(initial)
+
+        let focusStateEmits = OSAllocatedUnfairLock(initialState: 0)
+        let cardFocusRequestEmits = OSAllocatedUnfairLock(initialState: 0)
+        let snapshotEmits = OSAllocatedUnfairLock(initialState: 0)
+
+        withObservationTracking {
+            _ = store.pendingInteractionFocusState
+        } onChange: {
+            focusStateEmits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = store.pendingCardFocusRequest
+        } onChange: {
+            cardFocusRequestEmits.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = store.snapshot
+        } onChange: {
+            snapshotEmits.withLock { $0 += 1 }
+        }
+
+        // Streaming status ticks mutate snapshot without invalidating composer focus or card-focus observers.
+        var streamingTick = initial
+        streamingTick.runState = .running
+        streamingTick.runningStatusText = "Reading files…"
+        streamingTick.activeAgentRunStartedAt = Date(timeIntervalSince1970: 123)
+        store.update(streamingTick)
+
+        XCTAssertEqual(snapshotEmits.withLock { $0 }, 1)
+        XCTAssertEqual(
+            focusStateEmits.withLock { $0 },
+            0,
+            "Streaming status updates must not invalidate pendingInteractionFocusState observers"
+        )
+        XCTAssertEqual(
+            cardFocusRequestEmits.withLock { $0 },
+            0,
+            "Streaming status updates must not invalidate pendingCardFocusRequest observers"
+        )
+
+        // Switching tabs updates pendingInteractionFocusState without touching pendingCardFocusRequest.
+        var switchedTab = streamingTick
+        switchedTab.currentTabID = tabB
+        store.update(switchedTab)
+        XCTAssertEqual(focusStateEmits.withLock { $0 }, 1)
+        XCTAssertEqual(cardFocusRequestEmits.withLock { $0 }, 0)
+
+        // Requesting card focus notifies only pendingCardFocusRequest observers.
+        withObservationTracking {
+            _ = store.pendingInteractionFocusState
+        } onChange: {
+            focusStateEmits.withLock { $0 += 1 }
+        }
+        store.requestPendingCardFocus(tabID: tabB)
+        XCTAssertEqual(cardFocusRequestEmits.withLock { $0 }, 1)
+        XCTAssertEqual(focusStateEmits.withLock { $0 }, 1)
     }
 
     func testRowHandoffDefaultsIgnoreStreamingStatusAndPendingInteractionChanges() {

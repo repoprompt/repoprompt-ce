@@ -77,7 +77,7 @@ func agentContextDrawerEmptyState(fontPreset: FontScalePreset, icon: String, tit
 
 struct AgentContextControlDrawerView: View {
     let drawerStore: AgentContextDrawerUIStore
-    @ObservedObject var detailStore: AgentContextDrawerDetailStore
+    let detailStore: AgentContextDrawerDetailStore
     let isPresented: Bool
     @ObservedObject var promptManager: PromptViewModel
     @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel

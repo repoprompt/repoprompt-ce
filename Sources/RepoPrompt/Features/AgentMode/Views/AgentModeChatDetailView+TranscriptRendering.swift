@@ -730,17 +730,21 @@ extension AgentModeChatDetailView {
         proxy: ScrollViewProxy
     ) -> some View {
         let content = messagesStack()
-            .onReceive(agentModeVM.ui.composer.$pendingSubmissions) { pendingSubmissions in
-                guard let tabID = currentTabID,
-                      let pending = pendingSubmissions.values.first(where: { $0.destinationTabID == tabID }),
-                      lastPresentedPendingSendByTab[tabID] != pending.id else { return }
-                lastPresentedPendingSendByTab[tabID] = pending.id
-                Task { @MainActor in
-                    await Task.yield()
-                    guard currentTabID == tabID,
-                          agentModeVM.ui.composer.pendingSubmissions[pending.id]?.destinationTabID == tabID else { return }
-                    pinToLiveBottom()
-                    requestScroll(proxy, intent: .bottom(animated: false, reason: .userSendWhileDetached), immediate: true)
+            .background {
+                AgentTranscriptPendingSubmissionObserver(
+                    composerUI: agentModeVM.ui.composer,
+                    currentTabID: currentTabID
+                ) { pendingID in
+                    guard let tabID = currentTabID,
+                          lastPresentedPendingSendByTab[tabID] != pendingID else { return }
+                    lastPresentedPendingSendByTab[tabID] = pendingID
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard currentTabID == tabID,
+                              agentModeVM.ui.composer.pendingSubmissions[pendingID]?.destinationTabID == tabID else { return }
+                        pinToLiveBottom()
+                        requestScroll(proxy, intent: .bottom(animated: false, reason: .userSendWhileDetached), immediate: true)
+                    }
                 }
             }
             .padding()
@@ -1791,5 +1795,27 @@ private struct AgentTranscriptScrollOverlayButtons: View {
         }
         .padding(.trailing, 28)
         .padding(.bottom, 32 + composerBottomInset)
+    }
+}
+
+private struct AgentTranscriptPendingSubmissionObserver: View {
+    let composerUI: AgentComposerUIStore
+    let currentTabID: UUID?
+    let onPendingSubmissionChange: (UUID) -> Void
+
+    private var pendingSubmissionID: UUID? {
+        guard let currentTabID else { return nil }
+        return composerUI.pendingSubmissions.values.first(where: { $0.destinationTabID == currentTabID })?.id
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onChange(of: pendingSubmissionID, initial: true) { _, nextID in
+                if let nextID {
+                    onPendingSubmissionChange(nextID)
+                }
+            }
     }
 }

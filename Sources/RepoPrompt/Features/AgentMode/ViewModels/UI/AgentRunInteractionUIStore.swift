@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -128,9 +129,19 @@ enum AgentPendingInteractionFocusHandoff: Equatable {
 }
 
 @MainActor
-final class AgentRunInteractionUIStore: ObservableObject {
-    var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
-    @Published private(set) var snapshot: AgentRunInteractionUISnapshot = .empty
+@Observable
+final class AgentRunInteractionUIStore {
+    @ObservationIgnored var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+    private(set) var snapshot: AgentRunInteractionUISnapshot = .empty
+
+    /// Narrow focus-handoff slice updated only when the tab or pending card key list changes,
+    /// so composer focus observers never invalidate on streaming status ticks.
+    struct PendingInteractionFocusState: Equatable {
+        let tabID: UUID?
+        let keys: [String]
+    }
+
+    private(set) var pendingInteractionFocusState = PendingInteractionFocusState(tabID: nil, keys: [])
 
     /// One-shot request for a tab's pending question to take focus. A card that merely appears
     /// does not take focus, so it cannot interrupt typing.
@@ -145,9 +156,9 @@ final class AgentRunInteractionUIStore: ObservableObject {
         }
     }
 
-    @Published private(set) var pendingCardFocusRequest: PendingCardFocusRequest?
+    private(set) var pendingCardFocusRequest: PendingCardFocusRequest?
     /// Changes when a request is issued or withdrawn, which fences any delivery in flight.
-    private(set) var pendingCardFocusGeneration = 0
+    @ObservationIgnored private(set) var pendingCardFocusGeneration = 0
 
     func requestPendingCardFocus(tabID: UUID, mayDeliver: @escaping @MainActor () -> Bool = { true }) {
         pendingCardFocusGeneration += 1
@@ -197,5 +208,12 @@ final class AgentRunInteractionUIStore: ObservableObject {
             )
         #endif
         self.snapshot = snapshot
+        let nextFocusState = PendingInteractionFocusState(
+            tabID: snapshot.currentTabID,
+            keys: snapshot.pendingInteractionFocusKeys
+        )
+        if pendingInteractionFocusState != nextFocusState {
+            pendingInteractionFocusState = nextFocusState
+        }
     }
 }

@@ -56,7 +56,7 @@ func agentContextFileBrowseShouldTerminateForTargetChange(
 }
 
 struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
-    @ObservedObject var detailStore: AgentContextDrawerDetailStore
+    @Bindable var detailStore: AgentContextDrawerDetailStore
     @ObservedObject var modelCoordinator: AgentSelectedFilesModelCoordinator
     let exportContext: AgentContextExportViewContext
     let renderSnapshot: AgentContextExportRenderSnapshot
