@@ -493,6 +493,15 @@ package final class AgentSessionPersistenceRuntime {
         guard let membership = scope?.membership(of: session) else {
             return .deferred("The originating writer changed before persistence.")
         }
+        // A rejected first save must not leave the current chat preparing forever.
+        // Once sealed, a failed write keeps the original stamp for Retry Saving.
+        defer {
+            if case let .configured(handle)? = effectiveCreationSave, case .preparing? = session.creationState?.phase,
+               membership.isCurrent, permits(expectation, tabID: tabID), self.composition?.creationIsCurrent(handle) == true
+            {
+                session.failCreationPreparation(handle, message: "Couldn’t finish preparing this chat. Start a new session.")
+            }
+        }
         let workspace = await composition?.readWorkspace()
         guard membership.isCurrent else {
             return .deferred("The originating writer changed before persistence.")
@@ -501,21 +510,25 @@ package final class AgentSessionPersistenceRuntime {
         guard let workspace else {
             return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
         }
-        let isActiveOwnedForSave = presentation?.isActivelyPresenting(session) == true
-        let preparation = AgentSessionTranscriptRefreshRuntime.prepareSave(
-            for: session, isActiveOwnedForSave: isActiveOwnedForSave,
-            perfRecorder: perfRecorder, diagnosticPresentationID: perfRecorder.shortID(presentation?.currentTabID()),
+        let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: session, isActiveOwnedForSave: { [self] in presentation?.isActivelyPresenting(session) == true },
+            perfRecorder: perfRecorder, diagnosticPresentationID: { [self] in perfRecorder.shortID(presentation?.currentTabID()) },
+            admissionIsCurrent: { membership.isCurrent && admissionFailure() == nil },
             didRefreshDerivedState: { [self] session in
                 presentation?.didRefreshDerivedState(session)
                 scope?.presentation.transcriptSnapshotChanged(session)
             }
         )
+        guard membership.isCurrent, let preparation else {
+            return .deferred("The originating writer changed before persistence.")
+        }
+        if let failure = admissionFailure() { return failure }
         let persistableSnapshot = preparation.snapshot
         let shouldRefreshAfterPreparation = preparation.shouldRefreshPresentation
         if shouldRefreshAfterPreparation {
             // Only refresh sessions that can publish active bindings now. Inactive
             // persistence-only saves must not feed back into UI projection work.
-            if isActiveOwnedForSave {
+            if presentation?.isActivelyPresenting(session) == true {
                 #if DEBUG
                     perfRecorder.increment("save.session.innerRefresh", tabID: tabID)
                     perfRecorder.event("save.session.innerRefresh", tabID: tabID)
@@ -578,7 +591,7 @@ package final class AgentSessionPersistenceRuntime {
         let terminalAtSave = session.runState.isActive ? nil : session.lastTerminalCommitRevision
         let preparedWrite: AgentSessionSaveRuntime.PreparedWrite
         do {
-            preparedWrite = try AgentSessionSaveRuntime.prepare(
+            preparedWrite = try await AgentSessionSaveRuntime.prepare(
                 payload: agentSession, session: session, creation: effectiveCreationSave
             )
         } catch {

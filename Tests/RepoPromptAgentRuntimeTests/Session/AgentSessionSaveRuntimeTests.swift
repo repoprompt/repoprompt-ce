@@ -9,7 +9,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     func testConfiguredFirstSaveAcknowledgesExactPayloadWithoutPresentation() async throws {
         let f = try Fixture()
         defer { f.cleanUp() }
-        let prepared = try AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
+        let prepared = try await AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
         XCTAssertFalse(f.session.qualifiedRestorationReadiness.isAuthoritative)
         let service = AgentSessionDataService()
         var phases: [AgentSessionRequiredSavePhase] = []
@@ -41,7 +41,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let creationCommand = try f.writer.admitCommand(.creation(f.creation)).get()
         XCTAssertTrue(creationCommand.isCurrent)
         XCTAssertEqual(creationCommand.identity, f.writer.query()?.identity)
-        let prepared = try AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
+        let prepared = try await AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
         let service = AgentSessionDataService()
         let result = try await f.commit(prepared) { payload, workspace, count in
             try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
@@ -58,11 +58,11 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     }
 
     func testHeldFirstSaveRejectsConfigurationAndIncarnationChangesAfterDiskWrite() async throws {
-        enum Change: CaseIterable { case configuration, name, rebind, request }
+        enum Change: CaseIterable { case configuration, model, name, rebind, request }
         for change in Change.allCases {
             let f = try Fixture()
             defer { f.cleanUp() }
-            let prepared = try AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
+            let prepared = try await AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
             let entered = expectation(description: "Durable effect before \(change)")
             var release: CheckedContinuation<Void, Never>?
             var currentName = f.payload.name
@@ -80,6 +80,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             await fulfillment(of: [entered], timeout: 5)
             switch change {
             case .configuration: f.session.autoEditEnabled.toggle()
+            case .model: f.session.selectedModelRaw = "new-model-after-write"
             case .name: currentName = "Renamed during save"
             case .rebind:
                 let original = f.session.currentRestorationBindingToken
@@ -100,7 +101,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     func testCancellationAfterWritePreservesCreatingAndDirtyState() async throws {
         let f = try Fixture()
         defer { f.cleanUp() }
-        let prepared = try AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
+        let prepared = try await AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
         let service = AgentSessionDataService()
         var savedURL: URL?
         var phases: [AgentSessionRequiredSavePhase] = []
@@ -223,6 +224,253 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertFalse(queue.finish(sessionID: id))
     }
 
+    func testOffMainConfigurationStampAcknowledgesFirstSave() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+
+        let syncStamp = try AgentSessionPayloadBuilder.creationConfigurationStamp(for: f.payload)
+        let offMainStamp = try await AgentSessionPayloadBuilder.creationConfigurationStampOffMain(for: f.payload)
+        XCTAssertEqual(offMainStamp, syncStamp)
+
+        let prepared = try await AgentSessionSaveRuntime.prepare(
+            payload: f.payload,
+            session: f.session,
+            creation: .configured(f.creation)
+        )
+        let service = AgentSessionDataService()
+        let result = try await f.commit(prepared) { payload, workspace, count in
+            try await service.saveAgentSession(
+                payload,
+                for: AgentSessionWorkspaceDescriptor(workspace),
+                preparation: .alreadyCanonicalTranscript,
+                trustedCanonicalItemCount: count
+            )
+        }
+        guard case let .committed(receipt) = result else {
+            return XCTFail("Expected configured first save after preparation to commit")
+        }
+        XCTAssertTrue(receipt.acknowledgedCreation)
+        XCTAssertTrue(f.session.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertFalse(f.session.isDirty)
+    }
+
+    func testPrepareSaveAsyncMatchesSyncSnapshotForInactiveAndActiveSessions() async throws {
+        let inactive = try Fixture()
+        defer { inactive.cleanUp() }
+        let syncInactive = AgentSessionTranscriptRefreshRuntime.prepareSave(
+            for: inactive.session,
+            isActiveOwnedForSave: false,
+            perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: "none"
+        )
+        let background = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: inactive.session, isActiveOwnedForSave: { false }, perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "inactive" }, admissionIsCurrent: { true }
+        )
+        let asyncInactive = try XCTUnwrap(background)
+        XCTAssertEqual(asyncInactive.snapshot.transcript, syncInactive.snapshot.transcript)
+        XCTAssertEqual(asyncInactive.snapshot.canonicalVisibleRowCount, syncInactive.snapshot.canonicalVisibleRowCount)
+        XCTAssertEqual(asyncInactive.shouldRefreshPresentation, syncInactive.shouldRefreshPresentation)
+
+        let active = try Fixture()
+        defer { active.cleanUp() }
+        let foreground = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: active.session, isActiveOwnedForSave: { true }, perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "active" }, admissionIsCurrent: { true }
+        )
+        let asyncActive = try XCTUnwrap(foreground)
+        XCTAssertEqual(asyncActive.snapshot.canonicalVisibleRowCount, 2)
+        XCTAssertEqual(active.session.transcript, asyncActive.snapshot.transcript)
+    }
+
+    func testRejectedInitialStorageValidationOffersRecoveryWithoutAStaleRetry() async throws {
+        let f = try Fixture()
+        let persistence = f.scope.persistence
+        defer {
+            persistence.composition = nil
+            f.cleanUp()
+        }
+        let workspace = f.workspace
+        let sessionID = f.writer.identity.sessionID
+        var reads = 0
+        persistence.composition = .init(
+            workspace: { workspace }, workspaceWithID: { _ in workspace }, displayName: { _ in workspace.name },
+            isSuppressed: { false }, bypassesSuppression: { false }, isPreparedSavedHost: { false },
+            creationIsCurrent: { $0.session.creationHandleIsCurrent($0) },
+            admitBinding: { _ in .init(sessionID: sessionID, creation: nil) },
+            canonicalStorage: .init(workspaceID: workspace.id) { _ in
+                reads += 1
+                return reads == 1 ? workspace : nil
+            }
+        )
+        persistence.saver = { _, _, _ in
+            XCTFail("Storage disappeared before the first write")
+            throw CocoaError(.fileNoSuchFile)
+        }
+
+        let result = await persistence.commitConfiguredCreation(f.creation, writer: f.writer)
+
+        guard case .deferred = result, case let .failedBeforeConfiguration(message)? = f.session.creationState?.phase else {
+            return XCTFail("A rejected first save must offer New Session instead of leaving a chat preparing")
+        }
+        XCTAssertEqual(reads, 2)
+        XCTAssertFalse(message.isEmpty)
+        XCTAssertNil(f.session.captureCreationRetryHandle())
+        XCTAssertFalse(f.session.hasConfiguredCreationReceipt(f.creation))
+        XCTAssertTrue(f.session.isDirty)
+    }
+
+    func testModelChangeDuringStorageValidationDoesNotPinOrWriteStaleConfiguration() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let prepared = try await AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
+        var attempted = false
+        do {
+            _ = try await f.commit(prepared, storageIsCurrent: {
+                f.session.selectedModelRaw = "selected-during-validation"
+                return true
+            }) { _, _, _ in
+                attempted = true
+                return f.root
+            }
+            XCTFail("A model change with no source revision must invalidate the frozen payload")
+        } catch is AgentSessionSaveRuntime.PreparationFailure {}
+        XCTAssertFalse(attempted)
+        XCTAssertNil(f.session.captureCreationRetryHandle())
+        XCTAssertFalse(f.session.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertTrue(f.session.isDirty)
+    }
+
+    func testSaveRejectsRevokedMembershipBeforeInstallingProjection() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let membership = try XCTUnwrap(f.scope.membership(of: f.session))
+        let original = f.session.transcript
+        let revision = f.session.remoteTranscriptMutationRevision
+        let preparation = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: f.session, isActiveOwnedForSave: { true }, perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "retired" }, admissionIsCurrent: {
+                f.scope.replaceSessions([:])
+                f.scope.replaceSessions([f.session.tabID: f.session])
+                return membership.isCurrent
+            }
+        )
+        XCTAssertFalse(membership.isCurrent)
+        XCTAssertNil(preparation)
+        XCTAssertEqual(f.session.transcript, original)
+        XCTAssertEqual(f.session.remoteTranscriptMutationRevision, revision)
+        XCTAssertNil(f.session.derivedTranscriptSyncState)
+    }
+
+    func testSaveRetainsSequenceReservationMadeDuringBackgroundCompaction() async throws {
+        for active in [false, true] {
+            let f = try Fixture()
+            defer { f.cleanUp() }
+            let revision = f.session.sourceItemsRevision
+            let prior = f.session.nextSequenceIndex
+            let result = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+                for: f.session, isActiveOwnedForSave: { active }, perfRecorder: NoopAgentModePerfRecorder(),
+                diagnosticPresentationID: { "sequence" }, admissionIsCurrent: {
+                    _ = f.session.reserveHostMarkerPlacement()
+                    return true
+                }
+            )
+            let saved = try XCTUnwrap(result)
+            XCTAssertEqual(f.session.sourceItemsRevision, revision)
+            XCTAssertEqual(f.session.nextSequenceIndex, prior + 1)
+            XCTAssertEqual(saved.snapshot.transcript.nextSequenceIndex, prior + 1)
+            if active {
+                XCTAssertEqual(f.session.derivedTranscriptSyncState?.nextSequenceIndex, prior + 1)
+                XCTAssertEqual(f.session.transcript.nextSequenceIndex, prior + 1)
+            } else {
+                XCTAssertTrue(f.session.transcript.turns.isEmpty)
+                XCTAssertFalse(saved.shouldRefreshPresentation)
+            }
+        }
+    }
+
+    func testSaveRechecksProtectedViewportBeforeApplyingCompaction() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        let transcript = try XCTUnwrap(f.payload.transcript)
+        let turn = try XCTUnwrap(transcript.turns.first)
+        f.session.transcript = transcript
+        let revision = f.session.sourceItemsRevision
+        let result = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: f.session, isActiveOwnedForSave: { true }, perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "viewport" }, admissionIsCurrent: {
+                f.session.transcriptViewportState = .init(
+                    isDetachedFromLiveBottom: true,
+                    detachedAuthority: .init(
+                        targetID: nil, anchor: .request(turnID: turn.id), sequenceIndex: nil, blockID: nil, viewportMinY: nil
+                    )
+                )
+                return true
+            }
+        )
+        let saved = try XCTUnwrap(result)
+        XCTAssertEqual(f.session.sourceItemsRevision, revision)
+        XCTAssertEqual(f.session.transcriptProjectionProtection, .protectedTurn(turn.id))
+        XCTAssertEqual(f.session.derivedTranscriptSyncState?.projectionProtection, .protectedTurn(turn.id))
+        XCTAssertEqual(saved.snapshot.transcript, f.session.transcript)
+    }
+
+    func testBackgroundSaveDoesNotPublishToTabThatLostPresentation() async throws {
+        let f = try Fixture()
+        defer { f.cleanUp() }
+        var active = true
+        let result = await AgentSessionTranscriptRefreshRuntime.prepareSaveAsync(
+            for: f.session, isActiveOwnedForSave: { active }, perfRecorder: NoopAgentModePerfRecorder(),
+            diagnosticPresentationID: { "switched" }, admissionIsCurrent: {
+                active = false
+                return true
+            }
+        )
+        let saved = try XCTUnwrap(result)
+        XCTAssertEqual(saved.snapshot.canonicalVisibleRowCount, 2)
+        XCTAssertFalse(saved.shouldRefreshPresentation)
+        XCTAssertTrue(f.session.transcript.turns.isEmpty)
+        XCTAssertNil(f.session.derivedTranscriptSyncState)
+    }
+
+    func testCompetingStopSignalsAgreeForConcurrentAndLateWaiters() async {
+        let signal = AgentSessionLinkStopSignal<Int>()
+        let values = await withTaskGroup(of: Int.self, returning: [Int].self) { group in
+            for _ in 0 ..< 8 {
+                group.addTask { await signal.value() }
+            }
+            for value in [1, 2] {
+                group.addTask {
+                    signal.finish(value)
+                    return await signal.value()
+                }
+            }
+            var values: [Int] = []
+            for await value in group {
+                values.append(value)
+            }
+            return values
+        }
+        signal.finish(3)
+        let late = await signal.value()
+        XCTAssertTrue([1, 2].contains(late))
+        XCTAssertEqual(values, Array(repeating: late, count: 10))
+    }
+
+    func testOracleDrainTimeoutLeavesTheWorkerOwnedUntilCompletion() async {
+        let release = AgentSessionLinkStopSignal<Void>()
+        let drain = Task { await release.value() }
+        let expired = await OracleBackgroundInvocationRegistry.awaitDrain(drain, timeout: 0)
+        XCTAssertFalse(expired)
+        XCTAssertFalse(drain.isCancelled)
+        release.finish(())
+        await drain.value
+        let completed = await Task.detached {
+            await OracleBackgroundInvocationRegistry.awaitDrain(drain, timeout: 5)
+        }.value
+        XCTAssertTrue(completed)
+    }
+
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")
@@ -279,11 +527,12 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             _ prepared: AgentSessionSaveRuntime.PreparedWrite,
             name: (() -> String)? = nil,
             phases: ((AgentSessionRequiredSavePhase) -> Void)? = nil,
+            storageIsCurrent: () async -> Bool = { true },
             saver: AgentSessionPayloadWriter.Saver
         ) async throws -> AgentSessionSaveRuntime.Outcome {
             try await AgentSessionSaveRuntime.commit(
                 prepared, workspace: workspace, canonicalItemCount: payload.effectiveItemCount, writer: writer, token: token,
-                storageIsCurrent: { true }, currentName: name ?? { payload.name }, observingPhase: phases, saver: saver
+                storageIsCurrent: storageIsCurrent, currentName: name ?? { payload.name }, observingPhase: phases, saver: saver
             )
         }
 

@@ -176,6 +176,61 @@ final class StoreBackedWorkspaceSearchTests: XCTestCase {
         XCTAssertEqual(fileResult.paths, [nestedA.path])
     }
 
+    func testFolderScopeDoesNotLeakAcrossMatchingSuffixesWhenRootsChange() async throws {
+        let first = try makeTemporaryRoot(name: "First")
+        let second = try makeTemporaryRoot(name: "Second")
+        let firstFile = first.appendingPathComponent("Sources/FeatureA/Views/First.swift")
+        let secondFile = second.appendingPathComponent("Sources/FeatureB/Views/Second.swift")
+        try write("a", to: firstFile)
+        try write("b", to: secondFile)
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: first.path)
+        let before = try await searchSwiftFiles(paths: [firstFile.deletingLastPathComponent().path], store: store)
+        XCTAssertEqual(before.paths, [firstFile.path])
+
+        _ = try await store.loadRoot(path: second.path)
+        let scoped = try await searchSwiftFiles(paths: [secondFile.deletingLastPathComponent().path], store: store)
+        XCTAssertEqual(scoped.paths, [secondFile.path])
+        let both = try await searchSwiftFiles(
+            paths: [firstFile.deletingLastPathComponent().path, secondFile.deletingLastPathComponent().path],
+            store: store
+        )
+        XCTAssertEqual(Set(both.paths ?? []), [firstFile.path, secondFile.path])
+    }
+
+    func testExternalResolutionDistinguishesFoldersAndChecksCanonicalSymlinkTargets() async throws {
+        let home = try makeTemporaryRoot(name: "ReadableHome")
+        let directory = try XCTUnwrap(
+            AgentSupportDirectoryCatalog.effectiveAlwaysReadableDirectories(homeDirectoryURL: home).first
+        ).url
+        let real = directory.appendingPathComponent("notes.md")
+        let alias = directory.appendingPathComponent("alias.md")
+        let outside = home.appendingPathComponent("outside.md")
+        let escape = directory.appendingPathComponent("escape.md")
+        try write("allowed", to: real)
+        try write("outside", to: outside)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: real)
+        try FileManager.default.createSymbolicLink(at: escape, withDestinationURL: outside)
+        let service = WorkspaceReadableFileService(store: WorkspaceFileContextStore(), homeDirectoryURL: home)
+        guard case let .external(file) = try await service.resolveReadFileRequest(real.path) else {
+            return XCTFail("A regular file in an allowed directory should resolve")
+        }
+        XCTAssertEqual(file.absolutePath, real.resolvingSymlinksInPath().standardizedFileURL.path)
+        let resolved = try await service.resolveReadableFile(alias.path)
+        XCTAssertEqual(resolved, .external(file))
+        let contents = try await service.readAlwaysReadableExternalFile(file)
+        XCTAssertEqual(contents, "allowed")
+
+        guard case let .folder(displayPath) = try await service.resolveReadFileRequest(directory.path) else {
+            return XCTFail("An external folder must remain a folder")
+        }
+        XCTAssertEqual(displayPath, service.displayPath(forExternalPath: directory.path))
+        for rejected in [directory, outside, escape] {
+            let result = try await service.resolveReadableFile(rejected.path)
+            XCTAssertNil(result, rejected.path)
+        }
+    }
+
     func testStoreBackedSearchPreservesRelativeAliasAbsoluteMissAndWildcardFallbacks() async throws {
         let rootA = try makeTemporaryRoot(name: "FallbackAlpha")
         let rootB = try makeTemporaryRoot(name: "FallbackBeta")

@@ -908,7 +908,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     var workspaceStoreDeltaBridgeTask: Task<Void, Never>?
     var codemapMarkerReadinessTask: Task<Void, Never>?
     var codemapRootStatusTask: Task<Void, Never>?
-    let alwaysReadableHomeDirectoryURL: URL
     let automaticCodemapSelectionRequestPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy
     let automaticCodemapReadinessRetryPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy
     let automaticCodemapSelectionWaiter: WorkspaceCodemapAutomaticSelectionWaiter
@@ -918,7 +917,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
 
     init(
-        alwaysReadableHomeDirectoryURL: URL? = nil,
         workspaceFileContextStore: WorkspaceFileContextStore,
         settingsStore: GlobalSettingsStore = .shared,
         automaticCodemapSelectionRequestPolicy: WorkspaceCodemapAutomaticSelectionRequestPolicy = .default,
@@ -935,7 +933,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     ) {
         self.restorePerfRecorder = restorePerfRecorder
         self.settingsStore = settingsStore
-        self.alwaysReadableHomeDirectoryURL = (alwaysReadableHomeDirectoryURL ?? FileManager.default.homeDirectoryForCurrentUser).standardizedFileURL
         self.workspaceFileContextStore = workspaceFileContextStore
         self.automaticCodemapSelectionRequestPolicy = automaticCodemapSelectionRequestPolicy
         self.automaticCodemapReadinessRetryPolicy = automaticCodemapReadinessRetryPolicy
@@ -961,11 +958,8 @@ class WorkspaceFilesViewModel: ObservableObject {
     }
 
     #if DEBUG
-        convenience init(alwaysReadableHomeDirectoryURL: URL? = nil) {
-            self.init(
-                alwaysReadableHomeDirectoryURL: alwaysReadableHomeDirectoryURL,
-                workspaceFileContextStore: WorkspaceFileContextStore()
-            )
+        convenience init() {
+            self.init(workspaceFileContextStore: WorkspaceFileContextStore())
         }
     #endif
 
@@ -1160,8 +1154,6 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     /// Place this property along with other publishers near the top of the class
     var onRequestRefresh: (() -> Void)?
-
-    @MainActor var cachedSearchFolderSuffixIndexByScope: [LookupRootScope: (generation: UInt64, index: SearchFolderSuffixIndex<FolderViewModel>)] = [:]
 
     // MARK: - Encapsulated State Mutators (preserving private(set) boundaries)
 

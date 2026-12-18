@@ -390,20 +390,10 @@ extension WorkspaceFilesViewModel {
         let issue: PathResolutionIssue?
     }
 
-    struct ExternalReadableFile: Equatable {
-        let absolutePath: String
-        let displayPath: String
-    }
-
     struct ExplicitSystemPathResolution {
         let root: FolderViewModel
         let standardizedAbsolutePath: String
         let standardizedRelativePath: String
-    }
-
-    enum ReadableFileHandle {
-        case workspace(FileViewModel)
-        case external(ExternalReadableFile)
     }
 
     enum RootAliasPrefixCheck {
@@ -589,12 +579,6 @@ extension WorkspaceFilesViewModel {
             correctedPath: resolution.standardizedRelativePath,
             rootIdentifier: resolution.root.id
         )
-    }
-
-    @MainActor
-    func resolveExplicitSystemFile(_ userPath: String) -> FileViewModel? {
-        guard let resolution = resolveExplicitSystemPath(userPath) else { return nil }
-        return fileHierarchyIndex.filesByFullPath[resolution.standardizedAbsolutePath]
     }
 
     @MainActor

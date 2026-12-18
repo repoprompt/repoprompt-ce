@@ -82,6 +82,7 @@ package enum AgentSessionPayloadWriter {
         token: AgentSessionSaveCommitToken,
         creationHandle: AgentSessionCreationHandle? = nil,
         storageIsCurrent: () async -> Bool,
+        prepareForWrite: () throws -> Void = {},
         observingPhase: ((AgentSessionRequiredSavePhase) -> Void)? = nil,
         saver: Saver
     ) async throws -> Outcome {
@@ -103,6 +104,7 @@ package enum AgentSessionPayloadWriter {
               token.matches(writer.session, creationHandle: creationHandle)
         else { return .rejectedBeforeWrite }
 
+        try prepareForWrite()
         observingPhase?(.writeMayHaveCommitted)
         let fileURL = try await saver(payload, workspace, canonicalItemCount)
         observingPhase?(.writeReturned)
