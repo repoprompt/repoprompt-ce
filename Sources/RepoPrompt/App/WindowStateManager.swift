@@ -15,6 +15,7 @@ import RepoPromptShared
 import Combine
 import Foundation
 import KeyboardShortcuts
+import os
 import RepoPromptDomainRuntime
 import SwiftUI
 
@@ -93,6 +94,48 @@ struct WindowSessionRestorePersistenceGate {
         guard !isRestoreInProgress, let reason = deferredPersistReason else { return nil }
         deferredPersistReason = nil
         return reason
+    }
+}
+
+/// Lock-backed window topology snapshot for off-main MCP routing and admission paths.
+struct WindowRoutingSnapshot: Equatable {
+    let windowCount: Int
+    let openWindowIDs: Set<Int>
+
+    static let empty = WindowRoutingSnapshot(windowCount: 0, openWindowIDs: [])
+
+    var isMultiWindowModeEffectivelyActive: Bool {
+        windowCount > 1
+    }
+
+    func hasWindow(id: Int) -> Bool {
+        openWindowIDs.contains(id)
+    }
+}
+
+/// Lock-backed holder for window topology snapshots readable off `@MainActor`.
+final class WindowRoutingSnapshotStore: @unchecked Sendable {
+    private static let sharedLock = OSAllocatedUnfairLock<WindowRoutingSnapshot>(initialState: .empty)
+    private let lock = OSAllocatedUnfairLock<WindowRoutingSnapshot>(initialState: .empty)
+
+    static func sharedSnapshot() -> WindowRoutingSnapshot {
+        sharedLock.withLock { $0 }
+    }
+
+    var snapshot: WindowRoutingSnapshot {
+        lock.withLock { $0 }
+    }
+
+    @MainActor
+    func update(windows: [WindowState], publishShared: Bool) {
+        let next = WindowRoutingSnapshot(
+            windowCount: windows.count,
+            openWindowIDs: Set(windows.map(\.windowID))
+        )
+        lock.withLock { $0 = next }
+        if publishShared {
+            Self.sharedLock.withLock { $0 = next }
+        }
     }
 }
 
@@ -355,13 +398,12 @@ class WindowStatesManager: ObservableObject {
     // Existing stored properties follow (unchanged)
     // ──────────────────────────────────────────────────────────────
 
+    nonisolated let routingSnapshotStore = WindowRoutingSnapshotStore()
     /// All active windows in the order they were created
     @Published var allWindows: [WindowState] = [] {
         didSet {
-            modelRoutingWindowIndexes = Dictionary(
-                allWindows.enumerated().map { ($1.windowID, $0) },
-                uniquingKeysWith: { _, _ in -1 }
-            )
+            routingSnapshotStore.update(windows: allWindows, publishShared: touchesProcessWideState)
+            modelRoutingWindowIndexes = Dictionary(allWindows.enumerated().map { ($1.windowID, $0) }, uniquingKeysWith: { _, _ in -1 })
             scheduleMCPApprovalHostUpdate()
         }
     }

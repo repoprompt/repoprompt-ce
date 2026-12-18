@@ -746,7 +746,7 @@ final class MCPHostRouteResourceTests: XCTestCase {
                     )),
                     ownerIdentity: ObjectIdentifier(owner), indexedRunID: rejectedRun,
                     validateInvocation: { _, _, _ in await !owner.isClosing },
-                    presentation: .init(registered: { _, _ in owner.closeDomainAdmission() })
+                    presentation: .init(didStart: { _, _ in owner.closeDomainAdmission() }, finished: { _ in })
                 ) { XCTFail("A retired route cannot dispatch its provider")
                     return false
                 }

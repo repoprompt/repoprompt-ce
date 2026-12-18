@@ -1590,7 +1590,7 @@ extension ServerNetworkManager {
         var support: MCPRouteToolSupport = if runPolicy?.purpose == .agentModeRun, let windowID {
             await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
         } else { .none }
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
         var isParented = false
         if let registration, let owner = registration.routeOwner, owner.identity.kind == .independent {
             let runID = registration.runID

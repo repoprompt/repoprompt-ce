@@ -3,6 +3,35 @@ import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
+enum MCPTokenBreakdownOffMain {
+    static func calculate(
+        promptText: String,
+        selectedInstructionsText: String,
+        duplicateUserInstructionsAtTop: Bool
+    ) async -> TokenComponentBreakdown {
+        guard !promptText.isEmpty || !selectedInstructionsText.isEmpty else {
+            return TokenComponentBreakdown(
+                prompt: 0,
+                duplicatePrompt: 0,
+                instructions: 0,
+                fileTree: 0,
+                gitDiff: 0,
+                metadata: 0
+            )
+        }
+        return await Task.detached(priority: .userInitiated) {
+            TokenCalculationService.calculateComponentBreakdown(
+                promptText: promptText,
+                selectedInstructionsText: selectedInstructionsText,
+                fileTreeText: "",
+                gitDiffText: nil,
+                metadataText: nil,
+                duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
+            )
+        }.value
+    }
+}
+
 extension MCPServerViewModel {
     nonisolated static func makeTokenStats(
         filesTokens: Int,
@@ -239,16 +268,14 @@ extension MCPServerViewModel {
         let duplicatePrompt = resolvedContext.includeUserPrompt
             ? promptVM.duplicateUserInstructionsAtTop
             : false
+        let breakdown = await MCPTokenBreakdownOffMain.calculate(
+            promptText: promptText,
+            selectedInstructionsText: selectedInstructionsText,
+            duplicateUserInstructionsAtTop: duplicatePrompt
+        )
         return MCPPreparedTokenAccounting(
             entryResultsByFileID: publishedOverlay.entryResultsByFileID,
-            breakdown: TokenCalculationService.calculateComponentBreakdown(
-                promptText: promptText,
-                selectedInstructionsText: selectedInstructionsText,
-                fileTreeText: "",
-                gitDiffText: nil,
-                metadataText: nil,
-                duplicateUserInstructionsAtTop: duplicatePrompt
-            ),
+            breakdown: breakdown,
             tokenAccounting: .init(
                 status: incompleteComponents.isEmpty ? "fresh" : "incomplete",
                 source: "bound_tab_cached_state",

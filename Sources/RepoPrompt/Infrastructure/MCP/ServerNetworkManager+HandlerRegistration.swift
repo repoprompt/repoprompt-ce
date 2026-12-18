@@ -515,13 +515,13 @@ extension ServerNetworkManager {
             nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
-        let (disabled, scopeExpiry) = await MainActor.run {
-            (
-                ToolAvailabilityStore.shared.effectiveDisabledTools,
-                offerRoute.flatMap {
-                    Self.runCatalogScopeOfferExpiry(grantedTo: $0.observerEndpoint.sessionID)
-                }
-            )
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
+        let scopeExpiry: Date? = if let offerRoute {
+            await MainActor.run {
+                Self.runCatalogScopeOfferExpiry(grantedTo: offerRoute.observerEndpoint.sessionID)
+            }
+        } else {
+            nil
         }
         guard listOwnerIsCurrent() else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
         let linkExpiry: Date? = if let endpoint = offerRoute?.observerEndpoint {

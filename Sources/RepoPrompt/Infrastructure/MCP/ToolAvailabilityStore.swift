@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import Logging
 import MCP // For ServerNetworkManager.broadcastToolListChanged()
+import os
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
@@ -9,11 +10,50 @@ import SwiftUI
 /// Shared runtime & persistence layer for per-tool enable/disable flags.
 @MainActor
 final class ToolAvailabilityStore: ObservableObject {
+    // MARK: - Lock-backed off-main snapshot
+
+    private nonisolated static let sharedEffectiveDisabledLock = OSAllocatedUnfairLock<Set<String>?>(initialState: nil)
+    private let effectiveDisabledLock: OSAllocatedUnfairLock<Set<String>>
+    private let isSharedInstance: Bool
+
+    /// Thread-safe snapshot of `effectiveDisabledTools` for off-main MCP catalog/policy reads.
+    nonisolated var effectiveDisabledToolsSnapshot: Set<String> {
+        effectiveDisabledLock.withLock { $0 }
+    }
+
+    /// Thread-safe check of whether a tool is enabled, without hopping to `@MainActor`.
+    nonisolated func isEnabledSnapshot(_ name: String) -> Bool {
+        !effectiveDisabledToolsSnapshot.contains(name)
+    }
+
+    /// Thread-safe snapshot of `ToolAvailabilityStore.shared.effectiveDisabledTools` that
+    /// never hops to `@MainActor` and works even before `shared` has initialized on MainActor.
+    nonisolated static func sharedEffectiveDisabledToolsSnapshot() -> Set<String> {
+        if let cached = sharedEffectiveDisabledLock.withLock({ $0 }) {
+            return cached
+        }
+        let saved = Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
+        return Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
+    }
+
+    /// Thread-safe check of `ToolAvailabilityStore.shared.isEnabled(_:)`.
+    nonisolated static func isSharedToolEnabledSnapshot(_ name: String) -> Bool {
+        !sharedEffectiveDisabledToolsSnapshot().contains(name)
+    }
+
+    private func publishEffectiveDisabledSnapshot(_ snapshot: Set<String>) {
+        effectiveDisabledLock.withLock { $0 = snapshot }
+        if isSharedInstance {
+            Self.sharedEffectiveDisabledLock.withLock { $0 = snapshot }
+        }
+    }
+
     // MARK: - Published state
 
     @Published private(set) var disabledTools: Set<String> {
         willSet {
             if disabledTools != newValue {
+                publishEffectiveDisabledSnapshot(newValue.union(globallySuppressedTools))
                 ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
@@ -22,6 +62,7 @@ final class ToolAvailabilityStore: ObservableObject {
     @Published private(set) var globallySuppressedTools: Set<String> {
         willSet {
             if globallySuppressedTools != newValue {
+                publishEffectiveDisabledSnapshot(disabledTools.union(newValue))
                 ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
@@ -54,17 +95,25 @@ final class ToolAvailabilityStore: ObservableObject {
 
     // MARK: - Singleton
 
-    static let shared = ToolAvailabilityStore()
+    static let shared = ToolAvailabilityStore(isSharedInstance: true)
     private var cancellables = Set<AnyCancellable>()
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, isSharedInstance: Bool = false) {
         self.defaults = defaults
+        self.isSharedInstance = isSharedInstance
         let saved = Set(defaults.stringArray(forKey: Self.defaultsKey) ?? [])
-        disabledTools = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
-        globallySuppressedTools = Self.suppressedToolNames(
+        let initialDisabled = Set(saved.map { $0 == "agent_self" ? "self_compact" : $0 })
+        let initialSuppressed = Self.suppressedToolNames(
             codeMapsGloballyDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
         )
+        let initialEffective = initialDisabled.union(initialSuppressed)
+        effectiveDisabledLock = OSAllocatedUnfairLock(initialState: initialEffective)
+        disabledTools = initialDisabled
+        globallySuppressedTools = initialSuppressed
+        if isSharedInstance {
+            Self.sharedEffectiveDisabledLock.withLock { $0 = initialEffective }
+        }
         if disabledTools != saved {
             save()
         }
@@ -223,7 +272,7 @@ final class ToolAvailabilityStore: ObservableObject {
         defaults.set(Array(disabledTools), forKey: Self.defaultsKey)
     }
 
-    private static let defaultsKey = "mcp.disabledTools"
+    private nonisolated static let defaultsKey = "mcp.disabledTools"
 
     nonisolated static func suppressedToolNames(codeMapsGloballyDisabled _: Bool) -> Set<String> {
         []

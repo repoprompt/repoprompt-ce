@@ -8,6 +8,13 @@ import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
+
+struct MCPConnectionExecutionRoutingSnapshot {
+    let purpose: MCPRunPurpose
+    let selectedWindowID: Int?
+    let cachedRunID: UUID?
+}
+
 import Logging
 import MCP
 import Ontology
@@ -312,7 +319,7 @@ extension ServerNetworkManager {
     ) async -> Data? {
         guard let snapshot, let windowID = runPolicyStateByRunID[snapshot.routeToken.runID]?.windowID else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted,
             additional: policy.additional.union(snapshot.additionalGrants),
@@ -585,7 +592,7 @@ extension ServerNetworkManager {
     ) async -> Bool {
         guard let currentRoute = await authoritativeRunCatalogRouteToken(for: routeToken.runID),
               currentRoute.hasSameClientIncarnation(as: routeToken) else { return false }
-        let enabled = await MainActor.run { ToolAvailabilityStore.shared.isEnabled(definition.name) }
+        let enabled = ToolAvailabilityStore.isSharedToolEnabledSnapshot(definition.name)
         let inputs = await runCatalogOfferInputs(route: currentRoute)
         guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
               let observation = runCatalogObservationByRunID[routeToken.runID],
@@ -621,7 +628,7 @@ extension ServerNetworkManager {
               let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
               grants.routeToken == route, grants.hasActiveOutboundLink else { return nil }
         let policy = effectivePolicyState(for: connectionID)
-        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        let disabled = ToolAvailabilityStore.sharedEffectiveDisabledToolsSnapshot()
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
             restricted: policy.restricted, additional: policy.additional.union(grants.additionalGrants),
             taskLabelKind: policy.taskLabelKind, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools,
@@ -1436,6 +1443,11 @@ extension ServerNetworkManager {
     /// Returns the run purpose for a connection, used for UI routing (e.g., ask_user).
     func runPurpose(for connectionID: UUID) -> MCPRunPurpose {
         runPurposeByConnection[connectionID] ?? .unknown
+    }
+
+    /// Reads a connection's purpose, window binding, and cached run ID atomically in one actor hop.
+    func connectionExecutionRoutingSnapshot(for connectionID: UUID) -> MCPConnectionExecutionRoutingSnapshot {
+        .init(purpose: runPurposeByConnection[connectionID] ?? .unknown, selectedWindowID: presentationWindowByConnection[connectionID], cachedRunID: runIDByConnectionID[connectionID])
     }
 
     func setRunPurpose(_ purpose: MCPRunPurpose, for connectionID: UUID) {

@@ -629,22 +629,18 @@ extension ServerNetworkManager {
         // Tool definitions and handlers are resolved exactly once from the domain registry
         // after window routing chooses the canonical application/window scope.
         let bypassWindowRoutingForSnapshot = isMemoryOnlyModelCall || Self.shouldBypassWindowRouting(for: toolName)
-        connectionLog("tools/call \(toolName): reading MainActor routing state")
         if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
             return await finishRequestProgress(admissionTimeout)
         }
-        let routingSnapshot: (Int, Bool) = await EditFlowPerf.measure(
+        let routingSnapshot: (Int, Bool) = EditFlowPerf.measure(
             EditFlowPerf.Stage.MCPToolCall.routingSnapshot,
             EditFlowPerf.Dimensions(toolName: toolName)
         ) {
-            await MainActor.run {
-                guard !bypassWindowRoutingForSnapshot, builderRegistration == nil else {
-                    return (0, false)
-                }
-                let windows = WindowStatesManager.shared.allWindows
-                let effectiveMode = WindowStatesManager.shared.isMultiWindowModeEffectivelyActive
-                return (windows.count, effectiveMode)
+            guard !bypassWindowRoutingForSnapshot, builderRegistration == nil else {
+                return (0, false)
             }
+            let snapshot = WindowRoutingSnapshotStore.sharedSnapshot()
+            return (snapshot.windowCount, snapshot.isMultiWindowModeEffectivelyActive)
         }
         if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
             return await finishRequestProgress(admissionTimeout)
