@@ -323,7 +323,7 @@ struct MessageBubble: View, Equatable {
     let isSessionStreaming: Bool
     let debugMode: Bool
     #if DEBUG
-        var onBodyEvaluatedForTesting: (() -> Void)?
+        var onBodyEvaluatedForTesting: ((Bool) -> Void)?
     #endif
     @Environment(\.repoPromptFontScalePreset) private var fontPreset
 
@@ -354,7 +354,7 @@ struct MessageBubble: View, Equatable {
 
     var body: some View {
         #if DEBUG
-            let _ = onBodyEvaluatedForTesting?()
+            let _ = onBodyEvaluatedForTesting?(debugMode)
         #endif
         // Stack them vertically, letting each sub-bubble
         // handle alignment to trailing/leading

@@ -92,7 +92,8 @@ final class MessageBubbleInvalidationTests: XCTestCase {
                 mutationSessionID: nil,
                 isSessionStreaming: false,
                 debugMode: debug,
-                onBodyEvaluatedForTesting: { onRender(debug) }
+                // Reuse the same probe across projections, just as a production row has stable inputs.
+                onBodyEvaluatedForTesting: onRender
             )
             .equatable()
         }
@@ -113,7 +114,8 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         let composition = await makeComposition(-9412)
         defer { composition.workspaceManager.prepareForWindowClose() }
         let oracle = composition.oracleViewModel
-        oracle.debugMode = false
+        oracle.debugMode = true
+        let settled = expectation(description: "Initial transition to the normal bubble completed")
         let projected = expectation(description: "Parent reprojected identical inputs")
         let changed = expectation(description: "Debug mode reached the message body")
         var waitingForProjection = false
@@ -128,7 +130,9 @@ final class MessageBubbleInvalidationTests: XCTestCase {
                 }
             },
             onRender: { debug in
-                if debug, renders.last != true { changed.fulfill() }
+                if let previous = renders.last, previous != debug {
+                    if debug { changed.fulfill() } else { settled.fulfill() }
+                }
                 renders.append(debug)
             }
         )
@@ -147,6 +151,13 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         }
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(renders.last, true)
+
+        // SwiftUI can evaluate the first update after mounting without comparing the row.
+        // Wait for a real input transition before counting unchanged projections.
+        oracle.debugMode = false
+        host.layoutSubtreeIfNeeded()
+        await fulfillment(of: [settled], timeout: 5)
         XCTAssertEqual(renders.last, false)
         let baseline = renders.count
 
@@ -156,6 +167,7 @@ final class MessageBubbleInvalidationTests: XCTestCase {
         }
         host.layoutSubtreeIfNeeded()
         await fulfillment(of: [projected], timeout: 5)
+        host.layoutSubtreeIfNeeded()
         XCTAssertEqual(renders.count, baseline)
 
         oracle.debugMode = true
