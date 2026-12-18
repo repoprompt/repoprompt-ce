@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import RepoPromptAgentRuntime
@@ -6,6 +7,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import SwiftUI
 import XCTest
 
 @MainActor
@@ -63,6 +65,74 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertTrue(session.draftText.hasSuffix("new draft"))
         XCTAssertEqual(session.pendingInstructions.first, .providerOnly("other"))
         XCTAssertEqual(session.pendingInstructions.last?.queuedTurn?.id, rows.first?.id)
+    }
+
+    private struct QueueComposerHost: View {
+        let vm: AgentModeViewModel
+        let tab: UUID
+        // A subsequent draft publication would independently reload the editor and mask a missed clear.
+        let props: AgentComposerProps
+        @State private var reset = false
+        @FocusState private var focused: Bool
+
+        var body: some View {
+            AgentComposerView(
+                props: props, placeholderText: "Send a message...",
+                actions: .make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1),
+                promptManager: nil, workspaceSearchService: nil, selectionCoordinator: nil,
+                windowID: 1, currentTabID: tab, subject: .tab(tab), repromptStore: vm.repromptUIStore,
+                pendingSubmissionStore: vm.ui.composer, resetTextFieldTrigger: $reset,
+                composerBottomInset: .constant(0), transcriptBottomClearance: .constant(0),
+                bubbleTopOverflow: .constant(0), isFocused: _focused
+            )
+        }
+    }
+
+    func testQueueClearsFocusedComposerTextStorage() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.runState = .running
+        let vm = fixture.viewModel
+        let tab = session.tabID
+        let draft = "what's this about?"
+        vm.storeDraftText(for: tab, draft)
+        let composer = QueueComposerHost(vm: vm, tab: tab, props: AgentComposerProjection.props(vm: vm, subject: .tab(tab)))
+        let host = NSHostingView(rootView: composer.frame(width: 640, height: 300))
+        let window = NSWindow(
+            contentRect: .init(x: 0, y: 0, width: 640, height: 300), styleMask: .borderless, backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { descendants($0) }
+        }
+        host.layoutSubtreeIfNeeded()
+        let editor = try XCTUnwrap(descendants(host).compactMap { $0 as? AttachmentAwareTextView }.first)
+        try await AsyncTestWait.waitUntil("composer restores draft") { editor.string == draft }
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertTrue(window.firstResponder === editor)
+        editor.setSelectedRange(NSRange(location: draft.utf16.count, length: 0))
+        let queueReturn = try XCTUnwrap(editor.queueReturnHandler)
+        XCTAssertTrue(queueReturn())
+        let instruction = try XCTUnwrap(session.pendingInstructions.first)
+        XCTAssertEqual(AgentQueuedDraft(instruction)?.text, draft)
+        try await AsyncTestWait.waitUntil("focused composer clears queued draft") {
+            host.layoutSubtreeIfNeeded()
+            return editor.string.isEmpty
+        }
+        XCTAssertEqual(session.draftText, "")
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.textStorage?.length, 0)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0))
     }
 
     func testComposerQueueCreatesRowOnlyAtLaunchAndRollsBackRefusal() async throws {

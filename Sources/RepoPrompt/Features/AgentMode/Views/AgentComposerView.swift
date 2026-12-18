@@ -915,7 +915,7 @@ struct AgentComposerView: View, Equatable {
         let liveText = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))?.text ?? localInputText
         switch actions.queueMessage(tabID, liveText) {
         case .queued:
-            setLocalInputText("")
+            setLocalInputText("", isExternalUpdate: true)
             resetTextFieldTrigger = true
             return true
         case let .refused(message):
