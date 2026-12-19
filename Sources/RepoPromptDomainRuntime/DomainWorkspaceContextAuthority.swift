@@ -3032,6 +3032,7 @@ actor DomainWorkspaceContextAuthority {
                 return persistenceFailureOutcome(envelope, record: record, error: error)
             }
             record.document = document
+            record.savedDigest = persisted.journal.savedDigest
             record.revisions = persisted.journal.revisions
             record.contextRevisions = persisted.journal.contextRevisions
             record.contextTombstones = persisted.journal.contextTombstones
@@ -3140,12 +3141,34 @@ actor DomainWorkspaceContextAuthority {
                 now: recorded.recordedAt
             )
             catalogRevision = max(catalogRevision, saved.catalogRevision)
-            record.savedDigest = saved.journal.savedDigest
-            record.revisions = saved.journal.revisions
-            record.contextRevisions = saved.journal.contextRevisions
-            record.operations = saved.journal.operations
-            record.operationIndex.replace(with: saved.journal.operations)
-            installRecordPreservingDiagnostics(record)
+            // A concurrent working commit may have already landed on the actor after `persistSaved`
+            // finished its disk write at `before.workingRevision`. Never regress `records[workspaceID]`
+            // back to the pre-save `record`; advance only `savedDigest` and `savedRevision`.
+            if var current = records[workspaceID],
+               current.revisions.workingRevision > saved.journal.revisions.workingRevision
+            {
+                if saved.journal.revisions.savedRevision >= current.revisions.savedRevision {
+                    current.savedDigest = saved.journal.savedDigest
+                    current.revisions = DomainRevisionState(
+                        workingRevision: current.revisions.workingRevision,
+                        savedRevision: saved.journal.revisions.savedRevision,
+                        dirtyRevision: current.revisions.dirtyRevision
+                    )
+                }
+                if current.operationIndex[recorded.operationID] == nil {
+                    current.operations.append(recorded)
+                    current.operationIndex.insert(recorded)
+                }
+                installRecordPreservingDiagnostics(current)
+                record = current
+            } else {
+                record.savedDigest = saved.journal.savedDigest
+                record.revisions = saved.journal.revisions
+                record.contextRevisions = saved.journal.contextRevisions
+                record.operations = saved.journal.operations
+                record.operationIndex.replace(with: saved.journal.operations)
+                installRecordPreservingDiagnostics(record)
+            }
             globalOperations.insert(recorded)
         } catch let error as DomainPersistenceError {
             if case .stateConflict = error {
@@ -3320,6 +3343,9 @@ actor DomainWorkspaceContextAuthority {
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String
     ) async -> DomainCommandOutcome {
+        await acquireCatalogMutation()
+        defer { releaseCatalogMutation() }
+
         guard var record = records[workspaceID],
               case .externalConflict = record.health,
               let external = record.externalDocument

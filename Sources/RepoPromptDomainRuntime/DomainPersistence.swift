@@ -1893,7 +1893,39 @@ package struct DomainPersistenceCoordinator {
                     requiresMatchingSavedDigest: requiresMatchingSavedDigest
                 )
             }
-            let workingDocument = newRevision.dirtyRevision == nil ? nil : document.documentBytes
+            // A concurrent saved commit at the same `workingRevision` advances `durable.revisions.savedRevision`
+            // and `durable.savedDigest` without bumping `workingRevision`. Never regress `savedRevision`
+            // backwards below `durable`, otherwise presentation bridges reject all later working revisions
+            // as older than the already-observed saved revision.
+            let effectiveRevisions = DomainRevisionState(
+                workingRevision: newRevision.workingRevision,
+                savedRevision: max(durable.revisions.savedRevision, newRevision.savedRevision),
+                dirtyRevision: newRevision.dirtyRevision
+            )
+            var effectiveOperations = operations
+            if effectiveRevisions.savedRevision != newRevision.savedRevision,
+               let last = effectiveOperations.last,
+               last.after == newRevision
+            {
+                let updatedOutcome = DomainCommandOutcome(
+                    operationID: last.operationID,
+                    disposition: last.disposition,
+                    before: last.before,
+                    after: effectiveRevisions,
+                    catalogRevision: last.catalogRevision,
+                    resultingDigest: last.resultingDigest,
+                    errorCode: last.errorCode,
+                    diagnostic: last.diagnostic,
+                    exactRootResolution: last.exactRootResolution
+                )
+                effectiveOperations[effectiveOperations.count - 1] = DomainRecordedOperation(
+                    fingerprint: last.fingerprint,
+                    recordedAt: last.recordedAt,
+                    outcome: updatedOutcome,
+                    resultingWorkspaceID: last.resultingWorkspaceID
+                )
+            }
+            let workingDocument = effectiveRevisions.dirtyRevision == nil ? nil : document.documentBytes
             if durable.workingDocument != workingDocument {
                 try protectDurableReplacement(
                     workspaceID: document.workspaceID,
@@ -1906,7 +1938,7 @@ package struct DomainPersistenceCoordinator {
             let journal = DomainWorkingJournal(
                 workspaceID: document.workspaceID,
                 fileURL: document.fileURL,
-                revisions: newRevision,
+                revisions: effectiveRevisions,
                 savedDigest: durable.savedDigest,
                 workingDocument: workingDocument,
                 contextRevisions: contextRevisions,
@@ -1914,7 +1946,7 @@ package struct DomainPersistenceCoordinator {
                     ($0.identity.contextID, $0.contentDigest)
                 }),
                 contextTombstones: contextTombstones,
-                operations: Self.trimmedOperations(operations, now: now),
+                operations: Self.trimmedOperations(effectiveOperations, now: now),
                 updatedAt: now
             )
             try atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
@@ -2547,10 +2579,41 @@ package struct DomainPersistenceCoordinator {
         guard fileManager.fileExists(atPath: url.path) else { return .success(nil) }
         do {
             let journal = try decoder.decode(DomainWorkingJournal.self, from: Data(contentsOf: url))
-            return .success(journal)
+            return .success(reconcilingSavedRevision(journal))
         } catch {
             return .failure(error)
         }
+    }
+
+    /// Reconciles a working journal whose `savedRevision` lagged behind the companion saved-revision
+    /// sidecar for the exact same `savedDigest`, preserving the newer dirty working document intact.
+    private func reconcilingSavedRevision(_ journal: DomainWorkingJournal) -> DomainWorkingJournal {
+        let url = revisionURL(journal.workspaceID)
+        guard let data = try? Data(contentsOf: url),
+              let savedRecord = try? decoder.decode(DomainSavedRevisionRecord.self, from: data),
+              savedRecord.version <= DomainSavedRevisionRecord.schemaVersion,
+              savedRecord.documentDigest == journal.savedDigest,
+              savedRecord.savedRevision > journal.revisions.savedRevision,
+              savedRecord.savedRevision <= journal.revisions.workingRevision
+        else { return journal }
+        let reconciledRevisions = DomainRevisionState(
+            workingRevision: journal.revisions.workingRevision,
+            savedRevision: savedRecord.savedRevision,
+            dirtyRevision: journal.revisions.dirtyRevision
+        )
+        return DomainWorkingJournal(
+            workspaceID: journal.workspaceID,
+            fileURL: journal.fileURL,
+            revisions: reconciledRevisions,
+            savedDigest: journal.savedDigest,
+            workingDocument: journal.workingDocument,
+            contextRevisions: journal.contextRevisions,
+            contextDigests: journal.contextDigests,
+            contextTombstones: journal.contextTombstones,
+            operations: journal.operations,
+            pendingSave: journal.pendingSave,
+            updatedAt: journal.updatedAt
+        )
     }
 
     private func loadSavedRevision(workspaceID: UUID, digest: String) -> DomainRevisionState {

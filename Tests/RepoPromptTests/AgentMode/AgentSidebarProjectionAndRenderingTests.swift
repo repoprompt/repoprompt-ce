@@ -474,6 +474,31 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
+    func testSelectedParentExtendsPageThroughAllVisibleChildren() {
+        let viewModel = makeViewModel()
+        let preceding = (0 ..< AgentModeViewModel.sessionSidebarPageSize - 1).map {
+            row(tabID: id(100 + $0), title: "Session \($0)", sessionID: id(200 + $0))
+        }
+        let parentSessionID = id(500)
+        let parent = row(tabID: id(300), title: "Overseer", sessionID: parentSessionID)
+        let children = (0 ..< 9).map {
+            row(tabID: id(400 + $0), title: "Subagent \($0)", sessionID: id(600 + $0), parentSessionID: parentSessionID, depth: 1)
+        }
+        let trailing = row(tabID: id(700), title: "Older session", sessionID: id(800))
+        let rows = preceding + [parent] + children + [trailing]
+
+        let paged = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        XCTAssertEqual(
+            paged.map(\.tabID),
+            (preceding + [parent] + children).map(\.tabID),
+            "Selecting an expanded parent must keep all of its visible subagent children on the page"
+        )
+        XCTAssertEqual(
+            viewModel.effectiveSidebarVisibleSessionCount(filteredSessions: rows, currentTabID: parent.tabID),
+            paged.count
+        )
+    }
+
     func testSearchExpandsStoredCollapsedGroupsForRenderingSelectionAndNavigation() throws {
         let viewModel = makeViewModel()
         let tabs = [

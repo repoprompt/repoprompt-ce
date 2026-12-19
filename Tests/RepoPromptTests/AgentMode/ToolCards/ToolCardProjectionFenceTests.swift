@@ -132,6 +132,32 @@ final class ToolCardProjectionFenceTests: XCTestCase {
         XCTAssertGreaterThan(builds, 0)
     }
 
+    @MainActor
+    func testReadOnlyBubbleRoutesSummaryOnlyToolResultThroughToolCardRouter() {
+        let payload = """
+        {"render_summary":{"op":"read_file","schema_version":1,"status":"success","subtitle":"file","title":"Read File","tool_name":"read_file"},"status":"success","summary_only":true,"summary_text":"file"}
+        """
+        let item = AgentChatItem(
+            kind: .toolResult,
+            text: "",
+            toolName: "read_file",
+            toolResultJSON: payload,
+            sequenceIndex: 1
+        )
+        let readOnly = NSHostingView(
+            rootView: AgentMessageBubble(item: item, windowID: 0, isReadOnly: true).frame(width: 620)
+        )
+        let normal = NSHostingView(
+            rootView: AgentMessageBubble(item: item, windowID: 0, isReadOnly: false).frame(width: 620)
+        )
+        XCTAssertEqual(readOnly.fittingSize.height, normal.fittingSize.height, accuracy: 0.5)
+        XCTAssertLessThan(
+            readOnly.fittingSize.height,
+            80,
+            "Read-only subagent tool results must render compact summary cards, not expanded raw JSON"
+        )
+    }
+
     // MARK: - Cache core semantics
 
     func testProjectionComputesOncePerUniqueInput() {
