@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // Value types for managed pending-interaction inspection through `poll`/`wait` and explicit
@@ -12,7 +13,8 @@ import RepoPromptDomainRuntime
 // request-scoped action by the managed observer.
 
 /// Why a pending interaction can be inspected but only answered by the target's own user.
-enum AgentSessionLinkInteractionManualOnlyReason: String, Equatable {
+// swiftformat:disable:next redundantSendable
+package enum AgentSessionLinkInteractionManualOnlyReason: String, Equatable, Sendable {
     /// Codex project-hook trust is persistent project state, not a one-request decision.
     case hookApproval = "hook_approval"
     /// App-owned worktree merge reviews mutate another worktree and stay with the local user.
@@ -33,20 +35,29 @@ enum AgentSessionLinkInteractionManualOnlyReason: String, Equatable {
 }
 
 /// What the observer sees for one target's current pending interaction.
-struct AgentSessionLinkPendingInteractionInspection: Equatable {
+// swiftformat:disable:next redundantSendable
+package struct AgentSessionLinkPendingInteractionInspection: Equatable, Sendable {
     /// Redacted interaction, restricted to the options an observer may choose. `nil` when the
     /// target has no pending interaction.
-    let interaction: AgentRunMCPSnapshot.Interaction?
+    package let interaction: DomainAgentRunSnapshot.Interaction?
     /// Non-nil when the pending interaction exists but only the target's user may answer it.
-    let manualOnlyReason: AgentSessionLinkInteractionManualOnlyReason?
+    package let manualOnlyReason: AgentSessionLinkInteractionManualOnlyReason?
 
-    static let none = AgentSessionLinkPendingInteractionInspection(interaction: nil, manualOnlyReason: nil)
-    static let promptMaxBytes = 64 * 1024
+    package init(
+        interaction: DomainAgentRunSnapshot.Interaction?,
+        manualOnlyReason: AgentSessionLinkInteractionManualOnlyReason?
+    ) {
+        self.interaction = interaction
+        self.manualOnlyReason = manualOnlyReason
+    }
+
+    package static let none = AgentSessionLinkPendingInteractionInspection(interaction: nil, manualOnlyReason: nil)
+    package static let promptMaxBytes = 64 * 1024
     /// A raw prompt that is far larger than any releasable object never enters regex redaction or
     /// JSON encoding on the main actor during routine poll/wait. Answering uses the same refusal.
-    static let rawPromptWorkMaxBytes = 256 * 1024
+    package static let rawPromptWorkMaxBytes = 256 * 1024
 
-    static func rawPromptExceedsWorkLimit(_ interaction: AgentRunMCPSnapshot.Interaction) -> Bool {
+    package static func rawPromptExceedsWorkLimit(_ interaction: DomainAgentRunSnapshot.Interaction) -> Bool {
         var remaining = rawPromptWorkMaxBytes
         var itemCount = 0
         func consume(_ text: String?) -> Bool {
@@ -56,7 +67,7 @@ struct AgentSessionLinkPendingInteractionInspection: Equatable {
             remaining -= bytes
             return true
         }
-        func consumeOption(_ option: AgentRunMCPSnapshot.Interaction.Option) -> Bool {
+        func consumeOption(_ option: DomainAgentRunSnapshot.Interaction.Option) -> Bool {
             itemCount += 1
             return itemCount <= 1024 && consume(option.label) && consume(option.description)
         }
@@ -82,9 +93,9 @@ struct AgentSessionLinkPendingInteractionInspection: Equatable {
         return false
     }
 
-    static func tooLarge(_ interaction: AgentRunMCPSnapshot.Interaction) -> Self {
+    package static func tooLarge(_ interaction: DomainAgentRunSnapshot.Interaction) -> Self {
         Self(
-            interaction: AgentRunMCPSnapshot.Interaction(
+            interaction: DomainAgentRunSnapshot.Interaction(
                 id: interaction.id,
                 kind: interaction.kind,
                 responseType: interaction.responseType,
@@ -100,11 +111,11 @@ struct AgentSessionLinkPendingInteractionInspection: Equatable {
         )
     }
 
-    static let instructionWaitNote =
+    package static let instructionWaitNote =
         "This session is waiting for its next instruction, not asking a question. If your user's instruction calls for it, use `steer` to direct this managed session."
 
     /// The exact redacted object measured for the hard cap and, if it fits, emitted on the wire.
-    func projectedObject() -> [String: Value]? {
+    package func projectedObject() -> [String: Value]? {
         guard let interaction else { return nil }
         if manualOnlyReason == .tooLarge {
             return [
@@ -134,7 +145,7 @@ struct AgentSessionLinkPendingInteractionInspection: Equatable {
         return object
     }
 
-    var exceedsPromptLimit: Bool {
+    package var exceedsPromptLimit: Bool {
         if manualOnlyReason == .tooLarge { return true }
         guard let object = projectedObject() else { return false }
         guard let bytes = try? JSONEncoder().encode(Value.object(object)).count else { return true }
@@ -143,16 +154,28 @@ struct AgentSessionLinkPendingInteractionInspection: Equatable {
 }
 
 /// One explicit answer an observer asked RepoPrompt to submit on the target's behalf.
-struct AgentSessionLinkInteractionResponseRequest: Equatable {
-    let interactionID: UUID
-    let payload: AgentModeViewModel.MCPInteractionResponsePayload
+// swiftformat:disable:next redundantSendable
+package struct AgentSessionLinkInteractionResponseRequest: Equatable, Sendable {
+    package let interactionID: UUID
+    package let payload: AgentMCPInteractionResponsePayload
     /// Internal-only; no MCP argument enables this policy. Target validates the raw command.
-    var readOnlyAutoApproval = false
+    package var readOnlyAutoApproval = false
+
+    package init(
+        interactionID: UUID,
+        payload: AgentMCPInteractionResponsePayload,
+        readOnlyAutoApproval: Bool = false
+    ) {
+        self.interactionID = interactionID
+        self.payload = payload
+        self.readOnlyAutoApproval = readOnlyAutoApproval
+    }
 }
 
 /// Host-level result of one respond attempt. Every case except `.submitted` applied nothing.
-enum AgentSessionLinkInteractionResponseOutcome: Equatable {
-    case submitted(kind: AgentRunMCPSnapshot.Interaction.Kind, decision: String?)
+// swiftformat:disable:next redundantSendable
+package enum AgentSessionLinkInteractionResponseOutcome: Equatable, Sendable {
+    case submitted(kind: DomainAgentRunSnapshot.Interaction.Kind, decision: String?)
     case noPendingInteraction
     case interactionMismatch(currentInteractionID: UUID)
     case manualOnly(AgentSessionLinkInteractionManualOnlyReason)
@@ -164,7 +187,8 @@ enum AgentSessionLinkInteractionResponseOutcome: Equatable {
 
 /// Bridge-level result: endpoint availability plus whatever the host reported. Management itself is
 /// proven by the lease before the bridge is called.
-enum AgentSessionLinkInteractionDisposition: Equatable {
+// swiftformat:disable:next redundantSendable
+package enum AgentSessionLinkInteractionDisposition: Equatable, Sendable {
     case denied
     case shuttingDown
     case responded(AgentSessionLinkInteractionResponseOutcome)

@@ -578,6 +578,7 @@ let package = Package(
             name: "RepoPromptMCPToolOutput",
             dependencies: [
                 "RepoPromptACPProviders",
+                "RepoPromptAgentRuntime",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptFileSystem",
@@ -594,6 +595,9 @@ let package = Package(
             name: "RepoPromptMCPToolOutputTests",
             dependencies: [
                 "RepoPromptMCPToolOutput",
+                "RepoPromptACPProviders",
+                "RepoPromptAgentRuntime",
+                "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptFileSystem",
                 "RepoPromptFoundation",

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 
 // MARK: - Shared MCP Tool Helpers
 
@@ -7,19 +8,19 @@ import MCP
 
 /// Shared utility functions used by `AgentRunMCPToolService` and `AgentManageMCPToolService`.
 /// Extracted to eliminate duplication across the two tool services and the snapshot model.
-enum AgentMCPToolHelpers {
-    static let maximumTimeoutSeconds: TimeInterval = 86400
+package enum AgentMCPToolHelpers {
+    package static let maximumTimeoutSeconds: TimeInterval = 86400
 
     // MARK: - String parsing
 
     /// Trims whitespace and returns nil for empty strings.
-    static func normalizedString(_ value: Value?) -> String? {
+    package static func normalizedString(_ value: Value?) -> String? {
         let trimmed = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
 
     /// Requires a non-empty string value, throwing if absent or blank.
-    static func requireNonEmptyString(_ value: Value?, name: String) throws -> String {
+    package static func requireNonEmptyString(_ value: Value?, name: String) throws -> String {
         guard let normalized = normalizedString(value), !normalized.isEmpty else {
             throw MCPError.invalidParams("\(name) is required.")
         }
@@ -29,7 +30,7 @@ enum AgentMCPToolHelpers {
     // MARK: - Bool parsing
 
     /// Parses a boolean from various Value representations (bool, string, int, double).
-    static func parseBool(_ value: Value?) -> Bool? {
+    package static func parseBool(_ value: Value?) -> Bool? {
         switch value {
         case let .bool(boolValue):
             boolValue
@@ -63,7 +64,7 @@ enum AgentMCPToolHelpers {
     /// `99999999999999999999`), and no schema validation runs between the transport and these
     /// services. Saturating at the bounds lets each caller's own clamp or validation handle the
     /// value instead of crashing the app.
-    static func saturatingInt(fromDouble value: Double) -> Int? {
+    package static func saturatingInt(fromDouble value: Double) -> Int? {
         guard value.isFinite else { return nil }
         let truncated = value.rounded(.towardZero)
         // `Double(Int.max)` rounds up to 2^63, so `>=` is the correct out-of-range test; `Int.min`
@@ -76,7 +77,7 @@ enum AgentMCPToolHelpers {
     // MARK: - Timeout parsing
 
     /// Parses a timeout in seconds from int, double, or string Value representations.
-    static func parseTimeoutSeconds(_ value: Value?) throws -> TimeInterval? {
+    package static func parseTimeoutSeconds(_ value: Value?) throws -> TimeInterval? {
         guard let value else { return nil }
         let seconds: TimeInterval
         switch value {
@@ -108,28 +109,28 @@ enum AgentMCPToolHelpers {
         return seconds
     }
 
-    static func renderTimeout(_ seconds: TimeInterval) -> String {
+    package static func renderTimeout(_ seconds: TimeInterval) -> String {
         seconds.rounded(.down) == seconds ? String(Int(seconds)) : String(seconds)
     }
 
     // MARK: - Timestamps
 
-    /// Shared ISO 8601 formatter with fractional seconds, used across all agent MCP surfaces.
-    static let timestampFormatter: ISO8601DateFormatter = {
+    /// Thread-safe shared ISO 8601 formatter with fractional seconds, used across all agent MCP surfaces.
+    private static let timestampFormatterLock = OSAllocatedUnfairLock<ISO8601DateFormatter>(uncheckedState: {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
-    }()
+    }())
 
     /// Formats a date as an ISO 8601 string.
-    static func timestamp(_ date: Date) -> String {
-        timestampFormatter.string(from: date)
+    package static func timestamp(_ date: Date) -> String {
+        timestampFormatterLock.withLockUnchecked { $0.string(from: date) }
     }
 
     // MARK: - Value helpers
 
     /// Returns `.string(value)` when non-nil, `.null` otherwise.
-    static func stringOrNull(_ value: String?) -> Value {
+    package static func stringOrNull(_ value: String?) -> Value {
         guard let value else { return .null }
         return .string(value)
     }

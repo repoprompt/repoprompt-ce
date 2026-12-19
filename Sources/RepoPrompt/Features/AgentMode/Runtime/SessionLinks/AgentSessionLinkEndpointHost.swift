@@ -220,10 +220,9 @@ protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
     )
 }
 
-/// Process-owned runtime command, query, and publication surface backed by `AgentSessionRuntimeStore`
-/// and `AgentSessionLinkExecutionRuntime` (independent of window presentation in production).
+/// Read-only endpoint lookup, observation, transcript reading, and liveness queries.
 @MainActor
-protocol AgentSessionLinkRuntimeHost: AnyObject {
+protocol AgentSessionLinkEndpointQueryHost: AnyObject {
     /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
     func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
 
@@ -239,33 +238,6 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
     func agentSessionLinkModelCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkEndpointCandidate?
-
-    func agentSessionLinkPerformSetModel(
-        to candidate: AgentSessionLinkEndpointCandidate,
-        modelID: String,
-        liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-    ) async -> AgentSessionLinkModelOutcome
-
-    /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.
-    func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState?
-    /// nil when bootstrap would admit the endpoint now; otherwise a classified, actionable refusal.
-    func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal?
-    func agentSessionLinkActivateOverseer(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
-    ) -> Bool
-
-    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
-    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
-    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool
-
-    /// The synchronous slice of retirement readiness run immediately before unlinking: endpoint
-    /// currentness, target quiescence, live subtree settlement, and save admission.
-    func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
-
-    func agentSessionLinkLaneProvenance(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> UUID?
 
     /// Pure exact-binding lookup paired synchronously with the snapshot's own captured status.
     func agentSessionLinkRunFacts(
@@ -286,66 +258,6 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection?
 
-    func agentSessionLinkStatusWakeLanes(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
-    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity]
-
-    /// The exact observer session's persisted **Auto-wake on updates** configuration.
-    ///
-    /// Session configuration, not runtime state: it survives relaunch with the session, and it is
-    /// read here rather than mirrored into the bridge so a rebind or session switch cannot leave the
-    /// dashboard rendering a value the session no longer holds.
-    func agentSessionLinkAutoWakeSelection(
-        for candidate: AgentSessionLinkEndpointCandidate
-    ) -> AgentSessionLinkAutoWakeSelection
-
-    /// Writes one wake-policy setting change to one exact observer incarnation, returning `false`
-    /// when the endpoint no longer resolves to a live hydrated session.
-    @discardableResult
-    func agentSessionLinkSetWakePolicy(
-        _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool
-
-    /// Reserves one manual wake for pending updates on one exact incarnation, or explains why not.
-    ///
-    /// A conforming host must not change any preference from it: selection, snoozes, the routine
-    /// interval, and failure suppression are read-only for this operation.
-    @discardableResult
-    func agentSessionLinkRequestManualWakeNow(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentMonitorWakeNowOutcome
-
-    @discardableResult
-    func agentSessionLinkSetWaitingOn(
-        _ waitingOn: DomainAgentSessionWaitingOn?,
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> Bool
-
-    /// Pure Auto-wake snooze read for one exact observer incarnation and link generation.
-    ///
-    /// Observational only: a conforming host must not remove records, arm or cancel tasks, publish
-    /// monitor changes, or re-enter the wake pipeline from it. An elapsed record reports
-    /// `success(nil)` rather than being cleaned up by the read.
-    func agentSessionLinkAutoWakeSnoozeProjection(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        targetSessionID: UUID,
-        expectedReference: DomainAgentSessionLinkReference
-    ) -> Result<AgentSessionLinkAutoWakeSnoozeProjection?, AgentSessionLinkAutoWakeSnoozeFailure>
-
-    /// Applies one Auto-wake snooze set/extend/clear to the exact live observer incarnation.
-    ///
-    /// Observer-local policy only. It must not apply a receipt, mutate durable selection, touch link
-    /// authority or target state, or start a turn; the coordinator owns the single reevaluation each
-    /// accepted command performs.
-    func agentSessionLinkMutateAutoWakeSnooze(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        targetSessionID: UUID,
-        expectedReference: DomainAgentSessionLinkReference,
-        command: AgentSessionLinkAutoWakeSnoozeCommand,
-        origin: AgentSessionLinkAutoWakeSnoozeOrigin
-    ) -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure>
-
     /// Installs the target-state observation for one endpoint, returning `nil` when the endpoint is
     /// no longer live. `onChange` fires on MainActor for every observation input, including the
     /// non-`@Published` readiness inputs that publish through an explicit revision counter.
@@ -353,6 +265,61 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for candidate: AgentSessionLinkEndpointCandidate,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken?
+
+    /// Sanitized, bounded transcript page for one exact live candidate.
+    ///
+    /// Reading must never focus, activate, or switch the target window, and must never expose the
+    /// target window's presentation/reveal state as the history boundary.
+    ///
+    /// `async` because the implementation materializes the canonical projection off the `@MainActor`
+    /// and re-proves the exact endpoint incarnation afterwards; a conforming host must keep that
+    /// revalidation rather than treating the suspension point as free.
+    func agentSessionLinkTranscriptPage(
+        for candidate: AgentSessionLinkEndpointCandidate,
+        anchor: AgentSessionLinkTranscriptAnchor?,
+        direction: AgentSessionLinkReadDirectionInput,
+        maxItems: Int,
+        maxOutputBytes: Int,
+        readerSessionID: UUID?
+    ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason>
+
+    /// Synchronous liveness of both endpoint incarnations of one send, plus the target window's
+    /// teardown state, answered in a single MainActor pass.
+    ///
+    /// The host supplies observer liveness and target closing state to the target writer.
+    /// Reading these facts must never focus, activate, or switch a window.
+    func agentSessionLinkSendLiveness(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        target: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkSendLiveness
+
+    /// Checks the exact target's workflow eligibility before changing its pending send.
+    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for candidate: AgentSessionLinkEndpointCandidate) -> Bool
+    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence?
+}
+
+/// Overseer bootstrap, lane-retirement readiness, activation fencing, and exact-endpoint projection publication.
+@MainActor
+protocol AgentSessionLinkPublicationHost: AnyObject {
+    /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.
+    func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState?
+    /// nil when bootstrap would admit the endpoint now; otherwise a classified, actionable refusal.
+    func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal?
+    func agentSessionLinkActivateOverseer(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
+    ) -> Bool
+
+    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool
+
+    /// The synchronous slice of retirement readiness run immediately before unlinking: endpoint
+    /// currentness, target quiescence, live subtree settlement, and save admission.
+    func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+
+    func agentSessionLinkLaneProvenance(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> UUID?
 
     /// Publishes a refreshed Oversee projection to one exact endpoint incarnation.
     ///
@@ -431,37 +398,81 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         for endpoint: DomainAgentSessionLinkEndpointIdentity,
         publishing inventory: AgentSessionLinkPromptInventory?
     )
+}
 
-    /// Sanitized, bounded transcript page for one exact live candidate.
-    ///
-    /// Reading must never focus, activate, or switch the target window, and must never expose the
-    /// target window's presentation/reveal state as the history boundary.
-    ///
-    /// `async` because the implementation materializes the canonical projection off the `@MainActor`
-    /// and re-proves the exact endpoint incarnation afterwards; a conforming host must keep that
-    /// revalidation rather than treating the suspension point as free.
-    func agentSessionLinkTranscriptPage(
-        for candidate: AgentSessionLinkEndpointCandidate,
-        anchor: AgentSessionLinkTranscriptAnchor?,
-        direction: AgentSessionLinkReadDirectionInput,
-        maxItems: Int,
-        maxOutputBytes: Int,
-        readerSessionID: UUID?
-    ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason>
+/// Observer-local wake policy, manual wake, waiting-on, and snooze controls.
+@MainActor
+protocol AgentSessionLinkWakePolicyHost: AnyObject {
+    func agentSessionLinkStatusWakeLanes(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, queueEpoch: UUID, queueRevision: UInt64
+    ) -> [DomainAgentSessionLinkReference: DomainAgentSessionLinkEndpointIdentity]
 
-    /// Synchronous liveness of both endpoint incarnations of one send, plus the target window's
-    /// teardown state, answered in a single MainActor pass.
+    /// The exact observer session's persisted **Auto-wake on updates** configuration.
     ///
-    /// The host supplies observer liveness and target closing state to the target writer.
-    /// Reading these facts must never focus, activate, or switch a window.
-    func agentSessionLinkSendLiveness(
-        observer: DomainAgentSessionLinkEndpointIdentity,
-        target: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentSessionLinkSendLiveness
+    /// Session configuration, not runtime state: it survives relaunch with the session, and it is
+    /// read here rather than mirrored into the bridge so a rebind or session switch cannot leave the
+    /// dashboard rendering a value the session no longer holds.
+    func agentSessionLinkAutoWakeSelection(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> AgentSessionLinkAutoWakeSelection
 
-    /// Checks the exact target's workflow eligibility before changing its pending send.
-    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for candidate: AgentSessionLinkEndpointCandidate) -> Bool
-    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence?
+    /// Writes one wake-policy setting change to one exact observer incarnation, returning `false`
+    /// when the endpoint no longer resolves to a live hydrated session.
+    @discardableResult
+    func agentSessionLinkSetWakePolicy(
+        _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool
+
+    /// Reserves one manual wake for pending updates on one exact incarnation, or explains why not.
+    ///
+    /// A conforming host must not change any preference from it: selection, snoozes, the routine
+    /// interval, and failure suppression are read-only for this operation.
+    @discardableResult
+    func agentSessionLinkRequestManualWakeNow(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentMonitorWakeNowOutcome
+
+    @discardableResult
+    func agentSessionLinkSetWaitingOn(
+        _ waitingOn: DomainAgentSessionWaitingOn?,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool
+
+    /// Pure Auto-wake snooze read for one exact observer incarnation and link generation.
+    ///
+    /// Observational only: a conforming host must not remove records, arm or cancel tasks, publish
+    /// monitor changes, or re-enter the wake pipeline from it. An elapsed record reports
+    /// `success(nil)` rather than being cleaned up by the read.
+    func agentSessionLinkAutoWakeSnoozeProjection(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetSessionID: UUID,
+        expectedReference: DomainAgentSessionLinkReference
+    ) -> Result<AgentSessionLinkAutoWakeSnoozeProjection?, AgentSessionLinkAutoWakeSnoozeFailure>
+
+    /// Applies one Auto-wake snooze set/extend/clear to the exact live observer incarnation.
+    ///
+    /// Observer-local policy only. It must not apply a receipt, mutate durable selection, touch link
+    /// authority or target state, or start a turn; the coordinator owns the single reevaluation each
+    /// accepted command performs.
+    func agentSessionLinkMutateAutoWakeSnooze(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        targetSessionID: UUID,
+        expectedReference: DomainAgentSessionLinkReference,
+        command: AgentSessionLinkAutoWakeSnoozeCommand,
+        origin: AgentSessionLinkAutoWakeSnoozeOrigin
+    ) -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure>
+}
+
+/// Authorized cross-session execution commands (send, compact, steer, stop, model, pending interactions).
+@MainActor
+protocol AgentSessionLinkCommandHost: AnyObject {
+    func agentSessionLinkPerformSetModel(
+        to candidate: AgentSessionLinkEndpointCandidate,
+        modelID: String,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkModelOutcome
 
     /// Runs the whole cross-session send transaction on the target's MainActor.
     ///
@@ -484,8 +495,6 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
         commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkSendTransactionOutcome
-
-    // MARK: Management delegation
 
     /// Runs one managed `steer` on the target's MainActor.
     ///
@@ -529,6 +538,15 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
         authorize: @escaping @MainActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome
 }
+
+/// Process-owned runtime command, query, and publication surface backed by `AgentSessionRuntimeStore`
+/// and `AgentSessionLinkExecutionRuntime` (independent of window presentation in production).
+@MainActor
+protocol AgentSessionLinkRuntimeHost:
+    AgentSessionLinkEndpointQueryHost,
+    AgentSessionLinkPublicationHost,
+    AgentSessionLinkWakePolicyHost,
+    AgentSessionLinkCommandHost {}
 
 extension AgentSessionLinkRuntimeHost {
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
