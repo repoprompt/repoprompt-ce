@@ -172,7 +172,11 @@ extension ACPAgentSessionController {
                 state = .failed
             }
             await cancelPrompt()
-            if state == .failed { retireProcess(stdinEOFGrace: 0.25) }
+            // Keep stdout open for an expired OpenCode headless prompt so a late
+            // reply to session/cancel can still be received and ignored until shutdown.
+            if state == .failed, retiredOpenCodePromptKey == nil {
+                retireProcess(stdinEOFGrace: 0.25)
+            }
             throw error
         }
         diagnose(.phaseCompleted("prompt"))

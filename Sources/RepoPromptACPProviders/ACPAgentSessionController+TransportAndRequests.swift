@@ -777,6 +777,7 @@ extension ACPAgentSessionController {
     }
 
     func handleProcessExit(_ exitCode: Int32, timedOut: Bool) async {
+        guard process != nil else { return }
         await oracleRequestContext?.heartbeat?.stop()
         if state != .closing, state != .closed, let stderrConsumerTask {
             // Process termination can overtake the final pipe data. Drain through the
@@ -798,6 +799,7 @@ extension ACPAgentSessionController {
             finishEventsIfNeeded()
             return
         }
+        guard process != nil else { return }
 
         // EOF may be held open by a descendant even though the exited process's
         // final unterminated diagnostic is already buffered by our reader.
@@ -828,11 +830,13 @@ extension ACPAgentSessionController {
     }
 
     func handleProcessWaitFailure(_ error: Error) async {
+        guard process != nil else { return }
         await oracleRequestContext?.heartbeat?.stop()
         guard state != .closing, state != .closed else {
             finishEventsIfNeeded()
             return
         }
+        guard process != nil else { return }
 
         let message = "ACP process termination observation failed: \(error.localizedDescription)"
         if state == .promptRunning || !didEmitTerminal {

@@ -1022,7 +1022,6 @@ package actor ACPAgentSessionController {
         }
         defer {
             if state != .sessionOpen, state != .closing, state != .closed {
-                state = .failed
                 retireProcess()
             }
         }
