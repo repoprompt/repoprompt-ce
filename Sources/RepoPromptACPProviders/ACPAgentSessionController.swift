@@ -432,7 +432,8 @@ package actor ACPAgentSessionController {
     var stderrChannel: FileHandleChunkChannel?
     var stdoutConsumerTask: Task<Void, Never>?
     var stderrConsumerTask: Task<Void, Never>?
-    var processWaitTask: Task<Void, Never>?
+    var processExitObserver: ChildProcessExitObserver?
+    var processRetirementTask: Task<Void, Never>?
     var shutdownTask: Task<Void, Never>?
     var stdoutFramer = LineFramer()
     var stderrFramer = LineFramer()
@@ -623,6 +624,15 @@ package actor ACPAgentSessionController {
                 launchConfiguration: launchConfiguration
             )
         #endif
+    }
+
+    deinit {
+        guard let process, let observer = processExitObserver else { return }
+        stdoutChannel?.close()
+        stderrChannel?.close()
+        process.stdin?.closeFile()
+        let group = process.processGroupID
+        Task { await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group) }
     }
 
     package var hasReusableSession: Bool {
@@ -998,16 +1008,23 @@ package actor ACPAgentSessionController {
             throw error
         }
         process = spawned
+        let observer = ChildProcessExitObserver.observe(pid: spawned.pid)
+        processExitObserver = observer
         do {
             try startReaders(stdout: spawned.stdout, stderr: spawned.stderr)
         } catch {
-            spawned.stdout.readabilityHandler = nil
-            spawned.stderr.readabilityHandler = nil
-            spawned.stdin?.closeFile()
-            process = nil
-            _ = await ProcessTermination.terminateAndReap(pid: spawned.pid, processGroupID: spawned.processGroupID)
+            // Both descriptors are validated before either reader takes ownership.
+            try? spawned.stdout.close()
+            try? spawned.stderr.close()
             state = .failed
+            await retireProcess()?.value
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
+        }
+        defer {
+            if state != .sessionOpen, state != .closing, state != .closed {
+                state = .failed
+                retireProcess()
+            }
         }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
         guard state == .launching, oracleRequestContext == nil || process != nil else {
@@ -1020,7 +1037,7 @@ package actor ACPAgentSessionController {
             }
             throw ControllerError.transportClosed
         }
-        startProcessWaitTask(for: spawned)
+        startProcessWaitTask(for: observer)
         oracleRequestContext?.heartbeat?.start()
         await recordRunLaunchContract(
             event: "acp_launch_contract_resolved",

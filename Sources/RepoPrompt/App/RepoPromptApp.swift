@@ -281,9 +281,49 @@ public enum RepoPromptApplication {
         }
     }
 
+    private static func raiseDescriptorLimitAtLaunch() {
+        var limits = rlimit()
+        var maximum: Int32 = 0
+        var size = MemoryLayout.size(ofValue: maximum)
+        guard getrlimit(RLIMIT_NOFILE, &limits) == 0 else {
+            NSLog("Unable to read RLIMIT_NOFILE (errno %d)", errno)
+            return
+        }
+        guard sysctlbyname("kern.maxfilesperproc", &maximum, &size, nil, 0) == 0 else {
+            NSLog("Unable to read kern.maxfilesperproc (errno %d)", errno)
+            return
+        }
+        guard size == MemoryLayout<Int32>.size, maximum > 0 else {
+            NSLog("Invalid kern.maxfilesperproc value. Keeping the current descriptor limit.")
+            return
+        }
+
+        raiseDescriptorLimit(limits, kernelMaximum: maximum) { proposed in
+            let status = setrlimit(RLIMIT_NOFILE, &proposed)
+            if status != 0 { NSLog("Unable to raise RLIMIT_NOFILE (errno %d)", errno) }
+            return status
+        }
+    }
+
+    @discardableResult
+    package nonisolated static func raiseDescriptorLimit(
+        _ limits: rlimit,
+        kernelMaximum: Int32,
+        set: (inout rlimit) -> Int32
+    ) -> Bool {
+        guard kernelMaximum > 0 else { return false }
+        let target = min(16384, limits.rlim_max, rlim_t(kernelMaximum))
+        guard target > limits.rlim_cur else { return false }
+        var proposed = limits
+        proposed.rlim_cur = target
+        return set(&proposed) == 0
+    }
+
     public static func main() {
         if let code = ClaudeCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
         if let code = AntigravityCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
+        // Set the app's soft limit before the first HostResourceCapacity.baseline sample.
+        raiseDescriptorLimitAtLaunch()
         // Before defaults migration, provider launch snapshots, property wrappers,
         // or any settings/session singleton can observe or normalize this profile.
         let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)

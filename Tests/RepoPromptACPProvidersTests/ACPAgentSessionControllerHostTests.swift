@@ -1093,6 +1093,54 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         XCTAssertFalse(results.compactMap(\.text).joined().contains(warning))
     }
 
+    func testProcessExitAndShutdownReleaseAllThreePipesWhileHandlesAreRetained() async throws {
+        for unexpectedExit in [true, false] {
+            let directory = try makeStderrFixtureDirectory()
+            let controller = try makeDevinStderrController(directory: directory, sessionNew: [
+                "reply['result'] = {'sessionId': 'fixture'}",
+                "print(json.dumps(reply), flush=True)",
+                "sys.stdin.readline()",
+                "os._exit(7)"
+            ])
+            _ = try await controller.bootstrap()
+            let installed = await controller.process
+            let process = try XCTUnwrap(installed)
+            let descriptors = try [XCTUnwrap(process.stdin), process.stdout, process.stderr].map { handle in
+                var info = Darwin.stat()
+                XCTAssertEqual(fstat(handle.fileDescriptor, &info), 0)
+                return (fd: handle.fileDescriptor, inode: info.st_ino)
+            }
+            if unexpectedExit {
+                let events = await controller.events
+                let finished = expectation(description: "unexpected exit retired the transport")
+                let collect = Task {
+                    for await _ in events {}
+                    finished.fulfill()
+                }
+                defer { collect.cancel() }
+                try await controller.sendJSONLine(["method": "fixture/exit"])
+                await fulfillment(of: [finished], timeout: 5)
+            } else {
+                await controller.shutdown()
+            }
+            func remaining() -> Int {
+                // The numeric fd can already have been reused by another test.
+                descriptors.count(where: { endpoint in
+                    var info = Darwin.stat()
+                    return fstat(endpoint.fd, &info) == 0 && info.st_ino == endpoint.inode
+                })
+            }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while remaining() > 0, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            withExtendedLifetime(process) { XCTAssertEqual(remaining(), 0, "unexpectedExit=\(unexpectedExit)") }
+            let current = await controller.process
+            XCTAssertNil(current)
+            await controller.shutdown()
+        }
+    }
+
     func testDevinProcessFailureKeepsTheFinalUnterminatedStderrLine() async throws {
         let directory = try makeStderrFixtureDirectory()
         let controller = try makeDevinStderrController(

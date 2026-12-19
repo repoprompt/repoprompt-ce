@@ -15,10 +15,8 @@ package enum GitProcessRepositoryBinding {
     case exactWorktree(GitRepositoryLayout)
 }
 
-/// `FileHandle.readabilityHandler` may already be executing when a process termination
-/// handler clears it. Foundation may also invalidate its file handle before a queued callback
-/// runs. The drain owns a close-on-exec duplicate descriptor so all reads and closure are
-/// serialized independently of the `FileHandle` lifecycle.
+/// The source owns the original handle. The drain serializes reads and final
+/// closure on a duplicate so it can finish even while the source is cancelling.
 package final class GitProcessPipeDrain: @unchecked Sendable {
     private enum DescriptorReadResult {
         case data(Data)
@@ -66,6 +64,18 @@ package final class GitProcessPipeDrain: @unchecked Sendable {
         }
     }
 
+    /// Cancel on EOF or after reaping. The cancel handler is the only place that
+    /// closes the original descriptor, once dispatch has stopped monitoring it.
+    static func monitor(_ handle: FileHandle, read: @escaping @Sendable () -> Bool) -> DispatchSourceRead {
+        let source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: .global(qos: .userInitiated))
+        source.setEventHandler { [weak source] in
+            if read() { source?.cancel() }
+        }
+        source.setCancelHandler { try? handle.close() }
+        source.resume()
+        return source
+    }
+
     package static func makeStream() -> (stream: AsyncStream<Data>, drain: GitProcessPipeDrain) {
         makeStream(byteLimit: nil, ownedDescriptor: nil)
     }
@@ -109,7 +119,7 @@ package final class GitProcessPipeDrain: @unchecked Sendable {
         return (stream, drain!)
     }
 
-    /// Returns true when the `FileHandle` should stop monitoring readability.
+    /// Returns true when the source should stop monitoring readability.
     @discardableResult
     package func consumeAvailableData() -> Bool {
         lock.lock()

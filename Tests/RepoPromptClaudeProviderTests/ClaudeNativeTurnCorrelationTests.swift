@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
@@ -24,6 +25,7 @@ private struct OwnerHost: ClaudeNativeSessionHosting {
     var routeWitness = false
     var approvedToolName: String?
     var launchLease: OwnerLaunchLease?
+    var onValidatedReader: (@Sendable (Int32) -> Void)?
 
     func repoPromptPermissionMatch(toolName: String, requestPayload _: [String: Any]) -> ClaudeNativePermissionMatch? {
         guard toolName == approvedToolName else { return nil }
@@ -60,6 +62,7 @@ private struct OwnerHost: ClaudeNativeSessionHosting {
 
     func validateReadSourceFD(_ fd: Int32, label: String) throws {
         guard fcntl(fd, F_GETFL) >= 0 else { throw NSError(domain: label, code: Int(errno)) }
+        onValidatedReader?(fd)
     }
 
     func supplementedPathHints(_ hints: [String]) -> [String] {
@@ -128,6 +131,63 @@ private func ownerConfig(
 }
 
 final class ClaudeNativeTurnCorrelationTests: XCTestCase {
+    func testStdoutEOFReapsLiveChildAndRetiresBothReadersBeforeRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("claude-eof-fixture")
+        try """
+        #!/bin/sh
+        IFS= read -r line || exit 1
+        exec 1>&-
+        while IFS= read -r line; do :; done
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let config = root.appendingPathComponent("mcp.json")
+        let endpoints = OSAllocatedUnfairLock(initialState: [Int32: ino_t]())
+        let host = OwnerHost(launchLease: .init(url: config), onValidatedReader: { fd in
+            var info = Darwin.stat()
+            XCTAssertEqual(fstat(fd, &info), 0)
+            let inode = info.st_ino
+            endpoints.withLock { $0[fd] = inode }
+        })
+        let controller = ClaudeNativeProcessSessionController(
+            host: host, runID: UUID(), tabID: UUID(), windowID: 1,
+            workspacePath: root.path, config: ownerConfig(command: executable.path, toolContext: .agentRun),
+            environmentResolver: OwnerResolver()
+        )
+        let cleared = OwnerWrittenLines()
+        let registrar = ClaudeNativeProcessSessionController.ExpectedAgentPIDRegistrar(
+            register: { _, _, _ in }, clear: { pid, _, _ in
+                XCTAssertEqual(kill(pid, 0), -1, "EOF must not discard an unreaped process")
+                XCTAssertEqual(errno, ESRCH)
+                cleared.append(Data())
+            }
+        )
+        for launch in 1 ... 2 {
+            try "{}".write(to: config, atomically: true, encoding: .utf8)
+            endpoints.withLock { $0.removeAll() }
+            do {
+                _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    try await controller.startOrResume(
+                        existingSessionID: nil, model: nil, effortLevel: nil,
+                        systemPromptOverride: nil, expectedAgentPIDRegistrar: registrar
+                    )
+                }
+                XCTFail("The fixture closes stdout instead of initializing")
+            } catch {
+                await controller.shutdown()
+            }
+            XCTAssertEqual(cleared.count, launch)
+            let descriptors = endpoints.withLock { $0 }
+            XCTAssertEqual(descriptors.count, 2)
+            for (fd, inode) in descriptors {
+                var info = Darwin.stat()
+                XCTAssertFalse(fstat(fd, &info) == 0 && info.st_ino == inode)
+            }
+        }
+    }
+
     func testShutdownJoinsOriginatingPIDRegistrationAndActualProcessExit() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

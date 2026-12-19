@@ -13,58 +13,64 @@ extension ACPAgentSessionController {
     func startReaders(stdout: FileHandle, stderr: FileHandle) throws {
         try ReadSourceFDPreflight.validateOpenFD(stdout.fileDescriptor, label: "ACP stdout")
         try ReadSourceFDPreflight.validateOpenFD(stderr.fileDescriptor, label: "ACP stderr")
-        let stdoutChannel = FileHandleChunkChannel()
+        let stdoutChannel = FileHandleChunkChannel(adopting: stdout, label: "RepoPrompt.ACP.stdout")
         self.stdoutChannel = stdoutChannel
-        stdout.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                stdoutChannel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                stdoutChannel.yield(data)
-            }
-        }
         stdoutConsumerTask = Task { [weak self] in
-            guard let self else { return }
             for await chunk in stdoutChannel.stream {
+                guard let self, !Task.isCancelled else { break }
                 await handleStdoutChunk(chunk)
             }
         }
 
-        let stderrChannel = FileHandleChunkChannel()
+        let stderrChannel = FileHandleChunkChannel(adopting: stderr, label: "RepoPrompt.ACP.stderr")
         self.stderrChannel = stderrChannel
-        stderr.readabilityHandler = { readable in
-            let data = readable.availableData
-            if data.isEmpty {
-                stderrChannel.finish()
-                readable.readabilityHandler = nil
-            } else {
-                stderrChannel.yield(data)
-            }
-        }
         stderrConsumerTask = Task { [weak self] in
-            guard let self else { return }
             for await chunk in stderrChannel.stream {
+                guard let self, !Task.isCancelled else { break }
                 await handleStderrChunk(chunk)
             }
-            await handleStderrEOF()
+            if !Task.isCancelled { await self?.handleStderrEOF() }
         }
     }
 
-    func startProcessWaitTask(for process: SpawnedProcess) {
-        processWaitTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await ProcessTermination.waitForTermination(
-                    pid: process.pid,
-                    processGroupID: process.processGroupID,
-                    timeout: nil
-                )
-                await handleProcessExit(result.exitCode, timedOut: result.timedOut)
-            } catch {
+    func startProcessWaitTask(for observer: ChildProcessExitObserver) {
+        Task { [weak self] in
+            guard let outcome = await observer.wait(), let self else { return }
+            switch outcome {
+            case let .exited(status):
+                await handleProcessExit(status.normalizedExitCode, timedOut: false)
+            case let .failed(error):
                 await handleProcessWaitFailure(error)
             }
         }
+    }
+
+    /// Revoke the raw stdin descriptor before suspending. Shutdown and failures
+    /// join the same cleanup while the observer remains the sole child reaper.
+    @discardableResult
+    func retireProcess(stdinEOFGrace: TimeInterval = 0) -> Task<Void, Never>? {
+        guard let process, let observer = processExitObserver else { return processRetirementTask }
+        self.process = nil
+        processExitObserver = nil
+        stdoutConsumerTask?.cancel()
+        stderrConsumerTask?.cancel()
+        stdoutChannel?.close()
+        stderrChannel?.close()
+        stdoutChannel = nil
+        stderrChannel = nil
+        stdoutConsumerTask = nil
+        stderrConsumerTask = nil
+        process.stdin?.closeFile()
+        let group = process.processGroupID
+        let retirement = Task {
+            if stdinEOFGrace > 0 {
+                // Allow a child that just received session/cancel to read it and exit on stdin EOF.
+                _ = await observer.wait(timeout: stdinEOFGrace)
+            }
+            await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
+        }
+        processRetirementTask = retirement
+        return retirement
     }
 
     func handleStdoutChunk(_ data: Data) {
@@ -815,6 +821,7 @@ extension ACPAgentSessionController {
         failPendingRequests(with: failure)
         promptImagesSupported = false
         state = .failed
+        await retireProcess()?.value
         await clearExpectedAgentPIDIfNeeded()
         await cleanupLaunchArtifacts()
         finishEventsIfNeeded()
@@ -837,6 +844,7 @@ extension ACPAgentSessionController {
         failPendingRequests(with: ControllerError.transportClosed)
         promptImagesSupported = false
         state = .failed
+        await retireProcess()?.value
         await clearExpectedAgentPIDIfNeeded()
         await cleanupLaunchArtifacts()
         finishEventsIfNeeded()
@@ -1171,6 +1179,7 @@ extension ACPAgentSessionController {
         }
         if state != .closing, state != .closed {
             state = .failed
+            retireProcess()
         }
     }
 
