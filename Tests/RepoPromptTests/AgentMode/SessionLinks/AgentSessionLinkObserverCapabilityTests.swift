@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -22,7 +23,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             )
         ]
         let preview = try XCTUnwrap(
-            AgentModeViewModel.latestVisibleAssistantPreview(items: items, homeDirectory: home)
+            AgentSessionLinkObservationProjection.latestVisibleAssistantPreview(items: items, homeDirectory: home)
         )
         XCTAssertFalse(preview.contains("abc123def456ghi"))
         XCTAssertFalse(preview.contains(home))
@@ -39,7 +40,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             AgentChatItem.assistant("\(filler) api_key=sk-abcdefghijklmnopqrstuvwx", sequenceIndex: 0)
         ]
         let preview = try XCTUnwrap(
-            AgentModeViewModel.latestVisibleAssistantPreview(items: items, homeDirectory: home)
+            AgentSessionLinkObservationProjection.latestVisibleAssistantPreview(items: items, homeDirectory: home)
         )
         XCTAssertFalse(preview.contains("sk-abcdefghijklmnopqrstuvwx"))
 
@@ -106,8 +107,8 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             mutate(session)
             let candidate = makeStatusCandidate(tabID: tabID)
 
-            let projection = AgentModeViewModel.statusProjection(for: session)
-            let snapshot = AgentModeViewModel.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0))
+            let projection = AgentSessionLinkObservationProjection.statusProjection(for: session)
+            let snapshot = AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: candidate, subagentCounts: (running: 0, finished: 0))
 
             XCTAssertEqual(projection.status, snapshot.status, label)
             XCTAssertEqual(projection.pendingInteractionKind, snapshot.pendingInteractionKind, label)
@@ -130,14 +131,14 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.runState = .running
-        let baseline = AgentModeViewModel.statusProjection(for: session)
+        let baseline = AgentSessionLinkObservationProjection.statusProjection(for: session)
 
         // Transcript churn is the high-frequency event on a streaming target. It must not change,
         // or cost, anything the status projection reads.
         session.items = (0 ..< 200).map {
             AgentChatItem.assistant("chunk \($0) api_key=sk-abcdefghijklmnopqrstuvwx", sequenceIndex: $0)
         }
-        XCTAssertEqual(AgentModeViewModel.statusProjection(for: session), baseline)
+        XCTAssertEqual(AgentSessionLinkObservationProjection.statusProjection(for: session), baseline)
     }
 
     func testStreamingAndNonAssistantRowsAreNeverPreviewed() {
@@ -156,7 +157,7 @@ final class AgentSessionLinkObserverCapabilityTests: XCTestCase {
             )
         ]
         XCTAssertEqual(
-            AgentModeViewModel.latestVisibleAssistantPreview(items: items, homeDirectory: "/Users/monitored"),
+            AgentSessionLinkObservationProjection.latestVisibleAssistantPreview(items: items, homeDirectory: "/Users/monitored"),
             "settled answer"
         )
     }

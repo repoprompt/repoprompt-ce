@@ -105,7 +105,7 @@ final class GrokBuildContextUsageTests: XCTestCase {
             XCTAssertEqual(session.contextUsageSnapshot?.window, reportedWindow)
             XCTAssertEqual(sidebar.snapshot.contextWindowTokens, reportedWindow)
             XCTAssertEqual(sidebar.snapshot.effectiveContextWindowTokens, reportedWindow ?? 500_000)
-            XCTAssertEqual(AgentModeViewModel.observationContextLoad(for: session)?.windowTokens, reportedWindow)
+            XCTAssertEqual(session.observationContextLoad?.windowTokens, reportedWindow)
         }
         XCTAssertEqual(stops.first?.promptTokens, 139_056)
         XCTAssertEqual(stops.first?.completionTokens, 1200)
@@ -140,7 +140,7 @@ final class GrokBuildContextUsageTests: XCTestCase {
         XCTAssertNotEqual(sidebar.snapshot, before, "A window withdrawal must publish even when the count is unchanged")
         XCTAssertNil(sidebar.snapshot.contextWindowTokens)
         XCTAssertEqual(sidebar.snapshot.effectiveContextWindowTokens, 500_000)
-        XCTAssertNil(AgentModeViewModel.observationContextLoad(for: session)?.windowTokens)
+        XCTAssertNil(session.observationContextLoad?.windowTokens)
     }
 
     @MainActor

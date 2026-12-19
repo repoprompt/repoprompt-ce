@@ -1667,6 +1667,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         }
     }
 
+    /// Computer Use activation, arming, or negotiated enablement excludes overseer messages.
+    package var isExcludedFromOverseerMessages: Bool {
+        isCodexComputerUseArmed
+            || codexComputerUseArmingRequestID != nil
+            || codexControllerFeatureState?.computerUseEnabled == true
+    }
+
     // In-memory authority for this chat, never written to AgentSession persistence. Runtime
     // reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
     package var codexComputerUseArmingRequestID: UUID?

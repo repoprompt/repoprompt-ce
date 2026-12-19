@@ -102,30 +102,6 @@ final class AgentSessionLinkObservationToken {
     }
 }
 
-// MARK: - Status projection
-
-/// The only fields Oversee's UI rows actually render for a target.
-///
-/// Deliberately separate from `DomainAgentSessionObservationSnapshot`: that value carries the
-/// agent-facing assistant preview, which now costs a scan of the transcript items plus a pass of the
-/// oversight-scoped redaction regexes. Rendering a status pill must not pay for text an observer never
-/// sees, once per outbound row, on every status refresh of a streaming target.
-struct AgentSessionLinkStatusProjection: Equatable {
-    let status: DomainAgentSessionLinkStatus
-    let pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?
-    let lastActivityAt: Date?
-
-    init(
-        status: DomainAgentSessionLinkStatus,
-        pendingInteractionKind: DomainAgentSessionLinkPendingInteractionKind?,
-        lastActivityAt: Date? = nil
-    ) {
-        self.status = status
-        self.pendingInteractionKind = pendingInteractionKind
-        self.lastActivityAt = lastActivityAt
-    }
-}
-
 /// Diagnostic result of best-effort one-level Handoff/Fork link inheritance.
 ///
 // MARK: - Endpoint host

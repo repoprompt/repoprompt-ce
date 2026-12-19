@@ -37,7 +37,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         candidate: AgentSessionLinkEndpointCandidate,
         subagentCounts: (running: Int, finished: Int) = (0, 0)
     ) -> DomainAgentSessionObservationSnapshot {
-        AgentModeViewModel.observationSnapshot(
+        AgentSessionLinkObservationProjection.observationSnapshot(
             for: session,
             candidate: candidate,
             subagentCounts: subagentCounts
@@ -71,17 +71,17 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
 
     func testFailureReasonUsesOnlyStampedTerminalClassification() {
         XCTAssertEqual(
-            AgentModeViewModel.laneFailureReason(for: .failed, stamped: .timeout),
+            AgentSessionLinkObservationProjection.laneFailureReason(for: .failed, stamped: .timeout),
             .timeout
         )
         XCTAssertEqual(
-            AgentModeViewModel.laneFailureReason(for: .failed, stamped: .processCrash),
+            AgentSessionLinkObservationProjection.laneFailureReason(for: .failed, stamped: .processCrash),
             .processCrash
         )
-        XCTAssertNil(AgentModeViewModel.laneFailureReason(for: .failed, stamped: nil))
-        XCTAssertNil(AgentModeViewModel.laneFailureReason(for: .completed, stamped: .agentError))
-        XCTAssertNil(AgentModeViewModel.laneFailureReason(for: .running, stamped: .agentError))
-        XCTAssertEqual(AgentModeViewModel.laneFailureReason(for: .cancelled, stamped: nil), .cancelled)
+        XCTAssertNil(AgentSessionLinkObservationProjection.laneFailureReason(for: .failed, stamped: nil))
+        XCTAssertNil(AgentSessionLinkObservationProjection.laneFailureReason(for: .completed, stamped: .agentError))
+        XCTAssertNil(AgentSessionLinkObservationProjection.laneFailureReason(for: .running, stamped: .agentError))
+        XCTAssertEqual(AgentSessionLinkObservationProjection.laneFailureReason(for: .cancelled, stamped: nil), .cancelled)
 
         let tabID = UUID()
         let session = AgentModeViewModel.TabSession(tabID: tabID)
@@ -133,10 +133,10 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         let session = AgentModeViewModel.TabSession(tabID: tabID)
         session.hasLoadedPersistedState = true
         let target = candidate(tabID: tabID)
-        let baseline = AgentModeViewModel.sendReadinessInputs(session: session, candidate: target, status: .idle)
-        XCTAssertTrue(AgentModeViewModel.sendBlockers(baseline).isEmpty)
+        let baseline = AgentSessionLinkObservationProjection.sendReadinessInputs(session: session, candidate: target, status: .idle)
+        XCTAssertTrue(AgentSessionLinkObservationProjection.sendBlockers(baseline).isEmpty)
 
-        typealias Inputs = AgentModeViewModel.SendReadinessInputs
+        typealias Inputs = AgentSessionLinkSendReadinessInputs
         let cases: [(String, WritableKeyPath<Inputs, Bool>, Bool)] = [
             ("run_state_active", \.runStateIsActive, true),
             ("persisted_state_not_loaded", \.hasLoadedPersistedState, false),
@@ -157,12 +157,12 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         for (expected, keyPath, blockedValue) in cases {
             var input = baseline
             input[keyPath: keyPath] = blockedValue
-            XCTAssertEqual(AgentModeViewModel.sendBlockers(input).map(\.rawValue), [expected])
+            XCTAssertEqual(AgentSessionLinkObservationProjection.sendBlockers(input).map(\.rawValue), [expected])
         }
         var nonIdle = baseline
         nonIdle.status = .awaitingUser
-        XCTAssertEqual(AgentModeViewModel.sendBlockers(nonIdle).map(\.rawValue), ["status_not_idle"])
-        XCTAssertEqual(AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue, "session_unavailable")
+        XCTAssertEqual(AgentSessionLinkObservationProjection.sendBlockers(nonIdle).map(\.rawValue), ["status_not_idle"])
+        XCTAssertEqual(AgentSessionLinkSendBlocker.sessionUnavailable.rawValue, "session_unavailable")
     }
 
     func testUnavailableSessionUsesTheSharedBlockerVocabulary() {
@@ -174,7 +174,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         )
         let observed = viewModel.agentSessionLinkObservationSnapshot(for: candidate(tabID: UUID()))
         XCTAssertFalse(observed.idleForSend)
-        XCTAssertEqual(observed.board.sendBlockers, [AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue])
+        XCTAssertEqual(observed.board.sendBlockers, [AgentSessionLinkSendBlocker.sessionUnavailable.rawValue])
         XCTAssertNil(observed.board.directRunningHelperCount)
     }
 
@@ -233,7 +233,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         let review = AgentCodexHookReviewRequest(tabID: tabID, runAttemptID: nil, runID: nil, executionCWD: "/tmp", hooks: [], phase: .reviewRequired, gateGeneration: 1)
         session.pendingCodexHookReview = review
         try await AsyncTestWait.waitUntil("hook review mutation observed") { publishedEvidence.last == true }
-        XCTAssertNil(AgentModeViewModel.pendingInteractionKind(for: session))
+        XCTAssertNil(AgentSessionLinkObservationProjection.pendingInteractionKind(for: session))
         XCTAssertEqual(evidence(), true)
         session.pendingCodexHookReview = nil
         try await AsyncTestWait.waitUntil("hook review teardown observed") { publishedEvidence.last == false }

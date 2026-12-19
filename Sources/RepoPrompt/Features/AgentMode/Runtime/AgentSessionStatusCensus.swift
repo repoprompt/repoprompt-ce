@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
@@ -79,7 +80,7 @@ final class AgentSessionStatusCensus {
                     && !candidate.isClosing && !candidate.isDeletionInProgress
                 let status = eligible ? vm?.agentSessionLinkStatusProjection(for: candidate) : nil
                 let outcome = eligible ? vm?.sessions[candidate.tabID].map {
-                    AgentModeViewModel.laneBoard(for: $0, blockers: [], subagentCounts: (0, 0)).runOutcome
+                    AgentSessionLinkObservationProjection.laneBoard(for: $0, blockers: [], subagentCounts: (0, 0)).runOutcome
                 } : nil
                 var sample = Sample(
                     candidate: candidate,

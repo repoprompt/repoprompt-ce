@@ -1137,16 +1137,16 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         snapshot.backgroundCompactionSettling = true
         XCTAssertEqual(AgentSessionLinkDeliveryReadiness.evaluate(snapshot: snapshot), .blocked(.targetNotIdle))
 
-        typealias Inputs = AgentModeViewModel.SendReadinessInputs
+        typealias Inputs = AgentSessionLinkSendReadinessInputs
         let session = idleSession()
-        var input: Inputs = AgentModeViewModel.sendReadinessInputs(
+        var input: Inputs = AgentSessionLinkObservationProjection.sendReadinessInputs(
             session: session,
             candidate: candidate(tabID: session.tabID),
             status: .idle
         )
-        XCTAssertTrue(AgentModeViewModel.sendBlockers(input).isEmpty)
+        XCTAssertTrue(AgentSessionLinkObservationProjection.sendBlockers(input).isEmpty)
         input.backgroundCompactionSettling = true
-        XCTAssertEqual(AgentModeViewModel.sendBlockers(input).map(\.rawValue), ["background_compaction_settling"])
+        XCTAssertEqual(AgentSessionLinkObservationProjection.sendBlockers(input).map(\.rawValue), ["background_compaction_settling"])
     }
 
     func testASettlingSessionRefusesDeliveryAndWakesAndPollNamesTheHold() {
@@ -1167,7 +1167,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
             AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
             "A periodic wake would start the very turn that cancels the compaction"
         )
-        let observed = AgentModeViewModel.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0))
+        let observed = AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0))
         XCTAssertEqual(observed.status, .idle, "The run itself is over; only delivery is held")
         XCTAssertFalse(observed.idleForSend, "until: sendable must not release a waiter into a refusal")
         XCTAssertEqual(observed.board.sendBlockers, ["background_compaction_settling"])
@@ -1176,7 +1176,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertFalse(session.isSettlingACPBackgroundCompaction)
         XCTAssertEqual(admission(session), .ready)
         XCTAssertTrue(
-            AgentModeViewModel.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0)).idleForSend
+            AgentSessionLinkObservationProjection.observationSnapshot(for: session, candidate: target, subagentCounts: (0, 0)).idleForSend
         )
     }
 

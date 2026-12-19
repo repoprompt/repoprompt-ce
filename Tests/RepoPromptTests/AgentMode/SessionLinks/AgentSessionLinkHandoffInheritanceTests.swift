@@ -3750,7 +3750,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     tabID: session.tabID, sessionID: XCTUnwrap(session.activeAgentSessionID),
                     tabName: "Target", isWindowClosing: false
                 ))
-                let inputs = AgentModeViewModel.sendReadinessInputs(session: session, candidate: candidate, status: .idle)
+                let inputs = AgentSessionLinkObservationProjection.sendReadinessInputs(session: session, candidate: candidate, status: .idle)
                 XCTAssertTrue(inputs.runStateIsActive, "idle_for_send must agree with send admission during the dispatch window")
                 _ = try session.removeItem(at: XCTUnwrap(session.items.firstIndex { $0.id == item.id }))
                 session.pendingHandoff.providerSwitchDispatch = nil
@@ -4319,7 +4319,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 session.selfCompactState = AgentSelfCompactState(latest: .malformedRecovery())
                 XCTAssertEqual(
                     vm.providerSwitchTransitionAdmission(session),
-                    .hard(AgentModeViewModel.SendBlocker.pendingSelfCompact.rawValue),
+                    .hard(AgentSessionLinkSendBlocker.pendingSelfCompact.rawValue),
                     "A latched compact recovery is a persistence-integrity refusal"
                 )
                 session.isChangingExecutionLocation = true
