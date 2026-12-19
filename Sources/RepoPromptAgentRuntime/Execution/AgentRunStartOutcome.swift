@@ -312,6 +312,24 @@ package final class AgentRunStartOutcomeRecorder {
     package var claudeWakeCompactionVerified = false
 
     package var acpInitialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent]?
+
+    /// Hand the queued row to the native task without retaining this recorder for the run.
+    package var queuedClaudeDelivery: ((Bool) -> Void)?
+    package private(set) var queuedClaudeDeliveryInstalled = false
+
+    package func installQueuedClaudeDelivery() -> ((Bool) -> Void)? {
+        guard queuedClaudeDelivery != nil else { return nil }
+        var settle = queuedClaudeDelivery
+        queuedClaudeDelivery = nil
+        queuedClaudeDeliveryInstalled = true
+        return { sent in
+            let complete = settle
+            settle = nil
+            complete?(sent)
+        }
+    }
+
+    package var onQueuedFileReservation: ((UUID) -> Void)?
     package var acpInitialDelivery: AgentACPSteeringAttemptLedger.InitialDelivery?
     package var dispatchObservation: AgentRunDispatchObservation?
 

@@ -9,8 +9,8 @@ import RepoPromptDomainRuntime
 final class AgentSessionAttachmentRuntime {
     static let activeSendRefusalMessage = "Files are still attached to your draft. Send them after this turn finishes."
 
-    /// The follow-up payload carries text only. Waiting replies, native steering and
-    /// serial Codex submissions already have attachment-aware delivery owners.
+    /// Only the editable queue owns files on a follow-up. Reject late route changes
+    /// and submissions that bypassed that queue.
     static func refusesFiles(_ files: [AgentFileAttachment], for session: AgentTabSession, links: AgentSessionLinkExecutionRuntime) -> Bool {
         guard !files.isEmpty else { return false }
         if session.terminalCommitInProgress { return true }
@@ -19,6 +19,19 @@ final class AgentSessionAttachmentRuntime {
         case .start: return session.activeRunOwnership != nil
         case .waitingInstruction, .restartClaudeForImages, .steer, .codex: return false
         }
+    }
+
+    static func consumeUnlessQueued(
+        _ attachments: [AgentFileAttachment],
+        session: AgentTabSession,
+        reservationID: UUID?,
+        startOutcome: AgentRunStartOutcomeRecorder?,
+        hooks: AgentRunAttachmentLifecycleHooks
+    ) {
+        // A queued turn still owes the editor its files until the pipe receipt settles.
+        guard startOutcome?.onQueuedFileReservation == nil else { return }
+        hooks.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
+        hooks.markAttachmentsConsumed(session, reservationID)
     }
 
     struct Configuration {
@@ -50,11 +63,67 @@ final class AgentSessionAttachmentRuntime {
         let attachments: [AgentFileAttachment]
     }
 
+    private struct UnsettledFiles {
+        let owner: ObjectIdentifier
+        let membership: AgentSessionRuntimeStore.MembershipIdentity
+        let files: [AgentFileAttachment]
+        let placement: AgentSessionAttachmentPlacement?
+        var terminal: DomainAgentRunAttachmentTurnDisposition?
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private var unsettled: [UUID: UnsettledFiles] = [:]
+
+    func hasUnsettledFiles(for session: AgentTabSession) -> Bool {
+        unsettled.values.contains { $0.owner == ObjectIdentifier(session) }
+    }
+
+    /// A terminal callback can precede delivery. Hold only this reservation's files
+    /// and placement until the producer can classify the write.
+    func protectQueuedFiles(_ session: AgentTabSession, reservationID id: UUID) {
+        guard case let .reserved(current, files) = session.attachmentTurnState, current == id,
+              let membership = scope?.membership(of: session) else { return }
+        unsettled[id] = UnsettledFiles(
+            owner: ObjectIdentifier(session), membership: membership.identity, files: files, placement: session.attachmentRetentionPlacement
+        )
+    }
+
+    func settleQueuedFiles(_ session: AgentTabSession, reservationID id: UUID, sent: Bool) {
+        guard unsettled[id]?.owner == ObjectIdentifier(session),
+              let held = unsettled.removeValue(forKey: id) else { return }
+        let files = held.files
+        defer {
+            for waiter in held.waiters {
+                waiter.resume()
+            }
+            scope?.noteSettlementChanged()
+        }
+        guard scope?.membership(of: session)?.identity == held.membership else { return }
+        if let terminal = held.terminal {
+            if sent, case .deleteFiles = terminal, let placement = held.placement {
+                retainConsumedAttachmentFiles(files, session: session, captured: placement)
+            }
+            return
+        }
+        switch session.attachmentTurnState {
+        case let .reserved(current, _) where current == id,
+             let .consumed(current, _) where current == id:
+            if !sent {
+                detach(files, from: session)
+            } else {
+                stageConsumedAttachmentFilesForDeferredCleanup(files, session: session)
+                markAttachmentsConsumed(for: session, reservationID: id)
+            }
+        default:
+            return
+        }
+    }
+
     private var retentionTasks: [UUID: Retention] = [:]
     var sweepProtection: (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) {
         (
             Set(retentionTasks.values.map(\.sessionID)),
-            Set(retentionTasks.values.flatMap(\.attachments).compactMap(AgentImageAttachmentAvailabilityResolver.path(for:)))
+            Set((retentionTasks.values.flatMap(\.attachments) + unsettled.values.flatMap(\.files)).compactMap(AgentImageAttachmentAvailabilityResolver.path(for:)))
         )
     }
 
@@ -82,9 +151,11 @@ final class AgentSessionAttachmentRuntime {
         )
     }
 
-    private func retainConsumedAttachmentFiles(_ attachments: [AgentFileAttachment], session: AgentTabSession) {
+    private func retainConsumedAttachmentFiles(
+        _ attachments: [AgentFileAttachment], session: AgentTabSession, captured: AgentSessionAttachmentPlacement? = nil
+    ) {
         guard clearsConsumedFiles, !attachments.isEmpty, let scope else { return }
-        guard let placement = session.attachmentRetentionPlacement else {
+        guard let placement = captured ?? session.attachmentRetentionPlacement else {
             // Deferred cleanup can outlive the reservation. Preserve the managed-temp fallback;
             // the attachment store refuses paths outside this directory's managed root.
             if let location = configuration?.location(session) {
@@ -180,11 +251,11 @@ final class AgentSessionAttachmentRuntime {
     }
 
     var hasPendingRetention: Bool {
-        !retentionTasks.isEmpty
+        !retentionTasks.isEmpty || !unsettled.isEmpty
     }
 
     func hasPendingRetention(for session: AgentTabSession) -> Bool {
-        retentionTasks.values.contains { $0.sessionIdentity == ObjectIdentifier(session) }
+        hasUnsettledFiles(for: session) || retentionTasks.values.contains { $0.sessionIdentity == ObjectIdentifier(session) }
     }
 
     /// Joins admitted moves and hydration path repairs, including their in-memory publication.
@@ -193,6 +264,10 @@ final class AgentSessionAttachmentRuntime {
     func waitForRetention(for session: AgentTabSession? = nil) async {
         let identity = session.map(ObjectIdentifier.init)
         while true {
+            if let id = unsettled.first(where: { identity == nil || $0.value.owner == identity })?.key {
+                await withCheckedContinuation { unsettled[id]?.waiters.append($0) }
+                continue
+            }
             let pending = retentionTasks.values.filter { identity == nil || $0.sessionIdentity == identity }
             guard !pending.isEmpty else { return }
             for operation in pending {
@@ -322,6 +397,13 @@ final class AgentSessionAttachmentRuntime {
         return { [weak self] in self?.unsettledSteerReservations.remove(id) }
     }
 
+    private func detach(_ files: [AgentFileAttachment], from session: AgentTabSession) {
+        let ids = Set(files.map(\.id))
+        session.attachmentsPendingProviderConsumptionCleanup.removeAll { ids.contains($0.id) }
+        session.attachmentTurnState = .idle
+        session.attachmentRetentionPlacement = nil
+    }
+
     func finalizeAttachmentsForTurn(
         for session: AgentTabSession,
         reservationID: UUID? = nil,
@@ -341,6 +423,11 @@ final class AgentSessionAttachmentRuntime {
         case let .reserved(storedID, storedAttachments),
              let .consumed(storedID, storedAttachments):
             if let reservationID, reservationID != storedID {
+                return
+            }
+            if unsettled[storedID] != nil {
+                unsettled[storedID]?.terminal = disposition
+                detach(storedAttachments, from: session)
                 return
             }
             attachments = storedAttachments

@@ -383,15 +383,25 @@ enum AgentSessionHydrationRuntime {
         session.selectedClaudeEffortRaw = session.selectedAgent.usesClaudeTooling ? persisted.agentReasoningEffort : nil
         guard attempt.ownsBinding else { return nil }
         // A saved queue is editable recovery only. Reopening a session never schedules a send.
-        if let entries = payload.persistedSession.pendingComposerQueueRecovery, !entries.isEmpty,
+        if var entries = payload.persistedSession.pendingComposerQueueRecovery, !entries.isEmpty,
            session.pendingInstructions.isEmpty, session.composerState.recoveredQueue.isEmpty
         {
+            let missing = payload.unavailableQueuedFiles
+            if !missing.isEmpty {
+                for index in entries.indices {
+                    entries[index].removeUnavailableFiles(missing)
+                }
+                entries.removeAll { $0.text.isEmpty && $0.attachments.isEmpty && $0.tags.isEmpty && $0.workflowID == nil }
+                session.attachmentNotice = (UUID(), "Could not restore \(missing.count) queued file(s). Reattach them before sending.")
+                session.isDirty = true
+            }
             let workflow = entries.count == 1 && session.selectedWorkflow == nil ? entries.first?.workflowID.flatMap { id in
                 AgentWorkflowStore.shared.allWorkflows.first { $0.id == id }
             } : nil
             guard attempt.writer.scope.drafts.restoreRejectedSubmission(
-                session: session, draftText: entries.map { $0.reviewText(selecting: workflow?.id) }.joined(separator: "\n"),
-                attachments: [], taggedFiles: entries.flatMap(\.tags), workflow: workflow,
+                session: session, draftText: entries.map { $0.reviewText(selecting: workflow?.id) }
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n"),
+                attachments: entries.flatMap(\.attachments), taggedFiles: entries.flatMap(\.tags), workflow: workflow,
                 workflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
                 message: "Recovered queued messages for review"
             ), attempt.ownsBinding else { return nil }

@@ -1047,7 +1047,7 @@ final class AgentModeRunService {
         // A failed write can still have reached Claude. Restore files only for instructions
         // that never crossed that boundary and whose original writer still owns cleanup.
         let unsent = instructions.filter { $0.id != attemptedID && $0.runtimeInputAdmission?.ownsCleanup() != false }
-        restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments))
+        AgentSessionDraftRuntime.restoreQueuedFiles(session: session, attachments: unsent.flatMap(\.attachments), tags: unsent.flatMap(\.taggedFileAttachments), hooks: hooks.core)
         let drafts = unsent
             .map(\.draftText)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1070,18 +1070,6 @@ final class AgentModeRunService {
         return AgentSessionDraftRuntime.restoreLocalFollowUpInputs(session)
     }
 
-    private func restoreQueuedFiles(
-        session: AgentTabSession, attachments: [AgentFileAttachment], tags: [AgentTaggedFileAttachment]
-    ) {
-        if AgentSessionDraftRuntime.restoreAttachments(
-            session: session, attachments: attachments, taggedFiles: tags
-        ) {
-            session.isDirty = true
-            hooks.presentation.requestUIRefresh(session, true)
-            hooks.persistence.scheduleSave(session)
-        }
-    }
-
     private func restoreAllQueuedDraftsForExecutionLocationChange(
         tabID: UUID,
         session: AgentTabSession,
@@ -1089,18 +1077,19 @@ final class AgentModeRunService {
     ) {
         let claude = session.pendingClaudeSteeringInstructions.filter { $0.runtimeInputAdmission?.ownsCleanup() != false }
         let acp = session.pendingACPSteeringInstructions.filter { $0.managed == nil && $0.runtimeInputAdmission?.ownsCleanup() != false }
-        restoreQueuedFiles(
+        AgentSessionDraftRuntime.restoreQueuedFiles(
             session: session, attachments: claude.flatMap(\.attachments) + acp.flatMap(\.attachments),
-            tags: claude.flatMap(\.taggedFileAttachments) + acp.flatMap(\.taggedFileAttachments)
+            tags: claude.flatMap(\.taggedFileAttachments) + acp.flatMap(\.taggedFileAttachments), hooks: hooks.core
         )
         let drafts = (
             claude.map(\.draftText) + acp.map(\.draftText)
                 + restoreLocalFollowUpInputs(session)
         )
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-        guard !drafts.isEmpty else { return }
-        hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
+        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if !drafts.isEmpty {
+            hooks.queuedWorkRecovery.restoreDraftText(session, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
+        }
+        AgentSessionDraftRuntime.preserveRestoredFileQueue(session, hooks: hooks.core)
     }
 
     /// Concatenates all queued Claude steering draft texts and restores them to the composer.
@@ -1163,13 +1152,14 @@ final class AgentModeRunService {
                 )
             }
         }
-        let localPending = restoreLocalFollowUpInputs(session)
+        let localPending = restoreLocalFollowUpInputs(session).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if !localPending.isEmpty {
             hooks.queuedWorkRecovery.restoreDraftText(
                 session, localPending.joined(separator: "\n"),
                 "Restored local queued instructions after Stop", .prependAlways
             )
         }
+        AgentSessionDraftRuntime.preserveRestoredFileQueue(session, hooks: hooks.core)
         session.pendingInstructions.removeAll()
         session.pendingNonCodexUserInputTokenQueue.removeAll()
         session.pendingSupersedingTurnCompletions = 0
@@ -1298,7 +1288,7 @@ final class AgentModeRunService {
             // The cancelled terminal save must not overwrite durable local drafts with an empty queue.
             // Leave only editable recovery, never a provider instruction that could run on restart.
             withdrawRolloverRows(session)
-            session.composerState.recoveredQueue = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+            AgentSessionDraftRuntime.recoverOnShutdown(session, hooks: hooks.queuedWorkRecovery)
         }
 
         let hadPendingTokenQueue = !session.pendingNonCodexUserInputTokenQueue.isEmpty

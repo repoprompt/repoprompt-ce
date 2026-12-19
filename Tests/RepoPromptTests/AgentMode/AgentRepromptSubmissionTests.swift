@@ -10,6 +10,167 @@ import XCTest
 
 @MainActor
 final class AgentRepromptSubmissionTests: XCTestCase {
+    func testBusyFilesStayEditableAndRefusalRestoresSiblingsInOrder() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.installRunID(UUID())
+        session.runState = .waitingForApproval
+        let vm = fixture.viewModel
+        let tab = session.tabID
+        let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("\(UUID()).txt")
+        try Data("contents".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let file = AgentFileAttachment(source: .localFile(path: url.path))
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        session.pendingFileAttachments = [file]
+        session.pendingTaggedFileAttachments = [tag]
+        let actions = AgentComposerActions.make(vm: vm, subject: .tab(tab), composerUI: vm.ui.composer, windowID: 1)
+        let target = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tab, session: session))
+        actions.storeDraft(tab, "first", 0)
+        vm.repromptUIStore.recoveries[tab] = .init(
+            text: "first", originalDraft: "original", reason: "kept", draftAtInvalidation: "first",
+            requiresDecision: false, bypassesPreparation: true
+        )
+        XCTAssertEqual(actions.queueMessage(target, "first", true), .notEligible)
+        guard case .refused = actions.queueMessage(target, "first", false) else { return XCTFail("Lost rewrite ownership") }
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        vm.repromptUIStore.recoveries[tab] = nil
+        XCTAssertEqual(actions.queueMessage(target, "first", true), .queued)
+        let row = try XCTUnwrap(session.userQueuedComposerMessages(canPromoteUnreserved: true).first)
+        XCTAssertFalse(row.canPromoteNow)
+        XCTAssertEqual(row.attachmentCount, 1)
+        XCTAssertEqual(row.taggedFileCount, 1)
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        XCTAssertTrue(session.pendingTaggedFileAttachments.isEmpty)
+        XCTAssertTrue(vm.cancelQueuedComposerMessage(tabID: tab, id: row.id))
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        let restored = actions.loadDraft(tab)
+        XCTAssertEqual(restored.text, "first")
+        actions.storeDraft(tab, restored.text, restored.restorationSequence)
+        XCTAssertEqual(actions.queueMessage(target, restored.text, false), .queued)
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: tab, rawDraftSnapshot: "second"), .queued)
+        vm.storeDraftText(for: tab, "newer")
+        let head = session.pendingInstructions.removeFirst()
+        session.runState = .completed
+        session.mcpFollowUpRunPending = true
+        var launched = false
+        await vm.runtimeSessionStore.continuation.startFollowUp(
+            session: session, instruction: head,
+            launch: .init { target, input, outcome in
+                launched = true
+                XCTAssertEqual(target.items.last?.attachments, [file])
+                XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(target)?.map(\.text), ["second"])
+                XCTAssertEqual(input.followUpAttachments, [file])
+                outcome.recordStartFailure(message: "refused")
+            }
+        )
+        XCTAssertTrue(launched)
+        XCTAssertEqual(session.draftText.split(separator: "\n"), ["first", "second", "newer"])
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertFalse(session.mcpFollowUpRunPending)
+        XCTAssertEqual(session.composerState.recoveredQueue.flatMap(\.attachments), [file])
+    }
+
+    func testAcceptedClaudeTaskRestoresUnwrittenQueuedTagsOnlyOnce() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .completed
+        let tag = AgentTaggedFileAttachment(relativePath: "Input.swift", displayName: "Input.swift")
+        let turn = AgentQueuedComposerTurn(displayText: "review", tags: [tag], workflow: nil, workflowGeneration: 0)
+        let input = AgentRunPendingInstruction(
+            providerText: "expanded", localDraftText: "review", stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
+        )
+        var delivery: ((Bool) -> Void)?
+        await fixture.viewModel.runtimeSessionStore.continuation.startFollowUp(
+            session: session, instruction: input,
+            launch: .init { _, _, outcome in
+                delivery = outcome.installQueuedClaudeDelivery()
+                outcome.recordAccepted()
+            }
+        )
+        XCTAssertEqual(session.items.last?.id, turn.id)
+        let receipt = try XCTUnwrap(delivery)
+        receipt(false)
+        receipt(false)
+        XCTAssertFalse(session.items.contains { $0.id == turn.id })
+        XCTAssertEqual(session.draftText, "review")
+        XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.first?.tags, [tag])
+    }
+
+    func testDelayedClaudeRefusalAfterStopCannotRecoverASuccessorQueue() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .completed
+        func entry(_ name: String) -> AgentRunPendingInstruction {
+            let tag = AgentTaggedFileAttachment(relativePath: name, displayName: name)
+            let turn = AgentQueuedComposerTurn(displayText: name, tags: [tag], workflow: nil, workflowGeneration: 0)
+            return AgentRunPendingInstruction(
+                providerText: "expanded", localDraftText: name, stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
+            )
+        }
+        var delivery: ((Bool) -> Void)?
+        await fixture.viewModel.runtimeSessionStore.continuation.startFollowUp(
+            session: session, instruction: entry("old"),
+            launch: .init { _, _, outcome in
+                delivery = outcome.installQueuedClaudeDelivery()
+                outcome.recordAccepted()
+            }
+        )
+        session.stopState.invalidateScheduledStarts()
+        session.stopState.invalidateQueuedDeliveries()
+        let successor = entry("new")
+        session.pendingInstructions = [successor]
+        try XCTUnwrap(delivery)(false)
+        XCTAssertEqual(session.draftText, "old")
+        XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), ["old"])
+        XCTAssertEqual(session.pendingInstructions, [successor])
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.map(\.text), ["old", "new"])
+    }
+
+    func testDequeuedDraftSurvivesASaveAndRetirementExactlyOnce() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .completed
+        let file = AgentFileAttachment(source: .localFile(path: "/fixture/queued.txt"))
+        let turn = AgentQueuedComposerTurn(displayText: "later", attachments: [file], tags: [], workflow: nil, workflowGeneration: 0)
+        let input = AgentRunPendingInstruction(
+            providerText: "expanded", localDraftText: "later", stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
+        )
+        let scope = fixture.viewModel.runtimeSessionStore
+        scope.continuation.makeRunHooks(prepareLaunch: { nil }).startFollowUpRun(session, input)
+        var payload = AgentSession(name: "Between dequeue and start")
+        AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: payload.name, payload: &payload)
+        XCTAssertEqual(payload.pendingComposerQueueRecovery?.map(\.text), ["later"])
+        XCTAssertEqual(payload.pendingComposerQueueRecovery?.flatMap(\.attachments), [file])
+        scope.beginRetirement()
+        await scope.continuation.drainPendingStarts(for: session)
+        XCTAssertFalse(session.composerState.hasDispatchingTurns)
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session), payload.pendingComposerQueueRecovery)
+    }
+
     func testComposerQueueRetainsTextDuringAttachmentImport() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
@@ -99,6 +260,44 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertTrue(session.draftText.contains("later"))
     }
 
+    func testShutdownWhileClaudeReceiptIsHeldPreservesBothQueuedDrafts() async throws {
+        let fixture = try await AgentRepromptTestFixture()
+        defer { fixture.cleanUp() }
+        try fixture.installPersistentWriter()
+        let session = fixture.session
+        session.hasLoadedPersistedState = true
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.runState = .completed
+        let vm = fixture.viewModel
+        let tag = AgentTaggedFileAttachment(relativePath: "A.swift", displayName: "A.swift")
+        let turn = AgentQueuedComposerTurn(displayText: "head", tags: [tag], workflow: nil, workflowGeneration: 0)
+        let entry = AgentRunPendingInstruction(
+            providerText: "expanded", localDraftText: "head", stopFence: AgentRunStartStopFence(session: session), queuedTurn: turn
+        )
+        var delivery: ((Bool) -> Void)?
+        await vm.runtimeSessionStore.continuation.startFollowUp(
+            session: session, instruction: entry,
+            launch: .init { _, _, outcome in
+                delivery = outcome.installQueuedClaudeDelivery()
+                outcome.recordAccepted()
+            }
+        )
+        session.runState = .running
+        let file = AgentFileAttachment(source: .localFile(path: "/fixture/second.png"))
+        session.pendingFileAttachments = [file]
+        XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "second"), .queued)
+        await vm.runService.cancelRun(
+            tabID: session.tabID, session: session, intent: .runtimeShutdown, completion: .terminalTeardownCompleted
+        )
+        XCTAssertFalse(vm.runtimeSessionStore.isRetiring)
+        try XCTUnwrap(delivery)(false)
+        XCTAssertEqual(session.draftText, "head\nsecond")
+        let drafts = try XCTUnwrap(AgentSessionPayloadBuilder.queuedDrafts(session))
+        XCTAssertEqual(drafts.map(\.text), ["head\nsecond"])
+        XCTAssertEqual(drafts.flatMap(\.attachments), [file])
+        XCTAssertEqual(drafts.flatMap(\.tags), [tag])
+    }
+
     func testShutdownPreservesOnlyLocalComposerInputForManualRecovery() async throws {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
@@ -110,6 +309,9 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         session.runState = .running
         let tag = AgentTaggedFileAttachment(relativePath: "Input.swift", displayName: "Input.swift")
         session.pendingTaggedFileAttachments = [tag]
+        let file = AgentFileAttachment(source: .localFile(path: "/queued.png"))
+        session.selectedAgent = .claudeCode
+        session.pendingFileAttachments = [file]
         session.pendingInstructions = [.providerOnly("private provider input")]
         XCTAssertEqual(vm.enqueueComposerMessage(tabID: session.tabID, rawDraftSnapshot: "review"), .queued)
         await vm.runService.cancelRun(
@@ -119,7 +321,7 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         var payload = AgentSession(name: "Recovery")
         AgentSessionPayloadBuilder.refreshCreationConfiguration(from: session, name: "Recovery", payload: &payload)
         let saved = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(payload))
-        XCTAssertEqual(saved.pendingComposerQueueRecovery, [.init(text: "review", tags: [tag], workflow: nil)])
+        XCTAssertEqual(saved.pendingComposerQueueRecovery, [.init(text: "review", attachments: [file], tags: [tag], workflow: nil)])
     }
 
     func testRetirementRestoresAnUnstartedDequeuedTurnBeforeItsSiblings() async throws {
@@ -246,8 +448,9 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         let tag = AgentTaggedFileAttachment(relativePath: "One.swift", displayName: "One.swift")
         let workflow = AgentWorkflowDefinition(customID: UUID(), displayName: "Inspect", template: "private template")
+        let file = AgentFileAttachment(source: .localFile(path: "/queued.png"))
         let turn = AgentQueuedComposerTurn(
-            displayText: "inspect", tags: [tag], workflow: workflow, workflowGeneration: session.userWorkflowSelectionMutationGeneration
+            displayText: "inspect", attachments: [file], tags: [tag], workflow: workflow, workflowGeneration: session.userWorkflowSelectionMutationGeneration
         )
         session.pendingInstructions = [.init(
             providerText: "provider-only", localDraftText: "inspect", stopFence: AgentRunStartStopFence(session: session),
@@ -258,6 +461,10 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         XCTAssertEqual(session.selectedWorkflow?.id, workflow.id)
         XCTAssertEqual(session.draftText, "inspect")
         XCTAssertTrue(session.pendingInstructions.isEmpty)
+        XCTAssertEqual(session.pendingFileAttachments, [file])
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.first?.attachments, [file])
+        session.pendingFileAttachments.removeAll()
+        XCTAssertEqual(AgentSessionPayloadBuilder.queuedDrafts(session)?.first?.attachments, [])
     }
 
     #if DEBUG

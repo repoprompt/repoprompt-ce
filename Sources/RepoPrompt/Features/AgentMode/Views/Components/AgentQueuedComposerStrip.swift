@@ -58,13 +58,19 @@ struct AgentQueuedComposerStrip: View, Equatable {
                     .lineLimit(1)
             }
 
-            Text(item.displayText.isEmpty ? "Queued message" : item.displayText)
+            let fallback = item.attachmentCount > 0 ? "Queued attachments" : "Queued message"
+            Text(item.displayText.isEmpty ? fallback : item.displayText)
                 .font(.system(size: 12))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+            if item.attachmentCount > 0 {
+                Label("\(item.attachmentCount)", systemImage: "paperclip")
+                    .font(.caption)
+                    .accessibilityLabel("\(item.attachmentCount) attached files")
+            }
             if item.taggedFileCount > 0 {
                 Text("@\(item.taggedFileCount)")
                     .font(.system(size: 10, weight: .medium, design: .monospaced))

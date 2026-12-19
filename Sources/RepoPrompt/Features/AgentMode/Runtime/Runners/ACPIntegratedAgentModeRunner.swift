@@ -111,6 +111,7 @@ final class ACPIntegratedAgentModeRunner {
             session: session, attachments: attachments,
             initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun
         )
+        if let attachmentReservationID { startOutcome?.onQueuedFileReservation?(attachmentReservationID) }
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
         session.codexReasoningSegmentsByKey.removeAll()

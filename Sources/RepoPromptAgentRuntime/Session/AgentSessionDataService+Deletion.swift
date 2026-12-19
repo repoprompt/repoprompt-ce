@@ -348,6 +348,7 @@ package extension AgentSessionDataService {
         if exactOwner != nil { pendingOwnedSubagentIndexPrunes.insert(fileURL) }
         // The reporter callbacks can suspend while this path is registered to a different workspace.
         if mayCleanDeletedSession(sessionID, fileURL: fileURL, location: location) {
+            AgentSessionAttachmentStore.removeQueuedFileProtection(sessionURL: fileURL)
             AgentSessionAttachmentStore.removeSessionFolder(sessionID: sessionID, agentSessionsFolder: fileURL.deletingLastPathComponent())
         }
         await runtimeDelegate.didCommitDurableDeletion(attempt, fileRemoved: fileRemoved)
@@ -388,6 +389,7 @@ package extension AgentSessionDataService {
                 try location?.validateAgent(sessionID)
                 if try AgentSessionDiskWriter.FileStamp.read(fileURL, allowDirectory: false) == stamp {
                     try FileManager.default.removeItem(at: fileURL)
+                    AgentSessionAttachmentStore.removeQueuedFileProtection(sessionURL: fileURL)
                 }
             } catch {
                 // The tombstone still stands if ownership can no longer be confirmed.

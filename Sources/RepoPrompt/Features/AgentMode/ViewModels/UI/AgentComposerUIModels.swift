@@ -221,6 +221,7 @@ struct AgentImageAttachmentNoticeProps: Equatable {
 struct AgentQueuedComposerMessageProps: Equatable, Identifiable {
     let id: UUID
     let displayText: String
+    let attachmentCount: Int
     let taggedFileCount: Int
     let workflowName: String?
     let isReserved: Bool

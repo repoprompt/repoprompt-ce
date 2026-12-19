@@ -17,6 +17,8 @@ package protocol AgentSessionScopeAppDelegate: AnyObject {
     func installSessionStateObservation(for session: AgentTabSession)
     func adoptReadyApprovalPayload(for session: AgentTabSession)
     func providerSwitchBlocksSave(for session: AgentTabSession) -> Bool
+    func protectQueuedFiles(for session: AgentTabSession, reservationID: UUID)
+    func settleQueuedFiles(for session: AgentTabSession, reservationID: UUID, sent: Bool)
     func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>)
     func hasPendingAttachmentRetention() -> Bool
     func hasPendingAttachmentRetention(for session: AgentTabSession) -> Bool
@@ -54,6 +56,8 @@ package extension AgentSessionScopeAppDelegate {
         false
     }
 
+    func protectQueuedFiles(for _: AgentTabSession, reservationID _: UUID) {}
+    func settleQueuedFiles(for _: AgentTabSession, reservationID _: UUID, sent _: Bool) {}
     func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) {
         ([], [])
     }
@@ -559,6 +563,15 @@ package final class AgentSessionRuntimeStore {
             for session in scope.sessions.values {
                 if let sessionID = session.activeAgentSessionID { sessionIDs.insert(sessionID) }
                 var attachments = session.pendingFileAttachments + session.attachmentsPendingProviderConsumptionCleanup
+                attachments += session.pendingInstructions.flatMap(\.followUpAttachments)
+                attachments += session.composerState.recoveredQueue.flatMap(\.attachments)
+                attachments += session.pendingACPSteeringInstructions.flatMap(\.attachments)
+                attachments += session.pendingClaudeSteeringInstructions.flatMap(\.attachments)
+                if let scheduled = session.scheduledACPFollowUp {
+                    attachments += scheduled.instruction.followUpAttachments
+                    attachments += scheduled.queuedInstructions.flatMap(\.instruction.followUpAttachments)
+                }
+                attachments += session.composerState.dispatchingTurns.flatMap(\.instruction.followUpAttachments)
                 switch session.attachmentTurnState {
                 case .idle: break
                 case let .reserved(_, turnAttachments), let .consumed(_, turnAttachments):
@@ -780,7 +793,7 @@ package final class AgentSessionRuntimeStore {
             // No successor can start in this scope. Park only user-queued turns before
             // cancellation or a failed run can strand them behind the drain's start barrier.
             for session in sessions.values {
-                let drafts = AgentSessionPayloadBuilder.queuedDrafts(session) ?? []
+                let drafts = AgentSessionPayloadBuilder.queuedDrafts(session, includingDispatches: false) ?? []
                 let changed = drafts != session.composerState.recoveredQueue
                 session.composerState.retire(with: drafts)
                 if session.runLifecycle.queuedFollowUpReservation?.composerTurnID != nil {

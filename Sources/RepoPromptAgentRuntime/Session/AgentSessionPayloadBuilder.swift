@@ -18,8 +18,19 @@ package enum AgentSessionPayloadBuilder {
         }
     }
 
-    package static func queuedDrafts(_ session: AgentTabSession) -> [AgentQueuedDraft]? {
-        let entries = session.composerState.recoveredQueue + session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
+    package static func queuedDrafts(_ session: AgentTabSession, includingDispatches: Bool = true) -> [AgentQueuedDraft]? {
+        // Retirement parks waiting turns only. A dispatch must still settle or recover its own head.
+        var entries = session.composerState.recoveredQueue
+        if includingDispatches {
+            for dispatch in session.composerState.dispatchingTurns where !dispatch.published {
+                if let fence = dispatch.instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity,
+                   let draft = AgentQueuedDraft(dispatch.instruction)
+                {
+                    entries.append(draft)
+                }
+            }
+        }
+        entries += session.pendingInstructions.compactMap { instruction -> AgentQueuedDraft? in
             guard let fence = instruction.stopFence, fence.binding == session.persistentSessionBindingIdentity else { return nil }
             return AgentQueuedDraft(instruction)
         }
