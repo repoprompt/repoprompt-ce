@@ -22,7 +22,7 @@
     },
     "RepoPromptAgentRuntime": {
       "import_combine": 6,
-      "main_actor": 294,
+      "main_actor": 250,
       "userdefaults_standard": 3
     },
     "RepoPromptClaudeProvider": {
@@ -155,7 +155,7 @@
     },
     "Sources/RepoPromptAgentRuntime/Oracle/OracleBackgroundInvocationRegistry.swift": {
       "import_combine": 1,
-      "main_actor": 32
+      "main_actor": 29
     },
     "Sources/RepoPromptAgentRuntime/Primitives/ListenerRegistry.swift": {
       "main_actor": 5
@@ -164,10 +164,10 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactNativeCompletionCoordinator.swift": {
-      "main_actor": 27
+      "main_actor": 8
     },
     "Sources/RepoPromptAgentRuntime/SelfCompact/AgentSelfCompactTerminalScheduler.swift": {
-      "main_actor": 23
+      "main_actor": 5
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentRunCancellationOutcome.swift": {
       "main_actor": 8
@@ -237,7 +237,7 @@
       "main_actor": 12
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
-      "main_actor": 6
+      "main_actor": 2
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPromptContext.swift": {
       "main_actor": 1
