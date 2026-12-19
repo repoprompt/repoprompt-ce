@@ -546,9 +546,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 )
             },
             acpProviderFactory: { _, _ in acpProvider },
-            acpControllerFactory: { provider, request in
+            acpControllerFactory: { [weak self] provider, request in
                 events.record(.providerControllerCreated)
-                return try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                // A completed turn keeps its process alive for reuse. Register before any assertion can exit.
+                self?.addTeardownBlock { await controller.shutdown() }
+                return controller
             },
             // No real MCP policy work: the transaction only needs the runner to reach its provider
             // handoff, and a real installer would do network/process work in the background.
@@ -702,12 +705,124 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         try await assertAgentsMapIdleDispatch(agent: .claudeCode, scenario: .claudeUnconfirmedWrite)
     }
 
-    func testAgentsMapIdleVisualAntigravityUnconfirmedWrite() async throws {
-        try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .acpUnconfirmedWrite)
+    func testAgentsMapIdleVisualAntigravityFastPostWriteFailureStillDispatches() async throws {
+        try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .acpFastPostWriteFailure)
     }
 
-    func testAgentsMapIdleVisualAntigravityWaitsForPromptAcceptance() async throws {
-        try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .delayedACPAcceptance)
+    func testAgentsMapIdleVisualAntigravityPartialWriteReportsOutcomeUnknown() async throws {
+        try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .acpPartialWrite)
+    }
+
+    func testAgentsMapIdleVisualAntigravityPreWriteTransportFailureReportsDispatchFailed() async throws {
+        try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .acpPreWriteTransportFailure)
+    }
+
+    func testAgentsMapIdleVisualAntigravityDispatchesOnPromptWriteWhileTurnHeld() async throws {
+        for metadata in [
+            AgentExternalInputMetadata(origin: .agentsMap, clientLabel: "Agents Map"),
+            AgentExternalInputMetadata(origin: .externalClient, clientLabel: "Launcher", context: "reference <x>")
+        ] {
+            try await assertAgentsMapIdleDispatch(agent: .antigravity, scenario: .heldACPTurn, metadata: metadata)
+        }
+    }
+
+    func testAgentsMapIdleVisualAntigravityReusedSessionDispatchesOnPromptWriteWhileTurnHeld() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let log = directory.appendingPathComponent("rpc.jsonl")
+        let gate = try AgentSessionLinkACPResponseGate(directory: directory)
+        defer { gate.release() }
+        let gatesJSON = try XCTUnwrap(String(
+            data: JSONSerialization.data(withJSONObject: ["Second long turn": gate.path]),
+            encoding: .utf8
+        ))
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .antigravity,
+            commandPath: script.path,
+            environment: [
+                "ACP_RPC_LOG": log.path,
+                "ACP_HOLD_METHOD": "session/prompt",
+                "ACP_RESPONSE_GATES_JSON": gatesJSON
+            ]
+        )
+        let fixture = try makeFixture(acpProvider: provider, claudeSupportsPhysicalSend: false)
+        fixture.session.selectedAgent = .antigravity
+        let model = fixture.viewModel
+        model.test_initializeRunService(connectionPolicyInstaller: { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+            if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+        }, expectedPIDPolicyArmer: { _ in true })
+        let resident = try XCTUnwrap(model.mcpResidentTarget(sessionID: fixture.sessionID, requiringLoadedState: true))
+        let writer = try XCTUnwrap(model.agentsMapResidentWriter(resident))
+        let endpoint = resident.endpoint
+        let incarnation = try AgentsMapDirectSend.Target(
+            windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: endpoint.tabID,
+            sessionID: endpoint.sessionID, appEpoch: UUID(),
+            persistentBindingGeneration: XCTUnwrap(endpoint.persistentBindingGeneration),
+            bindingTransitionGeneration: endpoint.bindingTransitionGeneration
+        )
+        let firstID = UUID()
+        let firstReply = await model.agentsMapSubmitResidentTask(
+            resident, incarnation: incarnation, requestID: firstID, text: "First quick turn",
+            writer: writer, windowIsCurrent: { true }
+        )
+        guard case let .receipt(_, firstStatus, true, true, true, _, _, nil) = firstReply else {
+            return XCTFail("Expected first turn to dispatch cleanly, got \(firstReply)")
+        }
+        XCTAssertEqual(firstStatus, .sent)
+        try await AsyncTestWait.waitUntil("First Antigravity turn completed and released run ownership", timeout: 4) {
+            fixture.session.runState == .completed
+                && fixture.session.activeRunOwnership == nil
+                && fixture.session.agentTask == nil
+        }
+        let reusedController = try XCTUnwrap(fixture.session.acpController)
+
+        let secondID = UUID()
+        let secondReply = try await awaitHeldACPDirectSend(gate: gate, session: fixture.session) {
+            await model.agentsMapSubmitResidentTask(
+                resident, incarnation: incarnation, requestID: secondID, text: "Second long turn",
+                writer: writer, windowIsCurrent: { true }
+            )
+        }
+        guard case let .receipt(id, status, accepted, persisted, dispatched, itemID, target, reason) = secondReply else {
+            return XCTFail("Expected second receipt")
+        }
+        XCTAssertEqual(id, secondID)
+        XCTAssertEqual(status, .sent)
+        XCTAssertTrue(accepted)
+        XCTAssertTrue(persisted)
+        XCTAssertTrue(dispatched)
+        XCTAssertEqual(target, incarnation)
+        XCTAssertNil(reason)
+        XCTAssertEqual(itemID, fixture.session.items.last { $0.kind == .user }?.id.uuidString)
+        XCTAssertTrue(fixture.session.acpController === reusedController, "Turn 2 should reuse the live ACP controller")
+        try await AsyncTestWait.waitUntil("Second Antigravity turn completed", timeout: 4) {
+            fixture.session.runState == .completed
+                && fixture.session.activeRunOwnership == nil
+                && fixture.session.agentTask == nil
+        }
+    }
+
+    private func awaitHeldACPDirectSend(
+        gate: AgentSessionLinkACPResponseGate,
+        session: AgentTabSession,
+        submit: @escaping @MainActor () async -> AgentsMapDirectSend.Response
+    ) async throws -> AgentsMapDirectSend.Response {
+        var settledReply: AgentsMapDirectSend.Response?
+        let submission = Task { @MainActor in
+            settledReply = await submit()
+        }
+        defer {
+            gate.release()
+            submission.cancel()
+        }
+        try await gate.waitUntilEntered()
+        try await AsyncTestWait.waitUntil("ACP direct send settled while session/prompt was held", timeout: 4) {
+            settledReply != nil
+        }
+        XCTAssertTrue(session.runState.isActive, "ACP direct send must settle while session/prompt is still held open")
+        return try XCTUnwrap(settledReply)
     }
 
     func testExternalClientIdleVisualDispatchAcrossProviders() async throws {
@@ -718,19 +833,24 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     private enum VisualDispatchScenario {
         case dispatch, closeDuringConstruction, closeAfterPromptProof, changeRootAfterAugmentation
-        case claudeDefiniteNoWrite, claudeUnconfirmedWrite, acpUnconfirmedWrite, delayedACPAcceptance
+        case claudeDefiniteNoWrite, claudeUnconfirmedWrite
+        case acpFastPostWriteFailure, acpPartialWrite, acpPreWriteTransportFailure, heldACPTurn
 
         var expectedDispatch: Bool {
-            self == .dispatch || self == .delayedACPAcceptance
+            self == .dispatch || self == .heldACPTurn || self == .acpFastPostWriteFailure
         }
 
         var expectedWrite: Bool {
-            expectedDispatch || self == .claudeUnconfirmedWrite || self == .acpUnconfirmedWrite
+            expectedDispatch || self == .claudeUnconfirmedWrite
+        }
+
+        var expectedAmbiguous: Bool {
+            self == .claudeUnconfirmedWrite || self == .acpPartialWrite
         }
 
         var expectedReason: AgentsMapDirectSend.Reason? {
             if expectedDispatch { return nil }
-            if expectedWrite { return .init(.outcomeUnknown, acceptanceUnknown: true) }
+            if expectedAmbiguous { return .init(.outcomeUnknown, acceptanceUnknown: true) }
             return .init(.dispatchFailed)
         }
     }
@@ -751,8 +871,13 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             let log = directory.appendingPathComponent("rpc.jsonl")
             rpcLog = log
             var environment = ["ACP_RPC_LOG": log.path]
-            if scenario == .acpUnconfirmedWrite { environment["ACP_FAIL_METHOD"] = "session/prompt" }
-            if scenario == .delayedACPAcceptance {
+            if scenario == .acpFastPostWriteFailure { environment["ACP_FAIL_METHOD"] = "session/prompt" }
+            if scenario == .acpPartialWrite { environment["ACP_DROP_PROMPT_AFTER_PARTIAL_READ"] = "1" }
+            if scenario == .acpPreWriteTransportFailure {
+                environment["ACP_ADVERTISE_DEFAULT_MODE"] = "1"
+                environment["ACP_CLOSE_STDIN_ON_NEW"] = "1"
+            }
+            if scenario == .heldACPTurn {
                 let responseGate = try AgentSessionLinkACPResponseGate(directory: directory)
                 gate = responseGate
                 environment["ACP_HOLD_METHOD"] = "session/prompt"
@@ -768,6 +893,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         }
         let fixture = try makeFixture(acpProvider: provider, claudeSendFailure: claudeFailure, claudeSupportsPhysicalSend: agent == .claudeCode)
         fixture.session.selectedAgent = agent
+        if scenario == .acpPreWriteTransportFailure {
+            fixture.session.permissionProfile = .providerOverride(.antigravity(.default))
+        }
         let model = fixture.viewModel
         // The real run service still owns startup and dispatch. Supply the fake MCP transport's
         // routing acknowledgement and PID-policy arming, not an override of run acceptance.
@@ -825,23 +953,20 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
             model.test_afterProviderInputAugmentation = nil
         }
         let requestID = UUID()
-        var responseCompleted = false
-        let submission = Task { @MainActor in
-            let reply = await model.agentsMapSubmitResidentTask(
-                resident, incarnation: incarnation, requestID: requestID, text: "Run the test", writer: writer, externalInputMetadata: metadata,
+        let text = scenario == .acpPartialWrite ? String(repeating: "x", count: 256 * 1024) : "Run the test"
+        let submitDirect: @MainActor () async -> AgentsMapDirectSend.Response = {
+            await model.agentsMapSubmitResidentTask(
+                resident, incarnation: incarnation, requestID: requestID, text: text, writer: writer, externalInputMetadata: metadata,
                 windowIsCurrent: {
                     windowCurrent && (scenario != .closeDuringConstruction || !fixture.events.contains(.providerControllerCreated))
                 }
             )
-            responseCompleted = true
-            return reply
         }
-        if let gate {
-            try await gate.waitUntilEntered()
-            XCTAssertFalse(responseCompleted, "A written ACP prompt is not yet an accepted prompt")
-            gate.release()
+        let reply: AgentsMapDirectSend.Response = if let gate {
+            try await awaitHeldACPDirectSend(gate: gate, session: fixture.session, submit: submitDirect)
+        } else {
+            await submitDirect()
         }
-        let reply = await submission.value
         guard case let .receipt(id, status, accepted, persisted, dispatched, itemID, target, reason) = reply else {
             return XCTFail("Expected receipt")
         }
@@ -854,23 +979,34 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(reason, scenario.expectedReason)
         let row = try XCTUnwrap(fixture.session.items.last { $0.kind == .user })
         XCTAssertEqual(itemID, row.id.uuidString)
-        XCTAssertEqual(row.text, "Run the test")
+        XCTAssertEqual(row.text, text)
         XCTAssertEqual(row.externalInputMetadata, metadata)
         XCTAssertNil(row.userInputOrigin)
         if scenario.expectedDispatch {
-            XCTAssertTrue(row.dispatchedProviderText?.contains(AgentSessionMCPRuntime.externalClientMessageFrame("Run the test", context: metadata.context)) == true)
+            XCTAssertTrue(row.dispatchedProviderText?.contains(AgentSessionMCPRuntime.externalClientMessageFrame(text, context: metadata.context)) == true)
         }
         XCTAssertEqual(fixture.events.contains(.providerControllerCreated), scenario != .changeRootAfterAugmentation)
         if scenario == .closeAfterPromptProof || scenario == .changeRootAfterAugmentation { XCTAssertTrue(driftReached) }
         XCTAssertTrue(fixture.events.saveHappenedBeforeProviderStart())
+        if scenario.expectedWrite, gate == nil, rpcLog != nil {
+            try await AsyncTestWait.waitUntil("Scripted ACP prompt reached its terminal state", timeout: 4) {
+                fixture.session.agentTask == nil && !fixture.session.runState.isActive
+            }
+            XCTAssertEqual(fixture.session.runState, scenario == .acpFastPostWriteFailure ? .failed : .completed)
+        }
         let sends: Int
         if let rpcLog {
             let trace = (try? String(contentsOf: rpcLog, encoding: .utf8)) ?? ""
-            sends = trace.split(separator: "\n").count { line in
+            let requestMethods: [String] = trace.split(separator: "\n").compactMap { line in
                 guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-                      object["direction"] as? String == "request", let request = object["payload"] as? [String: Any] else { return false }
-                return request["method"] as? String == "session/prompt"
+                      object["direction"] as? String == "request", let request = object["payload"] as? [String: Any] else { return nil }
+                return request["method"] as? String
             }
+            if scenario == .acpPreWriteTransportFailure {
+                XCTAssertTrue(requestMethods.contains("session/new"), "Bootstrap should finish before the zero-byte EPIPE on session/prompt")
+                XCTAssertFalse(requestMethods.contains("session/set_config_option"))
+            }
+            sends = requestMethods.count { $0 == "session/prompt" }
         } else if agent == .codexExec {
             sends = fixture.codexEvents.events.count(where: { $0 == "codex:send" })
         } else {

@@ -203,26 +203,22 @@ extension ACPIntegratedAgentModeRunner {
             let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
                 || session.oversight.pendingAutoWakeOwnsTransportBoundary
             let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-            let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
-                if let explicit = startOutcome?.acpInitialProvenance {
-                    explicit
-                } else if !trimmedInitialUserMessage.isEmpty {
-                    [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
-                        sourceID: UUID(),
-                        providerText: initialUserMessage
-                    )]
-                } else {
-                    []
-                }
+            let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if isRowlessSystemOrWakeTurn {
+                []
+            } else if let explicit = startOutcome?.acpInitialProvenance {
+                explicit
+            } else if !trimmedInitialUserMessage.isEmpty {
+                [AgentACPSteeringAttemptLedger.ReplayableUserIntent(sourceID: UUID(), providerText: initialUserMessage)]
             } else {
                 []
             }
             let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
+                // The transport calls this synchronously after writing the entire frame.
+                // Settle the receipt before a fast RPC error can finish the observation.
+                dispatchObservation?.confirmDispatch()
                 Task { @MainActor in
                     delivery?.finish()
-                    guard let session, let activeLedger,
-                          session.acpSteeringAttemptLedger === activeLedger
-                    else { return }
+                    guard let session, let activeLedger, session.acpSteeringAttemptLedger === activeLedger else { return }
                     activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
                 }
             }
@@ -252,7 +248,6 @@ extension ACPIntegratedAgentModeRunner {
                 }
                 throw error
             }
-            dispatchObservation?.confirmDispatch()
             // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
