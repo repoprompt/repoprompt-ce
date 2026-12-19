@@ -380,6 +380,100 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         XCTAssertEqual(fields["op"]?.objectValue?["enum"], .array([.string("list_agents"), .string("list_workflows")]))
     }
 
+    func testRegistryMutationImpactDistinguishesSharedDefinitionChangesFromScopedChanges() async throws {
+        let runtime = try await makeRuntime()
+        let registry = runtime.toolRegistry
+
+        let window1ID = MCPDomainToolRegistrationID()
+        let window2ID = MCPDomainToolRegistrationID()
+        let readBinding = try binding(toolName: "read_file")
+        let searchBinding = try binding(toolName: "file_search")
+
+        // First registration introduces tool names globally.
+        let firstWindow = try await registry.registerWithResult(
+            registrationID: window1ID,
+            scope: .window(id: 1),
+            bindings: [readBinding, searchBinding]
+        )
+        XCTAssertEqual(firstWindow.disposition, .inserted)
+        XCTAssertEqual(firstWindow.impact.affectedScopes, [.window(id: 1)])
+        XCTAssertTrue(firstWindow.impact.sharedDefinitionsChanged)
+
+        // Second window registering identical tool definitions does not alter shared definitions.
+        let secondWindow = try await registry.registerWithResult(
+            registrationID: window2ID,
+            scope: .window(id: 2),
+            bindings: [readBinding, searchBinding]
+        )
+        XCTAssertEqual(secondWindow.disposition, .inserted)
+        XCTAssertEqual(secondWindow.impact.affectedScopes, [.window(id: 2)])
+        XCTAssertFalse(secondWindow.impact.sharedDefinitionsChanged)
+
+        // Replacing routeToolSupport only affects window 2 and keeps shared definitions unchanged.
+        let restrictedSupport = MCPRouteToolSupport.restricted(supportedToolNames: ["read_file"], projections: [:])
+        let replacedSupport = try await registry.registerWithResult(
+            registrationID: window2ID,
+            scope: .window(id: 2),
+            bindings: [readBinding, searchBinding],
+            routeToolSupport: restrictedSupport
+        )
+        XCTAssertEqual(replacedSupport.disposition, .replaced)
+        XCTAssertEqual(replacedSupport.impact.affectedScopes, [.window(id: 2)])
+        XCTAssertFalse(replacedSupport.impact.sharedDefinitionsChanged)
+
+        // Moving a registration across windows reports both old and new scopes.
+        let movedWindow = try await registry.registerWithResult(
+            registrationID: window2ID,
+            scope: .window(id: 3),
+            bindings: [readBinding, searchBinding],
+            routeToolSupport: restrictedSupport
+        )
+        XCTAssertEqual(movedWindow.disposition, .replaced)
+        XCTAssertEqual(movedWindow.impact.affectedScopes, [.window(id: 2), .window(id: 3)])
+        XCTAssertFalse(movedWindow.impact.sharedDefinitionsChanged)
+
+        // Removing window 3 while window 1 still provides read_file and file_search stays window-scoped.
+        let removedNonLast = await registry.unregisterWithResult(movedWindow.handle)
+        XCTAssertEqual(removedNonLast.removal, .removed)
+        XCTAssertEqual(removedNonLast.impact.affectedScopes, [.window(id: 3)])
+        XCTAssertFalse(removedNonLast.impact.sharedDefinitionsChanged)
+
+        // Sole owner modifying a tool definition fingerprint triggers shared definition change.
+        let baseRead = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "read_file"))
+        let modifiedRead = MCPDomainToolDefinition(
+            name: baseRead.name,
+            description: baseRead.description + " (updated)",
+            inputSchema: baseRead.inputSchema,
+            annotations: baseRead.annotations,
+            isEnabledByDefault: baseRead.isEnabledByDefault
+        )
+        let updatedDefinition = try await registry.registerWithResult(
+            registrationID: window1ID,
+            scope: .window(id: 1),
+            bindings: [MCPDomainToolBinding(definition: modifiedRead, operation: { _ in .null }), searchBinding]
+        )
+        XCTAssertEqual(updatedDefinition.disposition, .replaced)
+        XCTAssertEqual(updatedDefinition.impact.affectedScopes, [.window(id: 1)])
+        XCTAssertTrue(updatedDefinition.impact.sharedDefinitionsChanged)
+
+        // Removing the last owner of a tool marks sharedDefinitionsChanged.
+        let removedLast = await registry.unregisterWithResult(updatedDefinition.handle)
+        XCTAssertEqual(removedLast.removal, .removed)
+        XCTAssertEqual(removedLast.impact.affectedScopes, [.window(id: 1)])
+        XCTAssertTrue(removedLast.impact.sharedDefinitionsChanged)
+
+        // Application-scoped registrations report .application scope.
+        let appID = MCPDomainToolRegistrationID()
+        let appBindings = try MCPDomainToolCatalog.globalToolNames.map(binding)
+        let appResult = try await registry.registerWithResult(
+            registrationID: appID,
+            scope: .application,
+            bindings: appBindings
+        )
+        XCTAssertEqual(appResult.impact.affectedScopes, [.application])
+        XCTAssertTrue(appResult.impact.sharedDefinitionsChanged)
+    }
+
     // MARK: - Fixtures
 
     private func makeRuntime() async throws -> MCPDomainRuntime {

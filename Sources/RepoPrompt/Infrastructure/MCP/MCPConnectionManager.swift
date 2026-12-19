@@ -1132,73 +1132,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { revocationFenceGenerationByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
-    enum RunCatalogObservationOrigin: Equatable {
-        case completeList, invalidation, syntheticDebug, retirement
-    }
+    typealias RunCatalogObservationOrigin = MCPRunCatalogObservationOrigin
 
     var deferredTransports: [UUID: DeferredTransport] = [:]
     /// Only the original cleanup can resume its successor. Run IDs can be reused.
     var deferredCleanupWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
 
-    struct RunCatalogSocketIncarnation: Hashable {
-        let connectionID: UUID
-        let connectionIdentity: ObjectIdentifier
-        let lifecycleGeneration: UInt64
-    }
-
-    struct RunCatalogListReceipt: Equatable {
-        let socket: RunCatalogSocketIncarnation
-        let runID: UUID
-    }
-
-    struct RunCatalogObservation: Equatable {
-        let origin: RunCatalogObservationOrigin
-        let runID: UUID
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
-        let connectionID: UUID?
-        let routingAuthorityGeneration: UInt64?
-        let connectionLifecycleGeneration: UInt64?
-        let hasAgentSessionLink: Bool?
-        let hasAnyActiveLink: Bool?
-        let hasActiveOutboundLink: Bool?
-        let expectedSurface: Data?
-        let returnedSurface: Data?
-        let returnedCatalog: [String: [MCP.Tool]]?
-        let offerInputs: MCPRunCatalogOfferInputs?
-        let offerExpiresAt: Date?
-        let projectionRevision: UInt64
-
-        var routeToken: AgentSessionLinkRunCatalogRouteToken? {
-            guard let observerEndpoint,
-                  let connectionID,
-                  let routingAuthorityGeneration,
-                  let connectionLifecycleGeneration
-            else { return nil }
-            return AgentSessionLinkRunCatalogRouteToken(
-                runID: runID,
-                observerEndpoint: observerEndpoint,
-                connectionID: connectionID,
-                routingAuthorityGeneration: routingAuthorityGeneration,
-                connectionLifecycleGeneration: connectionLifecycleGeneration
-            )
-        }
-
-        var projection: AgentSessionLinkRunCatalogProjection {
-            AgentSessionLinkRunCatalogProjection(
-                runID: runID,
-                routeToken: routeToken,
-                projectionRevision: projectionRevision,
-                hasAgentSessionLink: hasAgentSessionLink,
-                hasAnyActiveLink: hasAnyActiveLink,
-                hasActiveOutboundLink: hasActiveOutboundLink,
-                expectedSurface: expectedSurface,
-                returnedSurface: returnedSurface,
-                returnedCatalog: returnedCatalog,
-                offerInputs: offerInputs,
-                offerExpiresAt: offerExpiresAt
-            )
-        }
-    }
+    typealias RunCatalogSocketIncarnation = MCPRunCatalogSocketIncarnation
+    typealias RunCatalogListReceipt = MCPRunCatalogListReceipt
+    typealias RunCatalogObservation = MCPRunCatalogObservation
 
     private nonisolated static let catalogAdvertisementClock = MCPCatalogAdvertisementClock()
 
@@ -1212,12 +1154,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         catalogAdvertisementClock.read()
     }
 
-    struct RunCatalogWaiter {
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-        let minimumRevision: UInt64
-        let continuation: CheckedContinuation<AgentSessionLinkRunCatalogWaitOutcome, Never>
-        var timeoutTask: Task<Void, Never>?
-    }
+    typealias RunCatalogWaiter = MCPRunCatalogWaiter
 
     var runCatalogObservationByRunID: [UUID: RunCatalogObservation] = [:]
     /// A run observation may be an invalidation, and a socket can move to a new run.
@@ -1227,6 +1164,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     var nextRunCatalogCausalWatermark: UInt64 = 0
     var runCatalogCausalWatermarkByRunID: [UUID: UInt64] = [:]
     var runCatalogWaitersByRunID: [UUID: [UUID: RunCatalogWaiter]] = [:]
+
+    var toolListChangedDeliveries = MCPToolListChangedDeliveryQueue()
+    var antigravityToolListPacer = MCPToolListAdmissionPacer()
+    #if DEBUG
+        var toolListDebugHooks = MCPToolListDebugHooks()
+    #endif
 
     /// Per-run "route may have changed" pulses for `awaitAuthoritativeRunCatalogRouteToken`.
     ///
@@ -1434,20 +1377,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     // MARK: - Identity Context & Failure Escalation
 
     /// Tracks how identity was derived for each connection
-    struct ConnectionIdentityContext {
-        enum Source {
-            case unknown // nothing yet
-            case filesystemMeta // from meta.json
-            case handshake // from MCP initialize
-        }
-
-        var clientName: String?
-        var capabilityToken: String?
-        var source: Source
-        var hasHandshake: Bool
-        var lastUpdated: Date
-        var verifiedAgentHelper: MCPApprovalProcessIdentity?
-    }
+    typealias ConnectionIdentityContext = MCPConnectionIdentityContext
 
     /// Identity context per connection
     var identityContextByConnection: [UUID: ConnectionIdentityContext] = [:]
@@ -1473,28 +1403,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     /// 🆕 Connection waiter continuations (replaces polling in waitForNewConnection)
-    struct ConnectionWaiter {
-        let lifecycleGeneration: UInt64
-        let clientName: String?
-        let excludeExisting: Set<UUID>
-        let continuation: CheckedContinuation<UUID?, Never>
-        var timeoutTask: Task<Void, Never>?
-    }
+    typealias ConnectionWaiter = MCPConnectionWaiter
 
     var connectionWaiters: [UUID: ConnectionWaiter] = [:]
 
-    /// Exact active-tool scopes per window. Every scope has an identity so overlapping
-    /// connections, cancellation cleanup, and deferred completions cannot clear each other.
-    struct ActiveToolScopeRecord {
-        let connectionID: UUID
-        let toolName: String
-        let sequence: UInt64
-    }
-
-    struct ActiveToolScopeHandle {
-        let windowID: Int
-        let scopeID: UUID
-    }
+    typealias ActiveToolScopeRecord = MCPActiveToolScopeRecord
+    typealias ActiveToolScopeHandle = MCPActiveToolScopeHandle
 
     typealias WindowToolDispatchIdentity = MCPWindowToolDispatchIdentity
     typealias ToolDispatchAuthorization = MCPToolDispatchAuthorization
@@ -1506,75 +1420,22 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     var dashboardDidChangeHook: (@Sendable () -> Void)?
 
     /// ─────────────  Connection value/stats (for admission fairness)  ─────────────
-    struct ConnectionStats {
-        let createdAt: Date
-        var totalToolCalls: Int
-        var lastToolCallAt: Date?
-    }
+    typealias ConnectionStats = MCPConnectionStats
 
     var connectionStats: [UUID: ConnectionStats] = [:]
 
     /// ─────────────  Tool call history (for dashboard display)  ─────────────
-    struct ToolCallHistoryEntry {
-        let timestamp: Date
-        let toolName: String
-        let clientName: String
-        let connectionID: UUID
-    }
+    typealias ToolCallHistoryEntry = MCPToolCallHistoryEntry
 
     var recentToolCallHistory: [ToolCallHistoryEntry] = []
     let maxToolCallHistoryCount = 5
-    struct ToolSchemaCacheKey: Hashable {
-        let name: String
-        let purpose: MCPRunPurpose
-        let agentSessionLinkSurface: AgentSessionLinkToolSurface
-        let routeProjection: MCPRouteToolSupport.ToolProjection?
-        let offersOwnedSubagentCleanup: Bool
-    }
+    typealias ToolSchemaCacheKey = MCPToolSchemaCacheKey
 
     var toolSchemaCache: [ToolSchemaCacheKey: Value] = [:]
-    /// Tracks bootstrap connections that have been accepted but not yet committed (registered).
-    /// This prevents burst scenarios where multiple concurrent accepts could exceed maxGlobalConnections.
-    struct BootstrapAdmissionClaim {
-        let connectionID: UUID
-        let lifecycleGeneration: UInt64
-        var replacementCredit: BootstrapReplacementCredit?
-    }
-
-    struct BootstrapReplacementCredit {
-        let sessionToken: String
-        let predecessorConnectionID: UUID
-        let predecessorConnectionIdentity: ObjectIdentifier
-        let predecessorLifecycleGeneration: UInt64
-        let tokenBindingGeneration: UInt64
-    }
-
-    struct BootstrapReservation {
-        let connectionID: UUID
-        let lifecycleGeneration: UInt64
-        let sessionToken: String
-        var createdAt: Date
-        var replacementCredit: BootstrapReplacementCredit?
-        var committingConnection: BootstrapSocketConnectionManager?
-
-        var isCommitting: Bool {
-            committingConnection != nil
-        }
-    }
-
-    struct GlobalAdmissionLoadSnapshot {
-        let registeredConnectionCount: Int
-        let reservationCount: Int
-        let creditedPredecessorConnectionIDs: Set<UUID>
-
-        var replacementCreditCount: Int {
-            creditedPredecessorConnectionIDs.count
-        }
-
-        var effectiveLoad: Int {
-            registeredConnectionCount + reservationCount - replacementCreditCount
-        }
-    }
+    typealias BootstrapAdmissionClaim = MCPBootstrapAdmissionClaim
+    typealias BootstrapReplacementCredit = MCPBootstrapReplacementCredit
+    typealias BootstrapReservation = MCPBootstrapReservation
+    typealias GlobalAdmissionLoadSnapshot = MCPGlobalAdmissionLoadSnapshot
 
     var bootstrapAdmissionClaimsBySessionToken: [String: BootstrapAdmissionClaim] = [:]
     var bootstrapReservations: [UUID: BootstrapReservation] = [:]

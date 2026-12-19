@@ -104,7 +104,7 @@ extension AppDomainRuntimeComposition {
                     publicationState
                 )
             #endif
-            await ServerNetworkManager.shared.broadcastToolListChanged()
+            await notifyToolListChanged(for: result.impact)
             return result
         } catch {
             appDomainRegistrationLog.error(
@@ -116,17 +116,41 @@ extension AppDomainRuntimeComposition {
 
     @MainActor
     func unregister(_ service: any Service) async {
-        let removal = await runtime.toolRegistry.unregister(
+        let result = await runtime.toolRegistry.unregisterWithResult(
             registrationID: service.domainRegistrationID
         )
-        if removal == .removed {
-            await ServerNetworkManager.shared.broadcastToolListChanged()
+        if result.removal == .removed {
+            await notifyToolListChanged(for: result.impact)
         }
     }
 
     func unregister(_ handle: MCPDomainToolRegistrationHandle, in domainRuntime: MCPDomainRuntime? = nil) async {
-        let removal = await (domainRuntime ?? runtime).toolRegistry.unregister(handle)
-        if removal == .removed {
+        let result = await (domainRuntime ?? runtime).toolRegistry.unregisterWithResult(handle)
+        if result.removal == .removed {
+            await notifyToolListChanged(for: result.impact)
+        }
+    }
+
+    nonisolated static func scopedWindowIDs(for impact: MCPDomainToolRegistryMutationImpact) -> Set<Int>? {
+        guard !impact.sharedDefinitionsChanged, !impact.affectedScopes.isEmpty else {
+            return nil
+        }
+        var windowIDs = Set<Int>()
+        for scope in impact.affectedScopes {
+            switch scope {
+            case let .window(id):
+                windowIDs.insert(id)
+            case .application, .standalone:
+                return nil
+            }
+        }
+        return windowIDs.isEmpty ? nil : windowIDs
+    }
+
+    private func notifyToolListChanged(for impact: MCPDomainToolRegistryMutationImpact) async {
+        if let affectedWindowIDs = Self.scopedWindowIDs(for: impact) {
+            await ServerNetworkManager.shared.broadcastToolListChanged(affectedWindowIDs: affectedWindowIDs)
+        } else {
             await ServerNetworkManager.shared.broadcastToolListChanged()
         }
     }
