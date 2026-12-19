@@ -88,6 +88,7 @@ extension AgentModeViewModel {
             #endif
             return
         }
+        sidebarWriters.reconcile(nextFingerprint.tabMetadataSignatures, in: self)
         lastSidebarContentFingerprint = nextFingerprint
         #if DEBUG
             var publishFields = ["reason": reason.rawValue]
@@ -573,32 +574,7 @@ extension AgentModeViewModel {
 
         sidebarObservedRunStateByTabID[tabID] = newState
 
-        // A resumed/started run supersedes any stale terminal badge for the
-        // same tab — the old "completed in background" has been acknowledged
-        // by the user kicking off a new turn.
-        if newState == .running {
-            _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
-            syncSidebarUIState(refresh: true, reason: .runState)
-            return
-        }
-
-        // The user is already looking at this tab — no unseen badge needed.
-        if tabID == currentTabID {
-            _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
-            syncSidebarUIState(refresh: true, reason: .runState)
-            return
-        }
-
-        if AgentSessionSidebarUIStore.isAttentionEligible(newState) {
-            _ = ui.sessionSidebar.markRunStateAttention(tabID: tabID, state: newState)
-            syncSidebarUIState(refresh: true, reason: .runState)
-            return
-        }
-
-        // Non-attention state (e.g. idle, cancelled). Drop any stale badge and
-        // refresh through the fingerprint so cached search fields cannot retain
-        // the previous status if the ordinary run-state path skips this tab.
-        _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
+        sidebarWriters.updateAttention(tabID: tabID, state: newState, in: self)
         syncSidebarUIState(refresh: true, reason: .runState)
     }
 
@@ -635,6 +611,7 @@ extension AgentModeViewModel {
     ) -> AgentSessionSidebarTabMetadataSignature {
         AgentSessionSidebarTabMetadataSignature(
             tabID: tab.id,
+            foreignWriter: tab.activeAgentSessionID.flatMap { sidebarWriters.resolve(in: self, tabID: tab.id, sessionID: $0) },
             order: order,
             normalizedName: AgentSessionRestoreSupport.normalizedSessionTitle(tab.name),
             activeAgentSessionID: tab.activeAgentSessionID,

@@ -11,6 +11,7 @@ struct AgentModeSidebarSessionBuilder {
     let allTabs: [ComposeTabState]
     let rowTabs: [ComposeTabState]
     let sessions: [UUID: TabSession]
+    var foreignWriters: [UUID: AgentSessionRuntimeStore.WriterRunState] = [:]
     let authoritativeSessionIDByTabID: [UUID: UUID]
     let sessionIndex: [UUID: AgentSessionIndexEntry]
     let sessionListSortDates: [UUID: Date]
@@ -325,10 +326,13 @@ struct AgentModeSidebarSessionBuilder {
         let canStash = boundLiveSession?.items.isEmpty == false
             || boundLiveSession?.transcript.turns.isEmpty == false
             || entry.map(Self.sessionIndexEntryHasConversationContent) == true
+        let foreign = foreignWriters[tab.id]
+        let liveState = metadataLiveSession?.runState ?? (foreign?.identity.sessionID == resolvedSessionID ? foreign?.state : nil)
+        let savedState = entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") }
         var searchFieldSource = Self.searchFieldSource(
             title: title,
             entry: entry,
-            runState: metadataLiveSession?.runState ?? entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") },
+            runState: liveState ?? (savedState?.isActive == true ? nil : savedState),
             isMCPControlled: isMCPControlled,
             worktree: worktree,
             mergeAttention: mergeAttention,

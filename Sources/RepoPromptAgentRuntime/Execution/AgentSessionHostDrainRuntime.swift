@@ -180,6 +180,7 @@ package final class AgentSessionHostDrainRuntime {
         }
         if let removedSessionIdentity {
             scope.sessionRemovalDrains[removedSessionIdentity] = self
+            removed?.0.invalidateWriterState()
         } else {
             scope.beginRetirement()
             scope.retainDrain(self)
