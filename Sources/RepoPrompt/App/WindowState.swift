@@ -68,7 +68,7 @@ class WindowState: ObservableObject {
             guard oldValue != isClosing else { return }
             // Exact candidate lookup excludes this window only after the flag changes.
             AgentSessionLinkCandidateReadinessSignal.didChange()
-            WindowStatesManager.shared.schedulePreparedOversightCleanup()
+            WindowStatesManager.shared.sessionLinkHost.schedulePreparedOversightCleanup()
         }
     }
 

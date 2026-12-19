@@ -192,11 +192,11 @@ enum AgentHeadlessHumanTurnRunner {
 
     private static func refusal(for session: AgentTabSession, text: String, host: AgentSessionRuntimeHost) -> String? {
         if let message = session.operationAdmissionFailureMessage { return message }
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+        if AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session) {
             return AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message
         }
         if session.pendingHandoff.providerSwitchDelivery != nil,
-           !AgentSessionLinkExecutionRuntime.providerSwitchIsInFlightOnActiveRun(session)
+           !AgentSessionLinkDeliveryReadiness.providerSwitchIsInFlightOnActiveRun(session)
         {
             return AgentSessionLinkSendFailure.providerHandoverNeedsReview.message
         }

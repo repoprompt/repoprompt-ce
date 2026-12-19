@@ -104,7 +104,7 @@ enum AgentRunHostStartTransaction {
                         try await requireCarrier()
                         let committed = try await commitConfiguration()
                         configured = committed
-                        WindowStatesManager.shared.retainChildControl(committed, host: host)
+                        WindowStatesManager.shared.sessionLinkHost.retainChildControl(committed, host: host)
                     }, dispatch: { requirePendingStart in
                         try await requireCarrier()
                         try requirePendingStart()

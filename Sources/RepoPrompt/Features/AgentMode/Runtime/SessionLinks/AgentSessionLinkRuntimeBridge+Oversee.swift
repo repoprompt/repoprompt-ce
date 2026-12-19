@@ -43,7 +43,7 @@ extension AgentSessionLinkRuntimeBridge {
             }
         }
         if let replay = await replayIfRetained() { return replay }
-        let preparationFailure = await WindowStatesManager.shared.checkSavedOversightTarget(targetSessionID)
+        let preparationFailure = await WindowStatesManager.shared.sessionLinkHost.checkSavedOversightTarget(targetSessionID)
         if let replay = await replayIfRetained() { return replay }
         if let reason = preparationFailure {
             return refusal(
@@ -278,7 +278,7 @@ extension AgentSessionLinkRuntimeBridge {
         do {
             // Only an approved continuation may materialize a saved writer. The session scope
             // needs authoritative placement even when the target has no loaded UI index.
-            let owners = WindowStatesManager.shared
+            let owners = WindowStatesManager.shared.sessionLinkHost
             owners.beginPreparedOversightPreparation(targetSessionID)
             defer { owners.endPreparedOversightPreparation(targetSessionID) }
             let prepared = await owners.prepareSavedOversightTarget(targetSessionID, isStillAuthorized: consentIsCurrent)

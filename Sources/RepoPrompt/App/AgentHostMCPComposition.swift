@@ -348,7 +348,7 @@ extension AgentSessionRuntimeHost {
             case let .applied(snapshot, name):
                 appliedName = name
                 if let snapshot {
-                    WindowStatesManager.shared.publishCanonicalOversightMetadata([snapshot])
+                    WindowStatesManager.shared.sessionLinkHost.publishCanonicalOversightMetadata([snapshot])
                 } else if let endpoint = scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID) {
                     AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged([endpoint])
                 }

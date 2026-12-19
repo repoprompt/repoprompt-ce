@@ -113,7 +113,7 @@ extension AgentSessionLinkExecutionRuntime {
     private func isIdleForClaudeWakeCompact(_ session: TabSession, ignoringOwnComposerClaim: Bool = false) -> Bool {
         guard session.runState == .completed, agentSessionLinkPeriodicPreparationIsUnblocked(session),
               !agentSelfCompactHoldsWakeAcquisition(session) else { return false }
-        var readiness = Self.agentSessionLinkDeliveryReadinessSnapshot(
+        var readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false,
             ignoresComposerSubmissionInFlight: ignoringOwnComposerClaim
         )

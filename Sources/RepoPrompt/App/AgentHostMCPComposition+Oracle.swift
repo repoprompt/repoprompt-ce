@@ -40,7 +40,7 @@ extension AgentSessionRuntimeHost {
                 bindingTransitionGeneration: session.bindingTransitionGeneration,
                 stopFence: .init(session: session), settled: { [weak scope] in
                     scope?.noteSettlementChanged()
-                    WindowStatesManager.shared.schedulePreparedOversightCleanup()
+                    WindowStatesManager.shared.sessionLinkHost.schedulePreparedOversightCleanup()
                 }
             ) { [weak self] in
                 !WindowStatesManager.shared.isTerminating

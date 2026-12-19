@@ -96,9 +96,9 @@ final class AgentSessionStatusCensus {
                 return sample
             }
             let presentedSessionIDs = Set(presenters.map(\.candidate.sessionID))
-            return presenters + manager.savedHostStatusSamples(excludingPresentedSessionIDs: presentedSessionIDs)
+            return presenters + manager.sessionLinkHost.savedHostStatusSamples(excludingPresentedSessionIDs: presentedSessionIDs)
         }, observe: { candidate, changed in
-            manager.agentSessionLinkInstallObservation(for: candidate, onChange: changed)
+            manager.sessionLinkHost.agentSessionLinkInstallObservation(for: candidate, onChange: changed)
         }, isEnabled: isEnabled)
     }
 

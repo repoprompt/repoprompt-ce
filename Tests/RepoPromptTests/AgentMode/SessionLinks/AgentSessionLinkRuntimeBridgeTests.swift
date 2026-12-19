@@ -9101,7 +9101,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             )
         }
         fixture.host.laneCreationHandler = { windowID, workspaceID, creatorID, name, selection in
-            try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+            try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                 destinationWindowID: windowID, workspaceID: workspaceID,
                 creatorSessionID: creatorID, sessionName: name, selection: selection
             )

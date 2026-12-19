@@ -31,7 +31,7 @@ extension AgentSessionLinkExecutionRuntime {
         else {
             return .blocked(.targetLoading)
         }
-        let initial = Self.agentSessionLinkDeliveryReadinessSnapshot(
+        let initial = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         if case let .blocked(failure) = AgentSessionLinkStopAdmission.classify(initial) {
@@ -48,7 +48,7 @@ extension AgentSessionLinkExecutionRuntime {
               liveness().permitsDelivery,
               writer.scope.mcp.settledSession(for: writer) === session
         else { return .blocked(.endpointInvalidated) }
-        let snapshot = Self.agentSessionLinkDeliveryReadinessSnapshot(
+        let snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         let selection = AgentSessionLinkStopAdmission.classify(snapshot)

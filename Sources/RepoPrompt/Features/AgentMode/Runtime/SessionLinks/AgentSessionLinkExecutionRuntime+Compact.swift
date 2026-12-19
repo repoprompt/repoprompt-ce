@@ -105,7 +105,7 @@ extension AgentSessionLinkExecutionRuntime {
         // 2. Pure readiness admission, then provider support. Readiness first, so a busy or waiting
         //    target reads `target_not_idle` regardless of its provider.
         let admission = AgentSessionLinkDeliveryReadiness.evaluate(
-            snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session,
                 endpointMatchesGrant: admissionLiveness.targetEndpointIsLive,
                 isClosing: admissionLiveness.targetWindowIsClosing
@@ -161,7 +161,7 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.endpointInvalidated)
         }
         let postCommitAdmission = AgentSessionLinkDeliveryReadiness.evaluate(
-            snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: liveSession,
                 endpointMatchesGrant: postCommitLiveness.targetEndpointIsLive,
                 isClosing: postCommitLiveness.targetWindowIsClosing,
@@ -236,7 +236,7 @@ extension AgentSessionLinkExecutionRuntime {
             return .delivered(persistedOnly)
         }
         let dispatchAdmission = AgentSessionLinkDeliveryReadiness.evaluate(
-            snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: liveSession,
                 endpointMatchesGrant: dispatchLiveness.targetEndpointIsLive,
                 isClosing: dispatchLiveness.targetWindowIsClosing,
@@ -269,7 +269,7 @@ extension AgentSessionLinkExecutionRuntime {
                       composerSubmitClaimIsCurrent(claim)
                 else { return false }
                 return AgentSessionLinkDeliveryReadiness.evaluate(
-                    snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                    snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                         session: liveSession,
                         endpointMatchesGrant: current.targetEndpointIsLive,
                         isClosing: current.targetWindowIsClosing,

@@ -196,7 +196,8 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         XCTAssertTrue(session.permitsBoundOperationAndSave)
         XCTAssertNotNil(session.quietRunFacts(capturedState: .waitingForUser))
         func evidence() -> Bool? {
-            viewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: target, capturedStatus: .awaitingUser)?.supplementalNeedsUser
+            guard case let .success(writer) = viewModel.linkExecutionRuntime.transcriptWriter(for: target) else { return nil }
+            return AgentSessionLinkObservationProjection.runFacts(for: writer.session, capturedStatus: .awaitingUser)?.supplementalNeedsUser
         }
         XCTAssertEqual(evidence(), false)
         var publishedEvidence: [Bool] = []

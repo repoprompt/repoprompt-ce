@@ -306,7 +306,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
         let item = try XCTUnwrap(reply["items"]?.arrayValue?.first?.objectValue)
         XCTAssertEqual(item["code"], .string("scope_revoked"))
         XCTAssertNil(fixture.provenance.sessions[target]?.organizationalParentID)
-        XCTAssertNil(WindowStatesManager.shared.preparedOversightPreparationInFlight[target])
+        XCTAssertNil(WindowStatesManager.shared.sessionLinkHost.preparedOversightPreparationInFlight[target])
         guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target) else {
             return XCTFail("Preparation refusal must not install a writer")
         }
@@ -357,7 +357,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 XCTAssertEqual(saved?.items.count(where: { $0.kind == .user }), 1)
                 XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.callerTab.id)
                 XCTAssertEqual(mirror.promptManager.activeComposeTabID, fixture.callerTab.id)
-                XCTAssertNil(WindowStatesManager.shared.preparedOversightPreparationInFlight[sourceID])
+                XCTAssertNil(WindowStatesManager.shared.sessionLinkHost.preparedOversightPreparationInFlight[sourceID])
             } catch {
                 await fixture.removeReplica(mirror)
                 await fixture.cleanup()
@@ -395,7 +395,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     let host = SessionAdminWindowsStructureHost(preparation: { id, authorized in
                         preparations += 1
                         XCTAssertEqual(id, sourceID)
-                        XCTAssertEqual(WindowStatesManager.shared.preparedOversightPreparationInFlight[id], 1)
+                        XCTAssertEqual(WindowStatesManager.shared.sessionLinkHost.preparedOversightPreparationInFlight[id], 1)
                         return await SessionAdminWindowsStructureHost.savedTargetPreparation(id, authorized)
                     })
                     let destinationID = try await host.fork(sessionID: sourceID, upToItemID: nil, isStillAuthorized: { true })
@@ -404,7 +404,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                     let saved = try await AgentSessionDataService.shared.loadAgentSession(id: destinationID, for: canonical)
                     XCTAssertEqual(saved?.items.first(where: { $0.kind == .user })?.text, "Saved fork source")
                     XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.callerTab.id)
-                    XCTAssertNil(WindowStatesManager.shared.preparedOversightPreparationInFlight[sourceID])
+                    XCTAssertNil(WindowStatesManager.shared.sessionLinkHost.preparedOversightPreparationInFlight[sourceID])
                 }
             } catch {
                 await fixture.cleanup()
@@ -432,13 +432,13 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                 try await CanonicalSavedWorkspaceFixture.run(workspace) { canonical in
                     // The test hold keeps the writer inspectable without creating one. The transaction
                     // must acquire and release its own hold around the actual disk write.
-                    manager.beginPreparedOversightPreparation(target)
+                    manager.sessionLinkHost.beginPreparedOversightPreparation(target)
                     let witness = PlacementSaveWitness()
                     let service = AgentSessionDataService.shared
                     @MainActor func endInspection() async {
                         await service.test_setBeforeSessionWriteHook(nil)
-                        manager.endPreparedOversightPreparation(target)
-                        let released = await manager.releasePreparedOversightOwnerForVisit(sessionID: target)
+                        manager.sessionLinkHost.endPreparedOversightPreparation(target)
+                        let released = await manager.sessionLinkHost.releasePreparedOversightOwnerForVisit(sessionID: target)
                         XCTAssertTrue(released)
                     }
                     do {
@@ -470,7 +470,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                         }
                         await service.test_setBeforeSessionWriteHook { url in
                             guard url.lastPathComponent.localizedCaseInsensitiveContains(target.uuidString) else { return }
-                            await MainActor.run { witness.holdCounts.append(manager.preparedOversightPreparationInFlight[target, default: 0]) }
+                            await MainActor.run { witness.holdCounts.append(manager.sessionLinkHost.preparedOversightPreparationInFlight[target, default: 0]) }
                         }
                         let reply = try await fixture.call("reparent", fields)
                         await service.test_setBeforeSessionWriteHook(nil)
@@ -493,7 +493,7 @@ final class SessionAdminProductionOrganizerJourneyTests: XCTestCase {
                         XCTAssertEqual(owner.route.identity.kind, .independent)
                         XCTAssertEqual(firstWriter.session.tabID, fixture.targetTab.id)
                         XCTAssertEqual(WindowState.windowCounter, windowCount)
-                        XCTAssertEqual(manager.preparedOversightPreparationInFlight[target], 1, "Only the test's inspection hold may remain after the transaction")
+                        XCTAssertEqual(manager.sessionLinkHost.preparedOversightPreparationInFlight[target], 1, "Only the test's inspection hold may remain after the transaction")
                         let host = SessionAdminWindowsStructureHost()
                         let hold = try await host.prepareOrganizationalPlacement(sessionID: target, isStillAuthorized: { true })
                         defer { hold.release() }

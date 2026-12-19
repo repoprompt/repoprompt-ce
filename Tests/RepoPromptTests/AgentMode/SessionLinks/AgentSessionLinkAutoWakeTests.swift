@@ -814,7 +814,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
         XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path))
         XCTAssertFalse(session.items.contains(where: { $0.id == row.id }))
-        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+        XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
     }
 
     func testCanonicalComposerPublicationRefusalUsesPrepublicationCleanupOnly() async throws {
@@ -2491,7 +2491,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let authority = DomainAgentSessionLinkAuthority(identity: .init(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
-            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+            let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared.sessionLinkHost, toolAdvertisementInvalidator: { _ in })
             var notifiedTargetIDs: [UUID] = []
             let notification = NotificationCenter.default.publisher(
                 for: .agentSessionLinkOverseerProjectionDidChange, object: agent
@@ -2633,7 +2633,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let observerSession = try XCTUnwrap(host.scope.sessions[siblingTab.id])
             observerSession.hasLoadedPersistedState = false
             let transition = observerSession.beginPersistentBindingTransition()
-            let leakedPhysicalAlias = WindowStatesManager.shared.agentSessionLinkCandidates().contains {
+            let leakedPhysicalAlias = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCandidates().contains {
                 $0.sessionID == observerID && $0.windowID == window.windowID
             }
             XCTAssertFalse(leakedPhysicalAlias, "Unhydrated canonical session must not leak a physical window alias")
@@ -3109,7 +3109,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let executor = try XCTUnwrap(host.scope.linkExecution)
         let endpoint = try XCTUnwrap(executor.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let windows = WindowStatesManager.shared
+        let windows = WindowStatesManager.shared.sessionLinkHost
         let candidate = try XCTUnwrap(windows.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
         var earlyResult: Result<Value, Error>?
         let question = Task<Value, Error> { @MainActor in
@@ -3249,9 +3249,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let authority = DomainAgentSessionLinkAuthority(identity: .init(
             runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
         ))
-        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared, toolAdvertisementInvalidator: { _ in })
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: WindowStatesManager.shared.sessionLinkHost, toolAdvertisementInvalidator: { _ in })
         if let intentStore { await bridge.bootstrapIntentStore(intentStore) }
-        let candidates = WindowStatesManager.shared.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
+        let candidates = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [observerID, targetSessionID], includeLocation: false)
         XCTAssertEqual(candidates[observerID]?.map(\.domainEndpoint), [endpoint])
         XCTAssertEqual(candidates[targetSessionID]?.map(\.windowID), [host.routeID])
         let added = await bridge.addMonitorLink(observerSessionID: observerID, rawTargetSessionID: targetSessionID.uuidString)
@@ -3650,7 +3650,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var visited: [Int] = []
         var staleIntent: UUID?
         for index in [1, 2] {
-            let intent = try XCTUnwrap(manager.beginRuntimeVisitIntent(sessionID))
+            let intent = try XCTUnwrap(manager.sessionLinkHost.beginRuntimeVisitIntent(sessionID))
             if index == 1 { staleIntent = intent }
             let result = await window.navigateAgentDeepLinkTab(
                 session.tabID, sessionID: sessionID, workspaceID: workspace.id, existingVisitIntent: intent
@@ -3660,8 +3660,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(writes, 1, "Neither passive inventory nor a visit retries storage")
         XCTAssertTrue(visited.isEmpty)
         try FileManager.default.removeItem(at: destination)
-        let warningID = WindowStatesManager.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
-        let recovery = Task { await manager.retryRetainedAgentHostDrain(warningID: warningID) }
+        let warningID = AppAgentSessionLinkHost.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
+        let recovery = Task { await manager.sessionLinkHost.retryRetainedAgentHostDrain(warningID: warningID) }
         try await AsyncTestWait.waitUntil("explicit recovery enters the real writer") { writes == 2 }
         let cancelled = Task { await drain.wait(until: .now.advanced(by: .seconds(5))) }
         cancelled.cancel()
@@ -10640,7 +10640,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
 
         fixture.session.runState = .idle
-        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: fixture.session,
             endpointMatchesGrant: true,
             isClosing: false

@@ -199,7 +199,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             // The lane call below owns the main actor until it suspends for adoption.
             Task { @MainActor in release.finish() }
             do {
-                _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+                _ = try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                     destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
                     creatorSessionID: UUID(), sessionName: "Unavailable export", selection: fixture.selection,
                     workflow: AgentWorkflow.oracleExport.definition
@@ -220,7 +220,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
 
     func testScopedCreatorCreatesLaneThroughResolvedDestination() async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let seed = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
                 creatorSessionID: UUID(), sessionName: "Scoped creator", selection: fixture.selection
@@ -352,7 +352,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     func testFreshForegroundSessionPublishesToolbarEligibilityAfterConfiguredSave() async throws {
         try await withFixture(ephemeral: false) { fixture in
             let viewModel = fixture.window.agentModeViewModel
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
@@ -554,7 +554,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         OverseerGlobalAutoApprove.isEnabled = { true }
         defer { OverseerGlobalAutoApprove.isEnabled = previousFullAccess }
         try await withFixture(ephemeral: false, runtimeBacked: true) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer { host.attachAgentSessionLinkBridge() }
             let lane = try await createLinkedLane(
@@ -827,7 +827,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
 
     private func exerciseActivatedFirstLaneFromAnotherWindow(toolbar: Bool) async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let creatorOutcome = try await host.agentSessionLinkCreateLane(destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID, creatorSessionID: UUID(), sessionName: "Ordinary creator", selection: fixture.selection)
             guard case let .created(creatorID, creatorTabID, _) = creatorOutcome else { return XCTFail("creator seed must save") }
             let creator = try XCTUnwrap(fixture.window.agentModeViewModel.sessions[creatorTabID])
@@ -907,7 +907,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
 
     private func exerciseFailedRouteSettlement(activated: Bool) async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let seed = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
@@ -982,7 +982,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     func testToolbarActivationRejectsAlreadyLinkedIncarnationDespiteStaleDashboard() async throws {
         for inbound in [false, true] {
             try await withFixture(ephemeral: false) { fixture in
-                let host = WindowStatesManager.shared
+                let host = WindowStatesManager.shared.sessionLinkHost
                 let viewModel = fixture.window.agentModeViewModel
                 var seedIDs: [UUID] = []
                 for _ in 0 ..< 2 {
@@ -1023,7 +1023,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let retired = AdvertisementRecorder()
             let previousRetiredSink = self.installLocalRetirementSink(retired)
             defer { AgentSessionLinkInvalidationSink.overseerActivationRetired = previousRetiredSink }
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let seed = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
@@ -1093,7 +1093,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
 
     func testIndependentGrantSampleRejectsRolledBackBootstrapGeneration() async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let seed = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
@@ -1277,7 +1277,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     func testIndependentGrantSampleResamplesAcrossActivationBackedEntryMutations() async throws {
         for inserting in [true, false] {
             try await withFixture(ephemeral: false) { fixture in
-                let host = WindowStatesManager.shared
+                let host = WindowStatesManager.shared.sessionLinkHost
                 let viewModel = fixture.window.agentModeViewModel
                 let seed = try await host.agentSessionLinkCreateLane(
                     destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
@@ -1465,7 +1465,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
 
     private func exerciseNestedCreationAfterControlRelease(independentDirection: String?) async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let seed = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
@@ -1681,7 +1681,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let previousRetiredSink = self.installLocalRetirementSink(retired)
             defer { AgentSessionLinkInvalidationSink.overseerActivationRetired = previousRetiredSink }
             let viewModel = fixture.window.agentModeViewModel
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let outcome = try await host.agentSessionLinkCreateLane(destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID, creatorSessionID: UUID(), sessionName: "Activation state", selection: fixture.selection)
             guard case let .created(sessionID, tabID, _) = outcome else { return XCTFail("seed must save") }
             let session = try XCTUnwrap(viewModel.sessions[tabID])
@@ -1764,7 +1764,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let selection = try AgentSessionLanePolicy.resolveRole(
                 "explore", availability: .none.assumingAvailable(.antigravity), workspaceID: fixture.workspaceID, settingsStore: settings
             )
-            let outcome = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+            let outcome = try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                 destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
                 creatorSessionID: UUID(), sessionName: "Antigravity lane", selection: selection
             )
@@ -1838,7 +1838,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             try await AsyncTestWait.waitUntil("destination workspace activation") {
                 !fixture.window.agentModeViewModel.workspaceSwitchInFlight
             }
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                 runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
             ))
@@ -2241,7 +2241,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         try await withFixture { fixture in
             try await withSecondRegisteredWindow { second in
                 try await withSecondRegisteredWindow { third in
-                    let host = WindowStatesManager.shared
+                    let host = WindowStatesManager.shared.sessionLinkHost
                     let viewModel = fixture.window.agentModeViewModel
                     let parent = try await viewModel.mcpCreateOversightLane(
                         creatorSessionID: UUID(), sessionName: "Census parent",
@@ -2324,7 +2324,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             }
             let viewModel = fixture.window.agentModeViewModel
             let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
-            let uniquelyBound = { WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID) == 1 }
+            let uniquelyBound = { WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: sessionID) == 1 }
             XCTAssertTrue(uniquelyBound())
             try await withSecondRegisteredWindow { second in
                 var originalWorkspace = WorkspaceModel(
@@ -2339,17 +2339,17 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 let copy = try XCTUnwrap(second.workspaceManager.workspace(withID: fixture.workspaceID))
                 XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, fixture.workspaceID)
                 XCTAssertEqual(
-                    WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID), 1,
+                    WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: sessionID), 1,
                     "an inactive copy of the same workspace/tab is not a second binding"
                 )
                 await second.workspaceManager.switchWorkspace(
                     to: copy, saveState: false, reason: "retireBindingCountTest"
                 )
                 XCTAssertEqual(
-                    WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID), 2,
+                    WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: sessionID), 2,
                     "an active peer window must still block retirement"
                 )
-                let blocked = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+                let blocked = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                     endpoint: endpoint, commit: false, isStillRetirable: uniquelyBound
                 )
                 XCTAssertFalse(blocked)
@@ -2357,11 +2357,11 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                     to: originalWorkspace, saveState: false, reason: "retireBindingCountTest"
                 )
                 XCTAssertTrue(uniquelyBound())
-                let claim = try XCTUnwrap(WindowStatesManager.shared.agentSessionLinkClaimLaneRetirement(endpoint: endpoint))
-                let retired = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+                let claim = try XCTUnwrap(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkClaimLaneRetirement(endpoint: endpoint))
+                let retired = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                     endpoint: endpoint, commit: true, isStillRetirable: uniquelyBound
                 )
-                WindowStatesManager.shared.agentSessionLinkReleaseLaneRetirement(endpoint: endpoint, claimID: claim)
+                WindowStatesManager.shared.sessionLinkHost.agentSessionLinkReleaseLaneRetirement(endpoint: endpoint, claimID: claim)
                 XCTAssertTrue(retired)
                 XCTAssertTrue(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.contains(where: {
                     $0.tab.id == tabID
@@ -2417,23 +2417,23 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                     )
                 }
                 await fulfillment(of: [activationLoaded], timeout: 3)
-                XCTAssertNil(WindowStatesManager.shared.agentSessionLinkClaimLaneRetirement(endpoint: endpoint))
+                XCTAssertNil(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkClaimLaneRetirement(endpoint: endpoint))
                 releaseActivation?.resume()
                 let firstSwitch = await switching.value
                 XCTAssertEqual(firstSwitch, .switched)
                 second.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
-                XCTAssertEqual(WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: endpoint.sessionID), 2)
+                XCTAssertEqual(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: endpoint.sessionID), 2)
 
                 let switchedAway = await second.workspaceManager.switchWorkspace(
                     to: originalWorkspace, saveState: false, reason: "retirementActivationFenceTest"
                 )
                 XCTAssertEqual(switchedAway, .switched)
-                let claim = try XCTUnwrap(WindowStatesManager.shared.agentSessionLinkClaimLaneRetirement(endpoint: endpoint))
+                let claim = try XCTUnwrap(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkClaimLaneRetirement(endpoint: endpoint))
                 let blocked = await second.workspaceManager.switchWorkspace(
                     to: copy, saveState: false, reason: "retirementActivationFenceTest"
                 )
                 XCTAssertFalse(blocked.didSwitch)
-                WindowStatesManager.shared.agentSessionLinkReleaseLaneRetirement(endpoint: endpoint, claimID: claim)
+                WindowStatesManager.shared.sessionLinkHost.agentSessionLinkReleaseLaneRetirement(endpoint: endpoint, claimID: claim)
                 let switchedAfterRelease = await second.workspaceManager.switchWorkspace(
                     to: copy, saveState: false, reason: "retirementActivationFenceTest"
                 )
@@ -2455,7 +2455,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 let copy = try XCTUnwrap(fixture.window.workspaceManager.workspace(withID: fixture.workspaceID))
                 second.workspaceManager.workspaces.append(copy)
                 XCTAssertEqual(
-                    WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID), 2,
+                    WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: sessionID), 2,
                     "an ephemeral copy can reopen without a canonical reload and must block retirement"
                 )
             }
@@ -2483,7 +2483,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             )
             XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, fixture.workspaceID)
             XCTAssertNil(fixture.window.agentModeViewModel.sessions[hiddenTabID])
-            XCTAssertEqual(WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID), 2)
+            XCTAssertEqual(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: sessionID), 2)
         }
     }
 
@@ -2526,12 +2526,12 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let childID = try XCTUnwrap(child.activeAgentSessionID)
             let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: parentTabID))
             let childrenSettled = {
-                !WindowStatesManager.shared.agentSessionLinkHasActiveChildSessions(parentSessionID: parentID)
+                !WindowStatesManager.shared.sessionLinkHost.agentSessionLinkHasActiveChildSessions(parentSessionID: parentID)
             }
 
             child.runState = .running
             XCTAssertFalse(childrenSettled())
-            let blocked = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+            let blocked = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                 endpoint: endpoint, commit: true, isStillRetirable: childrenSettled
             )
             XCTAssertFalse(blocked)
@@ -2555,11 +2555,11 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             grandchild.isDirty = true
             await viewModel.persistenceRuntime.flushSave(for: grandchild.tabID)
             XCTAssertTrue(childrenSettled(), "finished children must not block retirement")
-            let persistedBlocker = await WindowStatesManager.shared.agentSessionLinkHasPersistedActiveChildSessions(
+            let persistedBlocker = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkHasPersistedActiveChildSessions(
                 parentSessionID: parentID
             )
             XCTAssertFalse(persistedBlocker)
-            let retired = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+            let retired = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                 endpoint: endpoint, commit: true, isStillRetirable: childrenSettled
             )
             XCTAssertTrue(retired)
@@ -2603,16 +2603,16 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             XCTAssertNil(viewModel.test_ownerValidatedSessionIndex[diskOnlyChild.id])
             let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: parentTabID))
             grandchild.runState = .running // Disk still says completed.
-            let blocked = await WindowStatesManager.shared.agentSessionLinkHasPersistedActiveChildSessions(
+            let blocked = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkHasPersistedActiveChildSessions(
                 parentSessionID: parentID
             )
             XCTAssertTrue(blocked)
-            let refused = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+            let refused = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                 endpoint: endpoint, commit: true, isStillRetirable: { true }
             )
             XCTAssertFalse(refused)
             grandchild.runState = .completed
-            let retired = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+            let retired = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                 endpoint: endpoint, commit: true, isStillRetirable: { true }
             )
             XCTAssertTrue(retired)
@@ -2651,8 +2651,8 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 let index = try XCTUnwrap(projected.firstIndex { $0.id == fixture.workspaceID })
                 projected[index].composeTabs.removeAll { $0.id == parentTabID }
                 peer.workspaceManager.workspaces = projected
-                XCTAssertEqual(WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: parentID), 1)
-                let retired = await WindowStatesManager.shared.agentSessionLinkRetireLane(
+                XCTAssertEqual(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkBindingCount(sessionID: parentID), 1)
+                let retired = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetireLane(
                     endpoint: endpoint, commit: true, isStillRetirable: { true }
                 )
                 XCTAssertFalse(retired)
@@ -2667,7 +2667,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
                 linked.bridge.freezeForTermination()
-                AgentSessionLinkRuntimeBridge.shared.attach(host: WindowStatesManager.shared)
+                AgentSessionLinkRuntimeBridge.shared.attach(host: WindowStatesManager.shared.sessionLinkHost)
             }
             let lane = try await createLinkedLane(
                 fixture: fixture, overseer: linked, name: "Disk lineage", idempotencyKey: "disk-lineage"
@@ -2714,7 +2714,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 XCTAssertFalse(fixture.window.agentModeViewModel.test_ownerValidatedSessionIndex.values.contains {
                     $0.parentSessionID == parentID
                 })
-                let hasPersistedChild = await WindowStatesManager.shared.agentSessionLinkHasPersistedActiveChildSessions(
+                let hasPersistedChild = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkHasPersistedActiveChildSessions(
                     parentSessionID: parentID
                 )
                 XCTAssertTrue(hasPersistedChild)
@@ -2769,7 +2769,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                         _ = try await dataService.persistedChildRetirementRecords(workspace: workspace)
                         XCTFail("inaccessible inventory was treated as child-free")
                     } catch {}
-                    let retirementBlocked = await WindowStatesManager.shared.agentSessionLinkHasPersistedActiveChildSessions(
+                    let retirementBlocked = await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkHasPersistedActiveChildSessions(
                         parentSessionID: parentID
                     )
                     XCTAssertTrue(retirementBlocked)
@@ -2794,7 +2794,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     }
 
     private func makeLinkedOverseer(fixture: Fixture) async throws -> LinkedOverseer {
-        let host = WindowStatesManager.shared
+        let host = WindowStatesManager.shared.sessionLinkHost
         let viewModel = fixture.window.agentModeViewModel
         let seed = try await host.agentSessionLinkCreateLane(
             destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
@@ -2879,7 +2879,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// The settle save must land while the observer link is still live; only then may retire unlink.
     func testCodexLaneRetiresAfterCompactSettleFlushBeforeUnlink() async throws {
         try await withFixture { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
@@ -2977,7 +2977,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// retire with the lane and their disk records show the settled state.
     func testFinishedSubagentsRetireAfterPreflightFlushFreshensHeaders() async throws {
         try await withFixture { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
@@ -3040,7 +3040,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// A refusal raised inside the preflight leaves the grant and the tab retryably intact.
     func testInjectedPreflightRefusalKeepsLinkAndTab() async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let promptManager = try XCTUnwrap(viewModel.promptManager)
             let linked = try await makeLinkedOverseer(fixture: fixture)
@@ -3116,7 +3116,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// outcome is `retired` — the normal save cadence persists the mutation later.
     func testWorkspaceSaveRefusalAfterCommittedStashStillReportsRetired() async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
@@ -3171,7 +3171,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// CAS refuse before any projection mutation, so the tab stays live and the outcome is honest.
     func testPostUnlinkUncommittedStashStillReportsUnlinkedNotStashed() async throws {
         try await withFixture(ephemeral: false) { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
@@ -3241,7 +3241,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
 
         for scenario in cases {
             try await withFixture { fixture in
-                let host = WindowStatesManager.shared
+                let host = WindowStatesManager.shared.sessionLinkHost
                 let viewModel = fixture.window.agentModeViewModel
                 let linked = try await makeLinkedOverseer(fixture: fixture)
                 defer {
@@ -3405,7 +3405,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// link and both tabs intact.
     func testCrossTierParentConflictKeepsPersistedEdgeBlocking() async throws {
         try await withFixture { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
@@ -3467,7 +3467,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// the block, and retiring the lane refuses with link and child tab intact.
     func testPersistedNilParentConflictKeepsLiveEdgeBlocking() async throws {
         try await withFixture { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {
@@ -3520,7 +3520,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
     /// never stashed into it.
     func testHydratedNilParentConflictKeepsPersistedEdgeBlocking() async throws {
         try await withFixture { fixture in
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             let viewModel = fixture.window.agentModeViewModel
             let linked = try await makeLinkedOverseer(fixture: fixture)
             defer {

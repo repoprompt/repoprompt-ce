@@ -519,7 +519,7 @@ final class AgentSessionHandoffRuntime {
         if session.pendingSelfWorktreeRelocation != nil {
             return .hard("changing_execution_location")
         }
-        var snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        var snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false,
             ignoresComposerSubmissionInFlight: ownsComposerClaim
         )

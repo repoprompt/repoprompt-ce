@@ -41,7 +41,7 @@ private struct AgentSessionLaneBindingCensus {
     }
 }
 
-extension WindowStatesManager {
+extension AppAgentSessionLinkHost {
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool {
         guard !isTerminating else { return false }
         if case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),

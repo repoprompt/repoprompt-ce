@@ -729,7 +729,7 @@ extension AgentModeViewModel {
         let usesSessionAttachments = isLocalComposerInput && codexAttemptID == nil && remoteAttachments == nil && draftOrigin.usesSessionAttachments
         let attachmentsToSend = usesSessionAttachments ? session.pendingFileAttachments : (remoteAttachments ?? [])
         let taggedFilesToSend = usesSessionAttachments ? session.pendingTaggedFileAttachments : []
-        if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
+        if AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session) {
             return .blocked(message: AgentSessionLinkSendFailure.providerSwitchUnconfirmed.message)
         }
         guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {

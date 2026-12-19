@@ -68,7 +68,7 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession,
         requestID: UUID
     ) -> AgentSessionLinkDeliveryReadiness.Snapshot {
-        var snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        var snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session,
             endpointMatchesGrant: true,
             isClosing: false,
@@ -305,7 +305,7 @@ extension AgentSessionLinkExecutionRuntime {
             guard let self, selfCompactClaimIsReady(claim, session: session, stillAdmissible: stillAdmissible),
                   command.identity.workspaceID == owner.workspaceID
             else { return false }
-            var snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            var snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session,
                 endpointMatchesGrant: agentSelfCompactOwnerIsCurrent(owner, session: session),
                 isClosing: false,

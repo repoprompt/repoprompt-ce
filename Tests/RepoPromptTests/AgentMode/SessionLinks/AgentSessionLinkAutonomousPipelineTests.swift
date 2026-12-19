@@ -620,7 +620,10 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkRunFacts(for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus) -> AgentRunQuietFacts? {
-        viewModelsByWindowID[candidate.windowID]?.linkExecutionRuntime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        guard let runtime = viewModelsByWindowID[candidate.windowID]?.linkExecutionRuntime,
+              case let .success(writer) = runtime.transcriptWriter(for: candidate)
+        else { return nil }
+        return AgentSessionLinkObservationProjection.runFacts(for: writer.session, capturedStatus: capturedStatus)
     }
 
     func agentSessionLinkObservationSnapshot(

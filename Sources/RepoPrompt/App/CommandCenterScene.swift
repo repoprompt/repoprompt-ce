@@ -116,7 +116,7 @@ enum CommandCenterConversationHost {
         case .absent:
             break
         }
-        guard !manager.hasPreparedRuntime(row.sessionID) else {
+        guard !manager.sessionLinkHost.hasPreparedRuntime(row.sessionID) else {
             return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
         }
         // Browsing history must not materialize a runtime, even when its workspace is open.
@@ -165,7 +165,7 @@ enum CommandCenterConversationHost {
             case .absent:
                 break
             }
-            guard !WindowStatesManager.shared.hasPreparedRuntime(row.sessionID) else {
+            guard !WindowStatesManager.shared.sessionLinkHost.hasPreparedRuntime(row.sessionID) else {
                 return .unavailable("This session's runtime moved or is being prepared. Select it again after the transition completes.")
             }
             return .saved(session, isCurrent: {
@@ -176,7 +176,7 @@ enum CommandCenterConversationHost {
                 guard case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: row.sessionID) else {
                     return false
                 }
-                return !manager.hasPreparedRuntime(row.sessionID)
+                return !manager.sessionLinkHost.hasPreparedRuntime(row.sessionID)
                     && current.uniqueRuntimeOwners[row.sessionID] == nil
                     && current.agrees(sessionID: row.sessionID, workspaceID: row.workspaceID)
             })

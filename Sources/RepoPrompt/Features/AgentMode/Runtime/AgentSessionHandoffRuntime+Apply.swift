@@ -141,7 +141,7 @@ extension AgentSessionHandoffRuntime {
         else { return false }
         defer { links.releaseComposerSubmitClaim(claim) }
         guard let command = claim.command, links.composerSubmitClaimIsCurrent(claim) else { return false }
-        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: command.isCurrent, isClosing: false,
             ignoresComposerSubmissionInFlight: true
         )

@@ -286,7 +286,7 @@ extension AgentModeViewModel {
         }
         if let refusal = Self.agentsMapProviderRefusal(session.selectedAgent) { return refusal }
         switch AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            readiness: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session, endpointMatchesGrant: true, isClosing: false
             ),
             runStateIsActive: session.runState.isActive, pendingPromptExists: false,
@@ -495,7 +495,7 @@ extension AgentModeViewModel {
             return .refused(status, code, legacy: Self.mcpResidentBusyError)
         }
         let admission = AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            readiness: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session, endpointMatchesGrant: true, isClosing: false
             ),
             runStateIsActive: session.runState.isActive, pendingPromptExists: false,
@@ -569,7 +569,7 @@ extension AgentModeViewModel {
             ) {
                 targetIsCurrent() && (mapFence?() ?? true)
                     && self.composerSubmitRuntime.isCurrent(claim) && stopFence.permitsStart(of: session)
-                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                         session: session, endpointMatchesGrant: true, isClosing: false,
                         ignoresComposerSubmissionInFlight: true,
                         ignoresProviderSwitchStalenessAfterAcceptance: true

@@ -339,7 +339,7 @@ extension AgentRunHostAdmission {
         let workflow = try AgentWorkflowReference.resolve(args: args)
         let manager = WindowStatesManager.shared
         var holdingPreparation = false
-        defer { if holdingPreparation { manager.endPreparedOversightPreparation(sessionID) } }
+        defer { if holdingPreparation { manager.sessionLinkHost.endPreparedOversightPreparation(sessionID) } }
         let initial: ReadTarget
         switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID) {
         case let .unique(writer):
@@ -366,10 +366,10 @@ extension AgentRunHostAdmission {
                 try await requireCurrent()
                 return try await host.forwardHostAgentRunSteer(args, invocation: invocation)
             }
-            manager.beginPreparedOversightPreparation(sessionID)
+            manager.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
             holdingPreparation = true
             let environment = try captureContinuationProviderEnvironment()
-            let prepared = await manager.prepareSavedOversightTarget(
+            let prepared = await manager.sessionLinkHost.prepareSavedOversightTarget(
                 sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
             )
             let restored: AgentSessionRuntimeStore.Writer
@@ -441,7 +441,7 @@ extension AgentRunHostAdmission {
         }
         guard let qualified else { return tools.decoratedRunValue(snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID), workflow: workflow, delivery: delivery) }
         if let targetHost = qualified.command.writer.scope.executableHost {
-            manager.retainChildControl(qualified.command, host: targetHost)
+            manager.sessionLinkHost.retainChildControl(qualified.command, host: targetHost)
         }
         let access = readAccess(for: [qualified], operation: .runSteer)
         let snapshot = await access.snapshot(sessionID)
@@ -487,7 +487,7 @@ extension AgentRunHostAdmission {
             let restored = try await requireSingleSteerTarget(original.sessionID)
             guard restored.command.identity == original.command.identity, restored.registration == context.registration,
                   restored.controlActivationID == context.activationID else { throw MCPFileToolAuthorityFailure.superseded }
-            WindowStatesManager.shared.retainChildControl(restored.command, host: targetHost)
+            WindowStatesManager.shared.sessionLinkHost.retainChildControl(restored.command, host: targetHost)
             return (restored, context)
         } catch {
             if session.mcpControlContext == context {

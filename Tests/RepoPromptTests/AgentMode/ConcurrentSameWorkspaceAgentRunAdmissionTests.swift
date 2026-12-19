@@ -1303,10 +1303,10 @@ import XCTest
                     sessionID: shared.session, expectedWorkspaceID: fixture.workspaceID
                 ) else { return XCTFail("Expected one live writer") }
                 XCTAssertTrue(writer.session === original)
-                XCTAssertEqual(manager.agentSessionLinkCandidates(
+                XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(
                     forSessionIDs: [shared.session], includeLocation: false
                 )[shared.session]?.count, 1)
-                XCTAssertEqual(manager.agentSessionLinkCandidates(includeLocation: false).count(where: { $0.sessionID == shared.session }), 1)
+                XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkCandidates(includeLocation: false).count(where: { $0.sessionID == shared.session }), 1)
             }
             try assertSingleEndpoint()
             shared.writer.beginClose()

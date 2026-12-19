@@ -522,7 +522,7 @@ extension AgentRunMCPToolService {
                     guard isCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
                 }
             )
-            WindowStatesManager.shared.retainChildControl(command, host: host)
+            WindowStatesManager.shared.sessionLinkHost.retainChildControl(command, host: host)
             installed = context
         }
 
