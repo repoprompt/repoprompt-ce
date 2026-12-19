@@ -1,5 +1,38 @@
 import Foundation
 
+/// Host contract for `AgentSelfCompactNativeCompletionCoordinator`, replacing closure-bag
+/// injection with typed protocol dispatch.
+@MainActor
+package protocol AgentSelfCompactNativeCompletionHost: AnyObject {
+    func loadSelfCompactState() -> AgentSelfCompactState
+    func storeSelfCompactState(_ state: AgentSelfCompactState)
+    func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool
+    func dispatchSelfCompactNote(
+        requestID: UUID,
+        stillAdmissible: @escaping @MainActor () -> Bool
+    ) async -> Bool
+    func verifyOverflowCompletion(_ attempt: AgentSelfCompactAttempt) -> Bool
+    func selfCompactProducerStarted(requestID: UUID, task: Task<Void, Never>)
+    func now() -> ContinuousClock.Instant
+    func sleep(for duration: Duration) async
+}
+
+package extension AgentSelfCompactNativeCompletionHost {
+    func verifyOverflowCompletion(_: AgentSelfCompactAttempt) -> Bool {
+        false
+    }
+
+    func selfCompactProducerStarted(requestID _: UUID, task _: Task<Void, Never>) {}
+
+    func now() -> ContinuousClock.Instant {
+        .now
+    }
+
+    func sleep(for duration: Duration) async {
+        try? await Task.sleep(for: duration)
+    }
+}
+
 /// Request-correlated native completion and one-shot continuation. The injectable clock makes
 /// the 300-second native deadline and the 90-second ACP settle testable without wall-clock waits.
 /// Expiry parks the note without sending it; a later same-request confirmation may resume it.
@@ -10,21 +43,8 @@ import Foundation
 @MainActor
 package final class AgentSelfCompactNativeCompletionCoordinator {
     package typealias State = AgentSelfCompactState
-    package typealias NoteDispatch = @MainActor (
-        _ requestID: UUID,
-        _ stillAdmissible: @escaping @MainActor () -> Bool
-    ) async -> Bool
 
-    private let load: @MainActor () -> State
-    private let store: @MainActor (State) -> Void
-    private let isCurrentOwner: @MainActor (AgentSelfCompactOwner) -> Bool
-    private let dispatchNote: NoteDispatch
-    private let verifyOverflow: @MainActor (AgentSelfCompactAttempt) -> Bool
-    private let sleep: @MainActor (Duration) async -> Void
-    package typealias ProducerStarted = @MainActor (UUID, Task<Void, Never>) -> Void
-
-    private let now: @MainActor () -> ContinuousClock.Instant
-    private let producerStarted: ProducerStarted
+    private let host: any AgentSelfCompactNativeCompletionHost
     private var deadlineTask: Task<Void, Never>?
     private var holdTask: Task<Void, Never>?
     private var noteTask: Task<Void, Never>?
@@ -32,26 +52,8 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
     private var runtimeCancelled = false
     private var acpTeardownSettled: (@MainActor () -> Bool)?
 
-    package init(
-        load: @escaping @MainActor () -> State,
-        store: @escaping @MainActor (State) -> Void,
-        isCurrentOwner: @escaping @MainActor (AgentSelfCompactOwner) -> Bool,
-        dispatchNote: @escaping NoteDispatch,
-        sleep: @escaping @MainActor (Duration) async -> Void = { duration in
-            try? await Task.sleep(for: duration)
-        },
-        now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now },
-        verifyOverflow: @escaping @MainActor (AgentSelfCompactAttempt) -> Bool = { _ in false },
-        producerStarted: @escaping ProducerStarted = { _, _ in }
-    ) {
-        self.load = load
-        self.store = store
-        self.isCurrentOwner = isCurrentOwner
-        self.dispatchNote = dispatchNote
-        self.verifyOverflow = verifyOverflow
-        self.sleep = sleep
-        self.now = now
-        self.producerStarted = producerStarted
+    package init(host: any AgentSelfCompactNativeCompletionHost) {
+        self.host = host
     }
 
     @discardableResult
@@ -61,22 +63,22 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         runAttemptID: UUID?
     ) -> Bool {
         guard !runtimeCancelled else { return false }
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard state.bindCompactRun(dispatchID, runID: runID, attemptID: runAttemptID) else { return false }
-        store(state)
-        compactBoundAt[dispatchID.requestID] = now()
+        host.storeSelfCompactState(state)
+        compactBoundAt[dispatchID.requestID] = host.now()
         deadlineTask?.cancel()
         holdTask?.cancel()
         holdTask = nil
-        deadlineTask = Task { @MainActor [self] in
-            await sleep(.seconds(300))
+        deadlineTask = Task { [self] in
+            await host.sleep(for: .seconds(300))
             guard !Task.isCancelled else { return }
-            var current = load()
+            var current = host.loadSelfCompactState()
             guard current.active?.id == dispatchID.requestID,
                   current.active?.phase == .dispatchingCompact
                   || current.active?.phase == .awaitingCompactTurn
             else { return }
-            if let owner = current.active?.owner, !isCurrentOwner(owner) {
+            if let owner = current.active?.owner, !host.isCurrentSelfCompactOwner(owner) {
                 current.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
             } else if current.active?.claudeOverflowHoldID != nil {
                 current.settle(.completionUnverified, noteDelivery: .notSent, completionVerified: false)
@@ -87,9 +89,9 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
                 current.active?.acpCompletionUnverified = true
                 current.active?.phase = .parked
             }
-            store(current)
+            host.storeSelfCompactState(current)
         }
-        if let deadlineTask { producerStarted(dispatchID.requestID, deadlineTask) }
+        if let deadlineTask { host.selfCompactProducerStarted(requestID: dispatchID.requestID, task: deadlineTask) }
         return true
     }
 
@@ -99,7 +101,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         _ revision: AgentRunTerminalCommitRevision,
         publication: AgentRunTerminalPublicationResult
     ) -> Bool {
-        guard let attempt = load().active,
+        guard let attempt = host.loadSelfCompactState().active,
               attempt.admittedSupport == .acpAdvertisedCommand,
               acceptsCompactConfirmation(attempt),
               attempt.compactRunID == revision.expectedRunID,
@@ -116,7 +118,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         assistantOrToolRowCount: Int? = nil,
         vouchedTokenCount: Int? = nil
     ) {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard let attempt = state.active,
               acceptsCompactConfirmation(attempt),
               let owner = attempt.owner,
@@ -125,9 +127,9 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         else { return }
         // Late admission must not turn a retained carry into recovery on a non-confirmation.
         // Lost ownership is different: the old incarnation must never carry or resume the note.
-        if attempt.phase == .parked, !isCurrentOwner(owner) {
+        if attempt.phase == .parked, !host.isCurrentSelfCompactOwner(owner) {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         guard case .accepted(successorEpoch: nil) = publication else {
@@ -138,13 +140,13 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
                 return
             }
             state.settle(.completionUnverified, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         deadlineTask?.cancel()
-        guard isCurrentOwner(owner) else {
+        guard host.isCurrentSelfCompactOwner(owner) else {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         guard revision.successorKind == nil else {
@@ -154,22 +156,22 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
             } else {
                 state.active?.phase = .parked
             }
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         if attempt.claudeOverflowHoldID != nil {
             if revision.terminalState != .completed || attempt.claudePostCompactTokens == nil {
                 state.settle(.completionUnverified, noteDelivery: .notSent, completionVerified: false)
-                store(state)
+                host.storeSelfCompactState(state)
                 return
             }
             state.active?.phase = .awaitingNoteBoundary
-            store(state)
-            noteTask = Task { @MainActor [self] in
+            host.storeSelfCompactState(state)
+            noteTask = Task { [self] in
                 await settleOverflow(attempt, owner: owner, teardownSettled: teardownSettled)
             }
             if let noteTask {
-                producerStarted(attempt.id, noteTask)
+                host.selfCompactProducerStarted(requestID: attempt.id, task: noteTask)
             }
             return
         }
@@ -192,18 +194,18 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
                 return
             }
             state.settle(.failed, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         state.active?.acpCompletionUnverified = nil
         state.active?.compactTurnSucceeded = true
         state.active?.phase = .awaitingNoteBoundary
-        store(state)
-        noteTask = Task { @MainActor [self] in
+        host.storeSelfCompactState(state)
+        noteTask = Task { [self] in
             await beginNote(requestID: attempt.id, owner: owner, teardownSettled: teardownSettled)
         }
         if let noteTask {
-            producerStarted(attempt.id, noteTask)
+            host.selfCompactProducerStarted(requestID: attempt.id, task: noteTask)
         }
     }
 
@@ -211,18 +213,18 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         _ attempt: AgentSelfCompactAttempt, owner: AgentSelfCompactOwner,
         teardownSettled: @escaping @MainActor () -> Bool
     ) async {
-        let deadline = now().advanced(by: .seconds(60))
+        let deadline = host.now().advanced(by: .seconds(60))
         while !Task.isCancelled {
-            var state = load()
+            var state = host.loadSelfCompactState()
             guard state.active?.id == attempt.id, state.active?.phase == .awaitingNoteBoundary else { return }
-            if isCurrentOwner(owner), now() < deadline, !teardownSettled() {
-                await sleep(.milliseconds(100))
+            if host.isCurrentSelfCompactOwner(owner), host.now() < deadline, !teardownSettled() {
+                await host.sleep(for: .milliseconds(100))
                 await Task.yield()
                 continue
             }
-            let verified = isCurrentOwner(owner) && now() < deadline && verifyOverflow(attempt)
+            let verified = host.isCurrentSelfCompactOwner(owner) && host.now() < deadline && host.verifyOverflowCompletion(attempt)
             state.settle(verified ? .compacted : .completionUnverified, noteDelivery: .notSent, completionVerified: verified)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
     }
@@ -231,18 +233,18 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
     /// hold only while the note is provably unattempted; an attempted send remains ambiguous.
     @discardableResult
     package func cancelUnattemptedNoteIfOwnerLost(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard dispatchID.stage == .note,
               let attempt = state.active,
               attempt.id == dispatchID.requestID,
               attempt.phase == .noteDispatchPending || attempt.phase == .dispatchingNote || attempt.phase == .parked,
               !attempt.noteDispatchStarted,
               let owner = attempt.owner,
-              !isCurrentOwner(owner)
+              !host.isCurrentSelfCompactOwner(owner)
         else { return false }
         noteTask?.cancel()
         state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-        store(state)
+        host.storeSelfCompactState(state)
         return true
     }
 
@@ -261,7 +263,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
     /// A usage report naturally reaching this live ACP request may verify its undelivered note
     /// during or after the settle hold. Equal, higher, and unknown counts cannot verify completion.
     package func noteVouchedContextCount(_ tokens: Int?) {
-        let state = load()
+        let state = host.loadSelfCompactState()
         guard !runtimeCancelled,
               let attempt = state.active,
               attempt.admittedSupport == .acpAdvertisedCommand,
@@ -282,7 +284,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         holdTask?.cancel()
         holdTask = nil
         acpTeardownSettled = nil
-        var state = load()
+        var state = host.loadSelfCompactState()
         if let requestID = state.active?.id { compactBoundAt.removeValue(forKey: requestID) }
         guard let attempt = state.active,
               attempt.phase != .scheduled,
@@ -291,14 +293,14 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
               !attempt.noteDispatchStarted
         else { return }
         deadlineTask?.cancel()
-        if let owner = attempt.owner, !isCurrentOwner(owner) {
+        if let owner = attempt.owner, !host.isCurrentSelfCompactOwner(owner) {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
         } else if attempt.claudeOverflowHoldID != nil {
             state.settle(.completionUnverified, noteDelivery: .notSent, completionVerified: false)
         } else {
             state.active?.phase = .parked
         }
-        store(state)
+        host.storeSelfCompactState(state)
     }
 
     private func classifyACPCommandTurn(
@@ -310,18 +312,18 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         teardownSettled: @escaping @MainActor () -> Bool
     ) {
         guard terminalCompleted else {
-            var state = load()
+            var state = host.loadSelfCompactState()
             guard state.active?.id == requestID else { return }
             if state.active?.phase == .parked {
                 revokeLateConfirmation(requestID: requestID)
                 return
             }
             state.settle(.failed, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         acpTeardownSettled = teardownSettled
-        let before = load().active?.usedTokensBeforeCompact
+        let before = host.loadSelfCompactState().active?.usedTokensBeforeCompact
         if AgentSelfCompactInstantReturn.isVouchedDrop(before: before, current: vouchedTokenCount) {
             beginVerifiedACPNote(requestID: requestID, owner: owner, teardownSettled: teardownSettled)
             return
@@ -334,19 +336,19 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
             parkACPUnverified(requestID)
             return
         }
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard state.active?.id == requestID,
               state.active?.phase == .dispatchingCompact || state.active?.phase == .awaitingCompactTurn
         else { return }
         state.active?.phase = .acpSettling
-        store(state)
+        host.storeSelfCompactState(state)
         holdTask?.cancel()
-        holdTask = Task { @MainActor [self] in
-            await sleep(AgentSelfCompactInstantReturn.settleDuration)
+        holdTask = Task { [self] in
+            await host.sleep(for: AgentSelfCompactInstantReturn.settleDuration)
             guard !Task.isCancelled else { return }
             parkACPUnverified(requestID)
         }
-        if let holdTask { producerStarted(requestID, holdTask) }
+        if let holdTask { host.selfCompactProducerStarted(requestID: requestID, task: holdTask) }
     }
 
     private func beginVerifiedACPNote(
@@ -357,28 +359,28 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         holdTask?.cancel()
         holdTask = nil
         acpTeardownSettled = nil
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard !runtimeCancelled, let attempt = state.active, attempt.id == requestID,
               attempt.phase == .acpSettling || acceptsCompactConfirmation(attempt)
         else { return }
-        guard isCurrentOwner(owner) else {
+        guard host.isCurrentSelfCompactOwner(owner) else {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         state.active?.acpCompletionUnverified = nil
         state.active?.compactTurnSucceeded = true
         state.active?.phase = .awaitingNoteBoundary
-        store(state)
+        host.storeSelfCompactState(state)
         noteTask?.cancel()
-        noteTask = Task { @MainActor [self] in
+        noteTask = Task { [self] in
             await beginNote(requestID: requestID, owner: owner, teardownSettled: teardownSettled)
         }
-        if let noteTask { producerStarted(requestID, noteTask) }
+        if let noteTask { host.selfCompactProducerStarted(requestID: requestID, task: noteTask) }
     }
 
     private func parkACPUnverified(_ requestID: UUID) {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard state.active?.id == requestID, state.active?.noteDispatchStarted != true else { return }
         switch state.active?.phase {
         case .acpSettling, .awaitingCompactTurn, .dispatchingCompact:
@@ -388,7 +390,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         }
         state.active?.acpCompletionUnverified = true
         state.active?.phase = .parked
-        store(state)
+        host.storeSelfCompactState(state)
     }
 
     /// Keep the parked one-shot carry, but stop both terminal and natural ACP-vouch resumption.
@@ -404,7 +406,7 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
 
     private func elapsedSinceCompactBind(_ requestID: UUID) -> Duration? {
         guard let start = compactBoundAt[requestID] else { return nil }
-        return start.duration(to: now())
+        return start.duration(to: host.now())
     }
 
     private func beginNote(
@@ -413,52 +415,52 @@ package final class AgentSelfCompactNativeCompletionCoordinator {
         teardownSettled: @escaping @MainActor () -> Bool
     ) async {
         for _ in 0 ..< 600 {
-            guard !runtimeCancelled, load().active?.id == requestID,
-                  load().active?.phase == .awaitingNoteBoundary
+            guard !runtimeCancelled, host.loadSelfCompactState().active?.id == requestID,
+                  host.loadSelfCompactState().active?.phase == .awaitingNoteBoundary
             else { return }
-            guard isCurrentOwner(owner) else {
-                var state = load()
+            guard host.isCurrentSelfCompactOwner(owner) else {
+                var state = host.loadSelfCompactState()
                 state.settle(.cancelled, noteDelivery: .notSent, completionVerified: true)
-                store(state)
+                host.storeSelfCompactState(state)
                 return
             }
             if teardownSettled() { break }
-            await sleep(.milliseconds(100))
+            await host.sleep(for: .milliseconds(100))
             guard !Task.isCancelled else { return }
             await Task.yield()
         }
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard !runtimeCancelled, state.active?.id == requestID,
               state.active?.phase == .awaitingNoteBoundary
         else { return }
-        guard isCurrentOwner(owner) else {
+        guard host.isCurrentSelfCompactOwner(owner) else {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: true)
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         guard teardownSettled() else {
             state.active?.phase = .parked
-            store(state)
+            host.storeSelfCompactState(state)
             return
         }
         state.active?.phase = .noteDispatchPending
-        store(state)
-        let didStart = await dispatchNote(requestID) { [self] in
-            let current = load().active
+        host.storeSelfCompactState(state)
+        let didStart = await host.dispatchSelfCompactNote(requestID: requestID) { [self] in
+            let current = host.loadSelfCompactState().active
             return !runtimeCancelled && current?.id == requestID
                 && (current?.phase == .noteDispatchPending || current?.phase == .dispatchingNote)
                 && current?.noteDispatchStarted == false
-                && isCurrentOwner(owner)
+                && host.isCurrentSelfCompactOwner(owner)
         }
-        state = load()
+        state = host.loadSelfCompactState()
         guard !runtimeCancelled, state.active?.id == requestID else { return }
         if !didStart, state.active?.noteDispatchStarted == false {
-            if !isCurrentOwner(owner) {
+            if !host.isCurrentSelfCompactOwner(owner) {
                 state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
             } else {
                 state.active?.phase = .parked
             }
-            store(state)
+            host.storeSelfCompactState(state)
         }
     }
 }

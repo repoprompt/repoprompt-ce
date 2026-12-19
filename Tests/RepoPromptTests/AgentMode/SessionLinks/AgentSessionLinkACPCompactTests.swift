@@ -545,12 +545,13 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
         attempt.admittedSupport = .acpAdvertisedCommand
         fixture.session.selfCompactState = AgentSelfCompactState(active: attempt)
         let coordinator = AgentSelfCompactNativeCompletionCoordinator(
-            load: { fixture.session.selfCompactState },
-            store: { fixture.session.selfCompactState = $0 },
-            isCurrentOwner: { _ in true },
-            dispatchNote: { _, _ in XCTFail("Failed command must not send the note")
-                return false
-            }
+            host: SessionSelfCompactNativeCompletionTestHost(
+                session: fixture.session,
+                dispatchNote: { _, _ in
+                    XCTFail("Failed command must not send the note")
+                    return false
+                }
+            )
         )
         fixture.session.selfCompactNativeCompletion = coordinator
         await controller.test_rejectNextTurnPreparation()

@@ -162,7 +162,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.selfCompactNativeCompletion?.supersedeForOrdinaryInput()
     }
 
-    private static func publishSelfCompactStateChange(
+    fileprivate static func publishSelfCompactStateChange(
         previous: AgentSelfCompactState, state: AgentSelfCompactState,
         session: TabSession, runtime: AgentSessionLinkExecutionRuntime?, includesCancellation: Bool
     ) {
@@ -191,37 +191,11 @@ extension AgentSessionLinkExecutionRuntime {
 
     private func agentSelfCompactScheduler(for session: TabSession) -> AgentSelfCompactTerminalScheduler {
         AgentSelfCompactTerminalScheduler(
-            load: { session.selfCompactState },
-            store: { [weak self] state in
-                let previous = session.selfCompactState
-                session.selfCompactState = state
-                Self.publishSelfCompactStateChange(previous: previous, state: state, session: session, runtime: self, includesCancellation: true)
-            },
-            isCurrentOwner: { [weak self] owner in
-                self?.agentSelfCompactOwnerIsCurrent(owner, session: session) ?? false
-            },
-            hasActiveTools: { [weak self] runID in
-                // AgentSelfCompactTerminalScheduler:131,172 requires !hasActiveTools.
-                // Unknown drain state must block both admission and physical start.
-                self?.activeMCPToolProbe?(runID) ?? true
-            },
-            support: { [weak self] in
-                await self?.agentSessionLinkCompactSupport(for: session) ?? .notSupported
-            },
-            dispatch: { [weak self] requestID, support, stillAdmissible, physicalStartIsSafe in
-                guard let self else { return false }
-                return await agentSelfCompactDispatchNative(
-                    requestID: requestID,
-                    session: session,
-                    support: support,
-                    stillAdmissible: stillAdmissible,
-                    physicalStartIsSafe: physicalStartIsSafe
-                )
-            }
+            host: SessionLinkSelfCompactSchedulerHost(runtime: self, session: session)
         )
     }
 
-    private func agentSelfCompactOwnerIsCurrent(
+    fileprivate func agentSelfCompactOwnerIsCurrent(
         _ owner: AgentSelfCompactOwner,
         session: TabSession
     ) -> Bool {
@@ -290,7 +264,7 @@ extension AgentSessionLinkExecutionRuntime {
         return !agentSelfCompactOwnerIsCurrent(owner, session: session)
     }
 
-    private func agentSelfCompactDispatchNative(
+    fileprivate func agentSelfCompactDispatchNative(
         requestID: UUID,
         session: TabSession,
         support: AgentSessionLinkCompactSupport,
@@ -388,47 +362,7 @@ extension AgentSessionLinkExecutionRuntime {
         for session: TabSession
     ) -> AgentSelfCompactNativeCompletionCoordinator {
         AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState },
-            store: { [weak self] state in
-                let previous = session.selfCompactState
-                session.selfCompactState = state
-                if previous.active?.acpCompletionUnverified != true,
-                   state.active?.acpCompletionUnverified == true
-                {
-                    session.appendItem(
-                        AgentChatItem.selfCompactionCompletionUnverified(sequenceIndex: session.nextSequenceIndex)
-                    )
-                    self?.updateBindingsFromSession(session)
-                }
-                Self.publishSelfCompactStateChange(previous: previous, state: state, session: session, runtime: self, includesCancellation: false)
-            },
-            isCurrentOwner: { [weak self] owner in
-                self?.agentSelfCompactOwnerIsCurrent(owner, session: session) ?? false
-            },
-            dispatchNote: { [weak self] requestID, stillAdmissible in
-                guard let self else { return false }
-                return await agentSelfCompactDispatchNote(
-                    requestID: requestID, session: session, stillAdmissible: stillAdmissible
-                )
-            },
-            verifyOverflow: { [weak self, weak session] attempt in
-                guard let self, let session, let runID = attempt.compactRunID,
-                      activeMCPToolProbe?(runID) == false,
-                      let hold = session.activeClaudeContextAutoWakeHold, hold.id == attempt.claudeOverflowHoldID,
-                      session.providerSessionID == attempt.compactProviderConversation,
-                      ClaudeOverflowRecoveryPolicy.hasHeadroom(
-                          postTokens: attempt.claudePostCompactTokens,
-                          window: session.observationContextLoad?.windowTokens
-                      ) else { return false }
-                session.clearClaudeContextAutoWakeHold(matching: hold)
-                session.appendItem(AgentChatItem.system("Claude context recovered. Auto-wake can resume for new work.", sequenceIndex: session.nextSequenceIndex))
-                updateBindingsFromSession(session)
-                return true
-            },
-            producerStarted: { [weak self, weak session] requestID, task in
-                guard let session else { return }
-                self?.trackSelfCompactProducer(task, for: session, requestID: requestID)
-            }
+            host: SessionLinkSelfCompactNativeCompletionHost(runtime: self, session: session)
         )
     }
 
@@ -439,7 +373,7 @@ extension AgentSessionLinkExecutionRuntime {
             && !AgentSessionLinkExecutionRuntime.agentSessionLinkCompactHasQueuedProviderWork(session)
     }
 
-    private func agentSelfCompactDispatchNote(
+    fileprivate func agentSelfCompactDispatchNote(
         requestID: UUID,
         session: TabSession,
         stillAdmissible: @escaping @MainActor () -> Bool
@@ -496,5 +430,143 @@ extension AgentSessionLinkExecutionRuntime {
                 break
             }
         }
+    }
+}
+
+@MainActor
+private final class SessionLinkSelfCompactSchedulerHost: AgentSelfCompactTerminalSchedulerHost {
+    private weak var runtime: AgentSessionLinkExecutionRuntime?
+    private weak var session: AgentTabSession?
+
+    init(runtime: AgentSessionLinkExecutionRuntime, session: AgentTabSession) {
+        self.runtime = runtime
+        self.session = session
+    }
+
+    func loadSelfCompactState() -> AgentSelfCompactState {
+        session?.selfCompactState ?? .init()
+    }
+
+    func storeSelfCompactState(_ state: AgentSelfCompactState) {
+        guard let session else { return }
+        let previous = session.selfCompactState
+        session.selfCompactState = state
+        AgentSessionLinkExecutionRuntime.publishSelfCompactStateChange(
+            previous: previous,
+            state: state,
+            session: session,
+            runtime: runtime,
+            includesCancellation: true
+        )
+    }
+
+    func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool {
+        guard let runtime, let session else { return false }
+        return runtime.agentSelfCompactOwnerIsCurrent(owner, session: session)
+    }
+
+    func hasActiveTools(runID: UUID) -> Bool {
+        // Unknown drain state must block both admission and physical start.
+        runtime?.activeMCPToolProbe?(runID) ?? true
+    }
+
+    func resolveCompactSupport() async -> AgentSessionLinkCompactSupport {
+        guard let runtime, let session else { return .notSupported }
+        return await runtime.agentSessionLinkCompactSupport(for: session)
+    }
+
+    func dispatchNativeCompact(
+        requestID: UUID,
+        support: AgentSessionLinkCompactSupport,
+        stillAdmissible: @escaping @MainActor () -> Bool,
+        physicalStartIsSafe: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        guard let runtime, let session else { return false }
+        return await runtime.agentSelfCompactDispatchNative(
+            requestID: requestID,
+            session: session,
+            support: support,
+            stillAdmissible: stillAdmissible,
+            physicalStartIsSafe: physicalStartIsSafe
+        )
+    }
+}
+
+@MainActor
+private final class SessionLinkSelfCompactNativeCompletionHost: AgentSelfCompactNativeCompletionHost {
+    private weak var runtime: AgentSessionLinkExecutionRuntime?
+    private weak var session: AgentTabSession?
+
+    init(runtime: AgentSessionLinkExecutionRuntime, session: AgentTabSession) {
+        self.runtime = runtime
+        self.session = session
+    }
+
+    func loadSelfCompactState() -> AgentSelfCompactState {
+        session?.selfCompactState ?? .init()
+    }
+
+    func storeSelfCompactState(_ state: AgentSelfCompactState) {
+        guard let session else { return }
+        let previous = session.selfCompactState
+        session.selfCompactState = state
+        if previous.active?.acpCompletionUnverified != true,
+           state.active?.acpCompletionUnverified == true
+        {
+            session.appendItem(
+                AgentChatItem.selfCompactionCompletionUnverified(sequenceIndex: session.nextSequenceIndex)
+            )
+            runtime?.updateBindingsFromSession(session)
+        }
+        AgentSessionLinkExecutionRuntime.publishSelfCompactStateChange(
+            previous: previous,
+            state: state,
+            session: session,
+            runtime: runtime,
+            includesCancellation: false
+        )
+    }
+
+    func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool {
+        guard let runtime, let session else { return false }
+        return runtime.agentSelfCompactOwnerIsCurrent(owner, session: session)
+    }
+
+    func dispatchSelfCompactNote(
+        requestID: UUID,
+        stillAdmissible: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        guard let runtime, let session else { return false }
+        return await runtime.agentSelfCompactDispatchNote(
+            requestID: requestID,
+            session: session,
+            stillAdmissible: stillAdmissible
+        )
+    }
+
+    func verifyOverflowCompletion(_ attempt: AgentSelfCompactAttempt) -> Bool {
+        guard let runtime, let session, let runID = attempt.compactRunID,
+              runtime.activeMCPToolProbe?(runID) == false,
+              let hold = session.activeClaudeContextAutoWakeHold, hold.id == attempt.claudeOverflowHoldID,
+              session.providerSessionID == attempt.compactProviderConversation,
+              ClaudeOverflowRecoveryPolicy.hasHeadroom(
+                  postTokens: attempt.claudePostCompactTokens,
+                  window: session.observationContextLoad?.windowTokens
+              )
+        else { return false }
+        session.clearClaudeContextAutoWakeHold(matching: hold)
+        session.appendItem(
+            AgentChatItem.system(
+                "Claude context recovered. Auto-wake can resume for new work.",
+                sequenceIndex: session.nextSequenceIndex
+            )
+        )
+        runtime.updateBindingsFromSession(session)
+        return true
+    }
+
+    func selfCompactProducerStarted(requestID: UUID, task: Task<Void, Never>) {
+        guard let session else { return }
+        runtime?.trackSelfCompactProducer(task, for: session, requestID: requestID)
     }
 }

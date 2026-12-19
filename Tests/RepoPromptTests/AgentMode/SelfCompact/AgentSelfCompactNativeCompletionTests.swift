@@ -5,8 +5,51 @@ import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
+final class SessionSelfCompactNativeCompletionTestHost: AgentSelfCompactNativeCompletionHost {
+    private let session: AgentTabSession
+    private let isCurrentOwnerHandler: @MainActor (AgentSelfCompactOwner) -> Bool
+    private let dispatchNoteHandler: @MainActor (UUID, @escaping @MainActor () -> Bool) async -> Bool
+    private let producerStartedHandler: @MainActor (UUID, Task<Void, Never>) -> Void
+
+    init(
+        session: AgentTabSession,
+        isCurrentOwner: @escaping @MainActor (AgentSelfCompactOwner) -> Bool = { _ in true },
+        dispatchNote: @escaping @MainActor (UUID, @escaping @MainActor () -> Bool) async -> Bool = { _, _ in false },
+        producerStarted: @escaping @MainActor (UUID, Task<Void, Never>) -> Void = { _, _ in }
+    ) {
+        self.session = session
+        isCurrentOwnerHandler = isCurrentOwner
+        dispatchNoteHandler = dispatchNote
+        producerStartedHandler = producerStarted
+    }
+
+    func loadSelfCompactState() -> AgentSelfCompactState {
+        session.selfCompactState
+    }
+
+    func storeSelfCompactState(_ state: AgentSelfCompactState) {
+        session.selfCompactState = state
+    }
+
+    func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool {
+        isCurrentOwnerHandler(owner)
+    }
+
+    func dispatchSelfCompactNote(
+        requestID: UUID,
+        stillAdmissible: @escaping @MainActor () -> Bool
+    ) async -> Bool {
+        await dispatchNoteHandler(requestID, stillAdmissible)
+    }
+
+    func selfCompactProducerStarted(requestID: UUID, task: Task<Void, Never>) {
+        producerStartedHandler(requestID, task)
+    }
+}
+
+@MainActor
 final class AgentSelfCompactNativeCompletionTests: XCTestCase {
-    @MainActor private final class Fake {
+    @MainActor private final class Fake: AgentSelfCompactNativeCompletionHost {
         var state = AgentSelfCompactState()
         var dispatchCount = 0
         var providerBoundTexts: [String] = []
@@ -34,42 +77,59 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             return state.active!.id
         }
 
+        func loadSelfCompactState() -> AgentSelfCompactState {
+            state
+        }
+
+        func storeSelfCompactState(_ state: AgentSelfCompactState) {
+            self.state = state
+        }
+
+        func isCurrentSelfCompactOwner(_: AgentSelfCompactOwner) -> Bool {
+            ownerIsCurrent
+        }
+
+        func dispatchSelfCompactNote(
+            requestID: UUID,
+            stillAdmissible admissible: @escaping @MainActor () -> Bool
+        ) async -> Bool {
+            guard admissible(), let note = state.active?.note else { return false }
+            dispatchCount += 1
+            providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
+            guard shouldStartNote else { return false }
+            state.active?.phase = .dispatchingNote
+            let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
+            if let failureGate = noteTransportFailureGate {
+                XCTAssertTrue(state.noteWillAttempt(dispatchID))
+                await failureGate.enterAndWait()
+                XCTAssertTrue(state.noteTransportFailed(dispatchID))
+                return false
+            }
+            if shouldAcceptNote {
+                XCTAssertTrue(state.noteWillAttempt(dispatchID))
+                XCTAssertTrue(state.noteAccepted(dispatchID))
+            }
+            return true
+        }
+
+        func verifyOverflowCompletion(_ attempt: AgentSelfCompactAttempt) -> Bool {
+            overflowVerificationCount += 1
+            return attempt.claudePostCompactTokens == 12329
+        }
+
+        func now() -> ContinuousClock.Instant {
+            instant
+        }
+
+        func sleep(for duration: Duration) async {
+            slept.append(duration)
+            await withCheckedContinuation { continuation in
+                pendingSleeps.append(continuation)
+            }
+        }
+
         func coordinator() -> AgentSelfCompactNativeCompletionCoordinator {
-            AgentSelfCompactNativeCompletionCoordinator(
-                load: { self.state },
-                store: { self.state = $0 },
-                isCurrentOwner: { _ in self.ownerIsCurrent },
-                dispatchNote: { requestID, admissible in
-                    guard admissible(), let note = self.state.active?.note else { return false }
-                    self.dispatchCount += 1
-                    self.providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
-                    guard self.shouldStartNote else { return false }
-                    self.state.active?.phase = .dispatchingNote
-                    let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
-                    if let failureGate = self.noteTransportFailureGate {
-                        XCTAssertTrue(self.state.noteWillAttempt(dispatchID))
-                        await failureGate.enterAndWait()
-                        XCTAssertTrue(self.state.noteTransportFailed(dispatchID))
-                        return false
-                    }
-                    if self.shouldAcceptNote {
-                        XCTAssertTrue(self.state.noteWillAttempt(dispatchID))
-                        XCTAssertTrue(self.state.noteAccepted(dispatchID))
-                    }
-                    return true
-                },
-                sleep: { duration in
-                    self.slept.append(duration)
-                    await withCheckedContinuation { continuation in
-                        self.pendingSleeps.append(continuation)
-                    }
-                },
-                now: { self.instant },
-                verifyOverflow: { attempt in
-                    self.overflowVerificationCount += 1
-                    return attempt.claudePostCompactTokens == 12329
-                }
-            )
+            AgentSelfCompactNativeCompletionCoordinator(host: self)
         }
 
         func completeRevision(

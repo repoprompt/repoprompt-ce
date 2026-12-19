@@ -590,7 +590,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         }
     }
 
-    @MainActor private final class Fake {
+    @MainActor private final class Fake: AgentSelfCompactNativeCompletionHost {
         var state = AgentSelfCompactState()
         var dispatchCount = 0
         var providerBoundTexts: [String] = []
@@ -613,29 +613,45 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             return state.active!.id
         }
 
+        func loadSelfCompactState() -> AgentSelfCompactState {
+            state
+        }
+
+        func storeSelfCompactState(_ state: AgentSelfCompactState) {
+            self.state = state
+        }
+
+        func isCurrentSelfCompactOwner(_: AgentSelfCompactOwner) -> Bool {
+            true
+        }
+
+        func dispatchSelfCompactNote(
+            requestID: UUID,
+            stillAdmissible admissible: @escaping @MainActor () -> Bool
+        ) async -> Bool {
+            guard admissible(), let note = state.active?.note else { return false }
+            dispatchCount += 1
+            providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
+            state.active?.phase = .dispatchingNote
+            let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
+            XCTAssertTrue(state.noteWillAttempt(dispatchID))
+            XCTAssertTrue(state.noteAccepted(dispatchID))
+            return true
+        }
+
+        func now() -> ContinuousClock.Instant {
+            instant
+        }
+
+        func sleep(for duration: Duration) async {
+            slept.append(duration)
+            await withCheckedContinuation { continuation in
+                pendingSleeps.append(continuation)
+            }
+        }
+
         func coordinator() -> AgentSelfCompactNativeCompletionCoordinator {
-            AgentSelfCompactNativeCompletionCoordinator(
-                load: { self.state },
-                store: { self.state = $0 },
-                isCurrentOwner: { _ in true },
-                dispatchNote: { requestID, admissible in
-                    guard admissible(), let note = self.state.active?.note else { return false }
-                    self.dispatchCount += 1
-                    self.providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
-                    self.state.active?.phase = .dispatchingNote
-                    let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
-                    XCTAssertTrue(self.state.noteWillAttempt(dispatchID))
-                    XCTAssertTrue(self.state.noteAccepted(dispatchID))
-                    return true
-                },
-                sleep: { duration in
-                    self.slept.append(duration)
-                    await withCheckedContinuation { continuation in
-                        self.pendingSleeps.append(continuation)
-                    }
-                },
-                now: { self.instant }
-            )
+            AgentSelfCompactNativeCompletionCoordinator(host: self)
         }
 
         func bind(
