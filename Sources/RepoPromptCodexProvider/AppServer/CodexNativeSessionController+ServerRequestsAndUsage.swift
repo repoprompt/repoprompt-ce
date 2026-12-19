@@ -1,13 +1,10 @@
 import Foundation
 import OSLog
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-extension CodexNativeSessionController {
+package extension CodexNativeSessionController {
     static func notificationThreadID(from params: [String: Any]) -> String? {
         if let threadID = firstString(
             in: params,
@@ -255,7 +252,7 @@ extension CodexNativeSessionController {
             await handleServerRequest(.init(receipt: receipt, method: method, params: params))
         }
 
-        func test_computerUseApprovalPolicy() async throws -> (CodexAgentToolPreferences.ApprovalPolicy, CodexAgentToolPreferences.ApprovalReviewer) {
+        func test_computerUseApprovalPolicy() async throws -> (CodexApprovalPolicy, CodexApprovalReviewer) {
             try await updateClientProcessLaunchPolicy()
             return (effectiveApprovalPolicy, effectiveApprovalReviewer)
         }
@@ -334,7 +331,7 @@ extension CodexNativeSessionController {
             parseLivenessActivity(method: method, params: params)
         }
 
-        func test_configureSnapshotRuntime(version: CodexRuntimeAuthority.Version) {
+        func test_configureSnapshotRuntime(version: CodexProviderRuntime.Version) {
             usesBoundedThreadSnapshots = Self.supportsBoundedThreadSnapshots(version)
         }
 
@@ -387,24 +384,33 @@ extension CodexNativeSessionController {
             CodexRolloutSignals.maxRunningAggregatedOutputCharacters
         }
 
-        static func test_parseExecCommandEndEventResultJSON(params: [String: Any]) -> String? {
-            let controller = CodexNativeSessionController(
-                client: CodexAppServerClient(),
-                runID: UUID(),
-                tabID: UUID(),
-                windowID: 1,
-                workspacePaths: .uniform(nil)
-            )
-            return controller.parseExecCommandEndEvent(params: params)?.resultJSON
+        func test_parseExecCommandEndEventResultJSON(params: [String: Any]) -> String? {
+            parseExecCommandEndEvent(params: params)?.resultJSON
         }
 
         struct TestToolLifecycleEvent: Equatable {
-            let kind: String
-            let name: String
-            let invocationID: UUID?
-            let argsJSON: String?
-            let resultJSON: String?
-            let isError: Bool?
+            package let kind: String
+            package let name: String
+            package let invocationID: UUID?
+            package let argsJSON: String?
+            package let resultJSON: String?
+            package let isError: Bool?
+
+            package init(
+                kind: String,
+                name: String,
+                invocationID: UUID?,
+                argsJSON: String?,
+                resultJSON: String?,
+                isError: Bool?
+            ) {
+                self.kind = kind
+                self.name = name
+                self.invocationID = invocationID
+                self.argsJSON = argsJSON
+                self.resultJSON = resultJSON
+                self.isError = isError
+            }
         }
 
         func test_parseToolLifecycleEvent(method: String, params: [String: Any]) -> TestToolLifecycleEvent? {
@@ -759,25 +765,25 @@ extension CodexNativeSessionController {
         await respondToServerRequest(receipt: receipt, result: response.payload)
     }
 
-    func logComputerUseApprovalDecision(path: CodexComputerUseWorkflow.ApprovalDecisionPath, params: [String: Any], outcome: String) {
+    func logComputerUseApprovalDecision(path: CodexComputerUsePolicy.ApprovalDecisionPath, params: [String: Any], outcome: String) {
         guard computerUseRequiresUserReview else { return }
-        CodexComputerUseWorkflow.logApprovalDecision(
+        CodexComputerUsePolicy.logApprovalDecision(
             path: path, server: params["serverName"] as? String, armed: computerUseRequiresUserReview,
-            approvalPolicy: options.approvalPolicyProvider(), sandboxMode: options.sandboxModeProvider(), outcome: outcome
+            approvalPolicy: options.host.approvalPolicy(), sandboxMode: options.host.sandboxMode(), outcome: outcome
         )
     }
 
     func shouldAutoApproveComputerUseCompanion(params: [String: Any]) -> Bool {
         !withEventsStateLock { computerUseAutoApprovalRevoked }
             && computerUseScopePrepared && computerUseAcceptedClientPath != nil
-            && CodexComputerUseWorkflow.automaticallyApprovesCompanion(
+            && CodexComputerUsePolicy.automaticallyApprovesCompanion(
                 armed: computerUseRequiresUserReview,
-                approvalPolicy: options.approvalPolicyProvider(), sandboxMode: options.sandboxModeProvider()
-            ) && MCPIntegrationHelper.isComputerUseCompanionPermissionRequest(params)
+                approvalPolicy: options.host.approvalPolicy(), sandboxMode: options.host.sandboxMode()
+            ) && RepoPromptPermissionAutoApproval.isComputerUseCompanionPermissionRequest(params)
     }
 
     static func isRepoPromptMCPElicitationRequest(params: [String: Any]) -> Bool {
-        MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
+        RepoPromptPermissionAutoApproval.match(
             requestToolName: nil,
             requestPayload: params
         ) != nil
@@ -867,7 +873,7 @@ extension CodexNativeSessionController {
     }
 
     static func repoPromptPermissionsAutoApprovalResult(params: [String: Any]) -> [String: Any]? {
-        guard MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(
+        guard RepoPromptPermissionAutoApproval.match(
             requestToolName: nil,
             requestPayload: params
         ) != nil else {
@@ -1050,8 +1056,8 @@ extension CodexNativeSessionController {
             turnID: turnID,
             itemID: itemID,
             questions: parsedQuestions,
-            repoPromptAutoApprovalVerified: MCPIntegrationHelper.repoPromptPermissionAutoApprovalMatch(requestToolName: nil, requestPayload: params) != nil,
-            computerUseCompanionVerified: MCPIntegrationHelper.isComputerUseCompanionPermissionRequest(params)
+            repoPromptAutoApprovalVerified: RepoPromptPermissionAutoApproval.match(requestToolName: nil, requestPayload: params) != nil,
+            computerUseCompanionVerified: RepoPromptPermissionAutoApproval.isComputerUseCompanionPermissionRequest(params)
         )
     }
 
