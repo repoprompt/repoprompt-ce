@@ -276,6 +276,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
+    weak var writerStore: AgentSessionRuntimeStore?
+
+    func invalidateWriterState() {
+        if let activeAgentSessionID {
+            writerStore?.invalidateWriterRunState(sessionID: activeAgentSessionID)
+        }
+    }
+
     package var onRunStateChanged: ((AgentTabSession) -> Void)?
     package var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
@@ -297,6 +305,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 noteAcceptedTaskInput()
             }
             noteMonitorObservationInputsChanged()
+            invalidateWriterState()
             onRunStateChanged?(self)
         }
     }

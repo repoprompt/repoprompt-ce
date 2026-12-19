@@ -21,6 +21,7 @@ final class AgentSessionDeletionRegistry {
         let registry = AgentSessionDeletionRegistry(
             scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
         )
+        registry.installWriterStore(.shared)
         OracleBackgroundInvocationRegistry.defaultDeletionFence = .init(
             isDeletionInProgress: { [weak registry] sessionID in
                 registry?.isDeletionInProgress(sessionID: sessionID) ?? false
@@ -64,6 +65,14 @@ final class AgentSessionDeletionRegistry {
         let sessionID: UUID
         let attemptID: UUID
         var origin: AgentSessionDeletionOrigin = .unknown
+    }
+
+    /// Writer invalidation belongs to the runtime that reads this registry's tombstones.
+    private weak var writerStore: AgentSessionRuntimeStore?
+
+    func installWriterStore(_ store: AgentSessionRuntimeStore) {
+        precondition(writerStore == nil || writerStore === store)
+        writerStore = store
     }
 
     private var statesBySession: [UUID: State] = [:]
@@ -146,6 +155,7 @@ final class AgentSessionDeletionRegistry {
         guard statesBySession[sessionID] != .committed else { return token }
         if statesBySession[sessionID] == nil { ServerNetworkManager.catalogAdvertisementDidChange() }
         statesBySession[sessionID] = .inProgress(attemptID: token.attemptID)
+        writerStore?.invalidateWriterRunState(sessionID: sessionID)
         #if DEBUG
             logTransition("begin", sessionID: sessionID)
         #endif
@@ -169,6 +179,7 @@ final class AgentSessionDeletionRegistry {
         activeAttemptIDsBySession.removeValue(forKey: token.sessionID)
         ServerNetworkManager.catalogAdvertisementDidChange()
         statesBySession.removeValue(forKey: token.sessionID)
+        writerStore?.invalidateWriterRunState(sessionID: token.sessionID)
         resumeSettlementWaiters(for: token.sessionID)
         #if DEBUG
             logTransition("failed", sessionID: token.sessionID)
@@ -193,6 +204,7 @@ final class AgentSessionDeletionRegistry {
         guard activeAttemptIDsBySession[token.sessionID]?.contains(token.attemptID) == true else { return }
         ServerNetworkManager.catalogAdvertisementDidChange()
         statesBySession[token.sessionID] = .committed
+        writerStore?.invalidateWriterRunState(sessionID: token.sessionID)
         activeAttemptIDsBySession[token.sessionID]?.remove(token.attemptID)
         if activeAttemptIDsBySession[token.sessionID]?.isEmpty == true {
             activeAttemptIDsBySession.removeValue(forKey: token.sessionID)

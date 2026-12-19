@@ -995,6 +995,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.presentation.isActiveUISyncSuppressed
     }
 
+    let sidebarWriters = AgentSidebarWriterObserver()
+
     /// Last `AgentSessionRunState` the sidebar attention system observed for
     /// each tab. Used to detect *transitions* (not steady-state) so we only
     /// raise an unseen badge when the run state actually moves into a
@@ -1424,6 +1426,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
+        runtimeSessionStore.store.writerRunStateChanges
+            .sink { [weak self] in self?.sidebarWriters.refresh($0, in: self) }
+            .store(in: &cancellables)
         observeRepromptModelCatalog()
         modelRouterRuntime?.objectWillChange
             .receive(on: RunLoop.main)

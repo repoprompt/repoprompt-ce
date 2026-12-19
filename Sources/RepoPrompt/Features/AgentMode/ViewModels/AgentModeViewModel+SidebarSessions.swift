@@ -85,7 +85,7 @@ extension AgentModeViewModel {
         AgentModeSidebarSessionBuilder.searchFields(
             title: AgentSessionRestoreSupport.normalizedSessionTitle(entry?.name ?? stashedTab.tab.name),
             entry: entry,
-            runState: entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") },
+            runState: sidebarWriters.archivedState(for: stashedTab.tab, entry: entry, in: self),
             isMCPControlled: entry?.isMCPOriginated == true,
             worktree: nil,
             mergeAttention: nil,
@@ -430,6 +430,16 @@ extension AgentModeViewModel {
         )
     }
 
+    func sidebarRunState(for row: SidebarSession, in projection: SidebarListProjection) -> AgentSessionRunState {
+        guard let id = row.sessionID else { return .idle }
+        if let local = sessions[row.tabID] {
+            return local.activeAgentSessionID == id ? local.runState : .idle
+        }
+        guard let writer = projection.foreignWriters[row.tabID], writer.identity.sessionID == id,
+              writer.identity.workspaceID == sidebarRuntimeWorkspaceID else { return .idle }
+        return writer.state
+    }
+
     private func sidebarUnsentForegroundDraftTabIDs(for workspaceID: UUID?, tabs: [ComposeTabState]) -> Set<UUID> {
         guard let workspaceID, sidebarRuntimeWorkspaceID == workspaceID else { return [] }
         return Set(tabs.compactMap { tab in
@@ -508,6 +518,7 @@ extension AgentModeViewModel {
             allTabs: tabs,
             rowTabs: rowTabs,
             sessions: liveSessions,
+            foreignWriters: AgentSidebarWriterObserver.projection(for: cacheKey.tabMetadataSignatures, workspaceID: workspaceID),
             authoritativeSessionIDByTabID: authoritativeSessionIDByTabID,
             sessionIndex: currentIndex,
             sessionListSortDates: ownerValidatedSessionListSortDates,
@@ -704,6 +715,7 @@ extension AgentModeViewModel {
         assert(Set(renderedSelectionOrder).count == renderedSelectionOrder.count)
         let projection = SidebarListProjection(
             workspaceID: workspaceID,
+            foreignWriters: AgentSidebarWriterObserver.projection(for: key.composeTabMetadataSignatures, workspaceID: workspaceID),
             isOwnerPending: key.restorePresentation.isOwnerPending,
             filteredSessions: filteredSessions,
             pagedSessions: pagedSessions,

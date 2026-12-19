@@ -1015,6 +1015,18 @@ import XCTest
                     fixture.ownAgentHostForCleanup(viewModel.runtimeHost)
                     viewModel.setAgentModeActive(true)
                     let store = viewModel.ui.runningSessionTranscript
+                    let sidebarUI = viewModel.ui.sessionSidebar
+                    @MainActor func projection() -> AgentModeViewModel.SidebarListProjection {
+                        viewModel.sidebarListProjection(
+                            workspaceID: active.id, composeTabs: active.composeTabs, stashedTabs: active.stashedTabs,
+                            currentTabID: foreground.id, sidebarSnapshot: sidebarUI.snapshot,
+                            archivedSessionsExpanded: false, showComposeTabsWithoutAgentSessions: true
+                        )
+                    }
+                    viewModel.syncSidebarUIState(refresh: true)
+                    sidebarUI.setSidebarTab(.active)
+                    XCTAssertFalse(projection().filteredSessions.contains { $0.tabID == lane.id })
+                    let beforeRun = sidebarUI.snapshot.revision
                     writer.session.isPreparingInitialWorktree = true
                     XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
                     writer.session.isPreparingInitialWorktree = false
@@ -1032,6 +1044,22 @@ import XCTest
                             _ = writer.session.clearRunID(ifCurrent: runID)
                             writer.session.runState = .completed
                         }
+                    }
+                    try await AsyncTestWait.waitUntil("the retained writer invalidates the sidebar") {
+                        sidebarUI.snapshot.revision > beforeRun
+                    }
+                    let running = projection()
+                    let row = try XCTUnwrap(running.filteredSessions.first { $0.tabID == lane.id })
+                    let state = viewModel.sidebarRunState(for: row, in: running)
+                    XCTAssertEqual(state, .running)
+                    XCTAssertEqual(row.searchFieldSource.runState, .running)
+                    writer.session.runState = .waitingForUser
+                    try await AsyncTestWait.waitUntil("a background writer requests attention") {
+                        sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == .waitingForUser
+                    }
+                    writer.session.runState = .running
+                    try await AsyncTestWait.waitUntil("the resumed writer clears its badge") {
+                        sidebarUI.snapshot.attentionRunStateByTabID[lane.id] == nil
                     }
                     let route = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID)
                     let routed = await window.routeToAgentSession(route, validatedWorkspace: active, canReadRunningTranscript: true)
@@ -1053,9 +1081,8 @@ import XCTest
 
                     let sidebar = AgentSidebarActiveRowActions()
                     sidebar.bind(agentModeVM: viewModel, promptManager: window.promptManager)
-                    let row = try XCTUnwrap(viewModel.agentChatsSidebarSessions(for: active.composeTabs).first { $0.tabID == lane.id })
                     sidebar.select(.init(
-                        session: row, workspaceID: workspace.id, isActive: false, runState: .running,
+                        session: row, workspaceID: workspace.id, isActive: false, runState: state,
                         attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
                         isInteractionEnabled: true, commandProgressKind: nil
                     ))
@@ -1099,6 +1126,8 @@ import XCTest
                         else { return false }
                         return pending == approval
                     }
+                    XCTAssertEqual(viewModel.sidebarRunState(for: row, in: projection()), .waitingForApproval)
+                    XCTAssertNil(sidebarUI.snapshot.attentionRunStateByTabID[lane.id])
                     // Resolving the approval in-pane delegates directly to the writer's interaction runtime.
                     let carriers = try XCTUnwrap(window.workspaceManager.activeWorkspace)
                     let duplicate = ComposeTabState(name: "Stash", activeAgentSessionID: sessionID)
@@ -1107,6 +1136,7 @@ import XCTest
                         stashedTabs: carriers.stashedTabs + [StashedTab(tab: duplicate)]
                     ))
                     XCTAssertFalse(AgentWindowSessionProjection.canPresent(viewModel, tabID: lane.id, expectedSessionID: sessionID))
+                    XCTAssertNil(viewModel.sidebarWriters.resolve(in: viewModel, tabID: lane.id, sessionID: sessionID))
                     sidebarProjection.submitApprovalDecision(requestID: approval.id, decision: .decline)
                     XCTAssertEqual(writer.session.pendingApproval?.id, approval.id)
                     XCTAssertTrue(window.workspaceManager.replaceComposeTabCarriers(

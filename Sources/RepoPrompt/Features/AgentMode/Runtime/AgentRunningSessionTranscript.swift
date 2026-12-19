@@ -36,7 +36,8 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     }
 
     let id = UUID()
-    let sessionID: UUID
+    let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
+    var sessionID: UUID { writerIdentity.sessionID }
     let title: String
     let isRetainedSession: Bool
     let isSubagent: Bool
@@ -48,8 +49,8 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     var onWriterReleased: (@MainActor () -> Void)?
 
     init(writer: AgentSessionRuntimeStore.Writer, title: String) {
+        writerIdentity = writer.identity
         self.title = title
-        sessionID = writer.identity.sessionID
         let activation = writer.currentCanonicalHost?.workspaceActivation
         let retained = activation?.retainedCarrierSessionID == writer.identity.sessionID
         isRetainedSession = retained

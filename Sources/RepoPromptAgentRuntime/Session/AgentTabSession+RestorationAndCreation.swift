@@ -17,6 +17,7 @@ package extension AgentTabSession {
             let oldValue = bindingTransitionInProgress
             bindingRestoration.bindingTransitionInProgress = newValue
             if oldValue != bindingTransitionInProgress {
+                invalidateWriterState()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
                 if !bindingTransitionInProgress {
