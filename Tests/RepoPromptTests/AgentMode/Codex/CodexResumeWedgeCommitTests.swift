@@ -3283,7 +3283,7 @@ private final class WedgeControllerFactory {
     }
 }
 
-final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
+final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults, CodexRoutingCleanupRetaining, @unchecked Sendable {
     enum Response {
         case timeout
         case initializationTimeout

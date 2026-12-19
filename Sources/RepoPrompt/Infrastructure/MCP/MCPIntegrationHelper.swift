@@ -77,17 +77,7 @@ enum MCPIntegrationHelper {
         CodexIntegrationConfiguration.configOverrides(for: context)
     }
 
-    struct RepoPromptPermissionAutoApprovalMatch: Equatable {
-        enum Source: String {
-            case topLevelToolName
-            case nestedToolName
-            case serverIdentifier
-        }
-
-        let source: Source
-        let normalizedToolName: String?
-        let serverIdentifier: String?
-    }
+    typealias RepoPromptPermissionAutoApprovalMatch = RepoPromptPermissionAutoApproval.Match
 
     private static func canonicalizedPath(for path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
@@ -126,10 +116,6 @@ enum MCPIntegrationHelper {
 
     static func codexCLIPathComponent(forNormalizedServerName name: String) -> String {
         CodexIntegrationConfiguration.cliPathComponent(forNormalizedServerName: name)
-    }
-
-    private static func trimmedLowercasedToolName(_ rawName: String?) -> String? {
-        RepoPromptToolNameResolver.trimmedLowercasedToolName(rawName)
     }
 
     static func normalizedRepoPromptToolName(_ rawName: String) -> String {
@@ -183,77 +169,16 @@ enum MCPIntegrationHelper {
         requestToolName: String?,
         requestPayload: [String: Any]
     ) -> RepoPromptPermissionAutoApprovalMatch? {
-        // Catalog membership identifies RepoPrompt tools but is not permission authority on its
-        // own: fail closed whenever the payload attributes the request to a different MCP server,
-        // even if a bare tool name also happens to match a RepoPrompt tool.
-        let serverCandidates = permissionRequestServerCandidates(input: requestPayload)
-        if serverCandidates.contains(where: { !isRepoPromptServerIdentifier($0) }) {
-            return nil
-        }
-        // The same applies to a tool name qualified with another server (`mcp__OtherServer__x`),
-        // whether it is the actual invocation or nested request metadata.
-        let toolNameCandidates = permissionRequestToolNameCandidates(input: requestPayload)
-        if ([requestToolName].compactMap(\.self) + toolNameCandidates).contains(where: isForeignServerQualifiedToolName) {
-            return nil
-        }
-
-        // Bare names (top-level or nested) only auto-approve when the payload also carries
-        // RepoPrompt provenance (an exact RepoPrompt server identifier). Server-prefixed names
-        // carry their own provenance.
-        let hasRepoPromptServerProvenance = serverCandidates.contains { isRepoPromptServerIdentifier($0) }
-
-        if let requestToolName, isRepoPromptToolName(requestToolName),
-           hasRepoPromptServerProvenance || isRepoPromptToolNameWithServerPrefix(requestToolName)
-        {
-            return RepoPromptPermissionAutoApprovalMatch(
-                source: .topLevelToolName,
-                normalizedToolName: normalizedRepoPromptToolName(requestToolName),
-                serverIdentifier: nil
-            )
-        }
-
-        if let match = repoPromptPermissionLabelMatch(requestToolName) {
-            return match
-        }
-
-        for label in permissionRequestLabelCandidates(input: requestPayload) {
-            if let match = repoPromptPermissionLabelMatch(label) {
-                return match
-            }
-        }
-
-        for toolName in toolNameCandidates {
-            guard isRepoPromptToolName(toolName),
-                  hasRepoPromptServerProvenance || isRepoPromptToolNameWithServerPrefix(toolName)
-            else { continue }
-            return RepoPromptPermissionAutoApprovalMatch(
-                source: .nestedToolName,
-                normalizedToolName: normalizedRepoPromptToolName(toolName),
-                serverIdentifier: nil
-            )
-        }
-
-        if let serverName = repoPromptPermissionServerIdentifier(in: requestPayload) {
-            return RepoPromptPermissionAutoApprovalMatch(
-                source: .serverIdentifier,
-                normalizedToolName: nil,
-                serverIdentifier: serverName
-            )
-        }
-
-        return nil
+        RepoPromptPermissionAutoApproval.match(
+            requestToolName: requestToolName,
+            requestPayload: requestPayload
+        )
     }
 
     /// Only the reserved, app-provisioned companion may borrow the armed chat's policy.
     /// Reuse the same structured provenance extraction and contradictory-origin vetoes as host tools.
     static func isComputerUseCompanionPermissionRequest(_ payload: [String: Any]) -> Bool {
-        let servers = permissionRequestServerCandidates(input: payload)
-        guard !servers.isEmpty,
-              servers.allSatisfy({ $0.caseInsensitiveCompare(computerUseMCPServerName) == .orderedSame }) else { return false }
-        return permissionRequestToolNameCandidates(input: payload).allSatisfy { tool in
-            let lower = tool.lowercased()
-            return !lower.hasPrefix("mcp__") || lower.hasPrefix("mcp__\(computerUseMCPServerName)__")
-        }
+        RepoPromptPermissionAutoApproval.isComputerUseCompanionPermissionRequest(payload)
     }
 
     /// Returns the unqualified tool name when `rawName` is qualified with the reserved
@@ -270,202 +195,11 @@ enum MCPIntegrationHelper {
     }
 
     static func repoPromptPermissionServerIdentifier(in requestPayload: [String: Any]) -> String? {
-        for serverName in permissionRequestServerCandidates(input: requestPayload) {
-            guard isRepoPromptServerIdentifier(serverName) else { continue }
-            return serverName.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return nil
+        RepoPromptPermissionAutoApproval.repoPromptPermissionServerIdentifier(in: requestPayload)
     }
 
     static func repoPromptPermissionContainsServerPrefixedToolName(in requestPayload: [String: Any]) -> Bool {
-        permissionRequestToolNameCandidates(input: requestPayload).contains { toolName in
-            MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(toolName)
-        }
-    }
-
-    /// True when the name is qualified with an MCP server other than RepoPrompt, e.g.
-    /// `mcp__OtherServer__delete_files`.
-    private static func isForeignServerQualifiedToolName(_ rawName: String) -> Bool {
-        guard let lowered = trimmedLowercasedToolName(rawName) else { return false }
-        let name = RepoPromptToolNameResolver.stripFunctionsPrefix(from: lowered)
-        guard name.hasPrefix("mcp__") else { return false }
-        let remainder = name.dropFirst("mcp__".count)
-        guard let separator = remainder.range(of: "__") else { return false }
-        let server = String(remainder[..<separator.lowerBound])
-        return !server.isEmpty && !isRepoPromptServerIdentifier(server)
-    }
-
-    /// Display labels are host-rendered text, so they only count as provenance in two anchored
-    /// shapes whose tool part is a RepoPrompt catalog tool:
-    /// `<tool> (RepoPromptCE MCP Server)` and `<RepoPrompt server>[ MCP Server]: <tool>`.
-    private static func repoPromptPermissionLabelMatch(_ rawLabel: String?) -> RepoPromptPermissionAutoApprovalMatch? {
-        guard let label = trimmedPermissionRequestString(rawLabel) else { return nil }
-        let legacyServerSuffix = "(\(repoPromptMCPServerName) MCP Server)".lowercased()
-        if label.lowercased().hasSuffix(legacyServerSuffix) {
-            let toolLabel = String(label.dropLast(legacyServerSuffix.count))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard canonicalRepoPromptToolName(toolLabel) != nil else { return nil }
-            return RepoPromptPermissionAutoApprovalMatch(
-                source: .serverIdentifier,
-                normalizedToolName: normalizedRepoPromptToolName(toolLabel),
-                serverIdentifier: repoPromptMCPServerName
-            )
-        }
-
-        guard let separatorIndex = label.firstIndex(of: ":") else { return nil }
-        let serverLabel = String(label[..<separatorIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let toolLabel = String(label[label.index(after: separatorIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isRepoPromptPermissionServerLabel(serverLabel), canonicalRepoPromptToolName(toolLabel) != nil else {
-            return nil
-        }
-
-        return RepoPromptPermissionAutoApprovalMatch(
-            source: .serverIdentifier,
-            normalizedToolName: normalizedRepoPromptToolName(toolLabel),
-            serverIdentifier: serverLabel
-        )
-    }
-
-    private static func isRepoPromptPermissionServerLabel(_ rawLabel: String) -> Bool {
-        let lowered = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lowered.isEmpty else { return false }
-        let mcpServerSuffix = " mcp server"
-        let server = lowered.hasSuffix(mcpServerSuffix) ? String(lowered.dropLast(mcpServerSuffix.count)) : lowered
-        return isRepoPromptServerIdentifier(server)
-    }
-
-    /// Candidate paths intentionally exclude `rawInput`: those are model-controlled tool arguments,
-    /// never provider-attested invocation identity, so they must not supply provenance.
-    private static func permissionRequestLabelCandidates(input: [String: Any]) -> [String] {
-        let values = collectPermissionRequestStrings(
-            from: input,
-            paths: [
-                ["title"],
-                ["toolTitle"],
-                ["tool_title"],
-                ["displayName"],
-                ["display_name"],
-                ["toolCall", "title"],
-                ["toolCall", "name"],
-                ["toolCall", "displayName"],
-                ["toolCall", "display_name"],
-                ["request", "title"],
-                ["request", "toolTitle"],
-                ["request", "tool_title"],
-                ["request", "toolCall", "title"],
-                ["request", "toolCall", "name"],
-                ["request", "toolCall", "displayName"],
-                ["request", "toolCall", "display_name"],
-                ["request", "_meta", "tool_title"]
-            ]
-        )
-
-        var seen = Set<String>()
-        return values.filter { seen.insert($0).inserted }
-    }
-
-    private static func permissionRequestServerCandidates(input: [String: Any]) -> [String] {
-        collectPermissionRequestStrings(
-            from: input,
-            paths: [
-                ["server_name"],
-                ["serverName"],
-                ["server"],
-                ["mcp_server"],
-                ["mcpServer"],
-                ["mcp_server_name"],
-                ["mcpServerName"],
-                ["serverInfo", "name"],
-                ["tool", "server"],
-                ["tool", "server_name"],
-                ["tool", "serverName"],
-                ["toolCall", "server"],
-                ["toolCall", "server_name"],
-                ["toolCall", "serverName"],
-                ["request", "server"],
-                ["request", "server_name"],
-                ["request", "serverName"],
-                ["request", "mcp_server_name"],
-                ["request", "mcpServerName"],
-                ["request", "tool", "server"],
-                ["request", "tool", "server_name"],
-                ["request", "tool", "serverName"],
-                ["request", "toolCall", "server"],
-                ["request", "toolCall", "server_name"],
-                ["request", "toolCall", "serverName"],
-                ["request", "_meta", "connector_name"]
-            ]
-        )
-    }
-
-    private static func permissionRequestToolNameCandidates(input: [String: Any]) -> [String] {
-        let values = collectPermissionRequestStrings(
-            from: input,
-            paths: [
-                ["tool_name"],
-                ["toolName"],
-                ["name"],
-                ["tool", "tool_name"],
-                ["tool", "toolName"],
-                ["tool", "name"],
-                ["toolCall", "tool_name"],
-                ["toolCall", "toolName"],
-                ["toolCall", "name"],
-                ["toolCall", "title"],
-                ["request", "tool_name"],
-                ["request", "toolName"],
-                ["request", "name"],
-                ["request", "tool", "tool_name"],
-                ["request", "tool", "toolName"],
-                ["request", "tool", "name"],
-                ["request", "toolCall", "tool_name"],
-                ["request", "toolCall", "toolName"],
-                ["request", "toolCall", "name"],
-                ["request", "toolCall", "title"],
-                ["request", "_meta", "tool_title"]
-            ]
-        )
-
-        // `permission_suggestions` describe proposed permission updates, not the invocation being
-        // approved, so they are intentionally not tool-name candidates.
-
-        var seen = Set<String>()
-        return values.filter { seen.insert($0).inserted }
-    }
-
-    private static func collectPermissionRequestStrings(
-        from input: [String: Any],
-        paths: [[String]]
-    ) -> [String] {
-        var values: [String] = []
-        for path in paths {
-            guard let value = permissionRequestValue(at: path, in: input),
-                  let stringValue = trimmedPermissionRequestString(value)
-            else {
-                continue
-            }
-            values.append(stringValue)
-        }
-        return values
-    }
-
-    private static func permissionRequestValue(at path: [String], in input: [String: Any]) -> Any? {
-        var current: Any = input
-        for key in path {
-            guard let dictionary = current as? [String: Any],
-                  let next = dictionary[key]
-            else {
-                return nil
-            }
-            current = next
-        }
-        return current
-    }
-
-    private static func trimmedPermissionRequestString(_ value: Any?) -> String? {
-        guard let stringValue = value as? String else { return nil }
-        let trimmed = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        RepoPromptPermissionAutoApproval.repoPromptPermissionContainsServerPrefixedToolName(in: requestPayload)
     }
 
     // MARK: – Installers -------------------------------------------------------

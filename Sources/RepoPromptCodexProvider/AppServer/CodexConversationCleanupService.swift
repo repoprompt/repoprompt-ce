@@ -1,20 +1,21 @@
 import Foundation
+import RepoPromptDomainRuntime
 
-struct CodexConversationCleanupService {
-    typealias RequestExecutor = @Sendable (
+package struct CodexConversationCleanupService {
+    package typealias RequestExecutor = @Sendable (
         _ method: String,
         _ params: [String: Any]?,
         _ timeout: TimeInterval?
     ) async throws -> [String: Any]
 
-    static let conversationSummaryMethod = "getConversationSummary"
-    static let archiveThreadMethod = "thread/archive"
-    static let deleteThreadMethod = "thread/delete"
+    package static let conversationSummaryMethod = "getConversationSummary"
+    package static let archiveThreadMethod = "thread/archive"
+    package static let deleteThreadMethod = "thread/delete"
 
-    let requestExecutor: RequestExecutor
-    let timeout: TimeInterval?
+    package let requestExecutor: RequestExecutor
+    package let timeout: TimeInterval?
 
-    init(
+    package init(
         requestExecutor: @escaping RequestExecutor,
         timeout: TimeInterval? = nil
     ) {
@@ -22,7 +23,7 @@ struct CodexConversationCleanupService {
         self.timeout = timeout
     }
 
-    func cleanup(
+    package func cleanup(
         _ handle: ProviderConversationCleanupHandle,
         action: ProviderConversationCleanupAction
     ) async -> ProviderConversationCleanupOutcome {
@@ -77,7 +78,7 @@ struct CodexConversationCleanupService {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    static func threadID(fromConversationSummaryResponse response: [String: Any]) -> String? {
+    package static func threadID(fromConversationSummaryResponse response: [String: Any]) -> String? {
         if let direct = firstString(
             in: response,
             keys: ["conversationId", "conversationID", "threadId", "threadID", "id"]

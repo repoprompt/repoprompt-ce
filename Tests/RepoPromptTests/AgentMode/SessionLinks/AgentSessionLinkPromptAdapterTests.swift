@@ -6135,7 +6135,7 @@ final class MonitorCodexDispatchRecorder: @unchecked Sendable {
     }
 }
 
-final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
+final class MonitorFakeCodexController: CodexSessionControllerPassiveStubDefaults, CodexRoutingCleanupRetaining, @unchecked Sendable {
     func emit(_ event: CodexNativeSessionController.Event) {
         continuation.yield(event)
     }

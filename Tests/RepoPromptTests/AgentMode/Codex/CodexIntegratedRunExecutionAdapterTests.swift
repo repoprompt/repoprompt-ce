@@ -346,7 +346,7 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
             let policy = try await controller.test_computerUseApprovalPolicy()
             XCTAssertEqual(policy.0, expected)
             XCTAssertEqual(policy.1, expected == .onRequest ? .user : .autoReview)
-            XCTAssertEqual(options.sandboxModeProvider(), .readOnly)
+            XCTAssertEqual(options.host.sandboxMode(), .readOnly)
             await controller.shutdown()
         }
     }

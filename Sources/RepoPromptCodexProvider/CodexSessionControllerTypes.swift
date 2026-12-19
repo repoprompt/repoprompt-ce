@@ -1,4 +1,37 @@
 import Foundation
+import RepoPromptAIContracts
+
+// swiftformat:disable:next redundantSendable
+package struct CodexAgentPermissionSnapshot: Equatable, Sendable {
+    package let bashToolEnabled: Bool
+    package let searchToolEnabled: Bool
+    package let approvalPolicy: CodexApprovalPolicy
+    package let sandboxMode: CodexSandboxMode
+    package let approvalReviewer: CodexApprovalReviewer
+    package let enabledMCPServerNames: Set<String>
+
+    package init(
+        bashToolEnabled: Bool,
+        searchToolEnabled: Bool,
+        approvalPolicy: CodexApprovalPolicy,
+        sandboxMode: CodexSandboxMode,
+        approvalReviewer: CodexApprovalReviewer,
+        enabledMCPServerNames: Set<String>
+    ) {
+        self.bashToolEnabled = bashToolEnabled
+        self.searchToolEnabled = searchToolEnabled
+        self.approvalPolicy = approvalPolicy
+        self.sandboxMode = sandboxMode
+        self.approvalReviewer = approvalReviewer
+        self.enabledMCPServerNames = enabledMCPServerNames
+    }
+}
+
+package typealias CodexRequestPermissions = (
+    approvalPolicy: CodexApprovalPolicy,
+    sandboxMode: CodexSandboxMode,
+    approvalReviewer: CodexApprovalReviewer
+)
 
 package struct CodexCommandExecutionRunningUpdate {
     package let invocationID: UUID?

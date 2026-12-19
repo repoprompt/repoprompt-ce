@@ -749,13 +749,4 @@ package extension AgentPermissionsRequest {
     var title: String {
         "Permissions Approval"
     }
-
-    var permissionsObject: [String: Any] {
-        guard let data = permissionsJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return [:]
-        }
-        return object
-    }
 }
