@@ -1,4 +1,5 @@
 import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 
 // Compatibility typealiases keeping RepoPromptApp call sites source-compatible
 // while core models, transcript services, session core, routing/decisions, and pure runtime/link primitives live in RepoPromptAgentRuntime.
@@ -254,7 +255,7 @@ typealias AgentToolCardRenderStatus = RepoPromptAgentRuntime.AgentToolCardRender
 typealias AgentToolCardRenderSummary = RepoPromptAgentRuntime.AgentToolCardRenderSummary
 typealias AgentToolCardRenderSummaryBuilder = RepoPromptAgentRuntime.AgentToolCardRenderSummaryBuilder
 typealias AgentToolCorrelationScanResult = RepoPromptAgentRuntime.AgentToolCorrelationScanResult
-typealias AgentToolNamePolicy = RepoPromptAgentRuntime.AgentToolNamePolicy
+typealias AgentToolNamePolicy = RepoPromptAIContracts.AgentToolNamePolicy
 typealias AgentToolResultPersistencePolicy = RepoPromptAgentRuntime.AgentToolResultPersistencePolicy
 typealias AgentToolResultProcessingContext = RepoPromptAgentRuntime.AgentToolResultProcessingContext
 typealias AgentToolResultProcessingMetrics = RepoPromptAgentRuntime.AgentToolResultProcessingMetrics

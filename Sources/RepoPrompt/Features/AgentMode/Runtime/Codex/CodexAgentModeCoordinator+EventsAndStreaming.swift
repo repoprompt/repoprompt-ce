@@ -1419,7 +1419,7 @@ extension CodexAgentModeCoordinator {
                 {
                     return index
                 }
-                if let idx = CodexNativeSessionController.matchingBashToolResultIndex(
+                if let idx = CodexCommandExecutionTranscriptProjector.matchingBashToolResultIndex(
                     in: session.items,
                     toolName: toolName,
                     invocationID: invocationID,

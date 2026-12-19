@@ -1,14 +1,66 @@
 import Foundation
-import OSLog
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
-import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-extension CodexNativeSessionController {
-    static func loadPersistedCommandSignals(fromRolloutPath path: String) -> PersistedCommandSignals {
+/// Stateless parser and payload helpers for persisted Codex rollout signals and command-execution state.
+package enum CodexRolloutSignals {
+    package static let maxRunningAggregatedOutputCharacters = 24000
+    package static let runningOutputTruncationMarker = "\n...(output truncated)...\n"
+
+    // swiftformat:disable:next redundantSendable
+    package struct PersistedCommandSignals: Equatable, Sendable {
+        package init() {}
+        package var runningProcessIDs: Set<String> = []
+        package var runningCallIDs: Set<String> = []
+        package var terminalProcessIDs: Set<String> = []
+        package var terminalCallIDs: Set<String> = []
+        package var outputByProcessID: [String: String] = [:]
+        package var outputByCallID: [String: String] = [:]
+        package var outstandingBlockingNativeToolNameByCallID: [String: String] = [:]
+    }
+
+    package static let blockingNativeToolNames: Set<String> = ["wait_agent"]
+
+    package static func commandExecutionRunningUpdate(
+        fromToolName toolName: String,
+        argsJSON: String?,
+        resultJSON: String?,
+        isError: Bool?
+    ) -> CodexCommandExecutionRunningUpdate? {
+        let normalizedToolName = normalizedExternalToolName(toolName)
+        if normalizedToolName == "write_stdin" {
+            guard let sessionID = writeStdinSessionID(from: argsJSON) else { return nil }
+            guard writeStdinResultIndicatesRunning(resultJSON: resultJSON, isError: isError) else { return nil }
+            return CodexCommandExecutionRunningUpdate(
+                invocationID: nil,
+                processID: "session:\(sessionID)",
+                appendedOutput: nil,
+                sealsAssistantBoundary: writeStdinIsPoll(argsJSON: argsJSON)
+            )
+        }
+
+        guard normalizedToolName == "bash" else { return nil }
+        if commandExecutionResultIndicatesRunning(raw: resultJSON) {
+            let processID = commandExecutionProcessID(from: resultJSON)
+            let appendedOutput = commandExecutionOutputText(from: resultJSON)
+            if processID != nil || appendedOutput?.isEmpty == false {
+                return CodexCommandExecutionRunningUpdate(
+                    invocationID: nil,
+                    processID: processID,
+                    appendedOutput: appendedOutput
+                )
+            }
+        }
+
+        guard let resultJSON, let parsed = parseExecCommandRunningOutput(raw: resultJSON) else { return nil }
+        return CodexCommandExecutionRunningUpdate(
+            invocationID: nil,
+            processID: parsed.processID,
+            appendedOutput: parsed.output
+        )
+    }
+
+    package static func loadPersistedCommandSignals(fromRolloutPath path: String) -> PersistedCommandSignals {
         guard let contents = CodexRolloutText.read(atPath: path), !contents.isEmpty else {
             return PersistedCommandSignals()
         }
@@ -403,14 +455,14 @@ extension CodexNativeSessionController {
         return signals
     }
 
-    static func persistedOutstandingBlockingNativeToolCallNames(
+    package static func persistedOutstandingBlockingNativeToolCallNames(
         fromRolloutPath path: String
     ) -> [String] {
         let signals = loadPersistedCommandSignals(fromRolloutPath: path)
         return Array(Set(signals.outstandingBlockingNativeToolNameByCallID.values)).sorted()
     }
 
-    static func appendPersistedCommandOutput(
+    package static func appendPersistedCommandOutput(
         _ rawOutput: String,
         callID: String?,
         processID: String?,
@@ -432,7 +484,7 @@ extension CodexNativeSessionController {
         }
     }
 
-    static func mergePersistedCommandOutput(existing: String?, appended: String) -> String {
+    package static func mergePersistedCommandOutput(existing: String?, appended: String) -> String {
         let existingTrimmed = existing?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if existingTrimmed.isEmpty {
             return cappedRunningOutput(appended)
@@ -445,7 +497,7 @@ extension CodexNativeSessionController {
         return cappedRunningOutput(merged)
     }
 
-    static func decodePersistedExecOutputChunk(_ chunk: String?) -> String? {
+    package static func decodePersistedExecOutputChunk(_ chunk: String?) -> String? {
         guard let chunk, !chunk.isEmpty else { return nil }
         guard let data = Data(base64Encoded: chunk),
               let decoded = String(data: data, encoding: .utf8),
@@ -456,7 +508,7 @@ extension CodexNativeSessionController {
         return decoded
     }
 
-    static func mcpToolResultIsError(_ value: Any?) -> Bool? {
+    package static func mcpToolResultIsError(_ value: Any?) -> Bool? {
         guard let result = value as? [String: Any] else { return nil }
         if result["Err"] != nil {
             return true
@@ -467,7 +519,7 @@ extension CodexNativeSessionController {
         return nil
     }
 
-    static func textFromMCPToolResult(_ value: Any?) -> String? {
+    package static func textFromMCPToolResult(_ value: Any?) -> String? {
         guard let result = value as? [String: Any],
               let ok = result["Ok"] as? [String: Any]
         else {
@@ -490,7 +542,7 @@ extension CodexNativeSessionController {
         return nil
     }
 
-    static func parseExecCommandRunningOutput(raw: String) -> (processID: String, output: String?)? {
+    package static func parseExecCommandRunningOutput(raw: String) -> (processID: String, output: String?)? {
         let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         guard let processRange = normalized.range(of: #"Process running with session ID\s+([0-9]+)"#, options: .regularExpression) else {
             return nil
@@ -512,12 +564,12 @@ extension CodexNativeSessionController {
         return (processID, outputText)
     }
 
-    static func commandExecutionOutputText(from raw: String?) -> String? {
+    package static func commandExecutionOutputText(from raw: String?) -> String? {
         guard let object = jsonObject(from: raw) else { return nil }
         return CommandExecutionPayloadHelper.outputText(from: object)
     }
 
-    static func mergeCommandExecutionCompletionPayload(
+    package static func mergeCommandExecutionCompletionPayload(
         existing: String?,
         incoming: String,
         argsJSON: String?
@@ -569,7 +621,7 @@ extension CodexNativeSessionController {
         return CommandExecutionPayloadHelper.encodeJSONObject(incomingObject) ?? incoming
     }
 
-    static func commandFromCommandPayload(_ value: Any?) -> String? {
+    package static func commandFromCommandPayload(_ value: Any?) -> String? {
         if let object = value as? [String: Any] {
             for key in ["command", "cmd", "input", "text", "value", "argv", "args"] {
                 if let command = commandFromCommandPayload(object[key]), !command.isEmpty {
@@ -638,7 +690,7 @@ extension CodexNativeSessionController {
         return nil
     }
 
-    static func sanitizedCommandExecutionResultJSON(_ raw: String) -> String {
+    package static func sanitizedCommandExecutionResultJSON(_ raw: String) -> String {
         guard var object = jsonObject(from: raw) else {
             return sanitizeCommandOutput(raw)
         }
@@ -650,11 +702,11 @@ extension CodexNativeSessionController {
         return json
     }
 
-    static func sanitizeCommandOutput(_ raw: String) -> String {
+    package static func sanitizeCommandOutput(_ raw: String) -> String {
         CommandExecutionOutputSanitizer.sanitize(raw)
     }
 
-    static let commandExecutionOutputKeys: [String] = [
+    package static let commandExecutionOutputKeys: [String] = [
         "formattedOutput",
         "formatted_output",
         "aggregatedOutput",
@@ -674,16 +726,16 @@ extension CodexNativeSessionController {
         "logs"
     ]
 
-    static let commandExecutionRunningStatusWords: Set<String> = [
+    package static let commandExecutionRunningStatusWords: Set<String> = [
         "running", "in_progress", "inprogress", "in-progress", "pending"
     ]
-    static let commandExecutionTerminalStatusWords: Set<String> = [
+    package static let commandExecutionTerminalStatusWords: Set<String> = [
         "completed", "complete", "success", "succeeded", "ok", "failed", "failure", "error",
         "cancelled", "canceled", "terminated", "stopped", "done", "exited", "finished",
         "timeout", "timed_out", "killed"
     ]
 
-    static func commandExecutionResultIndicatesRunning(raw: String?) -> Bool {
+    package static func commandExecutionResultIndicatesRunning(raw: String?) -> Bool {
         guard let object = jsonObject(from: raw) else { return false }
         guard commandExecutionObjectIsCommandLike(object) else { return false }
 
@@ -708,7 +760,7 @@ extension CodexNativeSessionController {
         return false
     }
 
-    static func shouldPatchCommandExecutionRunningPayload(
+    package static func shouldPatchCommandExecutionRunningPayload(
         raw: String?,
         processID: String?,
         appendOutput: String?
@@ -747,7 +799,7 @@ extension CodexNativeSessionController {
         return !commandExecutionRunningStatusWords.contains(statusWord)
     }
 
-    static func commandExecutionResultIndicatesTerminal(raw: String?) -> Bool {
+    package static func commandExecutionResultIndicatesTerminal(raw: String?) -> Bool {
         guard let object = jsonObject(from: raw) else { return false }
         let exitCode = commandExecutionExitCode(from: object)
         let processID = commandExecutionProcessID(from: raw)
@@ -780,44 +832,40 @@ extension CodexNativeSessionController {
         return false
     }
 
-    static func commandExecutionObjectIsCommandLike(_ object: [String: Any]) -> Bool {
+    package static func commandExecutionObjectIsCommandLike(_ object: [String: Any]) -> Bool {
         let type = dictString(object, key: "type")?.lowercased() ?? ""
         return type.contains("command")
     }
 
-    static func commandExecutionExitCode(from object: [String: Any]) -> Int? {
+    package static func commandExecutionExitCode(from object: [String: Any]) -> Int? {
         dictInt(object, key: "exitCode")
             ?? dictInt(object, key: "exit_code")
             ?? dictInt(object, key: "code")
     }
 
-    static func commandExecutionStatusWord(from object: [String: Any]) -> String? {
+    package static func commandExecutionStatusWord(from object: [String: Any]) -> String? {
         dictString(object, key: "status")?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
 
-    static func jsonObject(from raw: String?) -> [String: Any]? {
+    package static func jsonObject(from raw: String?) -> [String: Any]? {
         JSONDictionaryHelpers.object(from: raw)
     }
 
-    static func dictString(_ object: [String: Any], key: String) -> String? {
+    package static func dictString(_ object: [String: Any], key: String) -> String? {
         JSONDictionaryHelpers.string(object, key: key)
     }
 
-    static func dictBool(_ object: [String: Any], key: String) -> Bool? {
+    package static func dictBool(_ object: [String: Any], key: String) -> Bool? {
         JSONDictionaryHelpers.bool(object, key: key)
     }
 
-    static func dictInt(_ object: [String: Any], key: String) -> Int? {
+    package static func dictInt(_ object: [String: Any], key: String) -> Int? {
         JSONDictionaryHelpers.int(object, key: key)
     }
 
-    func invocationID(from rawItemID: String?) -> UUID? {
-        Self.stableInvocationID(from: rawItemID)
-    }
-
-    static func stableInvocationID(from rawItemID: String?) -> UUID? {
+    package static func stableInvocationID(from rawItemID: String?) -> UUID? {
         guard let raw = rawItemID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
@@ -855,11 +903,7 @@ extension CodexNativeSessionController {
         ))
     }
 
-    func toolItemCandidates(from params: [String: Any]) -> [[String: Any]] {
-        Self.toolItemCandidates(fromParams: params)
-    }
-
-    static func toolItemCandidates(fromParams params: [String: Any]) -> [[String: Any]] {
+    package static func toolItemCandidates(fromParams params: [String: Any]) -> [[String: Any]] {
         var candidates: [[String: Any]] = []
         if let item = params["item"] as? [String: Any] {
             candidates.append(item)
@@ -886,10 +930,244 @@ extension CodexNativeSessionController {
         return candidates
     }
 
-    func normalizedTypeString(from candidate: [String: Any]) -> String {
-        let raw = stringValue(from: candidate, keys: ["type", "itemType", "item_type"]) ?? ""
-        return raw
+    package static func normalizedExternalToolName(_ raw: String?) -> String? {
+        guard let acceptedName = AgentToolNamePolicy.accepted(raw) else { return nil }
+        let trimmed = acceptedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowered = trimmed.lowercased()
+        let suffix = lowered.split(separator: ".").last.map(String.init) ?? lowered
+        if suffix == "local_shell" || suffix == "shell" || suffix == "unified_exec" || suffix == "exec_command" || suffix == "run_shell_command" {
+            return "bash"
+        }
+        if suffix == "filechange" || suffix == "file_change" {
+            return "apply_patch"
+        }
+        return suffix
+    }
+
+    package static func writeStdinSessionID(from argsJSON: String?) -> String? {
+        guard let object = jsonObject(from: argsJSON) else { return nil }
+        for key in ["session_id", "sessionId", "sessionID"] {
+            if let string = dictString(object, key: key), !string.isEmpty {
+                return string
+            }
+            if let number = object[key] as? NSNumber {
+                return number.stringValue
+            }
+        }
+        return nil
+    }
+
+    package static func writeStdinIsPoll(argsJSON: String?) -> Bool {
+        guard let object = jsonObject(from: argsJSON) else { return false }
+        if let chars = dictString(object, key: "chars") {
+            return chars.isEmpty
+        }
+        return false
+    }
+
+    package static func writeStdinResultIndicatesRunning(
+        resultJSON: String?,
+        isError: Bool?
+    ) -> Bool {
+        guard isError != true else { return false }
+        guard let object = writeStdinResultObject(from: resultJSON) else { return false }
+        if commandExecutionExitCode(from: object) != nil {
+            return false
+        }
+        if let error = dictString(object, key: "error")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !error.isEmpty
+        {
+            return false
+        }
+        if let status = dictString(object, key: "status")?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        {
+            if commandExecutionRunningStatusWords.contains(status) {
+                return true
+            }
+            if commandExecutionTerminalStatusWords.contains(status) {
+                return false
+            }
+        }
+        return false
+    }
+
+    package static func writeStdinResultObject(from raw: String?) -> [String: Any]? {
+        guard let object = jsonObject(from: raw) else { return nil }
+        if object["Ok"] != nil || object["Err"] != nil {
+            if let extracted = textFromMCPToolResult(object),
+               let extractedObject = jsonObject(from: extracted)
+            {
+                return extractedObject
+            }
+        }
+        return object
+    }
+
+    package static func commandExecutionProcessID(from raw: String?) -> String? {
+        guard let object = jsonObject(from: raw) else { return nil }
+        for key in ["processId", "process_id"] {
+            if let value = dictString(object, key: key), !value.isEmpty {
+                return value
+            }
+            if let number = object[key] as? NSNumber {
+                return number.stringValue
+            }
+        }
+        return nil
+    }
+
+    package static func canonicalCommandProcessIDs(for rawProcessID: String?) -> [String] {
+        guard let rawProcessID = rawProcessID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawProcessID.isEmpty
+        else {
+            return []
+        }
+        let lowercased = rawProcessID.lowercased()
+        if lowercased.hasPrefix("session:") {
+            let bare = String(rawProcessID.dropFirst("session:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if bare.isEmpty {
+                return [rawProcessID]
+            }
+            if bare == rawProcessID {
+                return [rawProcessID]
+            }
+            return [rawProcessID, bare]
+        }
+        return [rawProcessID, "session:\(rawProcessID)"]
+    }
+
+    package static func commandExecutionCallID(from raw: String?) -> String? {
+        guard let object = jsonObject(from: raw) else { return nil }
+        for key in ["id", "callId", "call_id"] {
+            if let value = dictString(object, key: key), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    package enum CommandExecutionPayloadHelper {
+        package static func object(from raw: String?) -> [String: Any] {
+            CodexRolloutSignals.jsonObject(from: raw) ?? [:]
+        }
+
+        package static func seedAggregatedOutputIfNeeded(object: inout [String: Any], raw: String?) {
+            guard object.isEmpty,
+                  let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { return }
+            let sanitizedRaw = CodexRolloutSignals.sanitizeCommandOutput(raw)
+            guard !sanitizedRaw.isEmpty else { return }
+            object["aggregatedOutput"] = sanitizedRaw
+        }
+
+        package static func markRunning(object: inout [String: Any], processID: String?) {
+            object["type"] = (CodexRolloutSignals.dictString(object, key: "type")?.isEmpty == false)
+                ? object["type"]
+                : "commandExecution"
+            object["status"] = "running"
+            object.removeValue(forKey: "exitCode")
+            object.removeValue(forKey: "exit_code")
+            object.removeValue(forKey: "code")
+
+            let existingProcessID =
+                CodexRolloutSignals.dictString(object, key: "processId")
+                    ?? CodexRolloutSignals.dictString(object, key: "process_id")
+            if let processID, !processID.isEmpty {
+                object["processId"] = processID
+            } else if let existingProcessID, !existingProcessID.isEmpty {
+                object["processId"] = existingProcessID
+            }
+            object.removeValue(forKey: "process_id")
+        }
+
+        package static func mergeAggregatedOutput(object: inout [String: Any], appendOutput: String?) {
+            var aggregatedOutput =
+                CodexRolloutSignals.dictString(object, key: "aggregatedOutput")
+                    ?? CodexRolloutSignals.dictString(object, key: "aggregated_output")
+                    ?? outputText(from: object)
+                    ?? ""
+            // Avoid re-sanitizing the full accumulated transcript on every delta append.
+            // Sanitize existing output only when it still contains control/escape markers.
+            if !aggregatedOutput.isEmpty, containsControlOrEscapeMarkers(aggregatedOutput) {
+                aggregatedOutput = CodexRolloutSignals.sanitizeCommandOutput(aggregatedOutput)
+            }
+            if let appendOutput, !appendOutput.isEmpty {
+                let sanitizedAppend = CodexRolloutSignals.sanitizeCommandOutput(appendOutput)
+                if !sanitizedAppend.isEmpty {
+                    aggregatedOutput += sanitizedAppend
+                }
+            }
+            if !aggregatedOutput.isEmpty {
+                object["aggregatedOutput"] = CodexRolloutSignals.cappedRunningOutput(aggregatedOutput)
+            }
+            object.removeValue(forKey: "aggregated_output")
+        }
+
+        package static func outputText(from object: [String: Any]) -> String? {
+            for key in CodexRolloutSignals.commandExecutionOutputKeys {
+                if let value = CodexRolloutSignals.dictString(object, key: key) {
+                    let sanitized = CodexRolloutSignals.sanitizeCommandOutput(value)
+                    let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return sanitized
+                    }
+                }
+            }
+            return nil
+        }
+
+        package static func sanitizeOutputFields(in object: inout [String: Any]) -> Bool {
+            var didChange = false
+            for key in CodexRolloutSignals.commandExecutionOutputKeys {
+                guard let value = CodexRolloutSignals.dictString(object, key: key) else { continue }
+                let sanitized = CodexRolloutSignals.sanitizeCommandOutput(value)
+                guard sanitized != value else { continue }
+                object[key] = sanitized
+                didChange = true
+            }
+            return didChange
+        }
+
+        package static func encodeJSONObject(_ object: [String: Any]) -> String? {
+            guard JSONSerialization.isValidJSONObject(object),
+                  let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+                  let json = String(data: data, encoding: .utf8)
+            else {
+                return nil
+            }
+            return json
+        }
+
+        private static func containsControlOrEscapeMarkers(_ text: String) -> Bool {
+            text.contains("\u{001B}")
+                || text.contains("\u{009B}")
+                || text.contains("\u{0008}")
+                || text.contains("\r")
+        }
+    }
+
+    package static func withCommandExecutionRunningStatus(
+        raw: String?,
+        processID: String?,
+        appendOutput: String?
+    ) -> String {
+        var object = CommandExecutionPayloadHelper.object(from: raw)
+        CommandExecutionPayloadHelper.seedAggregatedOutputIfNeeded(object: &object, raw: raw)
+        CommandExecutionPayloadHelper.markRunning(object: &object, processID: processID)
+        CommandExecutionPayloadHelper.mergeAggregatedOutput(object: &object, appendOutput: appendOutput)
+        return CommandExecutionPayloadHelper.encodeJSONObject(object)
+            ?? (raw ?? "{\"type\":\"commandExecution\",\"status\":\"running\"}")
+    }
+
+    package static func cappedRunningOutput(_ raw: String) -> String {
+        guard raw.count > maxRunningAggregatedOutputCharacters else { return raw }
+        let suffix = String(raw.suffix(maxRunningAggregatedOutputCharacters))
+        if suffix.hasPrefix(runningOutputTruncationMarker) {
+            return suffix
+        }
+        return runningOutputTruncationMarker + suffix
     }
 }

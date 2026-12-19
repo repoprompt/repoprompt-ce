@@ -291,7 +291,7 @@ extension CodexAgentModeCoordinator {
     ) {
         let observedAt = Date()
         if Self.normalizedExternalToolName(toolName) == "write_stdin",
-           let runningUpdate = CodexNativeSessionController.commandExecutionRunningUpdate(
+           let runningUpdate = CodexRolloutSignals.commandExecutionRunningUpdate(
                fromToolName: toolName,
                argsJSON: argsJSON,
                resultJSON: resultJSON,
@@ -381,7 +381,7 @@ extension CodexAgentModeCoordinator {
     private func applyCodexCommandExecutionRunningUpdate(
         _ runningUpdate: CodexNativeSessionController.CommandExecutionRunningUpdate,
         session: AgentTabSession,
-        runningItemIndex: inout CodexNativeSessionController.CommandExecutionRunningItemIndex?
+        runningItemIndex: inout CodexCommandExecutionTranscriptProjector.CommandExecutionRunningItemIndex?
     ) -> Bool {
         runningItemIndex = nil
         return applyLiveBashRunningUpdate(runningUpdate, session: session, observedAt: Date()).didChange
@@ -402,7 +402,7 @@ extension CodexAgentModeCoordinator {
             return
         }
         var reconciledItems = session.items
-        let didReconcile = CodexNativeSessionController.reconcilePersistedCommandExecutionStatuses(
+        let didReconcile = CodexCommandExecutionTranscriptProjector.reconcilePersistedCommandExecutionStatuses(
             in: &reconciledItems,
             rolloutPath: rolloutPath
         )

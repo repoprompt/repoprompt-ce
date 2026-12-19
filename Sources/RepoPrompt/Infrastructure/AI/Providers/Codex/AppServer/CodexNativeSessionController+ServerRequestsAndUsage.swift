@@ -125,7 +125,7 @@ extension CodexNativeSessionController {
         {
             return true
         }
-        for candidate in toolItemCandidates(fromParams: params) {
+        for candidate in CodexRolloutSignals.toolItemCandidates(fromParams: params) {
             if candidateLooksLikeCommandExecution(candidate) || candidateLooksLikeFileChange(candidate) {
                 return true
             }
@@ -144,7 +144,7 @@ extension CodexNativeSessionController {
                 || lowerMethod.contains("exec_command")
                 || lowerMethod.contains("filechange")
                 || lowerMethod.contains("file_change")
-        for candidate in toolItemCandidates(fromParams: params) {
+        for candidate in CodexRolloutSignals.toolItemCandidates(fromParams: params) {
             let candidateIsStreamingItem = methodIndicatesStreamingItem
                 || candidateLooksLikeCommandExecution(candidate)
                 || candidateLooksLikeFileChange(candidate)
@@ -190,7 +190,7 @@ extension CodexNativeSessionController {
             in: candidate,
             keys: ["name", "toolName", "tool_name", "functionName", "function_name", "callName", "call_name"]
         )
-        if normalizedExternalToolName(toolName) == "bash" {
+        if CodexRolloutSignals.normalizedExternalToolName(toolName) == "bash" {
             return true
         }
         return false
@@ -320,7 +320,7 @@ extension CodexNativeSessionController {
         }
 
         static func test_normalizedExternalToolName(_ raw: String?) -> String? {
-            normalizedExternalToolName(raw)
+            CodexRolloutSignals.normalizedExternalToolName(raw)
         }
 
         static func test_parseErrorNotification(from params: [String: Any]) -> ErrorNotification? {
@@ -368,11 +368,11 @@ extension CodexNativeSessionController {
         static func test_persistedOutstandingBlockingNativeToolCallNames(
             fromRolloutPath path: String
         ) -> [String] {
-            persistedOutstandingBlockingNativeToolCallNames(fromRolloutPath: path)
+            CodexRolloutSignals.persistedOutstandingBlockingNativeToolCallNames(fromRolloutPath: path)
         }
 
         static func test_toolItemCandidatesCount(from params: [String: Any]) -> Int {
-            toolItemCandidates(fromParams: params).count
+            CodexRolloutSignals.toolItemCandidates(fromParams: params).count
         }
 
         static func test_withCommandExecutionCompletedStatus(raw: String?) -> String {
@@ -384,7 +384,7 @@ extension CodexNativeSessionController {
         }
 
         static var test_maxRunningAggregatedOutputCharacters: Int {
-            maxRunningAggregatedOutputCharacters
+            CodexRolloutSignals.maxRunningAggregatedOutputCharacters
         }
 
         static func test_parseExecCommandEndEventResultJSON(params: [String: Any]) -> String? {

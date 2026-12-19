@@ -1011,8 +1011,8 @@ extension CodexNativeSessionController {
                         isError: isError,
                         mcpIdentity: mcpIdentity
                     ))
-                    if Self.normalizedExternalToolName(name) != "bash",
-                       let runningUpdate = Self.commandExecutionRunningUpdate(
+                    if CodexRolloutSignals.normalizedExternalToolName(name) != "bash",
+                       let runningUpdate = CodexRolloutSignals.commandExecutionRunningUpdate(
                            fromToolName: name,
                            argsJSON: argsJSON,
                            resultJSON: resultJSON,
