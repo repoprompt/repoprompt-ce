@@ -870,6 +870,8 @@ enum AgentSessionLinkACPServerScript {
     /// - `ACP_ADVERTISE_BEFORE_NEW_RESPONSE` (`1`): delivers the bootstrap advertisement before
     ///   the `session/new` response, while the controller's session identity is still unopened.
     /// - `ACP_CLOSE_STDIN_ON_NEW` (`1`): close the pipe before replying to `session/new`.
+    /// - `ACP_DROP_PROMPT_AFTER_PARTIAL_READ` (`1`): read unbuffered stdin and close fd 0 after
+    ///   receiving a partial (>= 16 KiB) newline-free frame, triggering a mid-write `EPIPE`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
     /// - `ACP_REPLY_TO_QUIET_TOKEN` (`1`): reply with the token only when the prompt invites it.
@@ -1215,6 +1217,21 @@ enum AgentSessionLinkACPServerScript {
                         while b"\n" in control_buf:
                             raw, control_buf = control_buf.split(b"\n", 1)
                             handle_control_line(raw.decode("utf-8", errors="replace"))
+        elif os.environ.get("ACP_DROP_PROMPT_AFTER_PARTIAL_READ") == "1":
+            import threading
+            stdin_fd = sys.stdin.fileno()
+            stdin_buf = b""
+            while True:
+                chunk = os.read(stdin_fd, 16384)
+                if not chunk:
+                    break
+                stdin_buf += chunk
+                while b"\n" in stdin_buf:
+                    raw, stdin_buf = stdin_buf.split(b"\n", 1)
+                    handle_rpc_line(raw.decode("utf-8", errors="replace"))
+                if len(stdin_buf) >= 16384:
+                    os.close(stdin_fd)
+                    threading.Event().wait()
         else:
             for line in sys.stdin:
                 handle_rpc_line(line)
