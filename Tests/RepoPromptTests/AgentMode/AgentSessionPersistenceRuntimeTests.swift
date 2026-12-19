@@ -761,7 +761,8 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             finishProvider: { _ in }, probe: { _, current in current() }
         ))
         let presenterID = UUID()
-        var destinationIsCurrent = true
+        @MainActor final class Destination { var isCurrent = true }
+        let destination = Destination()
         var resumedVisits = 0
         var reentrantVisits = 0
         let first = UUID(), second = UUID()
@@ -779,13 +780,13 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
             XCTAssertTrue(f.store.retainedDrains.isEmpty)
             resumedVisits += 1
         }
-        drain.deferVisit(presenterID: UUID(), isDestinationCurrent: { destinationIsCurrent }) {
+        drain.deferVisit(presenterID: UUID(), isDestinationCurrent: { destination.isCurrent }) {
             XCTFail("The destination was superseded during recovery")
         }
         drain.attemptRecovery()
         guard case .retained = await drain.wait(until: .now.advanced(by: .seconds(5))) else { return XCTFail("Failed real save must retain recovery") }
         XCTAssertEqual(resumedVisits, 0)
-        destinationIsCurrent = false
+        destination.isCurrent = false
         XCTAssertEqual(writes, 2)
         let status = try XCTUnwrap(drain.sessionOutcomes[f.session.tabID])
         XCTAssertEqual(status.membership, membership)

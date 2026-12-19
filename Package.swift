@@ -303,7 +303,7 @@ let package = Package(
                 "RepoPromptVCS"
             ],
             path: "Sources/RepoPromptAgentRuntime",
-            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+            swiftSettings: swift6LanguageMode + [.define("DEBUG", .when(configuration: .debug))]
         ),
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
@@ -320,7 +320,8 @@ let package = Package(
                 "RepoPromptShared",
                 "RepoPromptVCS"
             ],
-            path: "Tests/RepoPromptAgentRuntimeTests"
+            path: "Tests/RepoPromptAgentRuntimeTests",
+            swiftSettings: swift6LanguageMode
         ),
         .target(
             name: "RepoPromptDomainRuntime",

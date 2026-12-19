@@ -604,11 +604,11 @@ package final class AgentRunTerminalCommitBarrier {
         guard let teardown else { return nil }
         let task = Task { @MainActor [weak self] in
             #if DEBUG
-                perfRecorder.increment("run.terminal.teardown.started", tabID: tabID)
+                self?.perfRecorder.increment("run.terminal.teardown.started", tabID: tabID)
             #endif
             await teardown()
             #if DEBUG
-                perfRecorder.increment("run.terminal.teardown.completed", tabID: tabID)
+                self?.perfRecorder.increment("run.terminal.teardown.completed", tabID: tabID)
             #endif
             self?.terminalTeardownTasks[ownership] = nil
         }

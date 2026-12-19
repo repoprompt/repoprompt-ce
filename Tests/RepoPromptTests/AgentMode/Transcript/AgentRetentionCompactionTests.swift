@@ -2143,13 +2143,14 @@ import RepoPromptAgentRuntime
                 let delayedSessionID = runSeedIDs[1]
                 let saveDelayEntered = TestReleaseFence(name: "m10d-s3-save-delay-\(run)")
                 let saveDelayClock = ContinuousClock()
-                var delayArmed = false
+                @MainActor final class SaveDelay { var armed = false }
+                let saveDelay = SaveDelay()
                 var saveReleaseDeadline: ContinuousClock.Instant?
                 var sessionsSavedBeforeDeadline: Set<UUID> = []
                 if exerciseLifetimeAndDelay {
                     let workspace = harness.workspace
                     harness.viewModel.test_setAgentSessionSaver { sessionPayload, _, _ in
-                        let isArmed = delayArmed
+                        let isArmed = saveDelay.armed
                         if isArmed, sessionPayload.id == delayedSessionID {
                             if saveReleaseDeadline == nil {
                                 saveReleaseDeadline = saveDelayClock.now.advanced(by: .seconds(1))
@@ -2316,7 +2317,7 @@ import RepoPromptAgentRuntime
                 harness.viewModel.prepareQuietTranscriptDisplay()
 
                 if exerciseLifetimeAndDelay {
-                    delayArmed = true
+                    saveDelay.armed = true
                     let delayedSaveTask = Task { @MainActor in
                         await harness.viewModel.persistenceRuntime.flushSaveRequired(
                             for: harness.tabIDs[1],

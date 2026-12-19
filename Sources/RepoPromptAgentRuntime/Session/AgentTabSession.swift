@@ -714,6 +714,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
         }
         didSet {
+            oversightSnoozeDeadlineTask = oversight.snoozeDeadlineTask
+            oversightPeriodicDeadlineTask = oversight.periodicDeadlineTask
             if let retired = oldValue.overseerActivation, retired != oversight.overseerActivation {
                 onOverseerActivationRetired?(self, retired)
             }
@@ -724,6 +726,11 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             }
         }
     }
+
+    // Nonisolated deinit can cancel these Sendable handles without reading the
+    // actor-bound observation state. Only oversight.didSet updates them.
+    private var oversightSnoozeDeadlineTask: Task<Void, Never>?
+    private var oversightPeriodicDeadlineTask: Task<Void, Never>?
 
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
@@ -1928,8 +1935,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
 
     deinit {
         applyEditsApprovalSubscriptionTask?.cancel()
-        oversight.snoozeDeadlineTask?.cancel()
-        oversight.periodicDeadlineTask?.cancel()
+        oversightSnoozeDeadlineTask?.cancel()
+        oversightPeriodicDeadlineTask?.cancel()
     }
 
     /// Cancels all ephemeral runtime tasks and clears transient state on this

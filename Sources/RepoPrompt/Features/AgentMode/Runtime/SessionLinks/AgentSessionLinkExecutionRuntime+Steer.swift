@@ -43,7 +43,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         @MainActor
-        func requiring(_ routeIsCurrent: @escaping @MainActor () -> Bool) -> Self {
+        func requiring(_ routeIsCurrent: @escaping AgentDispatchCondition) -> Self {
             Self(
                 workspaceID: workspaceID,
                 resourcesAreCurrent: { resourcesAreCurrent() && routeIsCurrent() },

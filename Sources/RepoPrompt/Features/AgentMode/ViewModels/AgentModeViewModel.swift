@@ -760,12 +760,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         var test_beforeACPToolIdleWait: (@MainActor () async throws -> Void)?
-        var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)? {
+        var test_beforeScheduledACPFollowUpStart: (@MainActor @Sendable () async -> Void)? {
             get { runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart }
             set { runtimeSessionStore.continuation.test_beforeScheduledACPFollowUpStart = newValue }
         }
 
-        var test_didFinishScheduledACPFollowUpStart: (@MainActor () -> Void)? {
+        var test_didFinishScheduledACPFollowUpStart: (@MainActor @Sendable () -> Void)? {
             get { runtimeSessionStore.continuation.test_didFinishScheduledACPFollowUpStart }
             set { runtimeSessionStore.continuation.test_didFinishScheduledACPFollowUpStart = newValue }
         }
@@ -1038,11 +1038,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var activeSessionIndexRefreshHasPublishedFullBatch = false
     typealias AgentSessionPersistenceFailure = RepoPromptAgentRuntime.AgentSessionPersistenceFailure
 
-    typealias AgentSessionSaver = @MainActor (
-        _ session: AgentSession,
-        _ workspace: any AgentSessionWorkspaceTarget,
-        _ canonicalItemCount: Int
-    ) async throws -> URL
+    typealias AgentSessionSaver = AgentSessionPayloadWriter.Saver
     typealias AgentSessionsDeleter = @MainActor (_ tabID: UUID, _ workspace: WorkspaceModel) async throws -> Void
     typealias AgentSessionsBatchDeleter = @MainActor (
         _ tabIDs: Set<UUID>,
@@ -1274,7 +1270,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// bindings are revalidated and installed on the destination.
         var test_beforeHandoffDestinationWorktreeInstall: (@MainActor () async -> Void)?
         var test_afterFreshForegroundSessionCreation: (@MainActor (AgentSessionCreationHandle) async -> Void)?
-        var test_afterConfiguredCreationAcknowledgement: (@MainActor (AgentSessionCreationHandle) async -> Void)? {
+        var test_afterConfiguredCreationAcknowledgement: (@MainActor @Sendable (AgentSessionCreationHandle) async -> Void)? {
             get { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement }
             set { runtimeSessionStore.persistence.test_afterConfiguredCreationAcknowledgement = newValue }
         }

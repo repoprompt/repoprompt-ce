@@ -22,7 +22,7 @@ extension AgentSessionHostDrainRuntime.Adapters {
     static func live(
         managedInput: AgentSessionHostDrainRuntime.EffectJoin?,
         selfCompact: AgentSessionHostDrainRuntime.EffectJoin?,
-        finishProvider: @escaping @MainActor (AgentTabSession) async throws -> Void
+        finishProvider: @escaping @MainActor @Sendable (AgentTabSession) async throws -> Void
     ) -> Self {
         .init(managedInput: managedInput, selfCompact: selfCompact, finishProvider: finishProvider, probe: { session, current in
             let claude = session.claudeController

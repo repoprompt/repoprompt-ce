@@ -2794,13 +2794,14 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "no active turn", data: nil))
         }
         defer { controller.steerHandler = nil }
-        var routeIsCurrent = true
+        @MainActor final class Route { var isCurrent = true }
+        let route = Route()
         if overlap == .expiredRoute {
             let sink = AgentSessionLinkManagedSteerSink()
             XCTAssertTrue(vm.submitNoncomposerSteer(
                 tabID: fixture.tabID, session: session, displayText: expired,
                 turn: .init(endpoint: snapshot.observerEndpoint, providerText: expired, sink: sink),
-                route: .codex, routeIsCurrent: { routeIsCurrent }
+                route: .codex, routeIsCurrent: { route.isCurrent }
             ))
             let outcome = await sink.awaitOutcome(timeoutSeconds: 5)
             XCTAssertEqual(outcome, .delivered(.queuedFollowUp))
@@ -2817,7 +2818,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
         XCTAssertEqual(receipt.deliveryState, .queuedFollowUp)
         XCTAssertEqual(session.codexFallbackQueue.count, overlap == .expiredRoute ? 2 : 1)
         let head = try XCTUnwrap(session.codexFallbackQueue.last)
-        routeIsCurrent = false
+        route.isCurrent = false
         XCTAssertEqual(head.optimisticUserItemID, receipt.targetItemID)
         XCTAssertEqual(head.blockingTurn?.turnID, "turn-1")
         if overlap == .idleRead {

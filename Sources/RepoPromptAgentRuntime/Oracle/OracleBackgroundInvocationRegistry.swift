@@ -588,14 +588,8 @@ package final class OracleBackgroundInvocationRegistry {
         discovery[owner.sessionKey, default: SessionDiscovery()].invocationIDs.insert(invocationID)
         state.liveInvocationIDs.insert(invocationID)
         // No inherited MCP task-local authority or request cancellation lifetime.
-        let worker = Task.detached { @MainActor in
-            defer { settled() }
-            do {
-                try await operation(job)
-                await self.finish(job, error: nil)
-            } catch {
-                await self.finish(job, error: error)
-            }
+        let worker = Task.detached {
+            await self.runWorker(job: job, settled: settled, operation: operation)
         }
         entry.task = worker
         job.handoff.install(worker)
@@ -643,11 +637,13 @@ package final class OracleBackgroundInvocationRegistry {
         // Synchronous binders can replace an already-settled owner on this actor turn.
         // Live workers remain fenced until their retained drain actually exits.
         state.drained = tasks.isEmpty
-        let drain = Task.detached { @MainActor in
+        let drain = Task.detached {
             for task in tasks {
                 await task.value
             }
-            state.drained = true
+            await MainActor.run {
+                state.drained = true
+            }
         }
         state.drain = drain
         return drain
@@ -679,18 +675,22 @@ package final class OracleBackgroundInvocationRegistry {
                 && (sessionID == nil || $0.binding.sessionID == sessionID)
         }
         let drains = selected.map { close($0) }
-        return Task.detached { @MainActor in for drain in drains {
-            await drain.value
-        } }
+        return Task.detached {
+            for drain in drains {
+                await drain.value
+            }
+        }
     }
 
     package func drainGroup(_ groupID: OracleGroupID) -> Task<Void, Never> {
         let selected = entries.values.filter { $0.reference?.groupID == groupID && $0.phase.isLive }
         selected.forEach { cancel($0) }
         let tasks = selected.compactMap(\.task)
-        return Task.detached { @MainActor in for task in tasks {
-            await task.value
-        } }
+        return Task.detached {
+            for task in tasks {
+                await task.value
+            }
+        }
     }
 
     package func beginShutdown() -> Task<Void, Never> {
@@ -868,11 +868,31 @@ package final class OracleBackgroundInvocationRegistry {
         if job.isCancellationRequested { scheduleCleanup(query) }
     }
 
+    private func runWorker(
+        job: Job,
+        settled: @MainActor @Sendable () -> Void,
+        operation: @MainActor @Sendable (Job) async throws -> Void
+    ) async {
+        defer { settled() }
+        do {
+            try await operation(job)
+            await finish(job, error: nil)
+        } catch {
+            await finish(job, error: error)
+        }
+    }
+
+    private func runQueryCleanup(_ query: Query) async {
+        if query.isCurrent(query.identity) {
+            await query.cancel(query.identity)
+        }
+    }
+
     private func scheduleCleanup(_ query: Query) {
         guard query.cleanup == nil else { return }
         query.producer?.cancel()
-        query.cleanup = Task.detached { @MainActor in
-            if query.isCurrent(query.identity) { await query.cancel(query.identity) }
+        query.cleanup = Task.detached {
+            await self.runQueryCleanup(query)
         }
     }
 
@@ -900,6 +920,13 @@ package final class OracleBackgroundInvocationRegistry {
         }
         if job.handoff.isCommitted { await entry.drainSaves?() }
         entry.drainSaves = nil
+        // Stop may have arrived while joining another lane or draining saves. It installs
+        // every cleanup in one actor turn. Keep the reservation until those tasks finish.
+        if job.isCancellationRequested {
+            for query in entry.queries.values {
+                await query.cleanup?.value
+            }
+        }
         entry.queries.removeAll()
         entry.task = nil
         job.handoff.releaseWorker()

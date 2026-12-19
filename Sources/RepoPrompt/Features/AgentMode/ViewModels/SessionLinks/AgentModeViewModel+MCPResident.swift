@@ -429,7 +429,7 @@ extension AgentModeViewModel {
         session: TabSession, endpoint: DomainAgentSessionLinkEndpointIdentity, displayText: String,
         frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
         externalInputMetadata: AgentExternalInputMetadata?,
-        targetIsCurrent: @escaping @MainActor () -> Bool
+        targetIsCurrent: @escaping AgentDispatchCondition
     ) async throws -> MCPInstructionDispatch {
         try Task.checkCancellation()
         let result = await submitResidentTask(
@@ -469,7 +469,7 @@ extension AgentModeViewModel {
         frame: String, workflow: AgentWorkflowDefinition?, attachments: [AgentFileAttachment],
         externalInputMetadata: AgentExternalInputMetadata?,
         originatingCommand: AgentSessionRuntimeStore.Command?,
-        targetIsCurrent: @escaping @MainActor () -> Bool
+        targetIsCurrent: @escaping AgentDispatchCondition
     ) async -> ResidentTaskOutcome {
         let busy = ResidentTaskOutcome.refused(.busy, .notSendable, legacy: Self.mcpResidentBusyError)
         guard !session.isAwaitingWorkspaceAdoption else { return busy }
@@ -507,7 +507,7 @@ extension AgentModeViewModel {
             }
             _ = attachmentRuntime
         }
-        let mapFence: (@MainActor () -> Bool)? = if originatingCommand != nil {
+        let mapFence: AgentDispatchCondition? = if originatingCommand != nil {
             { @MainActor [weak self, weak session] in
                 guard let self, let session else { return false }
                 // A first-turn launch installs its own hook gate even when there is no review.

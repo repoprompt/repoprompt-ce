@@ -89,7 +89,7 @@ extension AgentSessionLinkExecutionRuntime {
         session: TabSession,
         revision: AgentRunTerminalCommitRevision,
         publication: AgentRunTerminalPublicationResult,
-        teardownSettled: @escaping @MainActor () -> Bool
+        teardownSettled: @escaping AgentDispatchCondition
     ) {
         let overflowOrigin = admitClaudeOverflowCompaction(session: session, revision: revision, publication: publication)
         if session.selfCompactState.active?.phase == .scheduled {
@@ -303,7 +303,7 @@ extension AgentSessionLinkExecutionRuntime {
               target.route == .existingAgentSession,
               target.expectedSourceAgentSessionID == owner.sessionID
         else { return false }
-        let ownerIsCurrent: @MainActor () -> Bool = { [weak self, weak session] in
+        let ownerIsCurrent: AgentDispatchCondition = { [weak self, weak session] in
             guard let self, let session else { return false }
             return agentSelfCompactOwnerIsCurrent(owner, session: session)
         }

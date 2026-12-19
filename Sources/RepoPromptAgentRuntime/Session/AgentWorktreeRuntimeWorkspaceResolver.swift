@@ -3,9 +3,10 @@ import RepoPromptDomainRuntime
 import RepoPromptVCS
 
 package enum AgentWorktreeRuntimeWorkspaceResolver {
-    package struct Dependencies {
-        package let directoryExists: (String) -> Bool
-        package let resolveIdentity: (String) -> GitWorktreeIdentitySnapshot?
+    // swiftformat:disable:next redundantSendable
+    package struct Dependencies: Sendable {
+        package let directoryExists: @Sendable (String) -> Bool
+        package let resolveIdentity: @Sendable (String) -> GitWorktreeIdentitySnapshot?
 
         package static let live = Dependencies(
             directoryExists: { path in
@@ -19,8 +20,8 @@ package enum AgentWorktreeRuntimeWorkspaceResolver {
         )
 
         package init(
-            directoryExists: @escaping (String) -> Bool,
-            resolveIdentity: @escaping (String) -> GitWorktreeIdentitySnapshot?
+            directoryExists: @escaping @Sendable (String) -> Bool,
+            resolveIdentity: @escaping @Sendable (String) -> GitWorktreeIdentitySnapshot?
         ) {
             self.directoryExists = directoryExists
             self.resolveIdentity = resolveIdentity

@@ -713,7 +713,7 @@ extension AgentSessionLinkExecutionRuntime {
         directStartOptions: AgentDirectRunStartOptions? = nil,
         audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
-        prePersistIsCurrent: (@MainActor () -> Bool)? = nil,
+        prePersistIsCurrent: AgentDispatchCondition? = nil,
         noteAppended: (@MainActor (UUID) -> Void)? = nil,
         startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool

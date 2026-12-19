@@ -559,6 +559,11 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         }
 
         @MainActor
+        private final class SaveAttempt {
+            var isActive = true
+        }
+
+        @MainActor
         private final class SwitchGate {
             private var released = false
             private var waiters: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -1407,14 +1412,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let accepted = AgentChatItem.user("Retained accepted input", sequenceIndex: session.nextSequenceIndex)
                     session.appendItem(accepted)
                     var saves = 0
-                    var transactionActive = true
+                    let saveAttempt = SaveAttempt()
                     let savedURL = fixture.rootURL.appendingPathComponent("reacquired-switch.json")
                     defer {
-                        transactionActive = false
+                        saveAttempt.isActive = false
                         vm.test_setAgentSessionSaver { _, _, _ in savedURL }
                     }
                     vm.test_setAgentSessionSaver { _, _, _ in
-                        guard transactionActive else { return savedURL }
+                        guard saveAttempt.isActive else { return savedURL }
                         saves += 1
                         XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch?.admission.writerIdentity, preparation.command.writer.identity)
                         reacquire()
@@ -1491,16 +1496,16 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let readyRelease = AgentSessionLinkStopSignal<Void>()
                 var sendingEntered = false
                 var readyEntered = false
-                var isAttemptUnderTest = true
+                let saveAttempt = SaveAttempt()
                 var writes: [AgentProviderSwitchDelivery?] = []
                 let file = fixture.rootURL.appendingPathComponent("returned-predispatch-ready.json")
                 defer {
-                    isAttemptUnderTest = false
+                    saveAttempt.isActive = false
                     sendingRelease.finish(())
                     readyRelease.finish(())
                 }
                 vm.test_setAgentSessionSaver { saved, _, _ in
-                    guard isAttemptUnderTest, saved.id == sessionID else { return file }
+                    guard saveAttempt.isActive, saved.id == sessionID else { return file }
                     writes.append(saved.pendingHandoffProviderSwitchDelivery)
                     XCTAssertEqual(saved.pendingHandoffPayload, handoff.payload)
                     try JSONEncoder().encode(saved).write(to: file, options: .atomic)
@@ -1529,7 +1534,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 await vm.persistenceRuntime.flushSave(for: session.tabID) // The ready write also returns before stale-token refusal.
                 readyRelease.finish(())
                 let messages = await attempt.value
-                isAttemptUnderTest = false
+                saveAttempt.isActive = false
                 XCTAssertNil(messages)
                 XCTAssertEqual(writes, [.sending, .ready])
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
@@ -1563,15 +1568,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let sessionID = session.activeAgentSessionID
                 let sendingRelease = AgentSessionLinkStopSignal<Void>()
                 var sendingEntered = false
-                var isAttemptUnderTest = true
+                let saveAttempt = SaveAttempt()
                 var writes: [AgentProviderSwitchDelivery?] = []
                 let file = fixture.rootURL.appendingPathComponent("unconfirmed-ready-resave.json")
                 defer {
-                    isAttemptUnderTest = false
+                    saveAttempt.isActive = false
                     sendingRelease.finish(())
                 }
                 vm.test_setAgentSessionSaver { saved, _, _ in
-                    guard isAttemptUnderTest, saved.id == sessionID else { return file }
+                    guard saveAttempt.isActive, saved.id == sessionID else { return file }
                     writes.append(saved.pendingHandoffProviderSwitchDelivery)
                     XCTAssertEqual(saved.pendingHandoffPayload, payload)
                     try JSONEncoder().encode(saved).write(to: file, options: .atomic)
@@ -1595,7 +1600,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 await vm.persistenceRuntime.flushSave(for: session.tabID)
                 sendingRelease.finish(())
                 let messages = await attempt.value
-                isAttemptUnderTest = false
+                saveAttempt.isActive = false
                 XCTAssertNil(messages)
                 XCTAssertEqual(writes, [.sending, .ready])
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
@@ -3137,7 +3142,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         let originalRows = session.items.map(\.id)
                         let sessionID = session.activeAgentSessionID
                         session.providerSessionID = "discard-must-not-retire-native-context"
-                        var isDiscardAttemptUnderTest = true
+                        let saveAttempt = SaveAttempt()
                         var writes = 0
                         var retirements = 0
                         var successorSlot: AgentModeViewModel.PendingHandoffState?
@@ -3146,14 +3151,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                             if phase == "prewrite" { outgoing.isInstallingHandoffWorktreeBindings = true }
                         }
                         defer {
-                            isDiscardAttemptUnderTest = false
+                            saveAttempt.isActive = false
                             session.isInstallingHandoffWorktreeBindings = false
                             vm.test_providerSwitchBeforeSave = nil
                         }
                         vm.test_setAgentSessionSaver { saved, _, _ in
                             // Window teardown may save again after this operation has settled.
                             // Only the exact Discard under test owns this fault injection.
-                            guard isDiscardAttemptUnderTest, saved.id == sessionID else {
+                            guard saveAttempt.isActive, saved.id == sessionID else {
                                 return fixture.rootURL.appendingPathComponent("outside-discard-attempt.json")
                             }
                             writes += 1
@@ -3170,7 +3175,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                         }
                         let action = try XCTUnwrap(vm.requestProviderSwitchBannerAction(for: session, discard: true))
                         let discarded = await action.value
-                        isDiscardAttemptUnderTest = false
+                        saveAttempt.isActive = false
                         XCTAssertFalse(discarded)
                         XCTAssertNil(vm.providerSwitchPreview, "Failure reporting cannot open Review")
                         XCTAssertNil(vm.providerSwitchMutation)
@@ -5780,11 +5785,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
             var enteredRetirement = false
             let releaseRetirement = AgentSessionLinkStopSignal<Void>()
-            var saveCountDuringDetach = 0
+            @MainActor final class DetachWindow {
+                var active = false
+                var saves = 0
+            }
             let originalSaver = fixture.host.scope.persistence.saver
-            var inDetachWindow = false
+            let detach = DetachWindow()
             fixture.host.scope.persistence.saver = { payload, workspace, count in
-                if inDetachWindow { saveCountDuringDetach += 1 }
+                if detach.active { detach.saves += 1 }
                 return try await originalSaver(payload, workspace, count)
             }
             defer {
@@ -5809,13 +5817,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             try await AsyncTestWait.waitUntil("the original host begins provider retirement") { enteredRetirement }
 
             // During detach, save must be blocked on Host A.
-            inDetachWindow = true
+            detach.active = true
             XCTAssertTrue(fixture.host.scope.handoff.providerSwitchBlocksSave(for: session))
             session.isDirty = true
             fixture.host.scope.persistence.scheduleSave(for: session)
             await fixture.host.scope.persistence.flushSave(for: session.tabID)
-            XCTAssertEqual(saveCountDuringDetach, 0, "providerSwitchBlocksSave must prevent saves during detach")
-            inDetachWindow = false
+            XCTAssertEqual(detach.saves, 0, "providerSwitchBlocksSave must prevent saves during detach")
+            detach.active = false
 
             // Switch presenter window A -> B while retirement is suspended.
             try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
@@ -5886,11 +5894,14 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
             // A thrown saver exercises the uncertain-write boundary of the clear-save.
             let originalSaver = fixture.host.scope.persistence.saver
-            var failSaves = true
-            var failedSaveAttempts = 0
+            @MainActor final class SaveAttempts {
+                var shouldFail = true
+                var failedAttempts = 0
+            }
+            let saves = SaveAttempts()
             fixture.host.scope.persistence.saver = { payload, workspace, count in
-                if failSaves {
-                    failedSaveAttempts += 1
+                if saves.shouldFail {
+                    saves.failedAttempts += 1
                     throw ExpectedClearSaveFailure.failed
                 }
                 return try await originalSaver(payload, workspace, count)
@@ -5902,13 +5913,13 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 links.pendingSendEffects.isEmpty
             }
 
-            XCTAssertGreaterThan(failedSaveAttempts, 0)
+            XCTAssertGreaterThan(saves.failedAttempts, 0)
             XCTAssertNil(session.pendingHandoff.payload)
             XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
             XCTAssertTrue(session.isDirty, "Failed clear-save must leave dirty state queued for retry/drain")
 
             // Restore saver and drain Host A to persist the cleared handover.
-            failSaves = false
+            saves.shouldFail = false
             _ = await AgentSessionHostDrainRuntime.shutdown([fixture.host.beginFinalShutdown()])
             XCTAssertFalse(session.isDirty)
             let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)

@@ -6,6 +6,27 @@ import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentSessionOversightStateTests: XCTestCase {
+    @MainActor
+    func testSessionReleaseCancelsRearmedOversightDeadlines() {
+        // The tasks cannot run until this synchronous actor turn returns.
+        let previous = Task { @MainActor in }
+        let snooze = Task { @MainActor in }
+        let periodic = Task { @MainActor in }
+        var session: AgentTabSession? = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        session?.oversight.snoozeDeadlineTask = previous
+        session?.oversight.retireSnoozeState()
+        XCTAssertTrue(previous.isCancelled)
+        session?.oversight.snoozeDeadlineTask = snooze
+        session?.oversight.periodicDeadlineTask = periodic
+
+        XCTAssertFalse(snooze.isCancelled)
+        XCTAssertFalse(periodic.isCancelled)
+        session = nil
+
+        XCTAssertTrue(snooze.isCancelled)
+        XCTAssertTrue(periodic.isCancelled)
+    }
+
     func testClaudeContextAutoWakeHoldBlocksMatchingProviderAndConversation() {
         let hold = ClaudeContextAutoWakeHold(
             provider: .claudeCode,
