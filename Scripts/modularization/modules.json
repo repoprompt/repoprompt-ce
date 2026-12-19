@@ -589,6 +589,7 @@
       "source_root": "Sources/RepoPromptMCPToolOutput",
       "allowed_dependencies": [
         "RepoPromptACPProviders",
+        "RepoPromptAgentRuntime",
         "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
         "RepoPromptFileSystem",
@@ -604,6 +605,9 @@
       "source_root": "Tests/RepoPromptMCPToolOutputTests",
       "allowed_dependencies": [
         "RepoPromptMCPToolOutput",
+        "RepoPromptACPProviders",
+        "RepoPromptAgentRuntime",
+        "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
         "RepoPromptFileSystem",
         "RepoPromptFoundation",

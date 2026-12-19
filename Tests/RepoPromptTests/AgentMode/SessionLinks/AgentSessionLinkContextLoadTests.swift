@@ -4,6 +4,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import XCTest
 

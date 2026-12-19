@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 
 /// Shared metadata rendering and state filtering for agent_manage session responses.
@@ -43,7 +44,8 @@ enum AgentManageSessionSummary {
             let effectiveModelParameterSelections = AgentMCPModelParameterSupport.effectiveSelections(
                 modelParameterSelections,
                 agentRaw: agentRaw,
-                modelRaw: modelRaw
+                modelRaw: modelRaw,
+                resolver: ACPModelParameterResolver.effectiveSelections
             )
             if !effectiveModelParameterSelections.isEmpty {
                 agent["model_parameters"] = .array(

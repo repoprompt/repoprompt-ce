@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 
 @MainActor
@@ -95,7 +96,7 @@ struct AgentManageMCPToolService {
             GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
         },
         cleanupDependencies: CleanupDependencies = .live,
-        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
+        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = OpenCodeACPModelPollingService.liveOneShotObservation
     ) {
         self.toolName = toolName
         self.perfRecorder = perfRecorder
@@ -585,7 +586,7 @@ struct AgentManageMCPToolService {
     static func listAgents(
         availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, openCodeWorkspacePath: String?,
         rolesOnly: Bool, restrictedDiscovery: Bool,
-        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
+        openCodeOneShotObservationProvider: @escaping AgentMCPModelParameterSupport.OneShotObservationProvider = OpenCodeACPModelPollingService.liveOneShotObservation
     ) async throws -> Value {
         let omitAgentCatalog = rolesOnly || restrictedDiscovery
         // Demand-scoped OpenCode enrichment is expensive: each uncached entry can drive a
@@ -641,7 +642,8 @@ struct AgentManageMCPToolService {
                                 agent: entry.agent,
                                 modelRaw: target.modelRaw,
                                 workspacePath: openCodeWorkspacePath,
-                                oneShot: openCodeOneShotObservationProvider
+                                oneShot: openCodeOneShotObservationProvider,
+                                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
                             )
                             if !parameters.isEmpty {
                                 obj["model_parameters"] = .array(parameters)
@@ -663,7 +665,8 @@ struct AgentManageMCPToolService {
                             agent: entry.agent,
                             modelRaw: model.id,
                             workspacePath: openCodeWorkspacePath,
-                            oneShot: openCodeOneShotObservationProvider
+                            oneShot: openCodeOneShotObservationProvider,
+                            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
                         )
                         if !parameters.isEmpty {
                             obj["model_parameters"] = .array(parameters)

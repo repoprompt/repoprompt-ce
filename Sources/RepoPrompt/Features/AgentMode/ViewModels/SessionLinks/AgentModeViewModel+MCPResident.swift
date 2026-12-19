@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 

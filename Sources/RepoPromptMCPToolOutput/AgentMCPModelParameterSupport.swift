@@ -4,35 +4,33 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
-enum AgentMCPModelParameterSupport {
+package enum AgentMCPModelParameterSupport {
     /// Source of one-shot demand-scoped OpenCode model-parameter observations. Tests inject a
     /// per-call provider instead of mutating a global, so overlapping tests cannot race a shared
     /// override slot.
-    typealias OneShotObservationProvider = (String?, String, Bool) async throws -> OpenCodeACPModelParameterSnapshot
+    package typealias OneShotObservationProvider = @Sendable (String?, String, Bool) async throws -> OpenCodeACPModelParameterSnapshot
 
-    /// The live provider resolves through the shared demand-scoped polling service.
-    static let liveOneShotObservationProvider: OneShotObservationProvider = { workspacePath, modelRaw, forceRefresh in
-        try await OpenCodeACPModelPollingService.shared.discoverModelParametersOnce(
-            workspacePath: workspacePath,
-            modelRaw: modelRaw,
-            forceRefresh: forceRefresh
-        )
-    }
+    // swiftformat:disable:next redundantSendable
+    package struct Request: Equatable, Sendable {
+        package let configID: String
+        package let valueRaw: String
 
-    struct Request: Equatable {
-        let configID: String
-        let valueRaw: String
+        package init(configID: String, valueRaw: String) {
+            self.configID = configID
+            self.valueRaw = valueRaw
+        }
     }
 
     /// Cursor-only synchronous definitions (static catalogue). OpenCode parameter metadata is
-    /// demand-scoped and asynchronous — use `definitions(agent:modelRaw:workspacePath:) async`,
+    /// demand-scoped and asynchronous — use `definitions(agent:modelRaw:workspacePath:oneShot:cursorParameterSet:) async`,
     /// which acquires a one-shot observation for the resolved workspace/model first.
-    static func definitions(agent: AgentProviderKind, modelRaw: String) -> [ACPModelParameterDefinition] {
+    package static func definitions(
+        agent: AgentProviderKind,
+        modelRaw: String,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
+    ) -> [ACPModelParameterDefinition] {
         guard agent.acpProviderID == .cursor,
-              let parameterSet = ACPModelParameterResolver.parameterSet(
-                  providerID: .cursor,
-                  selectedModelRaw: modelRaw
-              )
+              let parameterSet = cursorParameterSet(modelRaw)
         else { return [] }
         return sortedDefinitions(from: parameterSet)
     }
@@ -41,16 +39,17 @@ enum AgentMCPModelParameterSupport {
     /// metadata is unavailable. Cancellation rethrows so the caller observes a cancelled read;
     /// an ordinary discovery failure or missing/unusable metadata is a best-effort empty
     /// list — never a fall back to the provider-global registry.
-    static func definitions(
+    package static func definitions(
         agent: AgentProviderKind,
         modelRaw: String,
         workspacePath: String?,
-        oneShot provider: OneShotObservationProvider = liveOneShotObservationProvider
+        oneShot provider: OneShotObservationProvider,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
     ) async throws -> [ACPModelParameterDefinition] {
         guard let providerID = agent.acpProviderID else { return [] }
         switch providerID {
         case .cursor:
-            return definitions(agent: agent, modelRaw: modelRaw)
+            return definitions(agent: agent, modelRaw: modelRaw, cursorParameterSet: cursorParameterSet)
         case .openCode:
             do {
                 guard let parameterSet = try await openCodeParameterSet(
@@ -75,21 +74,27 @@ enum AgentMCPModelParameterSupport {
         }
     }
 
-    static func definitionValues(agent: AgentProviderKind, modelRaw: String) -> [Value] {
-        definitionValues(definitions(agent: agent, modelRaw: modelRaw))
+    package static func definitionValues(
+        agent: AgentProviderKind,
+        modelRaw: String,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
+    ) -> [Value] {
+        definitionValues(definitions(agent: agent, modelRaw: modelRaw, cursorParameterSet: cursorParameterSet))
     }
 
-    static func definitionValues(
+    package static func definitionValues(
         agent: AgentProviderKind,
         modelRaw: String,
         workspacePath: String?,
-        oneShot provider: OneShotObservationProvider = liveOneShotObservationProvider
+        oneShot provider: OneShotObservationProvider,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
     ) async throws -> [Value] {
         let definitions = try await definitions(
             agent: agent,
             modelRaw: modelRaw,
             workspacePath: workspacePath,
-            oneShot: provider
+            oneShot: provider,
+            cursorParameterSet: cursorParameterSet
         )
         return definitionValues(definitions)
     }
@@ -119,10 +124,11 @@ enum AgentMCPModelParameterSupport {
     /// Synchronously resolve explicit parameter selections against the static Cursor catalogue.
     /// OpenCode requests must use the throwing async overload, which forces a fresh targeted
     /// observation before validating the raw value.
-    static func resolve(
+    package static func resolve(
         value: Value?,
         agent: AgentProviderKind?,
-        modelRaw: String?
+        modelRaw: String?,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
     ) throws -> [ACPModelParameterSelection] {
         guard let value else { return [] }
         let requests = try parseRequests(value)
@@ -137,7 +143,12 @@ enum AgentMCPModelParameterSupport {
                 "Model parameter metadata is unavailable for the selected model."
             )
         }
-        return try resolve(requests: requests, providerID: .cursor, modelRaw: modelRaw)
+        return try resolve(
+            requests: requests,
+            providerID: .cursor,
+            modelRaw: modelRaw,
+            cursorParameterSet: cursorParameterSet
+        )
     }
 
     /// Asynchronous resolver that accepts an explicit OpenCode parameter request only after a
@@ -147,12 +158,13 @@ enum AgentMCPModelParameterSupport {
     /// identical acquisition (callers do not pass a freshness flag). Missing metadata, discovery
     /// failure, or an unsupported value surface as the existing argument errors — never an empty
     /// successful list. Cancellation propagates.
-    static func resolve(
+    package static func resolve(
         value: Value?,
         agent: AgentProviderKind?,
         modelRaw: String?,
         workspacePath: String?,
-        oneShot provider: OneShotObservationProvider = liveOneShotObservationProvider
+        oneShot provider: OneShotObservationProvider,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
     ) async throws -> [ACPModelParameterSelection] {
         guard let value else { return [] }
         let requests = try parseRequests(value)
@@ -164,7 +176,12 @@ enum AgentMCPModelParameterSupport {
         }
         switch providerID {
         case .cursor:
-            return try resolve(requests: requests, providerID: .cursor, modelRaw: modelRaw)
+            return try resolve(
+                requests: requests,
+                providerID: .cursor,
+                modelRaw: modelRaw,
+                cursorParameterSet: cursorParameterSet
+            )
         case .openCode:
             guard let modelRaw else {
                 throw MCPError.invalidParams(
@@ -209,13 +226,12 @@ enum AgentMCPModelParameterSupport {
     private static func resolve(
         requests: [Request],
         providerID: ACPProviderID,
-        modelRaw: String?
+        modelRaw: String?,
+        cursorParameterSet: (String) -> ACPModelParameterSet?
     ) throws -> [ACPModelParameterSelection] {
         guard let modelRaw,
-              let parameterSet = ACPModelParameterResolver.parameterSet(
-                  providerID: providerID,
-                  selectedModelRaw: modelRaw
-              )
+              providerID == .cursor,
+              let parameterSet = cursorParameterSet(modelRaw)
         else {
             throw MCPError.invalidParams(
                 "Model parameter metadata is unavailable for the selected model."
@@ -264,25 +280,20 @@ enum AgentMCPModelParameterSupport {
         oneShot provider: OneShotObservationProvider
     ) async throws -> ACPModelParameterSet? {
         let snapshot = try await provider(workspacePath, modelRaw, forceRefresh)
-        return ACPModelParameterResolver.parameterSet(
-            providerID: .openCode,
-            selectedModelRaw: modelRaw,
-            workspacePath: workspacePath,
-            openCodeParameters: snapshot
-        )
+        return snapshot.parameterSet(workspacePath: workspacePath, modelRaw: modelRaw)
     }
 
     /// Merge an inherited (role-pin) baseline with explicit request parameters. `normalized`
     /// de-duplicates per identity with last-wins, so an explicit request parameter overrides an
     /// inherited one for free.
-    static func merged(
+    package static func merged(
         inherited: [ACPModelParameterSelection],
         explicit: [ACPModelParameterSelection]
     ) -> [ACPModelParameterSelection] {
         ACPModelParameterSelection.normalized(inherited + explicit)
     }
 
-    static func selectionValues(_ selections: [ACPModelParameterSelection]) -> [Value] {
+    package static func selectionValues(_ selections: [ACPModelParameterSelection]) -> [Value] {
         ACPModelParameterSelection.normalized(selections).map { selection in
             .object([
                 "provider_id": .string(selection.providerID.rawValue),
@@ -294,21 +305,18 @@ enum AgentMCPModelParameterSupport {
         }
     }
 
-    static func effectiveSelections(
+    package static func effectiveSelections(
         _ selections: [ACPModelParameterSelection],
         agentRaw: String?,
-        modelRaw: String?
+        modelRaw: String?,
+        resolver: (ACPProviderID, String, [ACPModelParameterSelection]) -> [ACPModelParameterSelection]
     ) -> [ACPModelParameterSelection] {
         guard let agentRaw,
               let agent = AgentProviderKind(rawValue: agentRaw),
               let providerID = agent.acpProviderID,
               let modelRaw
         else { return [] }
-        return ACPModelParameterResolver.effectiveSelections(
-            providerID: providerID,
-            selectedModelRaw: modelRaw,
-            persistedSelections: selections
-        )
+        return resolver(providerID, modelRaw, selections)
     }
 
     private static func sortedDefinitions(from parameterSet: ACPModelParameterSet) -> [ACPModelParameterDefinition] {

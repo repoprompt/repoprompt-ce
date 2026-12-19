@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptPersistence
 
 /// The agent-only `session_admin` MCP surface.

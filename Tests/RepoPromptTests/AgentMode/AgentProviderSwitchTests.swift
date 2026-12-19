@@ -1,4 +1,5 @@
 import RepoPromptAgentRuntime
+import RepoPromptMCPToolOutput
 #if DEBUG
     import Darwin
     import Foundation

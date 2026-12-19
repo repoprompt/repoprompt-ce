@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
@@ -53,7 +54,7 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
     func testCursorDefinitionsPreserveExactWireIdentifiersAndChoices() {
         installCursorMetadata()
         defer { AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor) }
-        let definitions = AgentMCPModelParameterSupport.definitions(agent: .cursor, modelRaw: "grok-4.6")
+        let definitions = AgentMCPModelParameterSupport.definitions(agent: .cursor, modelRaw: "grok-4.6", cursorParameterSet: ACPModelParameterResolver.cursorParameterSet)
 
         XCTAssertEqual(definitions.count, 2)
         XCTAssertEqual(definitions[0].configID, "effort")
@@ -65,7 +66,7 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
     func testCursorDefinitionValuesPreserveListAgentsWireShape() {
         installCursorMetadata()
         defer { AgentModelCatalogRuntime.shared.acpRegistry.test_reset(providerID: .cursor) }
-        let values = AgentMCPModelParameterSupport.definitionValues(agent: .cursor, modelRaw: "grok-4.6")
+        let values = AgentMCPModelParameterSupport.definitionValues(agent: .cursor, modelRaw: "grok-4.6", cursorParameterSet: ACPModelParameterResolver.cursorParameterSet)
 
         XCTAssertEqual(values.count, 2)
         XCTAssertEqual(values[0].objectValue?["kind"]?.stringValue, "thinking")
@@ -93,13 +94,15 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         XCTAssertTrue(
             AgentMCPModelParameterSupport.definitions(
                 agent: .openCode,
-                modelRaw: "ollama-cloud/kimi-k3"
+                modelRaw: "ollama-cloud/kimi-k3",
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             ).isEmpty
         )
         XCTAssertTrue(
             AgentMCPModelParameterSupport.definitionValues(
                 agent: .openCode,
-                modelRaw: "ollama-cloud/kimi-k3"
+                modelRaw: "ollama-cloud/kimi-k3",
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             ).isEmpty
         )
     }
@@ -112,7 +115,7 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         let availableProvider: AgentMCPModelParameterSupport.OneShotObservationProvider = { _, _, _ in
             OpenCodeACPModelParameterSnapshot(
                 key: OpenCodeACPModelParameterKey(workspacePath: "/workspace-a", modelRaw: "ollama-cloud/kimi-k3"),
-                state: .available(self.openCodeEffortSet()),
+                state: .available(Self.openCodeEffortSet()),
                 updatedAt: Date()
             )
         }
@@ -120,7 +123,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
             agent: .openCode,
             modelRaw: "ollama-cloud/kimi-k3",
             workspacePath: "/workspace-a",
-            oneShot: availableProvider
+            oneShot: availableProvider,
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )
         XCTAssertEqual(definitions.map(\.configID), ["effort"])
         XCTAssertEqual(definitions.first?.choices.map(\.rawValue), ["low", "high"])
@@ -136,14 +140,15 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
             agent: .openCode,
             modelRaw: "ollama-cloud/kimi-k3",
             workspacePath: "/workspace-a",
-            oneShot: noUsableProvider
+            oneShot: noUsableProvider,
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )
         XCTAssertTrue(emptyDefinitions.isEmpty)
     }
 
     func testNonACPDefinitionsReturnEmpty() {
-        XCTAssertTrue(AgentMCPModelParameterSupport.definitions(agent: .codexExec, modelRaw: "gpt-5").isEmpty)
-        XCTAssertTrue(AgentMCPModelParameterSupport.definitionValues(agent: .codexExec, modelRaw: "gpt-5").isEmpty)
+        XCTAssertTrue(AgentMCPModelParameterSupport.definitions(agent: .codexExec, modelRaw: "gpt-5", cursorParameterSet: ACPModelParameterResolver.cursorParameterSet).isEmpty)
+        XCTAssertTrue(AgentMCPModelParameterSupport.definitionValues(agent: .codexExec, modelRaw: "gpt-5", cursorParameterSet: ACPModelParameterResolver.cursorParameterSet).isEmpty)
     }
 
     func testResolveRejectsUnknownConfigBeforeProducingSelections() throws {
@@ -156,7 +161,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         XCTAssertThrowsError(try AgentMCPModelParameterSupport.resolve(
             value: requested,
             agent: .cursor,
-            modelRaw: "grok-4.6"
+            modelRaw: "grok-4.6",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )) { error in
             XCTAssertTrue(String(describing: error).contains("unknown"))
         }
@@ -172,7 +178,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         XCTAssertThrowsError(try AgentMCPModelParameterSupport.resolve(
             value: requested,
             agent: .cursor,
-            modelRaw: "grok-4.6"
+            modelRaw: "grok-4.6",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )) { error in
             XCTAssertTrue(String(describing: error).contains("maximum"))
         }
@@ -189,7 +196,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         let selections = try AgentMCPModelParameterSupport.resolve(
             value: requested,
             agent: .cursor,
-            modelRaw: "Cursor Grok 4.6"
+            modelRaw: "Cursor Grok 4.6",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )
 
         XCTAssertEqual(selections.map(\.configID), ["effort", "fast"])
@@ -205,7 +213,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
                 .object(["config_id": .string("fast"), "value": .string("true")])
             ]),
             agent: .cursor,
-            modelRaw: "composer-2"
+            modelRaw: "composer-2",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )
 
         XCTAssertEqual(selections.map(\.baseModelRaw), ["composer-2.5"])
@@ -219,7 +228,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
                 .object(["config_id": .string(" effort "), "value": .string("high")])
             ]),
             agent: .cursor,
-            modelRaw: "grok-4.6"
+            modelRaw: "grok-4.6",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         ))
     }
 
@@ -232,7 +242,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         XCTAssertThrowsError(try AgentMCPModelParameterSupport.resolve(
             value: requested,
             agent: .cursor,
-            modelRaw: "grok-4.6"
+            modelRaw: "grok-4.6",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         ))
     }
 
@@ -244,7 +255,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         XCTAssertThrowsError(try AgentMCPModelParameterSupport.resolve(
             value: requested,
             agent: .codexExec,
-            modelRaw: "gpt-5"
+            modelRaw: "gpt-5",
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )) { error in
             XCTAssertTrue(String(describing: error).contains("ACP"))
         }
@@ -260,7 +272,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
                     .object(["config_id": .string("effort"), "value": .string("high")])
                 ]),
                 agent: .openCode,
-                modelRaw: "ollama-cloud/kimi-k3"
+                modelRaw: "ollama-cloud/kimi-k3",
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             )
         ) { error in
             XCTAssertTrue(String(describing: error).contains("metadata is unavailable"))
@@ -283,7 +296,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
                 agent: .openCode,
                 modelRaw: "anthropic/claude-sonnet",
                 workspacePath: nil,
-                oneShot: failingProvider
+                oneShot: failingProvider,
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             )
             XCTFail("Expected an argument error when OpenCode metadata is unavailable.")
         } catch {
@@ -298,7 +312,7 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         let provider: AgentMCPModelParameterSupport.OneShotObservationProvider = { _, _, _ in
             OpenCodeACPModelParameterSnapshot(
                 key: OpenCodeACPModelParameterKey(workspacePath: "/workspace-a", modelRaw: "ollama-cloud/kimi-k3"),
-                state: .available(self.openCodeEffortSet()),
+                state: .available(Self.openCodeEffortSet()),
                 updatedAt: Date()
             )
         }
@@ -309,7 +323,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
             agent: .openCode,
             modelRaw: "ollama-cloud/kimi-k3",
             workspacePath: "/workspace-a",
-            oneShot: provider
+            oneShot: provider,
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
         )
         XCTAssertEqual(selections.map(\.providerID), [.openCode])
         XCTAssertEqual(selections.map(\.valueRaw), ["high"])
@@ -333,7 +348,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
                 agent: .openCode,
                 modelRaw: "ollama-cloud/kimi-k3",
                 workspacePath: "/workspace-a",
-                oneShot: provider
+                oneShot: provider,
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             )
             XCTFail("Expected cancellation to propagate from the explicit OpenCode resolver.")
         } catch {
@@ -344,7 +360,7 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         }
     }
 
-    private func openCodeEffortSet() -> ACPModelParameterSet {
+    private static func openCodeEffortSet() -> ACPModelParameterSet {
         ACPModelParameterSet(
             baseModelRaw: "ollama-cloud/kimi-k3",
             parameters: [
@@ -377,7 +393,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
             AgentMCPModelParameterSupport.effectiveSelections(
                 selections,
                 agentRaw: AgentProviderKind.openCode.rawValue,
-                modelRaw: "ollama-cloud/kimi-k3"
+                modelRaw: "ollama-cloud/kimi-k3",
+                resolver: ACPModelParameterResolver.effectiveSelections
             ),
             selections
         )
@@ -445,7 +462,8 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
             AgentMCPModelParameterSupport.effectiveSelections(
                 selections,
                 agentRaw: AgentProviderKind.cursor.rawValue,
-                modelRaw: "Grok 4.6"
+                modelRaw: "Grok 4.6",
+                resolver: ACPModelParameterResolver.effectiveSelections
             ),
             [
                 ACPModelParameterSelection(

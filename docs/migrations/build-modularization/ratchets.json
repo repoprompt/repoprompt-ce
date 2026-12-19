@@ -52,7 +52,7 @@
     "AgentRunMCPToolService": 4050,
     "AgentSessionInteractionRuntime": 2716,
     "AgentSessionLinkExecutionRuntime": 9182,
-    "AgentSessionLinkRuntimeBridge": 9283,
+    "AgentSessionLinkRuntimeBridge": 9246,
     "AgentSessionRuntimeHost": 3018,
     "CLIProvidersSettingsView": 3091,
     "ClaudeAgentModeCoordinator": 2940,
@@ -69,21 +69,20 @@
   },
   "seam_pair_ceilings": {
     "Features/AgentMode/Runtime -> App": 17,
-    "Features/AgentMode/Runtime -> Features/AgentMode/ViewModels": 26,
-    "Features/AgentMode/Runtime -> Features/Workspaces": 21,
+    "Features/AgentMode/Runtime -> Features/AgentMode/ViewModels": 25,
+    "Features/AgentMode/Runtime -> Features/Workspaces": 20,
     "Features/AgentMode/ViewModels -> App": 18,
     "Features/AgentMode/ViewModels -> Features/AgentMode/Views": 4,
     "Infrastructure/AI/Providers -> Features/AgentMode/Runtime": 16,
     "Infrastructure/AI/Providers -> Infrastructure/MCP": 16,
     "Infrastructure/MCP -> App": 30,
     "Infrastructure/MCP/Agent -> App": 23,
-    "Infrastructure/MCP/Agent -> Features/AgentMode/Runtime": 30,
+    "Infrastructure/MCP/Agent -> Features/AgentMode/Runtime": 25,
     "Infrastructure/MCP/Agent -> Features/AgentMode/ViewModels": 12,
     "Infrastructure/MCP/ViewModels -> App": 11,
     "Infrastructure/MCP/WindowTools -> Features/Prompt": 8
   },
   "mega_protocol_ceilings": {
-    "AgentSessionLinkRuntimeHost": 40,
     "AgentSessionOrganizingBackend": 19,
     "SettingsManaging": 50,
     "SettingsProviderRuntimeHost": 16

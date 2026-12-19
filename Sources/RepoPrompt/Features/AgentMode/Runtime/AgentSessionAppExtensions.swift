@@ -84,19 +84,6 @@ extension AgentSessionWorktreeMergeReconciler {
     }
 }
 
-extension AgentSessionLinkPendingSendRejection {
-    /// The immediate-send rejection this corresponds to.
-    ///
-    /// Mapped rather than duplicated so a queued failure and the identical immediate one keep one
-    /// set of wire strings, one retryability rule, and one explanatory sentence.
-    var sendRejection: AgentSessionLinkRuntimeBridge.SendRejection {
-        switch self {
-        case .idempotencyConflict: .idempotencyConflict
-        case .deliveryLedgerExhausted: .deliveryLedgerExhausted
-        }
-    }
-}
-
 extension WorktreeOwnershipStore {
     func recordCreation(_ info: SessionAdminWorktreeInfo, createdBySessionID: UUID, delegationScopeID: UUID, at date: Date) {
         let row = WorktreeOwnershipRecord(

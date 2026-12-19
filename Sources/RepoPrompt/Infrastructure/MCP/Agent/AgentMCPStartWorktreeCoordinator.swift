@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptProcess
 import RepoPromptSettingsCore
 import RepoPromptVCS

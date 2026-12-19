@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 
 extension AgentManageMCPToolService {
@@ -82,7 +83,8 @@ extension AgentManageMCPToolService {
                 agent: resolved.agent.flatMap { AgentProviderKind(rawValue: $0) },
                 modelRaw: resolved.model,
                 workspacePath: createParameterWorkspacePath,
-                oneShot: openCodeOneShotObservationProvider
+                oneShot: openCodeOneShotObservationProvider,
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             )
             // A role-label create inherits the role's stored pin as a baseline, captured with
             // the role resolution above. Explicit request parameters override matching
@@ -259,7 +261,8 @@ extension AgentManageMCPToolService {
                 agent: AgentProviderKind(rawValue: parameterAgentRaw),
                 modelRaw: parameterModelRaw,
                 workspacePath: parameterWorkspacePath,
-                oneShot: openCodeOneShotObservationProvider
+                oneShot: openCodeOneShotObservationProvider,
+                cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
             )
             // A role-label resume inherits the role's stored pin as a baseline. Explicit request
             // parameters override matching identities; a compound

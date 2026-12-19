@@ -61,6 +61,14 @@ extension OpenCodeACPModelPollingService.Registry {
 }
 
 extension OpenCodeACPModelPollingService {
+    static let liveOneShotObservation: @Sendable (String?, String, Bool) async throws -> OpenCodeACPModelParameterSnapshot = { workspacePath, modelRaw, forceRefresh in
+        try await OpenCodeACPModelPollingService.shared.discoverModelParametersOnce(
+            workspacePath: workspacePath,
+            modelRaw: modelRaw,
+            forceRefresh: forceRefresh
+        )
+    }
+
     static let shared = OpenCodeACPModelPollingService(
         client: OpenCodeACPControllerModelDiscoveryClient(), registry: .app
     )

@@ -1,4 +1,5 @@
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 
 // MARK: - Connection Management Components

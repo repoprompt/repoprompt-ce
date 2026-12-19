@@ -251,6 +251,17 @@ package enum AgentSessionLinkPendingSendRejection: String, Equatable {
     /// Not transient: retained outcomes are released only when a link generation is revoked or the
     /// runtime restarts, so re-queuing can only be re-rejected.
     case deliveryLedgerExhausted = "delivery_ledger_exhausted"
+
+    /// The immediate-send rejection this corresponds to.
+    ///
+    /// Mapped rather than duplicated so a queued failure and the identical immediate one keep one
+    /// set of wire strings, one retryability rule, and one explanatory sentence.
+    package var sendRejection: AgentSessionLinkSendRejection {
+        switch self {
+        case .idempotencyConflict: .idempotencyConflict
+        case .deliveryLedgerExhausted: .deliveryLedgerExhausted
+        }
+    }
 }
 
 /// How one queued entry finished.

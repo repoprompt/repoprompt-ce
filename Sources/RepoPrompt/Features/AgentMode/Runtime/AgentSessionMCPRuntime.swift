@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
@@ -577,7 +578,8 @@ final class AgentSessionMCPRuntime {
     static func snapshotModelParameterSelections(for session: AgentTabSession) -> [AgentRunMCPSnapshot.ModelParameterSelection] {
         AgentMCPModelParameterSupport.effectiveSelections(
             session.acpModelParameterSelections,
-            agentRaw: session.selectedAgent.rawValue, modelRaw: session.selectedModelRaw
+            agentRaw: session.selectedAgent.rawValue, modelRaw: session.selectedModelRaw,
+            resolver: ACPModelParameterResolver.effectiveSelections
         ).map {
             .init(
                 providerID: $0.providerID.rawValue,

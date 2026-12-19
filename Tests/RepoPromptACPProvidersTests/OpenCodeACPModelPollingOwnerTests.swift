@@ -4,6 +4,24 @@ import RepoPromptAIContracts
 import XCTest
 
 final class OpenCodeACPModelPollingOwnerTests: XCTestCase {
+    func testParametersRequireAvailableMetadataForTheExactWorkspaceAndAdvertisedModel() {
+        let key = OpenCodeACPModelParameterKey(workspacePath: "/repo", modelRaw: "Vendor/Model")
+        let set = ACPModelParameterSet(baseModelRaw: "vendor/model", parameters: [])
+        func observation(_ state: OpenCodeACPModelParameterState) -> OpenCodeACPModelParameterSnapshot {
+            .init(key: key, state: state, updatedAt: Date())
+        }
+
+        let available = observation(.available(set))
+        XCTAssertEqual(available.parameterSet(workspacePath: "/repo/child/..", modelRaw: " VENDOR/model "), set)
+        XCTAssertNil(available.parameterSet(workspacePath: nil, modelRaw: "vendor/model"))
+        XCTAssertNil(available.parameterSet(workspacePath: "/other", modelRaw: "vendor/model"))
+        XCTAssertNil(available.parameterSet(workspacePath: "/repo", modelRaw: "vendor/other"))
+        let mismatched = observation(.available(.init(baseModelRaw: "vendor/other", parameters: [])))
+        XCTAssertNil(mismatched.parameterSet(workspacePath: "/repo", modelRaw: "vendor/model"))
+        XCTAssertNil(observation(.loading).parameterSet(workspacePath: "/repo", modelRaw: "vendor/model"))
+        XCTAssertNil(observation(.noUsableParameters).parameterSet(workspacePath: "/repo", modelRaw: "vendor/model"))
+    }
+
     private struct RefreshClient: OpenCodeACPModelDiscoveryClient {
         let result: ACPDiscoveredSessionModels?
         let failure: (any Error)?
