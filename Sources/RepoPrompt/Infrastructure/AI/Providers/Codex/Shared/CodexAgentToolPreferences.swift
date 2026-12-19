@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 
 enum CodexAgentToolPreferences {
     typealias AppServerRequestValueStyle = CodexAppServerRequestValueStyle
@@ -70,20 +71,8 @@ enum CodexAgentToolPreferences {
         }
     }
 
-    struct Snapshot {
-        let bashToolEnabled: Bool
-        let searchToolEnabled: Bool
-        let approvalPolicy: ApprovalPolicy
-        let sandboxMode: SandboxMode
-        let approvalReviewer: ApprovalReviewer
-        let enabledMCPServerNames: Set<String>
-    }
-
-    typealias RequestPermissions = (
-        approvalPolicy: ApprovalPolicy,
-        sandboxMode: SandboxMode,
-        approvalReviewer: ApprovalReviewer
-    )
+    typealias Snapshot = CodexAgentPermissionSnapshot
+    typealias RequestPermissions = CodexRequestPermissions
 
     /// Resolves Codex launch and request decisions through the canonical secure store.
     struct SecurePermissionReader {

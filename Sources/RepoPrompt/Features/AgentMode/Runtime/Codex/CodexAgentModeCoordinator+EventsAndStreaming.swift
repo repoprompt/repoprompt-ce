@@ -1178,7 +1178,7 @@ extension CodexAgentModeCoordinator {
             persistenceRuntime?.scheduleSaveForCommandOutput(session: session, minInterval: 2.0)
         case let .approvalRequest(request):
             guard session.runState.isActive else { return }
-            CodexComputerUseWorkflow.logApprovalDecision(
+            CodexComputerUsePolicy.logApprovalDecision(
                 path: .approval, server: nil, armed: session.codexControllerFeatureState?.computerUseEnabled == true,
                 approvalPolicy: session.permissionProfile.codexApprovalPolicy, sandboxMode: session.permissionProfile.codexSandboxMode, outcome: "surface"
             )
@@ -1223,7 +1223,7 @@ extension CodexAgentModeCoordinator {
                 await session.codexController?.respondToServerRequest(receipt: request.receipt, result: response.jsonObject)
                 return
             }
-            let autoApproveCompanion = CodexComputerUseWorkflow.automaticallyApprovesCompanion(
+            let autoApproveCompanion = CodexComputerUsePolicy.automaticallyApprovesCompanion(
                 armed: computerUseArmed && session.isCodexComputerUseArmed
                     && session.codexComputerUseOwnershipTransitionHolds.isEmpty && CodexComputerUseWorkflow.isEnabled,
                 approvalPolicy: session.permissionProfile.codexApprovalPolicy,
@@ -1234,7 +1234,7 @@ extension CodexAgentModeCoordinator {
                ?? (autoApproveCompanion ? request.companionOneShotAutoApprovalResponse : nil),
                let controller = session.codexController
             {
-                CodexComputerUseWorkflow.logApprovalDecision(
+                CodexComputerUsePolicy.logApprovalDecision(
                     path: .requestUserInput, server: request.repoPromptAutoApprovalVerified ? MCPIntegrationHelper.repoPromptMCPServerName : "computer-use", armed: true,
                     approvalPolicy: session.permissionProfile.codexApprovalPolicy, sandboxMode: session.permissionProfile.codexSandboxMode, outcome: "accept"
                 )
@@ -1248,7 +1248,7 @@ extension CodexAgentModeCoordinator {
                 return
             }
             if request.questions.contains(where: \.isLegacyMCPToolApproval) {
-                CodexComputerUseWorkflow.logApprovalDecision(
+                CodexComputerUsePolicy.logApprovalDecision(
                     path: .requestUserInput, server: request.repoPromptAutoApprovalVerified ? MCPIntegrationHelper.repoPromptMCPServerName : (request.computerUseCompanionVerified ? "computer-use" : nil), armed: computerUseArmed,
                     approvalPolicy: session.permissionProfile.codexApprovalPolicy, sandboxMode: session.permissionProfile.codexSandboxMode, outcome: "surface"
                 )

@@ -1,13 +1,9 @@
 import Foundation
 import OSLog
 import RepoPromptAgentProviderContracts
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
 actor CodexInboundStreamTaskStartGate {
     private var continuation: CheckedContinuation<Void, Never>?
@@ -37,14 +33,15 @@ final class CodexHookTrustRecoveryRace: @unchecked Sendable {
     private var continuation: CheckedContinuation<Outcome, Never>?
 
     func wait() async -> Outcome {
-        lock.lock()
-        if let outcome {
-            lock.unlock()
-            return outcome
-        }
-        return await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            lock.unlock()
+        await withCheckedContinuation { continuation in
+            let settled = lock.withLock { () -> Outcome? in
+                if let outcome { return outcome }
+                self.continuation = continuation
+                return nil
+            }
+            if let settled {
+                continuation.resume(returning: settled)
+            }
         }
     }
 
@@ -79,19 +76,31 @@ final class CodexHookTrustRecoveryRace: @unchecked Sendable {
     }
 }
 
-struct CodexTurnStartReceipt: Equatable {
-    let provisionalSubmissionID: String
+package struct CodexTurnStartReceipt: Equatable {
+    package let provisionalSubmissionID: String
+
+    package init(provisionalSubmissionID: String) {
+        self.provisionalSubmissionID = provisionalSubmissionID
+    }
 }
 
-struct CodexTurnSteerReceipt: Equatable {
-    let acceptedTurnID: String
+package struct CodexTurnSteerReceipt: Equatable {
+    package let acceptedTurnID: String
+
+    package init(acceptedTurnID: String) {
+        self.acceptedTurnID = acceptedTurnID
+    }
 }
 
-struct CodexTurnInterruptReceipt: Equatable {
-    let interruptedTurnID: String
+package struct CodexTurnInterruptReceipt: Equatable {
+    package let interruptedTurnID: String
+
+    package init(interruptedTurnID: String) {
+        self.interruptedTurnID = interruptedTurnID
+    }
 }
 
-enum CodexTurnSteerError: Error, LocalizedError, Equatable {
+package enum CodexTurnSteerError: Error, LocalizedError, Equatable {
     case noActiveTurn(CodexAppServerClient.RequestFailure)
     case expectedTurnMismatch(
         expectedTurnID: String,
@@ -104,13 +113,13 @@ enum CodexTurnSteerError: Error, LocalizedError, Equatable {
     )
 
     /// When returned by `steerUserTurn`, these cases are rejected RPCs, not ambiguous transport failures.
-    var definitivelyRejectsInput: Bool {
+    package var definitivelyRejectsInput: Bool {
         switch self {
         case .noActiveTurn, .expectedTurnMismatch, .activeTurnNotSteerable: true
         }
     }
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         switch self {
         case let .noActiveTurn(failure):
             failure.message
@@ -122,11 +131,11 @@ enum CodexTurnSteerError: Error, LocalizedError, Equatable {
     }
 }
 
-enum CodexTurnInterruptError: Error, LocalizedError, Equatable {
+package enum CodexTurnInterruptError: Error, LocalizedError, Equatable {
     case reconciliationFailed(expectedTurnID: String, authoritativeTurnID: String?)
     case noUniqueActiveTurn(authoritativeTurnID: String?, observedTurnIDs: [String])
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         switch self {
         case let .reconciliationFailed(expectedTurnID, authoritativeTurnID):
             "Codex interrupt identity reconciliation failed: expected \(expectedTurnID), authoritative \(authoritativeTurnID ?? "nil")."
@@ -136,7 +145,7 @@ enum CodexTurnInterruptError: Error, LocalizedError, Equatable {
     }
 }
 
-protocol CodexSessionControlling: AgentCodexControllerHandle {
+package protocol CodexSessionControlling: AgentCodexControllerHandle {
     var hasActiveThread: Bool { get }
     var currentSessionReference: CodexNativeSessionController.SessionRef? { get }
     func routingProcessID() async -> pid_t?
@@ -182,12 +191,13 @@ protocol CodexSessionControlling: AgentCodexControllerHandle {
     func prepareUserTurnPermissions() async
     /// The alternate-style write must requalify released input on the caller's actor. A nil
     /// replacement keeps unprotected input unchanged; throwing cancels the second write.
-    @MainActor func startUserTurnWithPreparedPermissions(
+    func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
         serviceTier: String?,
+        isolation: isolated (any Actor)?,
         retryText: () throws -> String?
     ) async throws -> CodexTurnStartReceipt
     func startUserTurn(
@@ -227,42 +237,19 @@ protocol CodexSessionControlling: AgentCodexControllerHandle {
     func cancelCurrentTurn() async
     func cleanupConversation(_ handle: ProviderConversationCleanupHandle, action: ProviderConversationCleanupAction) async -> ProviderConversationCleanupOutcome
     func shutdown() async
-    /// Retain originating MCP cleanup through actual controller shutdown, not merely one turn.
-    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool
     func revokeComputerUseAutoApproval()
     @discardableResult
     func respondToServerRequest(receipt: CodexServerRequestReceipt, result: [String: Any]) async -> CodexServerResponseDelivery
 }
 
 /// Written means the originating transport accepted the response line, not that Codex acted on it.
-enum CodexServerResponseDelivery: Equatable {
+package enum CodexServerResponseDelivery: Equatable {
     case written
     case refused
     case failed
 }
 
-extension CodexSessionControlling {
-    func prepareUserTurnPermissions() async {}
-
-    @MainActor func startUserTurnWithPreparedPermissions(
-        text: String,
-        attachments: [AgentFileAttachment],
-        model: String?,
-        reasoningEffort: String?,
-        serviceTier: String?,
-        retryText _: () throws -> String?
-    ) async throws -> CodexTurnStartReceipt {
-        try await startUserTurn(
-            text: text, attachments: attachments, model: model,
-            reasoningEffort: reasoningEffort, serviceTier: serviceTier
-        )
-    }
-
-    /// Legacy/test controllers cannot silently accept an independently owned routing resource.
-    func retainRoutingCleanup(_: MCPRunRoutingCleanupReceipt) -> Bool {
-        false
-    }
-
+package extension CodexSessionControlling {
     func revokeComputerUseAutoApproval() {}
 
     var currentSessionReference: CodexNativeSessionController.SessionRef? {
@@ -293,22 +280,27 @@ extension CodexSessionControlling {
     }
 }
 
-extension CodexNativeSessionController {
+package extension CodexNativeSessionController {
     typealias CommandExecutionRunningUpdate = CodexCommandExecutionRunningUpdate
 
     typealias ItemScope = CodexItemScope
 
     struct AssistantCompletionPayload: Equatable {
-        let scope: ItemScope
-        let text: String
+        package let scope: ItemScope
+        package let text: String
+
+        package init(scope: ItemScope, text: String) {
+            self.scope = scope
+            self.text = text
+        }
     }
 
     struct TurnFailure: Equatable {
-        let message: String
-        let codexErrorInfo: String?
-        let additionalDetails: String?
+        package let message: String
+        package let codexErrorInfo: String?
+        package let additionalDetails: String?
 
-        init(
+        package init(
             message: String,
             codexErrorInfo: String? = nil,
             additionalDetails: String? = nil
@@ -320,28 +312,55 @@ extension CodexNativeSessionController {
     }
 
     struct TurnScope: Hashable {
-        let threadID: String
-        let turnID: String
+        package let threadID: String
+        package let turnID: String
+
+        package init(threadID: String, turnID: String) {
+            self.threadID = threadID
+            self.turnID = turnID
+        }
     }
 
     struct ReasoningDeltaPayload: Equatable {
-        enum Kind: Equatable {
+        package enum Kind: Equatable {
             case summary
             case text
         }
 
-        let text: String
-        let kind: Kind
-        let itemID: String?
-        let groupID: String?
-        let index: Int?
-        let scope: ItemScope?
+        package let text: String
+        package let kind: Kind
+        package let itemID: String?
+        package let groupID: String?
+        package let index: Int?
+        package let scope: ItemScope?
+
+        package init(
+            text: String,
+            kind: Kind,
+            itemID: String?,
+            groupID: String?,
+            index: Int?,
+            scope: ItemScope?
+        ) {
+            self.text = text
+            self.kind = kind
+            self.itemID = itemID
+            self.groupID = groupID
+            self.index = index
+            self.scope = scope
+        }
     }
 
     struct ReasoningCompletionPayload: Equatable {
-        let scope: ItemScope
-        let summary: [String]
-        let content: [String]
+        package let scope: ItemScope
+        package let summary: [String]
+        package let content: [String]
+
+        package init(scope: ItemScope, summary: [String], content: [String]) {
+            self.scope = scope
+            self.summary = summary
+            self.content = content
+        }
     }
 
     struct AssistantEmittedTextState {
@@ -375,21 +394,41 @@ extension CodexNativeSessionController {
     }
 
     struct ChatgptAuthTokensRefreshRequest: Equatable {
-        enum Reason: Equatable {
+        package enum Reason: Equatable {
             case unauthorized
         }
 
-        let requestID: CodexAppServerRequestID
-        let reason: Reason
-        let previousAccountID: String?
+        package let requestID: CodexAppServerRequestID
+        package let reason: Reason
+        package let previousAccountID: String?
+
+        package init(
+            requestID: CodexAppServerRequestID,
+            reason: Reason,
+            previousAccountID: String?
+        ) {
+            self.requestID = requestID
+            self.reason = reason
+            self.previousAccountID = previousAccountID
+        }
     }
 
     struct ChatgptAuthTokensRefreshResponse: Equatable {
-        let accessToken: String
-        let chatgptAccountID: String
-        let chatgptPlanType: String?
+        package let accessToken: String
+        package let chatgptAccountID: String
+        package let chatgptPlanType: String?
 
-        var payload: [String: Any] {
+        package init(
+            accessToken: String,
+            chatgptAccountID: String,
+            chatgptPlanType: String? = nil
+        ) {
+            self.accessToken = accessToken
+            self.chatgptAccountID = chatgptAccountID
+            self.chatgptPlanType = chatgptPlanType
+        }
+
+        package var payload: [String: Any] {
             var result: [String: Any] = [
                 "accessToken": accessToken,
                 "chatgptAccountId": chatgptAccountID
@@ -402,7 +441,7 @@ extension CodexNativeSessionController {
     }
 
     struct ServerRequestIssue: Equatable {
-        enum Kind: String, Equatable {
+        package enum Kind: String, Equatable {
             case authTokensRefreshInvalidParams = "auth-tokens-refresh-invalid-params"
             case authTokensRefreshUnavailable = "auth-tokens-refresh-unavailable"
             case authTokensRefreshFailed = "auth-tokens-refresh-failed"
@@ -414,14 +453,26 @@ extension CodexNativeSessionController {
             case unsupportedMethod = "unsupported-method"
         }
 
-        let requestID: CodexAppServerRequestID
-        let method: String
-        let kind: Kind
-        let message: String
+        package let requestID: CodexAppServerRequestID
+        package let method: String
+        package let kind: Kind
+        package let message: String
+
+        package init(
+            requestID: CodexAppServerRequestID,
+            method: String,
+            kind: Kind,
+            message: String
+        ) {
+            self.requestID = requestID
+            self.method = method
+            self.kind = kind
+            self.message = message
+        }
     }
 
     struct LivenessActivity: Equatable {
-        enum Kind: String, Equatable {
+        package enum Kind: String, Equatable {
             case threadStatusChanged = "thread-status-changed"
             case turnPlanUpdated = "turn-plan-updated"
             case turnDiffUpdated = "turn-diff-updated"
@@ -436,27 +487,45 @@ extension CodexNativeSessionController {
             case serverRequestResolved = "server-request-resolved"
         }
 
-        let kind: Kind
-        let method: String
-        let threadID: String?
-        let turnID: String?
-        let itemID: String?
-        let activeFlags: [String]
-        let message: String?
+        package let kind: Kind
+        package let method: String
+        package let threadID: String?
+        package let turnID: String?
+        package let itemID: String?
+        package let activeFlags: [String]
+        package let message: String?
+
+        package init(
+            kind: Kind,
+            method: String,
+            threadID: String?,
+            turnID: String?,
+            itemID: String?,
+            activeFlags: [String],
+            message: String?
+        ) {
+            self.kind = kind
+            self.method = method
+            self.threadID = threadID
+            self.turnID = turnID
+            self.itemID = itemID
+            self.activeFlags = activeFlags
+            self.message = message
+        }
     }
 
     struct ErrorNotification: Equatable {
-        let message: String
-        let willRetry: Bool?
-        let threadID: String?
-        let turnID: String?
-        let itemID: String?
+        package let message: String
+        package let willRetry: Bool?
+        package let threadID: String?
+        package let turnID: String?
+        package let itemID: String?
         /// Codex's underlying error text, e.g. the provider's capacity message on a retry notice.
-        let additionalDetails: String?
+        package let additionalDetails: String?
         /// Codex's structured error classification, rendered as text (JSON for object payloads).
-        let codexErrorInfo: String?
+        package let codexErrorInfo: String?
 
-        init(
+        package init(
             message: String,
             willRetry: Bool?,
             threadID: String?,
@@ -481,8 +550,13 @@ extension CodexNativeSessionController {
     typealias MCPToolIdentity = CodexMCPToolIdentity
 
     struct ResponseUsage: Equatable {
-        let inputTokens: Int
-        let outputTokens: Int
+        package let inputTokens: Int
+        package let outputTokens: Int
+
+        package init(inputTokens: Int, outputTokens: Int) {
+            self.inputTokens = inputTokens
+            self.outputTokens = outputTokens
+        }
     }
 
     enum Event {
@@ -511,12 +585,26 @@ extension CodexNativeSessionController {
     }
 
     struct SessionRef: Equatable {
-        var conversationID: String
-        var rolloutPath: String?
-        var model: String?
-        var reasoningEffort: String?
+        package var conversationID: String
+        package var rolloutPath: String?
+        package var model: String?
+        package var reasoningEffort: String?
         /// How the thread's base instructions were chosen at start; nil when unknown.
-        var instructionMode: CodexThreadInstructionMode?
+        package var instructionMode: CodexThreadInstructionMode?
+
+        package init(
+            conversationID: String,
+            rolloutPath: String? = nil,
+            model: String? = nil,
+            reasoningEffort: String? = nil,
+            instructionMode: CodexThreadInstructionMode? = nil
+        ) {
+            self.conversationID = conversationID
+            self.rolloutPath = rolloutPath
+            self.model = model
+            self.reasoningEffort = reasoningEffort
+            self.instructionMode = instructionMode
+        }
     }
 
     enum ThreadGoalStatus: String, Equatable {
@@ -529,24 +617,44 @@ extension CodexNativeSessionController {
     }
 
     struct ThreadGoal: Equatable {
-        let threadID: String
-        let objective: String
-        let status: ThreadGoalStatus
-        let tokenBudget: Int64?
-        let tokensUsed: Int64
-        let timeUsedSeconds: Int64
-        let createdAt: Int64
-        let updatedAt: Int64
+        package let threadID: String
+        package let objective: String
+        package let status: ThreadGoalStatus
+        package let tokenBudget: Int64?
+        package let tokensUsed: Int64
+        package let timeUsedSeconds: Int64
+        package let createdAt: Int64
+        package let updatedAt: Int64
+
+        package init(
+            threadID: String,
+            objective: String,
+            status: ThreadGoalStatus,
+            tokenBudget: Int64?,
+            tokensUsed: Int64,
+            timeUsedSeconds: Int64,
+            createdAt: Int64,
+            updatedAt: Int64
+        ) {
+            self.threadID = threadID
+            self.objective = objective
+            self.status = status
+            self.tokenBudget = tokenBudget
+            self.tokensUsed = tokensUsed
+            self.timeUsedSeconds = timeUsedSeconds
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt
+        }
     }
 
     struct ThreadSnapshot: Equatable {
-        enum RuntimeStatus: Equatable {
+        package enum RuntimeStatus: Equatable {
             case notLoaded
             case idle
             case systemError
             case active(activeFlags: [String])
 
-            var isActive: Bool {
+            package var isActive: Bool {
                 if case .active = self {
                     return true
                 }
@@ -554,47 +662,65 @@ extension CodexNativeSessionController {
             }
         }
 
-        struct ToolItemObservation: Equatable {
-            enum Kind: Equatable {
+        package struct ToolItemObservation: Equatable {
+            package enum Kind: Equatable {
                 case commandExecution
                 case mcpToolCall
                 case dynamicToolCall
                 case fileChange
             }
 
-            enum Status: Equatable {
+            package enum Status: Equatable {
                 case inProgress
                 case terminal
                 case unknown
             }
 
-            let turnID: String
-            let itemID: String
-            let invocationID: UUID?
-            let kind: Kind
-            let toolName: String?
-            let processID: String?
-            let status: Status
+            package let turnID: String
+            package let itemID: String
+            package let invocationID: UUID?
+            package let kind: Kind
+            package let toolName: String?
+            package let processID: String?
+            package let status: Status
+
+            package init(
+                turnID: String,
+                itemID: String,
+                invocationID: UUID?,
+                kind: Kind,
+                toolName: String?,
+                processID: String?,
+                status: Status
+            ) {
+                self.turnID = turnID
+                self.itemID = itemID
+                self.invocationID = invocationID
+                self.kind = kind
+                self.toolName = toolName
+                self.processID = processID
+                self.status = status
+            }
         }
 
-        let conversationID: String
-        let rolloutPath: String?
-        let model: String?
-        let reasoningEffort: String?
-        let runtimeStatus: RuntimeStatus
-        let currentTurnID: String?
-        let activeTurnIDs: [String]
+        package let conversationID: String
+        package let rolloutPath: String?
+        package let model: String?
+        package let reasoningEffort: String?
+        package let runtimeStatus: RuntimeStatus
+        package let currentTurnID: String?
+        package let activeTurnIDs: [String]
         /// False when bounded metadata omits older turns; absence cannot prove uniqueness.
         /// Describes pagination coverage, not whether turn metadata or items were requested.
-        let hasCompleteTurnMetadata: Bool
+        package let hasCompleteTurnMetadata: Bool
         /// Identifier paired with `latestTurnStatus`; this is the last terminal turn, not an active turn.
-        let latestTerminalTurnID: String?
-        let latestTurnStatus: TurnStatus?
-        let latestTurnFailure: TurnFailure?
-        let activeToolItems: [ToolItemObservation]
-        let hasAuthoritativeActiveTurnItems: Bool
+        package let latestTerminalTurnID: String?
+        package let latestTurnStatus: TurnStatus?
+        package let latestTurnFailure: TurnFailure?
+        package let activeToolItems: [ToolItemObservation]
+        package let hasAuthoritativeActiveTurnItems: Bool
 
-        init(
+        package init(
             conversationID: String,
             rolloutPath: String?,
             model: String?,
@@ -624,7 +750,7 @@ extension CodexNativeSessionController {
             self.hasAuthoritativeActiveTurnItems = hasAuthoritativeActiveTurnItems
         }
 
-        var sessionRef: SessionRef {
+        package var sessionRef: SessionRef {
             SessionRef(
                 conversationID: conversationID,
                 rolloutPath: rolloutPath,
@@ -633,14 +759,14 @@ extension CodexNativeSessionController {
             )
         }
 
-        var activeFlags: [String] {
+        package var activeFlags: [String] {
             if case let .active(activeFlags) = runtimeStatus {
                 return activeFlags
             }
             return []
         }
 
-        var hasActiveTurn: Bool {
+        package var hasActiveTurn: Bool {
             runtimeStatus.isActive || !activeTurnIDs.isEmpty
         }
     }
@@ -649,108 +775,30 @@ extension CodexNativeSessionController {
         /// Timeout for setup/control-plane requests (initialize, thread/start, thread/resume).
         /// A finite timeout prevents indefinite hangs when the app-server becomes wedged.
         /// Does NOT apply to turn/start, which can block for extended model reasoning.
-        var requestTimeout: TimeInterval?
-        var exactResponseUsageEnabled = false
-        var configOverridesProvider: () async -> [String: Any]
-        var approvalPolicyProvider: () -> CodexAgentToolPreferences.ApprovalPolicy
-        var sandboxModeProvider: () -> CodexAgentToolPreferences.SandboxMode
-        var approvalReviewerProvider: () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() }
-        var userConfiguredPermissionReader: CodexAgentToolPreferences.SecurePermissionReader?
-        var authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler?
+        package var requestTimeout: TimeInterval?
+        package var exactResponseUsageEnabled = false
+        package let host: any CodexNativeSessionControllerHost
+        package var configOverridesProvider: () async -> [String: Any]
+        package var authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler?
         /// Process-level reasoning summary override for app-server launch.
         /// Nil preserves Codex process defaults; non-nil values are explicit process overrides.
         /// Agent Mode omits this so thread start/resume config is authoritative.
-        var processModelReasoningSummary: CodexOverrides.ReasoningSummary?
-        var capabilitiesProvider: @MainActor () -> CodexCapabilitySettings = { .disabled }
-        var goalSupportEnabledProvider: @MainActor () -> Bool = { false }
-        var reasoningSummariesEnabledProvider: @MainActor () -> Bool = { false }
-        var memoriesEnabledProvider: (@MainActor () -> Bool)?
-        var computerUseEnabledProvider: @MainActor () -> Bool = { false }
-        var computerUseClientPathProvider: () -> String? = { CodexNativeSessionController.computerUseClientPath() }
-        var mcpServerEntriesProvider: () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() }
-        var skillExtraRootsProvider: () -> [URL] = { [] }
+        package var processModelReasoningSummary: CodexOverrides.ReasoningSummary?
 
-        /// Fail-closed RepoPrompt MCP provisioning validator, applied by `startOrResume` only for a
-        /// child that expects RepoPrompt MCP tools; throwing aborts the start before any process
-        /// launch or thread request. The runtime is resolved once from the app-server launch
-        /// environment and passed through unchanged. Inject in tests; production uses the default below.
-        var repoPromptMCPProvisioner: (CodexRuntimeAuthority.Runtime) async throws -> Void = Options.ensureDefaultRepoPromptMCPProvisioning
-
-        /// Fails closed only on a real `ensureServerForDiscovery(runtime:)` directory-create/config-write
-        /// failure — an existing entry needing no change reports success, so a healthy no-op is not misread.
-        private static func ensureDefaultRepoPromptMCPProvisioning(
-            runtime: CodexRuntimeAuthority.Runtime
-        ) async throws {
-            let result = CodexIntegrationConfiguration.ensureServerForDiscovery(runtime: runtime)
-            guard result.success else {
-                throw AIProviderError.invalidConfiguration(
-                    detail: result.errorMessage ?? MCPBootstrapReadinessError.provisioningUnavailable.localizedDescription
-                )
-            }
-        }
-
-        static func agentModeDefault(
-            approvalPolicyProvider: @escaping () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
-            sandboxModeProvider: @escaping () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
-            approvalReviewerProvider: @escaping () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
-            shellToolEnabled: Bool? = nil,
-            suppressThirdPartyMCPServers: Bool = false,
-            capabilitiesProvider: @escaping @MainActor () -> CodexCapabilitySettings = { .disabled },
-            goalSupportEnabledProvider: @escaping @MainActor () -> Bool = { CodexGoalSupport.isEnabled },
-            reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            memoriesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
-            computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
-            mcpServerEntriesProvider: @escaping () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
-            contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault,
-            permissionReader: CodexAgentToolPreferences.SecurePermissionReader = .init(),
-            readsUserConfiguredRequestPermissions: Bool = false
-        ) -> Options {
-            Options(
-                requestTimeout: 120,
-                configOverridesProvider: {
-                    let featurePolicy = await MainActor.run {
-                        (
-                            capabilities: capabilitiesProvider(),
-                            goalSupportEnabled: goalSupportEnabledProvider(),
-                            reasoningSummariesEnabled: reasoningSummariesEnabledProvider(),
-                            memoriesEnabled: memoriesEnabledProvider(),
-                            computerUseEnabled: computerUseEnabledProvider()
-                        )
-                    }
-                    let entries = mcpServerEntriesProvider()
-                    let permissions = await permissionReader.snapshot(for: entries)
-                    return CodexNativeSessionController.defaultAppServerConfigOverrides(
-                        shellToolEnabled: shellToolEnabled,
-                        suppressThirdPartyMCPServers: suppressThirdPartyMCPServers,
-                        capabilities: featurePolicy.capabilities,
-                        goalSupportEnabled: featurePolicy.goalSupportEnabled,
-                        reasoningSummariesEnabled: featurePolicy.reasoningSummariesEnabled,
-                        memoriesEnabled: featurePolicy.memoriesEnabled,
-                        computerUseEnabled: featurePolicy.computerUseEnabled,
-                        computerUseClientPath: computerUseClientPathProvider(),
-                        serverEntries: entries,
-                        contextWindowSelection: contextWindowSelection,
-                        permissionSnapshot: permissions
-                    )
-                },
-                approvalPolicyProvider: approvalPolicyProvider,
-                sandboxModeProvider: sandboxModeProvider,
-                approvalReviewerProvider: approvalReviewerProvider,
-                userConfiguredPermissionReader: readsUserConfiguredRequestPermissions ? permissionReader : nil,
-                authTokensRefreshHandler: nil,
-                processModelReasoningSummary: nil,
-                capabilitiesProvider: capabilitiesProvider,
-                goalSupportEnabledProvider: goalSupportEnabledProvider,
-                reasoningSummariesEnabledProvider: reasoningSummariesEnabledProvider,
-                memoriesEnabledProvider: memoriesEnabledProvider,
-                computerUseEnabledProvider: computerUseEnabledProvider,
-                computerUseClientPathProvider: computerUseClientPathProvider,
-                mcpServerEntriesProvider: mcpServerEntriesProvider,
-                skillExtraRootsProvider: {
-                    [AgentSupportDirectoryCatalog.globalRootURLs().agentsSkills]
-                }
-            )
+        package init(
+            requestTimeout: TimeInterval? = nil,
+            exactResponseUsageEnabled: Bool = false,
+            host: any CodexNativeSessionControllerHost,
+            configOverridesProvider: @escaping () async -> [String: Any] = { [:] },
+            authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler? = nil,
+            processModelReasoningSummary: CodexOverrides.ReasoningSummary? = nil
+        ) {
+            self.requestTimeout = requestTimeout
+            self.exactResponseUsageEnabled = exactResponseUsageEnabled
+            self.host = host
+            self.configOverridesProvider = configOverridesProvider
+            self.authTokensRefreshHandler = authTokensRefreshHandler
+            self.processModelReasoningSummary = processModelReasoningSummary
         }
     }
 
@@ -760,11 +808,11 @@ extension CodexNativeSessionController {
     }
 
     struct HookTrustFaultInjection {
-        let settlementRecoveryExecutor: (@Sendable () async throws -> Void)?
-        let mutationExecutor: CodexHookTrustMutationExecutor?
-        let threadRebindCommitPreparation: (@Sendable () async -> Void)?
+        package let settlementRecoveryExecutor: (@Sendable () async throws -> Void)?
+        package let mutationExecutor: CodexHookTrustMutationExecutor?
+        package let threadRebindCommitPreparation: (@Sendable () async -> Void)?
 
-        init(
+        package init(
             settlementRecoveryExecutor: (@Sendable () async throws -> Void)? = nil,
             mutationExecutor: CodexHookTrustMutationExecutor? = nil,
             threadRebindCommitPreparation: (@Sendable () async -> Void)? = nil
@@ -833,13 +881,13 @@ extension CodexNativeSessionController {
 
 extension CodexNativeSessionController: CodexSessionControlling {}
 
-enum CodexSessionControllerError: LocalizedError {
+package enum CodexSessionControllerError: LocalizedError {
     case attachmentsUnsupported
     case emptyUserTurn
     case invalidResumeReferenceMissingThreadID
     case invalidLifecycleState(String)
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         switch self {
         case .attachmentsUnsupported:
             "This Codex session controller does not support image attachments."
@@ -853,7 +901,7 @@ enum CodexSessionControllerError: LocalizedError {
     }
 }
 
-extension CodexSessionControlling {
+package extension CodexSessionControlling {
     func acknowledgePendingTurnFailure(
         turnID _: String?,
         failure _: CodexNativeSessionController.TurnFailure

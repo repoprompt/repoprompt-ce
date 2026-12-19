@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
 package struct AgentCodexHookReviewHook: Hashable {

@@ -1100,7 +1100,7 @@ final class CodexCLIProvider: AIProvider {
 
     static func interactiveToolPolicy() -> CodexOverrides.ToolPolicy {
         CodexOverrides.ToolPolicy(
-            toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+            toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
             shellToolEnabled: false,
             webSearchRequestEnabled: false,
             multiAgentEnabled: false
@@ -1136,15 +1136,17 @@ final class CodexCLIProvider: AIProvider {
         return CodexNativeSessionController.Options(
             requestTimeout: requestTimeout,
             exactResponseUsageEnabled: true,
+            host: AppCodexNativeSessionControllerHost(
+                approvalPolicyProvider: { .never },
+                sandboxModeProvider: { .readOnly },
+                approvalReviewerProvider: { .user },
+                goalSupportEnabledProvider: { false },
+                reasoningSummariesEnabledProvider: { false },
+                memoriesEnabledProvider: { false },
+                computerUseEnabledProvider: { false }
+            ),
             configOverridesProvider: { configOverrides },
-            approvalPolicyProvider: { .never },
-            sandboxModeProvider: { .readOnly },
-            approvalReviewerProvider: { .user },
-            authTokensRefreshHandler: nil,
-            goalSupportEnabledProvider: { false },
-            reasoningSummariesEnabledProvider: { false },
-            memoriesEnabledProvider: { false },
-            computerUseEnabledProvider: { false }
+            authTokensRefreshHandler: nil
         )
     }
 

@@ -1786,7 +1786,7 @@ extension CodexAgentModeCoordinator {
                     attachments: replayTurn.attachments,
                     model: replayTurn.model,
                     reasoningEffort: replayTurn.reasoningEffort,
-                    serviceTier: replayTurn.serviceTier
+                    serviceTier: replayTurn.serviceTier, isolation: #isolation
                 ) {
                     guard let claim = releasedReplayClaim, claim.requiresProviderInputProof else { return nil }
                     guard ownsReplayInput(), replayTurn.externalInputFence?.isCurrent() != false,

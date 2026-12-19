@@ -1,14 +1,10 @@
 import Foundation
 import OSLog
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-extension CodexNativeSessionController {
+package extension CodexNativeSessionController {
     func requestThreadBinding(
         resumeThreadID: String?,
         existing: SessionRef?,
@@ -173,11 +169,11 @@ extension CodexNativeSessionController {
         try prepareForStartOrResume()
         // Snapshot before provisioning or transport awaits. A delayed PID registration and its
         // eventual clear must stay with this policy even if this controller receives a successor.
-        let routingOrigin = withEventsStateLock { routingCleanupReceipt }
-        let pidRegistrar = routingOrigin.map { CodexAppServerClient.ExpectedAgentPIDRegistrar.serverNetworkManager(registration: $0) }
+        let routingOriginSnapshot = withEventsStateLock { sessionRouting.snapshotRoutingOrigin() }
+        let pidRegistrar = routingOriginSnapshot.pidRegistrar
         func routingOriginIsCurrent() -> Bool {
             withEventsStateLock {
-                shutdownTask == nil && routingCleanupReceipt == routingOrigin && routingOrigin?.isConsumed != true
+                shutdownTask == nil && routingOriginSnapshot.isStillCurrent(sessionRouting)
             }
         }
         do {
@@ -192,7 +188,7 @@ extension CodexNativeSessionController {
             #if DEBUG
                 let runtimeResolutionStartMS = perfRecorder.timestampMSIfEnabled()
             #endif
-            let runtime: CodexRuntimeAuthority.Runtime
+            let runtime: CodexProviderRuntime.Runtime
             do {
                 runtime = try await client.prepareRuntimeForLaunch()
                 usesBoundedThreadSnapshots = Self.supportsBoundedThreadSnapshots(runtime.version)
@@ -234,7 +230,7 @@ extension CodexNativeSessionController {
                     let provisioningStartMS = perfRecorder.timestampMSIfEnabled()
                 #endif
                 do {
-                    try await options.repoPromptMCPProvisioner(runtime)
+                    try await options.host.ensureRepoPromptMCPProvisioning(runtime: runtime)
                     // A cancellation racing provisioning must not reach PID registration or process start.
                     try Task.checkCancellation()
                     #if DEBUG
@@ -298,7 +294,7 @@ extension CodexNativeSessionController {
             }
             await ensureInboundStreamsStarted()
 
-            let skillExtraRoots = options.skillExtraRootsProvider().map(\.standardizedFileURL.path)
+            let skillExtraRoots = options.host.skillExtraRoots().map(\.standardizedFileURL.path)
             if !skillExtraRoots.isEmpty {
                 _ = try await performRequest(
                     method: "skills/extraRoots/set",
@@ -308,10 +304,8 @@ extension CodexNativeSessionController {
             }
 
             if let resumeThreadID {
-                let desiredMemoryMode: ThreadMemoryMode? = await MainActor.run {
-                    guard let memoriesEnabledProvider = options.memoriesEnabledProvider else { return nil }
-                    return memoriesEnabledProvider() ? .enabled : .disabled
-                }
+                let policy = await options.host.resolveFeaturePolicy()
+                let desiredMemoryMode: ThreadMemoryMode? = policy.memoriesEnabled.map { $0 ? .enabled : .disabled }
                 if let desiredMemoryMode {
                     try await setThreadMemoryMode(
                         desiredMemoryMode,
@@ -327,7 +321,7 @@ extension CodexNativeSessionController {
             )
             let result: [String: Any]
             #if DEBUG
-                let threadPhase: AgentPerfCodexLifecyclePhase = resumeThreadID == nil
+                let threadPhase: CodexSessionPerfLifecyclePhase = resumeThreadID == nil
                     ? .threadStart
                     : .threadResume
                 let threadRequestStartMS = perfRecorder.timestampMSIfEnabled()
@@ -493,16 +487,12 @@ extension CodexNativeSessionController {
     }
 
     func setThreadName(_ name: String, threadID explicitThreadID: String?) async throws {
-        let validatedName = AgentSession.validatedName(name)
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw CodexAppServerClient.ClientError.invalidResponse
-        }
         let resolvedThreadID = try resolvedThreadID(explicitThreadID)
         _ = try await client.request(
             method: "thread/name/set",
             params: [
                 "threadId": resolvedThreadID,
-                "name": validatedName
+                "name": AgentSessionName.validated(name)
             ],
             timeout: options.requestTimeout
         )
@@ -585,7 +575,7 @@ extension CodexNativeSessionController {
     }
 
     func prepareUserTurnPermissions() async {
-        await options.userConfiguredPermissionReader?.prepareRequestPermissions()
+        await options.host.prepareRequestPermissions()
     }
 
     func startUserTurn(
@@ -598,16 +588,18 @@ extension CodexNativeSessionController {
         await prepareUserTurnPermissions()
         return try await startUserTurnWithPreparedPermissions(
             text: text, attachments: attachments, model: model,
-            reasoningEffort: reasoningEffort, serviceTier: serviceTier
+            reasoningEffort: reasoningEffort, serviceTier: serviceTier,
+            isolation: nil, retryText: { nil }
         )
     }
 
-    @MainActor func startUserTurnWithPreparedPermissions(
+    func startUserTurnWithPreparedPermissions(
         text: String,
         attachments: [AgentFileAttachment],
         model: String?,
         reasoningEffort: String?,
         serviceTier: String?,
+        isolation: isolated (any Actor)? = #isolation,
         retryText: () throws -> String? = { nil }
     ) async throws -> CodexTurnStartReceipt {
         guard let threadID else { throw CodexAppServerClient.ClientError.invalidResponse }
@@ -639,6 +631,7 @@ extension CodexNativeSessionController {
                 method: "turn/start",
                 timeout: nil,
                 useDefaultTimeout: false,
+                isolation: isolation,
                 prepareRetry: { retryParams in
                     guard self.threadID == threadID else { throw CancellationError() }
                     if let replacement = try retryText() {
@@ -941,7 +934,7 @@ extension CodexNativeSessionController {
             reconcileActiveTurnRoutingState(from: snapshot)
             return .refreshed(snapshot.currentTurnID)
         } catch {
-            Self.logCodexDebug("[CodexNativeController] interrupt active-turn refresh failed: \(error.localizedDescription)")
+            logCodexDebug("[CodexNativeController] interrupt active-turn refresh failed: \(error.localizedDescription)")
             return .failed
         }
     }
@@ -1117,51 +1110,6 @@ extension CodexNativeSessionController {
         withEventsStateLock { computerUseAutoApprovalRevoked = true }
     }
 
-    func routingProcessRegistration() async -> MCPRunRoutingProcessRegistration? {
-        let origin = withEventsStateLock {
-            shutdownTask == nil && lifecycleState != .shuttingDown && lifecycleState != .terminated ? routingCleanupReceipt : nil
-        }
-        guard let origin, !origin.isConsumed,
-              let generation = await client.healthyTransportGeneration(),
-              let pid = await client.activeExpectedAgentPID(for: origin.runID),
-              await client.healthyTransportGeneration() == generation,
-              withEventsStateLock({ shutdownTask == nil && lifecycleState != .shuttingDown && lifecycleState != .terminated && routingCleanupReceipt == origin && !origin.isConsumed })
-        else { return nil }
-        return .init(receipt: origin, pid: pid)
-    }
-
-    #if DEBUG
-        func test_waitForRoutingCleanup() async {
-            let tail = withEventsStateLock { routingCleanupTail }
-            await tail?.value
-        }
-    #endif
-
-    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
-        withEventsStateLock {
-            guard shutdownTask == nil, lifecycleState != .shuttingDown, lifecycleState != .terminated,
-                  receipt.runID == runID, receipt.routeID == windowID,
-                  receipt.routeOwner != nil, !receipt.isConsumed,
-                  receipt.managerIdentity == ObjectIdentifier(ServerNetworkManager.shared) else { return false }
-            if let origin = routingCleanupReceipt {
-                guard origin.routeOwner === receipt.routeOwner else { return false }
-                if origin == receipt { return true }
-            }
-            let previous = routingCleanupReceipt
-            let predecessor = routingCleanupTail
-            routingCleanupReceipt = receipt
-            if let previous {
-                // Keep only the current registration on a reused controller. Older registrations
-                // are consumed by an exact-origin task, never by querying today's run policy.
-                routingCleanupTail = Task {
-                    await predecessor?.value
-                    await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: previous)
-                }
-            }
-            return true
-        }
-    }
-
     func shutdown() async {
         let claim = withEventsStateLock { () -> (task: Task<Void, Never>, isOwner: Bool) in
             if let shutdownTask { return (shutdownTask, false) }
@@ -1228,16 +1176,8 @@ extension CodexNativeSessionController {
                 )
             #endif
         }
-        let routingCleanup = withEventsStateLock { () -> (Task<Void, Never>?, MCPRunRoutingCleanupReceipt?) in
-            let captured = (routingCleanupTail, routingCleanupReceipt)
-            routingCleanupTail = nil
-            routingCleanupReceipt = nil
-            return captured
-        }
-        await routingCleanup.0?.value
-        if let receipt = routingCleanup.1 {
-            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt)
-        }
+        let routingCleanup = withEventsStateLock { sessionRouting.takeRoutingCleanupForShutdown() }
+        await routingCleanup?()
         #if DEBUG
             test_shutdownObserver?(.finished)
         #endif
@@ -1455,37 +1395,41 @@ extension CodexNativeSessionController {
     }
 
     func updateClientProcessLaunchPolicy() async throws {
+        let resolvedPolicy = await options.host.resolveFeaturePolicy()
         if !computerUseScopePrepared {
             // Admission is immutable for this controller. Readiness must never downgrade its
             // approval policy to a permissive ordinary-turn preference.
-            computerUseRequiresUserReview = await MainActor.run { options.computerUseEnabledProvider() }
+            computerUseRequiresUserReview = resolvedPolicy.computerUseEnabled
             if computerUseRequiresUserReview {
-                guard !Self.hasReservedComputerUseEntry(options.mcpServerEntriesProvider()) else {
-                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+                guard !Self.hasReservedComputerUseEntry(options.host.mcpServerEntries()) else {
+                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUsePolicy.collisionMessage)
                 }
-                guard let path = options.computerUseClientPathProvider() else {
-                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.unavailableMessage)
+                guard let path = options.host.computerUseClientPath() else {
+                    throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUsePolicy.unavailableMessage)
                 }
                 computerUseAcceptedClientPath = path
             }
             computerUseScopePrepared = true
         }
-        let featurePolicy = await currentFeaturePolicy()
+        let featurePolicy = await currentFeaturePolicy(resolvedPolicy: resolvedPolicy)
         await client.updateProcessLaunchPolicy(
             featurePolicy: featurePolicy,
             modelReasoningSummary: options.processModelReasoningSummary
         )
     }
 
-    func currentFeaturePolicy() async -> CodexOverrides.FeaturePolicy {
-        await MainActor.run {
-            .resolved(
-                goalsEnabled: options.goalSupportEnabledProvider(),
-                memoriesEnabled: options.memoriesEnabledProvider?() ?? false,
-                computerUseEnabled: computerUseRequiresUserReview && computerUseAcceptedClientPath != nil,
-                capabilities: computerUseRequiresUserReview ? .computerUse : options.capabilitiesProvider()
-            )
+    func currentFeaturePolicy(resolvedPolicy: CodexSessionFeaturePolicy? = nil) async -> CodexOverrides.FeaturePolicy {
+        let policy = if let resolvedPolicy {
+            resolvedPolicy
+        } else {
+            await options.host.resolveFeaturePolicy()
         }
+        return .resolved(
+            goalsEnabled: policy.goalSupportEnabled,
+            memoriesEnabled: policy.memoriesEnabled ?? false,
+            computerUseEnabled: computerUseRequiresUserReview && computerUseAcceptedClientPath != nil,
+            capabilities: computerUseRequiresUserReview ? .computerUse : policy.capabilities
+        )
     }
 
     /// Appends the effective configured `developer_instructions` to RepoPrompt's note. A failed read
@@ -1535,23 +1479,23 @@ extension CodexNativeSessionController {
         )
     }
 
-    func currentRequestPermissions() -> CodexAgentToolPreferences.RequestPermissions {
-        if let permissions = options.userConfiguredPermissionReader?.cachedRequestPermissions() {
+    func currentRequestPermissions() -> CodexRequestPermissions {
+        if let permissions = options.host.cachedRequestPermissions() {
             return (
                 computerUseRequiresUserReview ? .onRequest : permissions.approvalPolicy,
                 permissions.sandboxMode,
                 computerUseRequiresUserReview ? .user : permissions.approvalReviewer
             )
         }
-        return (effectiveApprovalPolicy, options.sandboxModeProvider(), effectiveApprovalReviewer)
+        return (effectiveApprovalPolicy, options.host.sandboxMode(), effectiveApprovalReviewer)
     }
 
-    var effectiveApprovalPolicy: CodexAgentToolPreferences.ApprovalPolicy {
-        computerUseRequiresUserReview ? .onRequest : options.approvalPolicyProvider()
+    var effectiveApprovalPolicy: CodexApprovalPolicy {
+        computerUseRequiresUserReview ? .onRequest : options.host.approvalPolicy()
     }
 
-    var effectiveApprovalReviewer: CodexAgentToolPreferences.ApprovalReviewer {
-        computerUseRequiresUserReview ? .user : options.approvalReviewerProvider()
+    var effectiveApprovalReviewer: CodexApprovalReviewer {
+        computerUseRequiresUserReview ? .user : options.host.approvalReviewer()
     }
 
     static func parseThreadGoalResponse(from result: [String: Any]) throws -> ThreadGoal {

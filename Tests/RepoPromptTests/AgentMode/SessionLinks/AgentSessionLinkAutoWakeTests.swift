@@ -8179,8 +8179,9 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 }
             )
             controller.test_installThreadState(threadID: "synthetic")
-            let receipt = try? await controller.startUserTurnWithPreparedPermissions(
-                text: released.text(""), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil
+            let endpoint: any CodexSessionControlling = controller
+            let receipt = try? await endpoint.startUserTurnWithPreparedPermissions(
+                text: released.text(""), attachments: [], model: nil, reasoningEffort: nil, serviceTier: nil, isolation: #isolation
             ) {
                 let retry = try runtime.agentSessionLinkRetryPendingBaseline(
                     for: session, dispatchID: claim.dispatchID, claim: XCTUnwrap(released.claim), proof: proof

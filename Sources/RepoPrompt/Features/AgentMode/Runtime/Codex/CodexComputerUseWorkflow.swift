@@ -1,5 +1,4 @@
 import Foundation
-import OSLog
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptProcess
@@ -141,8 +140,8 @@ enum CodexGoalSupport {
 enum CodexComputerUseWorkflow {
     static let commandName = "computer-use"
     static let disabledMessage = "Computer Use is turned off. Enable Computer Use in Codex Direct Agent permissions, then submit /computer-use. macOS permissions must be granted manually."
-    static let unavailableMessage = "Computer Use requires the installed SkyComputerUseClient companion from Codex or ChatGPT. No companion is available; this turn cannot use computer-use tools."
-    static let collisionMessage = "Computer Use cannot start because the RepoPrompt-owned Codex runtime already contains a reserved 'computer-use' MCP entry. Review and manually remove or rename that entry in the owned runtime configuration, then retry. RepoPrompt will not rewrite it or import personal Codex configuration."
+    static let unavailableMessage = CodexComputerUsePolicy.unavailableMessage
+    static let collisionMessage = CodexComputerUsePolicy.collisionMessage
     static let ineligibleMessage = "Computer Use requires a top-level native Codex session with its own tab, the feature enabled, and an available companion. Enable it locally in that tab."
 
     static let runtimeRequirementMessage = "Computer Use requires an OpenAI-signed Codex runtime in RepoPrompt. The selected executable could not be verified as OpenAI-signed. Companion authentication failures have been reported with re-signed runtimes. Select an OpenAI-signed local Codex executable in Settings → Codex CLI → Advanced, restart RepoPrompt CE, then arm /computer-use again."
@@ -263,31 +262,6 @@ enum CodexComputerUseWorkflow {
             CodexNativeFeatureGate.computerUse.setEnabledForTesting(value)
         }
     #endif
-
-    private static let approvalLogger = Logger(subsystem: "com.repoprompt.agents", category: "CodexComputerUse")
-
-    enum ApprovalDecisionPath: String {
-        case mcpElicitation
-        case permissions
-        case approval
-        case requestUserInput
-        case other
-    }
-
-    static func logApprovalDecision(path: ApprovalDecisionPath, server: String?, armed: Bool, approvalPolicy: CodexAgentToolPreferences.ApprovalPolicy, sandboxMode: CodexAgentToolPreferences.SandboxMode, outcome: String) {
-        guard armed else { return }
-        let server = server ?? "unspecified"
-        let mode = approvalPolicy.persistedValue + "/" + sandboxMode.persistedValue
-        approvalLogger.notice("Computer Use approval path=\(path.rawValue, privacy: .public) server=\(server, privacy: .private) armed=true mode=\(mode, privacy: .public) outcome=\(outcome, privacy: .public)")
-    }
-
-    static func automaticallyApprovesCompanion(
-        armed: Bool,
-        approvalPolicy: CodexAgentToolPreferences.ApprovalPolicy,
-        sandboxMode: CodexAgentToolPreferences.SandboxMode
-    ) -> Bool {
-        armed && approvalPolicy == .never && sandboxMode == .dangerFullAccess
-    }
 
     static func isOffCommand(argumentsText: String) -> Bool {
         argumentsText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "off"

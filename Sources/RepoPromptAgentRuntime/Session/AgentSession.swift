@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
@@ -636,12 +637,8 @@ package struct AgentSession: Codable, Identifiable, Equatable {
         worktreeMergeOperations = try container.decodeIfPresent([AgentSessionWorktreeMergeOperation].self, forKey: .worktreeMergeOperations) ?? []
     }
 
-    /// Coalesces whitespace and falls back to "Agent Session" when empty.
     package static func validatedName(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let collapsed = trimmed
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        return collapsed.isEmpty ? "Agent Session" : collapsed
+        AgentSessionName.validated(raw)
     }
 }
 

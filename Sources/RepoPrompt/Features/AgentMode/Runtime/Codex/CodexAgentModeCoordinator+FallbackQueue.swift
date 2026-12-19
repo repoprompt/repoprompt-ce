@@ -605,7 +605,7 @@ extension CodexAgentModeCoordinator {
                     attachments: head.attachments,
                     model: head.model,
                     reasoningEffort: head.reasoningEffort,
-                    serviceTier: head.serviceTier
+                    serviceTier: head.serviceTier, isolation: #isolation
                 ) {
                     guard let claim = carryingClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
                     guard ownsFallbackDispatch(), !Task.isCancelled, head.externalInputFence?.isCurrent() != false,

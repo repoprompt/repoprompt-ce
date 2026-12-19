@@ -146,6 +146,27 @@ final class TestReleaseFence: @unchecked Sendable {
     }
 }
 
+/// Single-write fixtures have neither a permission store nor a transport retry.
+/// Production controllers must implement both steps of prepared dispatch.
+extension CodexSessionControlling {
+    func prepareUserTurnPermissions() async {}
+
+    func startUserTurnWithPreparedPermissions(
+        text: String,
+        attachments: [AgentFileAttachment],
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?,
+        isolation _: isolated (any Actor)?,
+        retryText _: () throws -> String?
+    ) async throws -> CodexTurnStartReceipt {
+        try await startUserTurn(
+            text: text, attachments: attachments, model: model,
+            reasoningEffort: reasoningEffort, serviceTier: serviceTier
+        )
+    }
+}
+
 protocol CodexSessionControllerTurnDispatchTestDefaults: CodexSessionControlling {}
 
 extension CodexSessionControllerTurnDispatchTestDefaults {
