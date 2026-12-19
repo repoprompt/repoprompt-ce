@@ -586,7 +586,7 @@ final class AgentSessionWorktreeRuntime {
               !session.isComposerSubmissionInFlight, !session.isPreparingInitialWorktree,
               ownsExecutionLocationGate || !session.isChangingExecutionLocation,
               !session.mcpFollowUpRunPending, session.pendingSupersedingTurnCompletions == 0,
-              session.pendingInstructions.isEmpty, session.pendingClaudeSteeringInstructions.isEmpty,
+              !session.hasPendingDirectSends, session.pendingInstructions.isEmpty, session.pendingClaudeSteeringInstructions.isEmpty,
               session.pendingACPSteeringInstructions.isEmpty, session.claudeSteeringFlushTask == nil,
               session.acpSteeringFlushTask == nil, session.codexNativeToolLiveness.inFlight.isEmpty,
               session.oversight.pendingAutoWake == nil, !session.selfCompactState.blocksOverseerDelivery,

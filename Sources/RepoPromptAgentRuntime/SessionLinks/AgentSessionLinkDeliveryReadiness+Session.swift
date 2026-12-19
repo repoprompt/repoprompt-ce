@@ -84,9 +84,12 @@ package extension AgentSessionLinkDeliveryReadiness {
         isClosing: Bool,
         ignoresComposerSubmissionInFlight: Bool = false,
         ignoresSelfCompactRequestID: UUID? = nil,
-        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false
+        ignoresProviderSwitchStalenessAfterAcceptance: Bool = false,
+        drainingDirectSend: Bool = false
     ) -> Snapshot {
-        Snapshot(
+        // The head ignores its own reservation. An already dispatched wake still owns the transport.
+        let sendingHead = drainingDirectSend && session.hasPendingDirectSends
+        return Snapshot(
             hasLoadedPersistedState: session.hasLoadedPersistedState && !session.isAwaitingWorkspaceAdoption,
             restorationReadiness: session.qualifiedRestorationReadiness,
             bindingTransitionInProgress: session.bindingTransitionInProgress,
@@ -103,10 +106,13 @@ package extension AgentSessionLinkDeliveryReadiness {
             isChangingExecutionLocation: session.isChangingExecutionLocation,
             hasCancellableComposerStart: session.composerStartCancellation?.canWithdraw(on: session) == true,
             composerStartHasLaunched: session.composerStartCancellation?.allowsActiveRunStopClassification == true,
+            hasDirectFollowUps: !sendingHead && session.hasPendingDirectSends,
             pendingInstructionCount: session.pendingInstructions.count,
             pendingACPSteeringCount: session.pendingACPSteeringInstructions.count,
             pendingClaudeSteeringCount: session.pendingClaudeSteeringInstructions.count,
-            pendingOversightAutoWake: session.oversight.pendingAutoWake != nil,
+            pendingOversightAutoWake: sendingHead
+                ? session.oversight.pendingAutoWakeOwnsTransportBoundary
+                : session.oversight.pendingAutoWake != nil,
             pendingSelfCompact: session.selfCompactState.blocksOverseerDelivery
                 && session.selfCompactState.active?.id != ignoresSelfCompactRequestID,
             selfCompactBlocksManagedStop: session.selfCompactState.blocksManagedStop
@@ -227,6 +233,7 @@ package extension AgentSessionLinkObservationProjection {
             isComposerSubmissionInFlight: session.isComposerSubmissionInFlight,
             isPreparingInitialWorktree: session.isPreparingInitialWorktree,
             isChangingExecutionLocation: session.isChangingExecutionLocation,
+            hasDirectFollowUps: session.hasPendingDirectSends,
             hasPendingInstructions: !session.pendingInstructions.isEmpty,
             hasPendingACPSteeringInstructions: !session.pendingACPSteeringInstructions.isEmpty,
             hasPendingClaudeSteeringInstructions: !session.pendingClaudeSteeringInstructions.isEmpty,

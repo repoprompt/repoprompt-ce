@@ -70,7 +70,7 @@ package extension AgentSessionRuntimeStore.Scope {
             blockers.insert(.terminalTeardown)
         }
         if session.isComposerSubmissionInFlight || continuation.hasPendingStarts(for: session)
-            || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
+            || session.hasPendingDirectSends || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
             || !session.pendingInstructions.isEmpty || session.selfCompactAdmissionPendingID != nil
             || session.bindingTransitionInProgress || session.isPreparingInitialWorktree || session.isChangingExecutionLocation
             || session.oversight.pendingAutoWake != nil
@@ -109,7 +109,7 @@ package extension AgentSessionRuntimeStore.Scope {
         if session.isDirty, !deleted { blockers.insert(.durability) }
         return .init(
             blockers: blockers,
-            legacyDrainCanRelease: !session.runState.isActive && !session.isComposerSubmissionInFlight
+            legacyDrainCanRelease: !session.runState.isActive && !session.isComposerSubmissionInFlight && !session.hasPendingDirectSends
                 && !session.terminalCommitInProgress && (!session.isDirty || deleted)
         )
     }

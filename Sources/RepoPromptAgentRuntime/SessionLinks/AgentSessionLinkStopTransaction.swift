@@ -72,7 +72,7 @@ package enum AgentSessionLinkStopAdmission: Equatable {
         if snapshot.hasCancellableComposerStart { return .pendingStart }
         // Queued instructions are cancellable work even if a failed scheduled start has
         // already cleared its own pending flag. Stop must own their withdrawal.
-        if snapshot.mcpFollowUpRunPending || snapshot.pendingInstructionCount > 0 { return .pendingStart }
+        if snapshot.hasDirectFollowUps || snapshot.mcpFollowUpRunPending || snapshot.pendingInstructionCount > 0 { return .pendingStart }
         return .notRunning
     }
 }

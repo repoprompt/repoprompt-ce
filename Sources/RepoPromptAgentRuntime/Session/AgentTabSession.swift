@@ -370,9 +370,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         return true
     }
 
+    var directSends = AgentDirectSendQueue()
+
     /// Ephemeral cancellation generation and managed-stop gate; never persisted.
     package var stopState = AgentRunStopState() {
         didSet {
+            if oldValue.explicitStopGeneration != stopState.explicitStopGeneration {
+                withdrawDirectSends()
+            }
             if oldValue.cancellationGeneration != stopState.cancellationGeneration
                 || oldValue.activeManagedStopID != stopState.activeManagedStopID
             {
@@ -729,6 +734,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                 onOverseerActivationRetired?(self, retired)
             }
             if oldValue.hasPendingAutoWake != oversight.hasPendingAutoWake
+                || oldValue.pendingAutoWakeOwnsTransportBoundary != oversight.pendingAutoWakeOwnsTransportBoundary
                 || oldValue.autoWakeSnoozes != oversight.autoWakeSnoozes
             {
                 noteMonitorObservationInputsChanged()
@@ -744,6 +750,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package func noteMonitorObservationInputsChanged() {
         invalidatePeriodicIdleSpanIfLocallyBlocked()
         monitorObservationSignal.send(())
+        scheduleDirectSendIfReady()
     }
 
     package func invalidatePeriodicIdleSpanIfLocallyBlocked() {
@@ -1310,6 +1317,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         didSet {
             // Usage recorded under another provider must never be reported as this provider's load.
             if selectedAgent != oldValue {
+                withdrawDirectSends()
                 selectedClaudeEffortRaw = nil
                 // The cap came from the previous provider's process; the next process reports its own.
                 claudeAutoCompactWindowTokens = nil
@@ -1967,6 +1975,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     /// instruction, applyEditsReview, MCP control, run cancellation) remain
     /// on the VM and are called separately by each teardown path.
     package func cancelEphemeralRuntimeState() {
+        withdrawDirectSends()
         selfCompactNativeCompletion?.cancelRuntimeWork()
         selfCompactNativeCompletion = nil
         // Without its worker, an active request could never settle and would hold overseer delivery,

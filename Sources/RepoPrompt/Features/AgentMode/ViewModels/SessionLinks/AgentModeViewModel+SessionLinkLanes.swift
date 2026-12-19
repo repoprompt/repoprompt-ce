@@ -51,6 +51,7 @@ extension AgentModeViewModel {
             && !session.isComposerSubmissionInFlight
             && !session.mcpFollowUpRunPending
             && !session.terminalCommitInProgress
+            && !session.hasPendingDirectSends
             && session.pendingInstructions.isEmpty
             && session.pendingACPSteeringInstructions.isEmpty
             && session.pendingClaudeSteeringInstructions.isEmpty

@@ -216,7 +216,7 @@ package struct AgentRunCancellationAdmission {
                       start.attemptID == expectedComposerAttemptID, start.canWithdraw(on: candidate) else { return false }
             } else {
                 guard candidate.composerStartCancellation == nil,
-                      candidate.mcpFollowUpRunPending || !candidate.pendingInstructions.isEmpty else { return false }
+                      candidate.hasPendingDirectSends || candidate.mcpFollowUpRunPending || !candidate.pendingInstructions.isEmpty else { return false }
             }
         }
         return validateAndClaim()

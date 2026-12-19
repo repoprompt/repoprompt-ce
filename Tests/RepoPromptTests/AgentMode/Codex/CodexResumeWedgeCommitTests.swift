@@ -1388,7 +1388,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             let request = computerUseRemoteRequest("continue remotely")
             let metadata: AgentExternalInputMetadata? = external ? .init(origin: .externalClient, context: "ref <x>") : nil
             let envelope = if external {
-                AgentModeViewModel.externalClientMessageFrame(request.message, context: metadata?.context)
+                AgentSessionMCPRuntime.externalClientMessageFrame(request.message, context: metadata?.context)
             } else {
                 AgentSessionLinkMessageEnvelope.render(
                     sourceSessionID: request.observerSessionID, sourceName: request.observerDisplayName,

@@ -17,6 +17,7 @@ package protocol AgentSessionScopeAppDelegate: AnyObject {
     func installSessionStateObservation(for session: AgentTabSession)
     func adoptReadyApprovalPayload(for session: AgentTabSession)
     func providerSwitchBlocksSave(for session: AgentTabSession) -> Bool
+    func submitDirectFollowUp(_ input: AgentDirectSendQueue.Input, to session: AgentTabSession) async
     func protectQueuedFiles(for session: AgentTabSession, reservationID: UUID)
     func settleQueuedFiles(for session: AgentTabSession, reservationID: UUID, sent: Bool)
     func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>)
@@ -837,6 +838,7 @@ package final class AgentSessionRuntimeStore {
             // No successor can start in this scope. Park only user-queued turns before
             // cancellation or a failed run can strand them behind the drain's start barrier.
             for session in sessions.values {
+                session.withdrawDirectSends()
                 let drafts = AgentSessionPayloadBuilder.queuedDrafts(session, includingDispatches: false) ?? []
                 let changed = drafts != session.composerState.recoveredQueue
                 session.composerState.retire(with: drafts)
