@@ -15,6 +15,27 @@ final class OpenCodeACPModelPollingOwnerTests: XCTestCase {
         }
     }
 
+    func testIdenticalRefreshVerifiesWarmCatalogAndShutdownStopsRefresh() async {
+        let catalog = ACPDiscoveredSessionModels(
+            options: [.init(rawValue: "warm", displayName: "Warm", description: nil, isPlaceholderDefault: false, isProviderDefault: false)],
+            currentModelRaw: "warm"
+        )
+        let service = OpenCodeACPModelPollingService(
+            client: RefreshClient(result: catalog, failure: nil),
+            registry: .init(update: { _ in false }, snapshot: { catalog }, snapshotAfterWarm: { catalog })
+        )
+        let warm = await service.latestSnapshot()
+        XCTAssertEqual(warm?.isLiveDiscovery, false)
+        let outcome = await service.refreshNow(workspacePath: nil)
+        XCTAssertEqual(outcome, .unchanged)
+        let live = await service.latestSnapshot()
+        XCTAssertEqual(live?.models, warm?.models)
+        XCTAssertEqual(live?.isLiveDiscovery, true)
+        await service.shutdown()
+        let stopped = await service.refreshNow(workspacePath: nil)
+        XCTAssertEqual(stopped, .skipped)
+    }
+
     func testInjectedRegistryWarmsAndPublishesNormalizedCatalog() async {
         final class RegistryBox {
             var snapshot: ACPDiscoveredSessionModels?

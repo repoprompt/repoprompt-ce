@@ -4,6 +4,22 @@ import RepoPromptAgentRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 
+/// Restoring a legacy settings document can clear the selected backend after startup.
+/// Keep the bundled default independent of whether any window has opened Settings.
+@MainActor
+private struct BundledRouterDemandSource: AgentTaskRouterDemandSource {
+    let store: GlobalSettingsStore
+
+    func routerDemandSnapshot() -> AgentTaskRouterDemandSnapshot {
+        store.materializeModelRouterDefaultIfAbsent(.jev)
+        return store.routerDemandSnapshot()
+    }
+
+    func routerDemandUpdates() -> AsyncStream<AgentTaskRouterDemandSnapshot> {
+        store.routerDemandUpdates()
+    }
+}
+
 /// App-global composition owner for bundled router adapters and their credential/readiness state.
 final class AgentTaskRouterRuntime: ObservableObject {
     let registry: DecisionServiceRegistry
@@ -62,7 +78,7 @@ final class AgentTaskRouterRuntime: ObservableObject {
                     configuration: OpenAIDecisionsDecisionService.settingsRegistration(controller: decisions),
                     displayOrder: 200
                 )
-            ], demandSource: settingsStore, defaultBackendID: .jev)
+            ], demandSource: BundledRouterDemandSource(store: settingsStore), defaultBackendID: .jev)
         } catch {
             preconditionFailure("Invalid bundled model-router registry: \(error)")
         }

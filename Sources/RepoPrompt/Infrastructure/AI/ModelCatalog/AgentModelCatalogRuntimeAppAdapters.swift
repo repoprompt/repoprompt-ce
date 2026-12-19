@@ -9,7 +9,9 @@ typealias AgentModelCatalogRuntime = ModelCatalogRuntime<
     AgentACPModelRegistry, AgentCodexModelRegistry, AgentModelCatalog.AvailabilityContext
 >
 
-private enum AgentModelCatalogComposition {
+enum AgentModelCatalogComposition {
+    @MainActor static let pickerOrder = CLIPickerProjection.Order()
+
     static let runtime = AgentModelCatalogRuntime(registerBackendChanges: { handler in
         ClaudeCodeCompatibleBackendStore.setConfigurationChangeHandler(handler)
     })
