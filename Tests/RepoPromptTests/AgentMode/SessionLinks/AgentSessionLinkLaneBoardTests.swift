@@ -711,11 +711,14 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         typealias Census = AgentSessionLinkSubagentCensus
         let parent = UUID()
         let start = Date(timeIntervalSince1970: 100)
-        var records = (0 ..< 52).map { index in
-            Census.Record(
+        var records: [Census.Record] = []
+        for index in 0 ..< 52 {
+            let name = index == 1 ? "  first\n child " : "private/path"
+            let lastActivityAt = start.addingTimeInterval(Double(index))
+            records.append(Census.Record(
                 sessionID: UUID(), parentSessionID: parent, isLiveInFlight: index == 0,
-                name: index == 1 ? "  first\n child " : "private/path", lastActivityAt: start.addingTimeInterval(Double(index))
-            )
+                name: name, lastActivityAt: lastActivityAt
+            ))
         }
         func board() -> DomainAgentSessionLaneBoard {
             let census = Census(persisted: [], index: [], live: Array(records.reversed()))
