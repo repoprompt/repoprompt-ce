@@ -148,6 +148,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
             ("composer_submission_in_flight", \.isComposerSubmissionInFlight, true),
             ("preparing_initial_worktree", \.isPreparingInitialWorktree, true),
             ("changing_execution_location", \.isChangingExecutionLocation, true),
+            ("pending_direct_send", \.hasDirectFollowUps, true),
             ("pending_instructions", \.hasPendingInstructions, true),
             ("pending_acp_steering_instructions", \.hasPendingACPSteeringInstructions, true),
             ("pending_claude_steering_instructions", \.hasPendingClaudeSteeringInstructions, true),

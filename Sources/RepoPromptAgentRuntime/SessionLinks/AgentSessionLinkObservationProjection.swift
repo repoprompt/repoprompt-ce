@@ -41,6 +41,7 @@ package enum AgentSessionLinkSendBlocker: String, Sendable {
     case composerSubmissionInFlight = "composer_submission_in_flight"
     case preparingInitialWorktree = "preparing_initial_worktree"
     case changingExecutionLocation = "changing_execution_location"
+    case directFollowUp = "pending_direct_send"
     case pendingInstructions = "pending_instructions"
     case pendingACPSteeringInstructions = "pending_acp_steering_instructions"
     case pendingClaudeSteeringInstructions = "pending_claude_steering_instructions"
@@ -66,6 +67,7 @@ package struct AgentSessionLinkSendReadinessInputs: Sendable {
     package var isComposerSubmissionInFlight: Bool
     package var isPreparingInitialWorktree: Bool
     package var isChangingExecutionLocation: Bool
+    package var hasDirectFollowUps: Bool
     package var hasPendingInstructions: Bool
     package var hasPendingACPSteeringInstructions: Bool
     package var hasPendingClaudeSteeringInstructions: Bool
@@ -88,6 +90,7 @@ package struct AgentSessionLinkSendReadinessInputs: Sendable {
         isComposerSubmissionInFlight: Bool,
         isPreparingInitialWorktree: Bool,
         isChangingExecutionLocation: Bool,
+        hasDirectFollowUps: Bool = false,
         hasPendingInstructions: Bool,
         hasPendingACPSteeringInstructions: Bool,
         hasPendingClaudeSteeringInstructions: Bool,
@@ -109,6 +112,7 @@ package struct AgentSessionLinkSendReadinessInputs: Sendable {
         self.isComposerSubmissionInFlight = isComposerSubmissionInFlight
         self.isPreparingInitialWorktree = isPreparingInitialWorktree
         self.isChangingExecutionLocation = isChangingExecutionLocation
+        self.hasDirectFollowUps = hasDirectFollowUps
         self.hasPendingInstructions = hasPendingInstructions
         self.hasPendingACPSteeringInstructions = hasPendingACPSteeringInstructions
         self.hasPendingClaudeSteeringInstructions = hasPendingClaudeSteeringInstructions
@@ -173,6 +177,7 @@ package enum AgentSessionLinkObservationProjection {
         if input.isComposerSubmissionInFlight { blockers.append(.composerSubmissionInFlight) }
         if input.isPreparingInitialWorktree { blockers.append(.preparingInitialWorktree) }
         if input.isChangingExecutionLocation { blockers.append(.changingExecutionLocation) }
+        if input.hasDirectFollowUps { blockers.append(.directFollowUp) }
         if input.hasPendingInstructions { blockers.append(.pendingInstructions) }
         if input.hasPendingACPSteeringInstructions { blockers.append(.pendingACPSteeringInstructions) }
         if input.hasPendingClaudeSteeringInstructions { blockers.append(.pendingClaudeSteeringInstructions) }

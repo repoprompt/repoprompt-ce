@@ -20,6 +20,10 @@ private final class AgentSessionScopeAppDelegateSpy: AgentSessionScopeAppDelegat
     var onDrainLinkSendEffects: (@MainActor (AgentTabSession) async -> Void)?
     var onDrainLinkStopEffects: (@MainActor (AgentTabSession) async -> Void)?
 
+    func submitDirectFollowUp(_: AgentDirectSendQueue.Input, to _: AgentTabSession) async {
+        XCTFail("Unexpected direct-send submission during drain")
+    }
+
     func hasPendingWorktreeTransitions() -> Bool {
         hasPendingWorktree
     }

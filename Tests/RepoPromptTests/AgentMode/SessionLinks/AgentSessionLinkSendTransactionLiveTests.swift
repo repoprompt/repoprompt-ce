@@ -858,7 +858,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertEqual(row.externalInputMetadata, metadata)
         XCTAssertNil(row.userInputOrigin)
         if scenario.expectedDispatch {
-            XCTAssertTrue(row.dispatchedProviderText?.contains(AgentModeViewModel.externalClientMessageFrame("Run the test", context: metadata.context)) == true)
+            XCTAssertTrue(row.dispatchedProviderText?.contains(AgentSessionMCPRuntime.externalClientMessageFrame("Run the test", context: metadata.context)) == true)
         }
         XCTAssertEqual(fixture.events.contains(.providerControllerCreated), scenario != .changeRootAfterAugmentation)
         if scenario == .closeAfterPromptProof || scenario == .changeRootAfterAugmentation { XCTAssertTrue(driftReached) }

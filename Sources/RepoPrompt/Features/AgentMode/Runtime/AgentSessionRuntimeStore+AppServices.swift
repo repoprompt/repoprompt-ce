@@ -47,6 +47,11 @@ final class AgentSessionAppScopeServices: AgentSessionScopeAppDelegate {
         handoff.providerSwitchBlocksSave(for: session)
     }
 
+    func submitDirectFollowUp(_ input: AgentDirectSendQueue.Input, to session: AgentTabSession) async {
+        guard let linkExecution else { return }
+        await mcp.submitDirectFollowUp(input, to: session, using: linkExecution)
+    }
+
     func protectQueuedFiles(for session: AgentTabSession, reservationID: UUID) {
         attachments.protectQueuedFiles(session, reservationID: reservationID)
     }

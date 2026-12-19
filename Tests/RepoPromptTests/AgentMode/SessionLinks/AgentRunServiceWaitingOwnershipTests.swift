@@ -192,7 +192,7 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                     let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(host, tabID: tabID)
                     let sink = AgentSessionLinkManagedSteerSink()
                     let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")
-                    let frame = AgentModeViewModel.externalClientMessageFrame("next instruction", context: metadata.context)
+                    let frame = AgentSessionMCPRuntime.externalClientMessageFrame("next instruction", context: metadata.context)
                     let input = AgentNoncomposerTurn(endpoint: endpoint, providerText: frame, externalInputMetadata: metadata, sink: sink)
                     XCTAssertTrue(host.submitNoncomposerSteer(tabID: tabID, session: session, displayText: "next instruction", turn: input, route: .waitingInstruction))
                     let outcome = await sink.awaitOutcome(timeoutSeconds: 10)
