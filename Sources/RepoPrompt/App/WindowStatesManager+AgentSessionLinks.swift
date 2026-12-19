@@ -492,8 +492,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             else { return nil }
             let session = command.writer.session
             var sample = AgentSessionStatusCensus.Sample(
-                candidate: candidate, status: AgentModeViewModel.statusProjection(for: session),
-                outcome: AgentModeViewModel.laneBoard(for: session, blockers: [], subagentCounts: (0, 0)).runOutcome,
+                candidate: candidate, status: AgentSessionLinkObservationProjection.statusProjection(for: session),
+                outcome: AgentSessionLinkObservationProjection.laneBoard(for: session, blockers: [], subagentCounts: (0, 0)).runOutcome,
                 ownerIdentity: ObjectIdentifier(host), sessionIdentity: ObjectIdentifier(session)
             )
             let workspace = activation.catalogFileLease?.snapshot.document.metadata
@@ -626,31 +626,14 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
            let command = runtime.admit(candidate)
         {
-            return AgentModeViewModel.observationSnapshot(for: command.writer.session, candidate: candidate, subagentCounts: nil)
+            return AgentSessionLinkObservationProjection.observationSnapshot(for: command.writer.session, candidate: candidate, subagentCounts: nil)
         }
         #if DEBUG
             if let window = window(withID: candidate.windowID) {
                 return window.agentModeViewModel.agentSessionLinkObservationSnapshot(for: candidate)
             }
         #endif
-        return DomainAgentSessionObservationSnapshot(
-            sessionID: candidate.sessionID,
-            displayName: candidate.displayName,
-            providerDisplayName: candidate.providerDisplayName,
-            status: .idle,
-            board: DomainAgentSessionLaneBoard(
-                runOutcome: .none,
-                failureReason: nil,
-                sendBlockers: [AgentModeViewModel.SendBlocker.sessionUnavailable.rawValue],
-                subagentRunning: 0,
-                subagentFinished: 0
-            ),
-            idleForSend: false,
-            pendingInteractionKind: nil,
-            latestVisibleAssistantPreview: nil,
-            visibleRowCount: 0,
-            lastActivityAt: Date()
-        )
+        return AgentSessionLinkObservationProjection.unavailableSnapshot(for: candidate)
     }
 
     func agentSessionLinkRefreshSubagentCensus(
@@ -687,7 +670,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> AgentSessionLinkStatusProjection? {
         if let runtime = independentLinkRuntime(for: candidate.domainEndpoint), let command = runtime.admit(candidate) {
-            return AgentModeViewModel.statusProjection(for: command.writer.session)
+            return AgentSessionLinkObservationProjection.statusProjection(for: command.writer.session)
         }
         #if DEBUG
             guard let window = window(withID: candidate.windowID) else { return nil }

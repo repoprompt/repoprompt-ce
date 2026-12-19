@@ -156,7 +156,7 @@ extension AgentModeViewModel {
     /// Sanitized value-only snapshot. The exact owner is authorized by the calling surface;
     /// source text and protected interaction payloads are never projected here.
     static func mcpResidentStatusSnapshot(_ session: AgentTabSession, sessionID: UUID, title: String) -> AgentRunMCPSnapshot {
-        let state = Self.statusProjection(for: session).status
+        let state = AgentSessionLinkObservationProjection.statusProjection(for: session).status
         let status: AgentRunMCPSnapshot.Status = if state == .awaitingUser {
             .waitingForInput
         } else if state == .running {
@@ -202,8 +202,8 @@ extension AgentModeViewModel {
         counts: (idle: Int, running: Int, awaitingUser: Int, unavailable: Int)
     ) -> Value {
         .object([
-            "status": .string(statusProjection(for: session).status.rawValue),
-            "context": AgentSessionLinkResponseRenderer.contextLoadValue(observationContextLoad(for: session)),
+            "status": .string(AgentSessionLinkObservationProjection.statusProjection(for: session).status.rawValue),
+            "context": AgentSessionLinkResponseRenderer.contextLoadValue(session.observationContextLoad),
             "lane_count": .int(counts.idle + counts.running + counts.awaitingUser + counts.unavailable),
             "lane_states": .object([
                 "idle": .int(counts.idle), "running": .int(counts.running),

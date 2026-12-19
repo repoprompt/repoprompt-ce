@@ -1227,7 +1227,9 @@
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHostDrainRuntime.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRunContinuationRuntime.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/Claude/ClaudeWakeContextPressure.swift",
-        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionOversightLaunchCoordinator.swift"
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionOversightLaunchCoordinator.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkToolPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentTabSession+OverseerMessageExclusion.swift"
       ]
     },
     "DesignSystemUI": {
