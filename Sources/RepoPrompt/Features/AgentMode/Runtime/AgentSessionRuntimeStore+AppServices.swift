@@ -154,7 +154,7 @@ extension AgentSessionRuntimeStore {
         AgentSessionDataServiceAppIntegration.installHooks()
         self.init(
             deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
-            reconcileContextWindow: AgentTabSession.reconcileAppContextWindow,
+            reconcileContextWindow: { AgentTabSession.reconcileAppContextWindow($0) },
             configureScope: { _ = $0.appServices }
         )
     }

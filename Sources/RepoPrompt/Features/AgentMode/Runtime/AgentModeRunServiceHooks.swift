@@ -219,7 +219,7 @@ extension AgentModeRunService.Hooks {
         source: String,
         supportsFollowUp: Bool,
         barrier: AgentRunTerminalCommitBarrier,
-        prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
+        prepareProviderState: @escaping () -> (@MainActor @Sendable () async -> Void)? = { nil }
     ) async {
         await core.commitAcquireFailure(
             session: session,

@@ -234,7 +234,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
         // Cards left behind on a tab that no longer shows the caller can never be presented again;
         // release their pending slots before the call may need a new card.
         scopes.confirmations.invalidateUnpresentableConfirmations(
-            granteeSessionID: callerSessionID, liveBoundSession: liveBoundSession
+            granteeSessionID: callerSessionID, liveBoundSession: { self.liveBoundSession($0) }
         )
         prunePendingApplies()
 

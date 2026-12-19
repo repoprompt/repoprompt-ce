@@ -708,10 +708,11 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     func testCommandCapabilityRejectsConflictsAndSameIdentityRebind() throws {
         let workspaceID = UUID()
         let claim = AgentSessionCreationClaim(workspaceID: workspaceID)
-        var deletionInProgress = false
+        @MainActor final class Deletion { var inProgress = false }
+        let deletion = Deletion()
         let store = AgentSessionRuntimeStore(
             deletionStatus: { sessionID in
-                deletionInProgress && sessionID == claim.sessionID ? .deleting : .live
+                deletion.inProgress && sessionID == claim.sessionID ? .deleting : .live
             },
             reconcileContextWindow: { _ in }
         )
@@ -728,10 +729,10 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNil(AgentSessionRuntimeStore.WriterReceipt(command), "Persistent provider tasks require restored admission")
         XCTAssertTrue(command.isCurrent)
         XCTAssertEqual(command.identity.restoration, session.currentRestorationBindingToken)
-        deletionInProgress = true
+        deletion.inProgress = true
         XCTAssertFalse(command.isCurrent)
         XCTAssertEqual(writer.query()?.commandRejection, .deleted)
-        deletionInProgress = false
+        deletion.inProgress = false
         XCTAssertTrue(command.isCurrent)
         let replica = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
         replica.installPersistentSessionBinding(binding)
