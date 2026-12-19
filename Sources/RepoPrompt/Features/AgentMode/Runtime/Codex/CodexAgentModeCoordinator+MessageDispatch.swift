@@ -860,7 +860,7 @@ extension CodexAgentModeCoordinator {
                                 attachments: attachments,
                                 model: physicalSelection.model,
                                 reasoningEffort: physicalSelection.reasoningEffort,
-                                serviceTier: physicalSelection.serviceTier
+                                serviceTier: physicalSelection.serviceTier, isolation: #isolation
                             ) {
                                 guard let claim = releasedMonitoringClaim, claim.requiresProviderInputProof || released?.disclosedLocalInputs == true else { return nil }
                                 guard ownsPhysicalSendAfterProof(allowSelfNote: false), let linkExecutionRuntime else { throw CancellationError() }

@@ -24,7 +24,6 @@ enum MCPIntegrationHelper {
     typealias ClaudeCodeInstallResult = ClaudeCodeIntegrationConfiguration.InstallResult
     typealias ClaudeCodeBatchInstallResult = ClaudeCodeIntegrationConfiguration.BatchInstallResult
 
-    static let desiredCodexToolOutputTokenLimit = CodexIntegrationConfiguration.desiredToolOutputTokenLimit
     static var claudeProcessEnvironmentOverridePairs: [(String, String)] {
         ClaudeCodeIntegrationConfiguration.processEnvironmentOverridePairs
     }

@@ -15,7 +15,6 @@ enum CodexIntegrationConfiguration {
     // per-tool timeout exemption.
     static let desiredToolTimeoutSeconds = MCPTimeoutPolicy.codexServerActiveTimeoutSeconds
     static let desiredSupportsParallelToolCalls = true
-    static let desiredToolOutputTokenLimit = 25000
 
     static let directOnlyToolNamespace = "mcp__RepoPromptCE"
 
@@ -85,13 +84,13 @@ enum CodexIntegrationConfiguration {
         let toolPolicy = switch context {
         case .agentRun, .discoverRun, .promptOnly:
             CodexOverrides.ToolPolicy(
-                toolOutputTokenLimit: desiredToolOutputTokenLimit,
+                toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
                 shellToolEnabled: false,
                 webSearchRequestEnabled: false
             )
         case .terminal:
             CodexOverrides.ToolPolicy(
-                toolOutputTokenLimit: desiredToolOutputTokenLimit,
+                toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
                 shellToolEnabled: nil,
                 webSearchRequestEnabled: nil
             )
@@ -1124,7 +1123,7 @@ enum CodexIntegrationConfiguration {
         }
 
         // No valid global limit found; insert the desired default.
-        lines.insert("tool_output_token_limit = \(desiredToolOutputTokenLimit)", at: firstHeaderIndex)
+        lines.insert("tool_output_token_limit = \(CodexOverrides.desiredToolOutputTokenLimit)", at: firstHeaderIndex)
         return true
     }
 

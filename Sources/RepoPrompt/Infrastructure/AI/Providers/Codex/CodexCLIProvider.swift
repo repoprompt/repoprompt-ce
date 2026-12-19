@@ -1100,7 +1100,7 @@ final class CodexCLIProvider: AIProvider {
 
     static func interactiveToolPolicy() -> CodexOverrides.ToolPolicy {
         CodexOverrides.ToolPolicy(
-            toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+            toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
             shellToolEnabled: false,
             webSearchRequestEnabled: false,
             multiAgentEnabled: false

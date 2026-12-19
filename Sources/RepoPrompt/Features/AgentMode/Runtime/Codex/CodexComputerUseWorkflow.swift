@@ -1,5 +1,4 @@
 import Foundation
-import OSLog
 import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptProcess
@@ -263,31 +262,6 @@ enum CodexComputerUseWorkflow {
             CodexNativeFeatureGate.computerUse.setEnabledForTesting(value)
         }
     #endif
-
-    typealias ApprovalDecisionPath = CodexComputerUsePolicy.ApprovalDecisionPath
-
-    static func logApprovalDecision(path: ApprovalDecisionPath, server: String?, armed: Bool, approvalPolicy: CodexAgentToolPreferences.ApprovalPolicy, sandboxMode: CodexAgentToolPreferences.SandboxMode, outcome: String) {
-        CodexComputerUsePolicy.logApprovalDecision(
-            path: path,
-            server: server,
-            armed: armed,
-            approvalPolicy: approvalPolicy,
-            sandboxMode: sandboxMode,
-            outcome: outcome
-        )
-    }
-
-    static func automaticallyApprovesCompanion(
-        armed: Bool,
-        approvalPolicy: CodexAgentToolPreferences.ApprovalPolicy,
-        sandboxMode: CodexAgentToolPreferences.SandboxMode
-    ) -> Bool {
-        CodexComputerUsePolicy.automaticallyApprovesCompanion(
-            armed: armed,
-            approvalPolicy: approvalPolicy,
-            sandboxMode: sandboxMode
-        )
-    }
 
     static func isOffCommand(argumentsText: String) -> Bool {
         argumentsText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "off"

@@ -98,11 +98,6 @@ final class CodexConversationCleanupServiceTests: XCTestCase {
         }
     }
 
-    func testValidatedThreadNameCollapsesWhitespaceAndFallsBack() {
-        XCTAssertEqual(CodexNativeSessionController.validatedThreadName("  Fix\t\nbug   now "), "Fix bug now")
-        XCTAssertEqual(CodexNativeSessionController.validatedThreadName("   \n\t "), "Agent Session")
-    }
-
     func testComputerUseCompanionAutoApprovalRequiresArmedFullAccess() {
         XCTAssertTrue(
             CodexComputerUsePolicy.automaticallyApprovesCompanion(

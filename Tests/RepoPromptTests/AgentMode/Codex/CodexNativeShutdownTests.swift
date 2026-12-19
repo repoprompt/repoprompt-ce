@@ -180,6 +180,37 @@ final class CodexNativeShutdownTests: XCTestCase {
         XCTAssertTrue(fence.allowsCodexSessionInstallation(authenticated))
     }
 
+    func testReusingOptionsKeepsRoutingCleanupWithTheOwningController() async throws {
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+        let runID = UUID()
+        let tabID = UUID()
+        let options = CodexNativeSessionController.Options.agentModeDefault()
+        func controller() -> CodexNativeSessionController {
+            CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: runID, tabID: tabID,
+                windowID: route.identity.routeID, workspacePaths: .uniform(nil), options: options
+            )
+        }
+        let owner = controller()
+        let other = controller()
+        let manager = ServerNetworkManager.shared
+        let registration = await manager.installClientConnectionPolicy(
+            for: "codex-options-\(runID)", windowID: route.identity.routeID, restrictedTools: ["edit_file"],
+            runID: runID, purpose: .agentModeRun, routingOwner: route
+        )
+        let receipt = try XCTUnwrap(registration)
+        XCTAssertTrue(owner.retainRoutingCleanup(receipt))
+        await other.shutdown()
+        XCTAssertFalse(receipt.isConsumed, "Reusing options must not transfer ownership of a live route")
+        let survivingPolicy = await manager.debugRunPolicyState(for: runID)
+        XCTAssertEqual(survivingPolicy?.restrictedTools, ["edit_file"])
+
+        await owner.shutdown()
+        XCTAssertTrue(receipt.isConsumed)
+        let finalPolicy = await manager.debugRunPolicyState(for: runID)
+        XCTAssertNil(finalPolicy)
+    }
+
     func testCoordinatorRetirementReceiptJoinsOriginalControllerNotTabSuccessor() async throws {
         let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
         let runID = UUID()

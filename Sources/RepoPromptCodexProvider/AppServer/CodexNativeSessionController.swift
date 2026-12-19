@@ -126,6 +126,7 @@ package final class CodexNativeSessionController {
     /// drift apart through partial initialization or copying.
     package let workspacePaths: CodexRuntimeWorkspacePaths
     package let options: Options
+    package let sessionRouting: any CodexSessionRouting
     package let clientShutdownBehavior: ClientShutdownBehavior
     package let expectedMCPClientName: String?
     let requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])?
@@ -169,14 +170,6 @@ package final class CodexNativeSessionController {
 
     package static func configuredDeveloperInstructions(fromConfigRead result: [String: Any]) -> String? {
         (result["config"] as? [String: Any])?["developer_instructions"] as? String
-    }
-
-    /// Coalesces whitespace and falls back to "Agent Session" when empty.
-    package static func validatedThreadName(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let collapsed = trimmed
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        return collapsed.isEmpty ? "Agent Session" : collapsed
     }
 
     package struct ThreadInstructionResolution: Equatable {
@@ -721,7 +714,7 @@ package final class CodexNativeSessionController {
                 await hookTrustFaultInjection.threadRebindCommitPreparation?()
                 let didCommit = try await eventHandlingMutex.withLock {
                     race.resolveSucceeded {
-                        restoreThreadSnapshot(snapshot)
+                        self.restoreThreadSnapshot(snapshot)
                     }
                 }
                 if didCommit {
@@ -876,6 +869,7 @@ package final class CodexNativeSessionController {
         self.windowID = windowID
         self.workspacePaths = workspacePaths
         self.options = options
+        sessionRouting = options.host.makeSessionRouting()
         self.clientShutdownBehavior = clientShutdownBehavior
         self.expectedMCPClientName = expectedMCPClientName
         self.requestExecutor = requestExecutor

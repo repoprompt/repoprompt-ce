@@ -33,14 +33,15 @@ final class CodexHookTrustRecoveryRace: @unchecked Sendable {
     private var continuation: CheckedContinuation<Outcome, Never>?
 
     func wait() async -> Outcome {
-        lock.lock()
-        if let outcome {
-            lock.unlock()
-            return outcome
-        }
-        return await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            lock.unlock()
+        await withCheckedContinuation { continuation in
+            let settled = lock.withLock { () -> Outcome? in
+                if let outcome { return outcome }
+                self.continuation = continuation
+                return nil
+            }
+            if let settled {
+                continuation.resume(returning: settled)
+            }
         }
     }
 
@@ -249,23 +250,6 @@ package enum CodexServerResponseDelivery: Equatable {
 }
 
 package extension CodexSessionControlling {
-    func prepareUserTurnPermissions() async {}
-
-    func startUserTurnWithPreparedPermissions(
-        text: String,
-        attachments: [AgentFileAttachment],
-        model: String?,
-        reasoningEffort: String?,
-        serviceTier: String?,
-        isolation _: isolated (any Actor)? = #isolation,
-        retryText _: () throws -> String? = { nil }
-    ) async throws -> CodexTurnStartReceipt {
-        try await startUserTurn(
-            text: text, attachments: attachments, model: model,
-            reasoningEffort: reasoningEffort, serviceTier: serviceTier
-        )
-    }
-
     func revokeComputerUseAutoApproval() {}
 
     var currentSessionReference: CodexNativeSessionController.SessionRef? {
@@ -793,7 +777,7 @@ package extension CodexNativeSessionController {
         /// Does NOT apply to turn/start, which can block for extended model reasoning.
         package var requestTimeout: TimeInterval?
         package var exactResponseUsageEnabled = false
-        package var host: any CodexNativeSessionControllerHost
+        package let host: any CodexNativeSessionControllerHost
         package var configOverridesProvider: () async -> [String: Any]
         package var authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler?
         /// Process-level reasoning summary override for app-server launch.
@@ -801,19 +785,13 @@ package extension CodexNativeSessionController {
         /// Agent Mode omits this so thread start/resume config is authoritative.
         package var processModelReasoningSummary: CodexOverrides.ReasoningSummary?
 
-        /// Optional fail-closed RepoPrompt MCP provisioning validator override, applied by
-        /// `startOrResume` only for a child that expects RepoPrompt MCP tools; when nil,
-        /// delegates to `host.ensureRepoPromptMCPProvisioning(runtime:)`.
-        package var repoPromptMCPProvisioner: ((CodexProviderRuntime.Runtime) async throws -> Void)?
-
         package init(
             requestTimeout: TimeInterval? = nil,
             exactResponseUsageEnabled: Bool = false,
-            host: any CodexNativeSessionControllerHost = DefaultCodexNativeSessionControllerHost(),
+            host: any CodexNativeSessionControllerHost,
             configOverridesProvider: @escaping () async -> [String: Any] = { [:] },
             authTokensRefreshHandler: ChatgptAuthTokensRefreshHandler? = nil,
-            processModelReasoningSummary: CodexOverrides.ReasoningSummary? = nil,
-            repoPromptMCPProvisioner: ((CodexProviderRuntime.Runtime) async throws -> Void)? = nil
+            processModelReasoningSummary: CodexOverrides.ReasoningSummary? = nil
         ) {
             self.requestTimeout = requestTimeout
             self.exactResponseUsageEnabled = exactResponseUsageEnabled
@@ -821,7 +799,6 @@ package extension CodexNativeSessionController {
             self.configOverridesProvider = configOverridesProvider
             self.authTokensRefreshHandler = authTokensRefreshHandler
             self.processModelReasoningSummary = processModelReasoningSummary
-            self.repoPromptMCPProvisioner = repoPromptMCPProvisioner
         }
     }
 

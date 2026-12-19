@@ -169,11 +169,11 @@ package extension CodexNativeSessionController {
         try prepareForStartOrResume()
         // Snapshot before provisioning or transport awaits. A delayed PID registration and its
         // eventual clear must stay with this policy even if this controller receives a successor.
-        let routingOriginSnapshot = withEventsStateLock { options.host.snapshotRoutingOrigin() }
+        let routingOriginSnapshot = withEventsStateLock { sessionRouting.snapshotRoutingOrigin() }
         let pidRegistrar = routingOriginSnapshot.pidRegistrar
         func routingOriginIsCurrent() -> Bool {
             withEventsStateLock {
-                shutdownTask == nil && routingOriginSnapshot.isStillCurrent()
+                shutdownTask == nil && routingOriginSnapshot.isStillCurrent(sessionRouting)
             }
         }
         do {
@@ -230,11 +230,7 @@ package extension CodexNativeSessionController {
                     let provisioningStartMS = perfRecorder.timestampMSIfEnabled()
                 #endif
                 do {
-                    if let provisioner = options.repoPromptMCPProvisioner {
-                        try await provisioner(runtime)
-                    } else {
-                        try await options.host.ensureRepoPromptMCPProvisioning(runtime: runtime)
-                    }
+                    try await options.host.ensureRepoPromptMCPProvisioning(runtime: runtime)
                     // A cancellation racing provisioning must not reach PID registration or process start.
                     try Task.checkCancellation()
                     #if DEBUG
@@ -491,16 +487,12 @@ package extension CodexNativeSessionController {
     }
 
     func setThreadName(_ name: String, threadID explicitThreadID: String?) async throws {
-        let validatedName = Self.validatedThreadName(name)
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw CodexAppServerClient.ClientError.invalidResponse
-        }
         let resolvedThreadID = try resolvedThreadID(explicitThreadID)
         _ = try await client.request(
             method: "thread/name/set",
             params: [
                 "threadId": resolvedThreadID,
-                "name": validatedName
+                "name": AgentSessionName.validated(name)
             ],
             timeout: options.requestTimeout
         )
@@ -1184,7 +1176,7 @@ package extension CodexNativeSessionController {
                 )
             #endif
         }
-        let routingCleanup = withEventsStateLock { options.host.takeRoutingCleanupForShutdown() }
+        let routingCleanup = withEventsStateLock { sessionRouting.takeRoutingCleanupForShutdown() }
         await routingCleanup?()
         #if DEBUG
             test_shutdownObserver?(.finished)

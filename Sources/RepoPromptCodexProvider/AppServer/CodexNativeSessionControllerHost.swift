@@ -80,11 +80,11 @@ package struct NoopCodexSessionPerfRecorder: CodexSessionPerfRecording {
 // swiftformat:disable:next redundantSendable
 package struct CodexRoutingOriginSnapshot: Sendable {
     package let pidRegistrar: CodexAppServerClient.ExpectedAgentPIDRegistrar?
-    package let isStillCurrent: @Sendable () -> Bool
+    package let isStillCurrent: @Sendable (any CodexSessionRouting) -> Bool
 
     package init(
-        pidRegistrar: CodexAppServerClient.ExpectedAgentPIDRegistrar? = nil,
-        isStillCurrent: @escaping @Sendable () -> Bool = { true }
+        pidRegistrar: CodexAppServerClient.ExpectedAgentPIDRegistrar?,
+        isStillCurrent: @escaping @Sendable (any CodexSessionRouting) -> Bool
     ) {
         self.pidRegistrar = pidRegistrar
         self.isStillCurrent = isStillCurrent
@@ -108,90 +108,12 @@ package protocol CodexNativeSessionControllerHost: Sendable {
     func computerUseClientPath() -> String?
     func skillExtraRoots() -> [URL]
     func ensureRepoPromptMCPProvisioning(runtime: CodexProviderRuntime.Runtime) async throws
-    func snapshotRoutingOrigin() -> CodexRoutingOriginSnapshot
-    func takeRoutingCleanupForShutdown() -> (@Sendable () async -> Void)?
+    func makeSessionRouting() -> any CodexSessionRouting
 }
 
-package struct DefaultCodexNativeSessionControllerHost: CodexNativeSessionControllerHost {
-    package var isDebugLoggingEnabled: Bool
-    package var rawEventLogFilePathOverride: String?
-    package var featurePolicy: CodexSessionFeaturePolicy
-    package var defaultApprovalPolicy: CodexApprovalPolicy
-    package var defaultSandboxMode: CodexSandboxMode
-    package var defaultApprovalReviewer: CodexApprovalReviewer
-    package var serverEntries: [CodexExecServerEntry]
-    package var extraSkillRoots: [URL]
-    package var clientPath: String?
-
-    package init(
-        isDebugLoggingEnabled: Bool = false,
-        rawEventLogFilePathOverride: String? = nil,
-        featurePolicy: CodexSessionFeaturePolicy = .init(),
-        defaultApprovalPolicy: CodexApprovalPolicy = .onRequest,
-        defaultSandboxMode: CodexSandboxMode = .workspaceWrite,
-        defaultApprovalReviewer: CodexApprovalReviewer = .user,
-        serverEntries: [CodexExecServerEntry] = [],
-        extraSkillRoots: [URL] = [],
-        clientPath: String? = nil
-    ) {
-        self.isDebugLoggingEnabled = isDebugLoggingEnabled
-        self.rawEventLogFilePathOverride = rawEventLogFilePathOverride
-        self.featurePolicy = featurePolicy
-        self.defaultApprovalPolicy = defaultApprovalPolicy
-        self.defaultSandboxMode = defaultSandboxMode
-        self.defaultApprovalReviewer = defaultApprovalReviewer
-        self.serverEntries = serverEntries
-        self.extraSkillRoots = extraSkillRoots
-        self.clientPath = clientPath
-    }
-
-    package func temporaryRootURL() -> URL {
-        FileManager.default.temporaryDirectory
-    }
-
-    package func recordLastRawEventLogPath(_: String) {}
-
-    package func resolveFeaturePolicy() async -> CodexSessionFeaturePolicy {
-        featurePolicy
-    }
-
-    package func approvalPolicy() -> CodexApprovalPolicy {
-        defaultApprovalPolicy
-    }
-
-    package func sandboxMode() -> CodexSandboxMode {
-        defaultSandboxMode
-    }
-
-    package func approvalReviewer() -> CodexApprovalReviewer {
-        defaultApprovalReviewer
-    }
-
-    package func prepareRequestPermissions() async {}
-
-    package func cachedRequestPermissions() -> CodexRequestPermissions? {
-        nil
-    }
-
-    package func mcpServerEntries() -> [CodexExecServerEntry] {
-        serverEntries
-    }
-
-    package func computerUseClientPath() -> String? {
-        clientPath
-    }
-
-    package func skillExtraRoots() -> [URL] {
-        extraSkillRoots
-    }
-
-    package func ensureRepoPromptMCPProvisioning(runtime _: CodexProviderRuntime.Runtime) async throws {}
-
-    package func snapshotRoutingOrigin() -> CodexRoutingOriginSnapshot {
-        .init()
-    }
-
-    package func takeRoutingCleanupForShutdown() -> (@Sendable () async -> Void)? {
-        nil
-    }
+/// Each controller owns a fresh routing context even when callers reuse its options.
+/// All access is serialized by that controller's event state lock.
+package protocol CodexSessionRouting {
+    func snapshotRoutingOrigin() -> CodexRoutingOriginSnapshot
+    func takeRoutingCleanupForShutdown() -> (@Sendable () async -> Void)?
 }

@@ -96,6 +96,12 @@ extension CodexAppServerClient.ExpectedAgentPIDRegistrar {
     )
 }
 
+private func codexMCPProvisioningFailure(for runtime: CodexProviderRuntime.Runtime) -> String? {
+    let result = CodexIntegrationConfiguration.ensureServerForDiscovery(runtime: runtime)
+    guard !result.success else { return nil }
+    return result.errorMessage ?? "RepoPrompt could not prepare its owned Codex configuration."
+}
+
 struct CodexAppServerAppLaunchHost: CodexAppServerLaunchHost {
     let computerUseRuntimeUnavailableMessage: @Sendable (URL) -> String?
     let processEnvironmentBuilder: @Sendable (ProcessEnvironmentRequest) async -> ProcessEnvironmentResult
@@ -137,17 +143,12 @@ struct CodexAppServerAppLaunchHost: CodexAppServerLaunchHost {
     }
 
     func baseProcessArguments(runtime: CodexProviderRuntime.Runtime, provisionsRepoPromptMCP: Bool, featurePolicy: CodexProcessConfiguration.FeaturePolicy, reasoningSummary: CodexProcessConfiguration.ReasoningSummary?) throws -> [String] {
-        if provisionsRepoPromptMCP {
-            let provisioning = CodexIntegrationConfiguration.ensureServerForDiscovery(runtime: runtime)
-            guard provisioning.success else {
-                throw CodexAppServerClient.ClientError.executableUnavailable(
-                    provisioning.errorMessage ?? "RepoPrompt could not prepare its owned Codex configuration."
-                )
-            }
+        if provisionsRepoPromptMCP, let failure = codexMCPProvisioningFailure(for: runtime) {
+            throw CodexAppServerClient.ClientError.executableUnavailable(failure)
         }
         let arguments = CodexOverrides.cliConfigArgs(
             toolPolicy: .init(
-                toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+                toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
                 multiAgentEnabled: workspaceVoiceOnly ? false : nil,
                 modelReasoningSummary: reasoningSummary
             ),
@@ -250,37 +251,33 @@ struct AppCodexSessionPerfRecorder: CodexSessionPerfRecording {
     }
 }
 
-final class AppCodexNativeSessionControllerHost: CodexNativeSessionControllerHost, @unchecked Sendable {
-    private let approvalPolicyProvider: () -> CodexApprovalPolicy
-    private let sandboxModeProvider: () -> CodexSandboxMode
-    private let approvalReviewerProvider: () -> CodexApprovalReviewer
+final class AppCodexNativeSessionControllerHost: CodexNativeSessionControllerHost {
+    private let approvalPolicyProvider: @Sendable () -> CodexApprovalPolicy
+    private let sandboxModeProvider: @Sendable () -> CodexSandboxMode
+    private let approvalReviewerProvider: @Sendable () -> CodexApprovalReviewer
     private let userConfiguredPermissionReader: CodexAgentToolPreferences.SecurePermissionReader?
-    private let capabilitiesProvider: @MainActor () -> CodexCapabilitySettings
-    private let goalSupportEnabledProvider: @MainActor () -> Bool
-    private let reasoningSummariesEnabledProvider: @MainActor () -> Bool
-    private let memoriesEnabledProvider: (@MainActor () -> Bool)?
-    private let computerUseEnabledProvider: @MainActor () -> Bool
-    private let computerUseClientPathProvider: () -> String?
-    private let mcpServerEntriesProvider: () -> [CodexExecServerEntry]
-    private let skillExtraRootsProvider: () -> [URL]
-
-    /// Protected by the owning controller's `withEventsStateLock`.
-    fileprivate var routingCleanupReceipt: MCPRunRoutingCleanupReceipt?
-    fileprivate var routingCleanupTail: Task<Void, Never>?
+    private let capabilitiesProvider: @MainActor @Sendable () -> CodexCapabilitySettings
+    private let goalSupportEnabledProvider: @MainActor @Sendable () -> Bool
+    private let reasoningSummariesEnabledProvider: @MainActor @Sendable () -> Bool
+    private let memoriesEnabledProvider: (@MainActor @Sendable () -> Bool)?
+    private let computerUseEnabledProvider: @MainActor @Sendable () -> Bool
+    private let computerUseClientPathProvider: @Sendable () -> String?
+    private let mcpServerEntriesProvider: @Sendable () -> [CodexExecServerEntry]
+    private let skillExtraRootsProvider: @Sendable () -> [URL]
 
     init(
-        approvalPolicyProvider: @escaping () -> CodexApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
-        sandboxModeProvider: @escaping () -> CodexSandboxMode = { CodexAgentToolPreferences.sandboxMode() },
-        approvalReviewerProvider: @escaping () -> CodexApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
+        approvalPolicyProvider: @escaping @Sendable () -> CodexApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
+        sandboxModeProvider: @escaping @Sendable () -> CodexSandboxMode = { CodexAgentToolPreferences.sandboxMode() },
+        approvalReviewerProvider: @escaping @Sendable () -> CodexApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
         userConfiguredPermissionReader: CodexAgentToolPreferences.SecurePermissionReader? = nil,
-        capabilitiesProvider: @escaping @MainActor () -> CodexCapabilitySettings = { .disabled },
-        goalSupportEnabledProvider: @escaping @MainActor () -> Bool = { false },
-        reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-        memoriesEnabledProvider: (@MainActor () -> Bool)? = nil,
-        computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
-        computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
-        mcpServerEntriesProvider: @escaping () -> [CodexExecServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
-        skillExtraRootsProvider: @escaping () -> [URL] = { [] }
+        capabilitiesProvider: @escaping @MainActor @Sendable () -> CodexCapabilitySettings = { .disabled },
+        goalSupportEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { false },
+        reasoningSummariesEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { false },
+        memoriesEnabledProvider: (@MainActor @Sendable () -> Bool)? = nil,
+        computerUseEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { false },
+        computerUseClientPathProvider: @escaping @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+        mcpServerEntriesProvider: @escaping @Sendable () -> [CodexExecServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+        skillExtraRootsProvider: @escaping @Sendable () -> [URL] = { [] }
     ) {
         self.approvalPolicyProvider = approvalPolicyProvider
         self.sandboxModeProvider = sandboxModeProvider
@@ -305,7 +302,7 @@ final class AppCodexNativeSessionControllerHost: CodexNativeSessionControllerHos
     }
 
     func temporaryRootURL() -> URL {
-        MCPFilesystemConstants.identity.temporaryRootURL()
+        WorkspaceContextFilesystemIdentity.identity.temporaryRootURL()
     }
 
     func recordLastRawEventLogPath(_ path: String) {
@@ -357,21 +354,29 @@ final class AppCodexNativeSessionControllerHost: CodexNativeSessionControllerHos
     }
 
     func ensureRepoPromptMCPProvisioning(runtime: CodexProviderRuntime.Runtime) async throws {
-        let result = CodexIntegrationConfiguration.ensureServerForDiscovery(runtime: runtime)
-        guard result.success else {
-            throw AIProviderError.invalidConfiguration(
-                detail: result.errorMessage ?? MCPBootstrapReadinessError.provisioningUnavailable.localizedDescription
-            )
+        if let failure = codexMCPProvisioningFailure(for: runtime) {
+            throw AIProviderError.invalidConfiguration(detail: failure)
         }
     }
+
+    func makeSessionRouting() -> any CodexSessionRouting {
+        AppCodexSessionRouting()
+    }
+}
+
+private final class AppCodexSessionRouting: CodexSessionRouting {
+    /// Protected by the owning controller's `withEventsStateLock`.
+    private(set) var routingCleanupReceipt: MCPRunRoutingCleanupReceipt?
+    private(set) var routingCleanupTail: Task<Void, Never>?
 
     func snapshotRoutingOrigin() -> CodexRoutingOriginSnapshot {
         let origin = routingCleanupReceipt
         let pidRegistrar = origin.map { CodexAppServerClient.ExpectedAgentPIDRegistrar.serverNetworkManager(registration: $0) }
         return CodexRoutingOriginSnapshot(
             pidRegistrar: pidRegistrar,
-            isStillCurrent: { [self] in
-                routingCleanupReceipt == origin && origin?.isConsumed != true
+            isStillCurrent: { current in
+                guard let routing = current as? AppCodexSessionRouting else { return false }
+                return routing.routingCleanupReceipt == origin && origin?.isConsumed != true
             }
         )
     }
@@ -390,7 +395,7 @@ final class AppCodexNativeSessionControllerHost: CodexNativeSessionControllerHos
         }
     }
 
-    fileprivate func retainRoutingCleanupUnsafe(
+    func retainRoutingCleanupUnsafe(
         _ receipt: MCPRunRoutingCleanupReceipt,
         runID: UUID,
         windowID: Int
@@ -420,18 +425,18 @@ final class AppCodexNativeSessionControllerHost: CodexNativeSessionControllerHos
 
 extension CodexNativeSessionController.Options {
     static func agentModeDefault(
-        approvalPolicyProvider: @escaping () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
-        sandboxModeProvider: @escaping () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
-        approvalReviewerProvider: @escaping () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
+        approvalPolicyProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalPolicy = { CodexAgentToolPreferences.approvalPolicy() },
+        sandboxModeProvider: @escaping @Sendable () -> CodexAgentToolPreferences.SandboxMode = { CodexAgentToolPreferences.sandboxMode() },
+        approvalReviewerProvider: @escaping @Sendable () -> CodexAgentToolPreferences.ApprovalReviewer = { CodexAgentToolPreferences.approvalReviewer() },
         shellToolEnabled: Bool? = nil,
         suppressThirdPartyMCPServers: Bool = false,
-        capabilitiesProvider: @escaping @MainActor () -> CodexCapabilitySettings = { .disabled },
-        goalSupportEnabledProvider: @escaping @MainActor () -> Bool = { CodexGoalSupport.isEnabled },
-        reasoningSummariesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-        memoriesEnabledProvider: @escaping @MainActor () -> Bool = { false },
-        computerUseEnabledProvider: @escaping @MainActor () -> Bool = { false },
-        computerUseClientPathProvider: @escaping () -> String? = { CodexNativeSessionController.computerUseClientPath() },
-        mcpServerEntriesProvider: @escaping () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
+        capabilitiesProvider: @escaping @MainActor @Sendable () -> CodexCapabilitySettings = { .disabled },
+        goalSupportEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { CodexGoalSupport.isEnabled },
+        reasoningSummariesEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { false },
+        memoriesEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { false },
+        computerUseEnabledProvider: @escaping @MainActor @Sendable () -> Bool = { false },
+        computerUseClientPathProvider: @escaping @Sendable () -> String? = { CodexNativeSessionController.computerUseClientPath() },
+        mcpServerEntriesProvider: @escaping @Sendable () -> [MCPIntegrationHelper.CodexServerEntry] = { MCPIntegrationHelper.codexMCPServerEntries() },
         contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault,
         permissionReader: CodexAgentToolPreferences.SecurePermissionReader = .init(),
         readsUserConfiguredRequestPermissions: Bool = false
@@ -456,16 +461,8 @@ extension CodexNativeSessionController.Options {
             requestTimeout: 120,
             host: host,
             configOverridesProvider: {
-                let featurePolicy = await MainActor.run {
-                    (
-                        capabilities: capabilitiesProvider(),
-                        goalSupportEnabled: goalSupportEnabledProvider(),
-                        reasoningSummariesEnabled: reasoningSummariesEnabledProvider(),
-                        memoriesEnabled: memoriesEnabledProvider(),
-                        computerUseEnabled: computerUseEnabledProvider()
-                    )
-                }
-                let entries = mcpServerEntriesProvider()
+                let featurePolicy = await host.resolveFeaturePolicy()
+                let entries = host.mcpServerEntries()
                 let permissions = await permissionReader.snapshot(for: entries)
                 return CodexNativeSessionController.defaultAppServerConfigOverrides(
                     shellToolEnabled: shellToolEnabled,
@@ -473,9 +470,9 @@ extension CodexNativeSessionController.Options {
                     capabilities: featurePolicy.capabilities,
                     goalSupportEnabled: featurePolicy.goalSupportEnabled,
                     reasoningSummariesEnabled: featurePolicy.reasoningSummariesEnabled,
-                    memoriesEnabled: featurePolicy.memoriesEnabled,
+                    memoriesEnabled: featurePolicy.memoriesEnabled ?? false,
                     computerUseEnabled: featurePolicy.computerUseEnabled,
-                    computerUseClientPath: computerUseClientPathProvider(),
+                    computerUseClientPath: host.computerUseClientPath(),
                     serverEntries: entries,
                     contextWindowSelection: contextWindowSelection,
                     permissionSnapshot: permissions
@@ -547,23 +544,23 @@ extension CodexNativeSessionController {
     }
 
     func routingProcessRegistration() async -> MCPRunRoutingProcessRegistration? {
-        guard let host = options.host as? AppCodexNativeSessionControllerHost else { return nil }
+        guard let routing = sessionRouting as? AppCodexSessionRouting else { return nil }
         let origin = withEventsStateLock {
-            isAcceptingRoutingCleanupUnsafe ? host.routingCleanupReceipt : nil
+            isAcceptingRoutingCleanupUnsafe ? routing.routingCleanupReceipt : nil
         }
         guard let origin, !origin.isConsumed,
               let generation = await client.healthyTransportGeneration(),
               let pid = await client.activeExpectedAgentPID(for: origin.runID),
               await client.healthyTransportGeneration() == generation,
-              withEventsStateLock({ isAcceptingRoutingCleanupUnsafe && host.routingCleanupReceipt == origin && !origin.isConsumed })
+              withEventsStateLock({ isAcceptingRoutingCleanupUnsafe && routing.routingCleanupReceipt == origin && !origin.isConsumed })
         else { return nil }
         return .init(receipt: origin, pid: pid)
     }
 
     #if DEBUG
         func test_waitForRoutingCleanup() async {
-            guard let host = options.host as? AppCodexNativeSessionControllerHost else { return }
-            let tail = withEventsStateLock { host.routingCleanupTail }
+            guard let routing = sessionRouting as? AppCodexSessionRouting else { return }
+            let tail = withEventsStateLock { routing.routingCleanupTail }
             await tail?.value
         }
 
@@ -588,10 +585,10 @@ protocol CodexRoutingCleanupRetaining: AnyObject {
 
 extension CodexNativeSessionController: CodexRoutingCleanupRetaining {
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
-        guard let host = options.host as? AppCodexNativeSessionControllerHost else { return false }
+        guard let routing = sessionRouting as? AppCodexSessionRouting else { return false }
         return withEventsStateLock {
             guard isAcceptingRoutingCleanupUnsafe else { return false }
-            return host.retainRoutingCleanupUnsafe(receipt, runID: runID, windowID: windowID)
+            return routing.retainRoutingCleanupUnsafe(receipt, runID: runID, windowID: windowID)
         }
     }
 }
