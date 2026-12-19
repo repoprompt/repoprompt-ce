@@ -47,6 +47,34 @@ final class CodeMapGlobalDisableObservation {
 }
 
 @MainActor
+@propertyWrapper
+final class DeferredRouterSettingsPresentation {
+    private let makeViewModel: @MainActor () -> RouterSettingsViewModel
+    private var cached: RouterSettingsViewModel?
+    #if DEBUG
+        private(set) var presentationCount = 0
+    #endif
+
+    init(_ makeViewModel: @escaping @MainActor () -> RouterSettingsViewModel) {
+        self.makeViewModel = makeViewModel
+    }
+
+    var wrappedValue: RouterSettingsViewModel {
+        if let cached { return cached }
+        #if DEBUG
+            presentationCount += 1
+        #endif
+        let viewModel = makeViewModel()
+        cached = viewModel
+        return viewModel
+    }
+
+    var projectedValue: DeferredRouterSettingsPresentation {
+        self
+    }
+}
+
+@MainActor
 struct WindowStateComposition {
     let workspaceResources: AgentHostWorkspaceResources
     let workspaceFileContextStore: WorkspaceFileContextStore
@@ -57,7 +85,7 @@ struct WindowStateComposition {
     let promptManager: PromptViewModel
     let oracleViewModel: OracleViewModel
     let apiSettingsViewModel: APISettingsViewModel
-    let routerSettingsViewModel: RouterSettingsViewModel
+    let makeRouterSettingsViewModel: @MainActor () -> RouterSettingsViewModel
     let contextBuilderAgentViewModel: ContextBuilderAgentViewModel
     let agentModeViewModel: AgentModeViewModel
     #if DEBUG
@@ -342,12 +370,14 @@ enum WindowStateCompositionFactory {
             switchTimingPolicy: workspaceSwitchTimingPolicy,
             restorePerfRecorder: AppWorkspaceRestorePerfRecorder()
         )
-        let routerSettingsViewModel = RouterSettingsViewModel(
-            settingsStore: settingsStore,
-            runtime: modelRouterRuntime,
-            apiSettingsViewModel: apiSettingsViewModel,
-            workspaceManager: workspaceManager
-        )
+        let makeRouterSettingsViewModel = { @MainActor in
+            RouterSettingsViewModel(
+                settingsStore: settingsStore,
+                runtime: modelRouterRuntime,
+                apiSettingsViewModel: apiSettingsViewModel,
+                workspaceManager: workspaceManager
+            )
+        }
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
             DomainWorkspacePresentationBridge(
                 workspaceManager: workspaceManager,
@@ -587,7 +617,7 @@ enum WindowStateCompositionFactory {
                 promptManager: promptManager,
                 oracleViewModel: oracleViewModel,
                 apiSettingsViewModel: apiSettingsViewModel,
-                routerSettingsViewModel: routerSettingsViewModel,
+                makeRouterSettingsViewModel: makeRouterSettingsViewModel,
                 contextBuilderAgentViewModel: contextBuilderAgentViewModel,
                 agentModeViewModel: agentModeViewModel,
                 agentChatStressHarness: agentChatStressHarness,
@@ -612,7 +642,7 @@ enum WindowStateCompositionFactory {
                 promptManager: promptManager,
                 oracleViewModel: oracleViewModel,
                 apiSettingsViewModel: apiSettingsViewModel,
-                routerSettingsViewModel: routerSettingsViewModel,
+                makeRouterSettingsViewModel: makeRouterSettingsViewModel,
                 contextBuilderAgentViewModel: contextBuilderAgentViewModel,
                 agentModeViewModel: agentModeViewModel,
                 mcpServer: mcpServer,

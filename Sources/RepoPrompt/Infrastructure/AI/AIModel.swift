@@ -43,8 +43,10 @@ extension AIModel {
 
     private static let azureVariantPrefix = "__azure_default__"
 
+    static let staticCodexModels = Array(modelGroups[ProviderIndex.codex])
+
     private static func codexModelsForPicker() -> [AIModel] {
-        CodexAIModelCatalog.modelsForPicker(staticModels: Array(modelGroups[ProviderIndex.codex]))
+        CodexAIModelCatalog.modelsForPicker(staticModels: staticCodexModels)
     }
 
     private static func azureVariantKey(for name: String) -> String {
@@ -495,11 +497,7 @@ extension AIModel {
         if case let .groqCustom(n) = self { return "Groq/\(n)" } // <-- Handle Groq custom model displayName
         if case let .zaiCustom(n) = self { return "Z.AI/\(n)" }
         if case let .codexCustom(n) = self {
-            if let label = CodexDynamicModelStore.displayName(forModelID: n) {
-                return "CLI·\(label)"
-            }
-            // Humanize the ID for synthesized models not in the store (e.g. fast-tier variants)
-            return "CLI·\(Self.humanizedCodexBaseModel(n))"
+            return Self.codexDisplayName(n, records: CodexDynamicModelStore.load())
         }
         if case let .openCodeCustom(n) = self {
             if let option = ACPAIModelCatalog.openCodeModelOption(for: n) {
@@ -1496,13 +1494,30 @@ extension AIModel {
         let groups: [ClaudeCodePickerMenuGroup]
     }
 
+    static func codexDisplayName(_ name: String, records: [CodexDynamicModelRecord]) -> String {
+        let label = CodexDynamicModelMapper.displayName(forModelID: name, records: records)
+            ?? humanizedCodexBaseModel(name, discoveredRecords: records)
+        return "CLI·\(label)"
+    }
+
     static func sortedForPicker(_ models: [AIModel]) -> [AIModel] {
+        guard models.count > 1 else { return models }
+        let records = models.allSatisfy { $0.providerType == .claudeCode } ? [] : CodexDynamicModelStore.load()
+        return sortedForPicker(models, records: records) { model in
+            if case let .codexCustom(name) = model { return codexDisplayName(name, records: records) }
+            return model.displayName
+        }
+    }
+
+    static func sortedForPicker(
+        _ models: [AIModel], records: [CodexDynamicModelRecord], label: (AIModel) -> String
+    ) -> [AIModel] {
         var metadataCache: [AIModel: ModelCatalogSemantics.Metadata] = [:]
         func metadata(for model: AIModel) -> ModelCatalogSemantics.Metadata {
             if let cached = metadataCache[model] {
                 return cached
             }
-            let metadata = semanticSortMetadata(for: model)
+            let metadata = semanticSortMetadata(for: model, label: label(model), records: records)
             metadataCache[model] = metadata
             return metadata
         }
@@ -1623,13 +1638,16 @@ extension AIModel {
             let reasoningEffort: CodexReasoningEffort?
         }
 
+        let records = CodexDynamicModelStore.load()
         let entries = models.map { model in
-            let baseModelID = codexBaseModelID(for: model)
+            let label = model.displayName
+            let specifier = CodexModelSpecifier(raw: model.modelName, discoveredRecords: records)
+            let baseModelID = codexBaseModelID(for: model.modelName, specifier: specifier)
             return Entry(
                 model: model,
                 baseModelID: baseModelID,
-                displayName: codexBaseDisplayName(for: baseModelID, fallbackDisplayName: model.displayName),
-                reasoningEffort: codexReasoningEffort(for: model)
+                displayName: codexBaseDisplayName(for: baseModelID, fallbackDisplayName: label),
+                reasoningEffort: codexReasoningEffort(specifier, name: model.modelName, label: label, records: records)
             )
         }
 
@@ -1698,21 +1716,22 @@ extension AIModel {
     }
 
     private static func semanticModelPrecedes(_ lhs: AIModel, _ rhs: AIModel) -> Bool {
-        let leftMetadata = semanticSortMetadata(for: lhs)
-        let rightMetadata = semanticSortMetadata(for: rhs)
+        let records = CodexDynamicModelStore.load()
+        let leftMetadata = semanticSortMetadata(for: lhs, label: lhs.displayName, records: records)
+        let rightMetadata = semanticSortMetadata(for: rhs, label: rhs.displayName, records: records)
         return ModelCatalogSemantics.precedes(leftMetadata, rightMetadata)
     }
 
-    private static func semanticSortMetadata(for model: AIModel) -> ModelCatalogSemantics.Metadata {
-        let identifier = model.providerType == .codex ? codexBaseModelID(for: model) : model.modelName
-        let reasoningEffort = codexReasoningEffort(for: model)
-            ?? reasoningEffort(in: model.modelName)
-            ?? reasoningEffort(in: model.displayName)
+    private static func semanticSortMetadata(
+        for model: AIModel, label: String, records: [CodexDynamicModelRecord]
+    ) -> ModelCatalogSemantics.Metadata {
+        let name = model.modelName
+        let specifier = CodexModelSpecifier(raw: name, discoveredRecords: records)
         let metadata = ModelCatalogSemantics.metadata(
-            identifier: identifier,
-            fallbackDisplayName: model.displayName,
-            reasoningEffort: reasoningEffort,
-            catalogRecords: { CodexDynamicModelStore.load() }
+            identifier: model.providerType == .codex ? codexBaseModelID(for: name, specifier: specifier) : name,
+            fallbackDisplayName: label,
+            reasoningEffort: codexReasoningEffort(specifier, name: name, label: label, records: records),
+            catalogRecords: { records }
         )
 
         return ModelCatalogSemantics.Metadata(
@@ -1725,9 +1744,8 @@ extension AIModel {
         )
     }
 
-    private static func codexBaseModelID(for model: AIModel) -> String {
-        let specifier = CodexModelSpecifier(raw: model.modelName)
-        var candidate = specifier.baseModel ?? model.modelName
+    private static func codexBaseModelID(for name: String, specifier: CodexModelSpecifier) -> String {
+        var candidate = specifier.baseModel ?? name
         // Preserve service tier in the grouping key so fast/flex variants get their own picker group
         if let tier = specifier.serviceTier {
             candidate += "-\(tier)"
@@ -1735,16 +1753,12 @@ extension AIModel {
         return candidate.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func codexReasoningEffort(for model: AIModel) -> CodexReasoningEffort? {
-        let specifier = CodexModelSpecifier(raw: model.modelName)
-        return specifier.reasoningEffort
-            ?? reasoningEffort(in: model.modelName)
-            ?? reasoningEffort(in: model.displayName)
-    }
-
-    private static func reasoningEffort(in text: String) -> CodexReasoningEffort? {
-        let records = CodexDynamicModelStore.load()
-        return ModelCatalogSemantics.reasoningEffort(in: text, catalogRecords: { records })
+    private static func codexReasoningEffort(
+        _ specifier: CodexModelSpecifier, name: String, label: String, records: [CodexDynamicModelRecord]
+    ) -> CodexReasoningEffort? {
+        specifier.reasoningEffort
+            ?? ModelCatalogSemantics.reasoningEffort(in: name, catalogRecords: { records })
+            ?? ModelCatalogSemantics.reasoningEffort(in: label, catalogRecords: { records })
     }
 
     private static func normalizedCodexBaseLabel(_ label: String) -> String {
