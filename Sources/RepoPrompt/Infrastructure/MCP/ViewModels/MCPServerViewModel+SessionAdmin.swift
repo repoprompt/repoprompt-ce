@@ -61,7 +61,6 @@ struct OverseerWorkspaceOpen {
         }
         let routeID = route.identity.routeID
         let unavailable = Self.workspaceOpenRefusal("workspace_unavailable", "Saved workspace is unavailable.")
-        let missingFolder = Self.workspaceOpenRefusal("workspace_folder_unavailable", "A required workspace folder is unavailable.")
         let bindings = route.runRouteBindings
         guard let connection = metadata.connectionID, let run = bindings.connectionIDToRunID[connection],
               let token = await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(
@@ -91,12 +90,17 @@ struct OverseerWorkspaceOpen {
             folderPlan = nil
         case let .folder(raw):
             guard let client else { return unavailable }
-            guard let plan = await client.planAgentFolder(raw) else { return missingFolder }
-            guard canDispatch(), !Task.isCancelled else { return ineligible }
-            if plan.matches.count > 1 { return ambiguousAgentWorkspaces(plan.matches) }
-            guard let choice = plan.destination else { return unavailable }
-            folderPlan = plan
-            destination = choice
+            let result = await client.planAgentFolder(raw)
+            guard canDispatch() else { return ineligible }
+            switch result {
+            case let .failure(refusal): return try Self.folderPlanRefusal(refusal)
+            case let .success(plan):
+                try Task.checkCancellation()
+                if plan.matches.count > 1 { return ambiguousAgentWorkspaces(plan.matches) }
+                guard let choice = plan.destination else { return unavailable }
+                folderPlan = plan
+                destination = choice
+            }
         }
         guard canDispatch() else { return ineligible }
         try Task.checkCancellation()
@@ -144,7 +148,7 @@ struct OverseerWorkspaceOpen {
               current.agentOpenDestination == destination else { return unavailable }
         if let folderPlan {
             guard let client,
-                  let latest = await client.planAgentFolder(folderPlan.folder.input),
+                  case let .success(latest) = await client.planAgentFolder(folderPlan.folder.input),
                   latest.creation == nil, latest.destination == destination, latest.folder == folderPlan.folder
             else { return unavailable }
         }
@@ -154,7 +158,7 @@ struct OverseerWorkspaceOpen {
         ) == token else { return ineligible }
         try Task.checkCancellation()
         guard canDispatch() else { return ineligible }
-        guard rootsExist else { return missingFolder }
+        guard rootsExist else { return try Self.folderPlanRefusal(.folderUnavailable) }
         let result = try await routing.ensureAgentWorkspaceWindow(
             current, sourceWindowID: livePresenter()?.windowID, agentFolder: folderPlan?.folder, canDispatch: canDispatch
         ) { claim in
@@ -178,6 +182,24 @@ struct OverseerWorkspaceOpen {
             )
         }
         return .object(["status": .string(status), "workspace_id": .string(id.uuidString), "window_id": .int(windowID)])
+    }
+
+    static func folderPlanRefusal(_ refusal: DomainWorkspaceAuthorityClient.AgentFolderPlanRefusal) throws -> Value {
+        switch refusal {
+        case .folderUnavailable:
+            return workspaceOpenRefusal("workspace_folder_unavailable", "A required workspace folder is unavailable.")
+        case .catalogUnavailable:
+            return workspaceOpenRefusal("workspace_catalog_unavailable", "The saved workspace catalog is not ready or is read-only.")
+        case .catalogIncomplete:
+            return workspaceOpenRefusal(
+                "workspace_catalog_incomplete",
+                "Some saved workspaces cannot be read, so a new workspace cannot safely be created for this folder. "
+                    + "Open by workspace_id or repair the unavailable workspaces."
+            )
+        case .cancelled:
+            try Task.checkCancellation()
+            return ineligible
+        }
     }
 
     private func ambiguousAgentWorkspaces(_ matches: [DomainWorkspaceCatalogEntry]) -> Value {

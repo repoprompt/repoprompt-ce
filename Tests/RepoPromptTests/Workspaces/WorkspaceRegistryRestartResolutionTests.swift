@@ -1,6 +1,7 @@
 import MCP
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -1003,6 +1004,164 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
     }
 }
 
+#if DEBUG
+    @MainActor
+    final class AgentFolderCatalogTests: XCTestCase {
+        private typealias Client = DomainWorkspaceAuthorityClient
+
+        func testCreationPreservesProvenAbsentWorkspacesAcrossRestart() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let first = try await seedWorkspace("First", in: fixture)
+            let second = try await seedWorkspace("Second", in: fixture)
+            // Leave both catalog entries and clean journals intact, as when temporary parents vanish.
+            for workspace in [first, second] {
+                try FileManager.default.removeItem(at: workspace.url.deletingLastPathComponent())
+            }
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let before = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(before.unavailableWorkspaceIDs, [first.id, second.id])
+
+            let approved = try await client.planAgentFolder(fixture.root.path).get()
+            let creation = try XCTUnwrap(approved.creation)
+            let result = try await client.resolveAgentFolder(
+                fixture.root.path, approved: approved, fileURL: fixture.workspaceURL(for:), canDispatch: { true }
+            )
+            XCTAssertEqual(result, .resolved(creation.id))
+            let after = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(after.entries.count, before.entries.count + 1)
+            XCTAssertEqual(after.unavailableWorkspaceIDs, before.unavailableWorkspaceIDs)
+            let restarted = await fixture.makeRuntime().workspaceStore.snapshot()
+            XCTAssertEqual(restarted.unavailableWorkspaceIDs, before.unavailableWorkspaceIDs)
+            XCTAssertEqual(restarted.workspaces.map(\.document.workspaceID), [creation.id])
+        }
+
+        func testMalformedDocumentBlocksOnlyCreationAndDoesNotMaskInvalidFolder() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let absent = try await seedWorkspace("Absent", in: fixture)
+            let broken = try await seedWorkspace("Broken", in: fixture)
+            let existing = try await seedWorkspace("Existing", in: fixture)
+            try FileManager.default.removeItem(at: absent.url.deletingLastPathComponent())
+            try Data("{".utf8).write(to: broken.url)
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let before = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(before.unavailableWorkspaceIDs, [absent.id, broken.id])
+            guard case .failure(.catalogIncomplete) = await client.planAgentFolder(fixture.root.path) else {
+                return XCTFail("A single unreadable workspace must veto creation")
+            }
+            let invalid = fixture.root.appendingPathComponent("missing").path
+            guard case .failure(.folderUnavailable) = await client.planAgentFolder(invalid) else {
+                return XCTFail("The requested folder itself is missing")
+            }
+            let refused = try await client.resolveAgentFolder(fixture.root.path, fileURL: fixture.workspaceURL(for:), canDispatch: { true })
+            XCTAssertEqual(refused, .unavailable)
+            let match = try await client.planAgentFolder(fixture.workspacesRoot.path).get()
+            XCTAssertEqual(match.destination?.id, existing.id)
+            let after = await client.store.catalogSummarySnapshot()
+            XCTAssertEqual(after.entries.map(\.workspaceID), [existing.id])
+            XCTAssertEqual(after.catalogRevision, before.catalogRevision)
+        }
+
+        func testReadOnlyCatalogRefusesCreationAsCatalogUnavailable() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let runtime = fixture.makeRuntime()
+            let saved = WorkspaceModel(name: "Saved", repoPaths: [], isSavedWorkspace: true)
+            let outcome = try await fixture.create(saved, in: runtime)
+            XCTAssertEqual(outcome.disposition, .applied)
+            let directory = DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: runtime.configuration.profileIdentifier)
+            let catalog = fixture.root.appendingPathComponent(directory).appendingPathComponent("workspace-catalog.json")
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+            json["version"] = 999
+            try JSONSerialization.data(withJSONObject: json).write(to: catalog, options: .atomic)
+
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let summary = await client.store.catalogSummarySnapshot()
+            XCTAssertTrue(summary.isBootstrapped)
+            XCTAssertFalse(summary.health.acceptsMutations)
+            guard case .failure(.catalogUnavailable) = await client.planAgentFolder(fixture.root.path) else {
+                return XCTFail("A future catalog is not a missing folder or an incomplete member list")
+            }
+        }
+
+        func testCreationGateRechecksAbsentParentAndDocumentAfterApproval() async throws {
+            for restoreDocument in [false, true] {
+                let fixture = try CatalogStoreRuntimeFixture()
+                defer { fixture.remove() }
+                let missing = try await seedWorkspace("Unrelated", in: fixture)
+                let bytes = try Data(contentsOf: missing.url)
+                let parent = missing.url.deletingLastPathComponent()
+                try FileManager.default.removeItem(at: parent)
+                var client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+                let before = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(before.unavailableWorkspaceIDs, [missing.id])
+                let approved = try await client.planAgentFolder(fixture.root.path).get()
+                let creation = try XCTUnwrap(approved.creation)
+                client.commandWillExecuteForTesting = { _ in
+                    do {
+                        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+                        if restoreDocument { try bytes.write(to: missing.url) }
+                    } catch { XCTFail(String(describing: error)) }
+                }
+                let result = try await client.resolveAgentFolder(
+                    fixture.root.path, approved: approved, fileURL: fixture.workspaceURL(for:), canDispatch: { true }
+                )
+                XCTAssertTrue(FileManager.default.fileExists(atPath: parent.path), "Must reach the command boundary")
+                XCTAssertEqual(FileManager.default.fileExists(atPath: missing.url.path), restoreDocument)
+                XCTAssertEqual(result, .unavailable)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.workspaceURL(for: creation).path))
+                let after = await client.store.catalogSummarySnapshot()
+                XCTAssertEqual(after.entries.count, before.entries.count)
+                XCTAssertEqual(after.catalogRevision, before.catalogRevision)
+            }
+        }
+
+        func testFolderPlanRefusalsReachSessionAdminClientsAsJSON() throws {
+            let cases: [(Client.AgentFolderPlanRefusal, String, String)] = [
+                (.folderUnavailable, "workspace_folder_unavailable", "A required workspace folder is unavailable."),
+                (.catalogUnavailable, "workspace_catalog_unavailable", "The saved workspace catalog is not ready or is read-only."),
+                (
+                    .catalogIncomplete, "workspace_catalog_incomplete",
+                    "Some saved workspaces cannot be read, so a new workspace cannot safely be created for this folder. "
+                        + "Open by workspace_id or repair the unavailable workspaces."
+                ),
+                (.cancelled, "workspace_open_caller_ineligible", "The requesting Agent session is no longer eligible to open this workspace.")
+            ]
+            for (refusal, reason, detail) in cases {
+                let value = try OverseerWorkspaceOpen.folderPlanRefusal(refusal)
+                let blocks = SessionAdminToolOutputFormatter.format(args: ["op": .string("open_workspace")], value: value)
+                guard case let .text(text, _, _) = try XCTUnwrap(blocks.first) else { return XCTFail("Expected JSON text") }
+                let fields = try JSONDecoder().decode([String: String].self, from: Data(text.utf8))
+                XCTAssertEqual(fields, ["status": "refused", "reason": reason, "detail": detail])
+            }
+        }
+
+        func testCancelledFolderPlanPropagatesCancellationInsteadOfRefusal() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            _ = await client.snapshot()
+            try await Task { @MainActor in
+                withUnsafeCurrentTask { $0?.cancel() }
+                guard case .failure(.cancelled) = await client.planAgentFolder(fixture.root.path) else {
+                    return XCTFail("Cancelled planning must not report an invalid folder")
+                }
+                XCTAssertThrowsError(try OverseerWorkspaceOpen.folderPlanRefusal(.cancelled)) { error in
+                    XCTAssertTrue(error is CancellationError)
+                }
+            }.value
+        }
+
+        private func seedWorkspace(_ name: String, in fixture: CatalogStoreRuntimeFixture) async throws -> (id: UUID, url: URL) {
+            let model = WorkspaceModel(name: name, repoPaths: [fixture.workspacesRoot.path], isSavedWorkspace: true)
+            let outcome = try await fixture.create(model)
+            XCTAssertEqual(outcome.disposition, .applied)
+            return (model.id, fixture.workspaceURL(for: model))
+        }
+    }
+#endif
+
 private struct CatalogStoreRuntimeFixture {
     let root: URL
     let workspacesRoot: URL
@@ -1031,11 +1190,15 @@ private struct CatalogStoreRuntimeFixture {
         )
     }
 
-    func create(_ model: WorkspaceModel, in runtime: MCPDomainRuntime? = nil) async throws -> DomainCommandOutcome {
-        let targetRuntime = runtime ?? makeRuntime()
-        let fileURL = workspacesRoot
+    func workspaceURL(for model: WorkspaceModel) -> URL {
+        workspacesRoot
             .appendingPathComponent(DomainWorkspaceStoragePath.directoryName(name: model.name, id: model.id), isDirectory: true)
             .appendingPathComponent("workspace.json")
+    }
+
+    func create(_ model: WorkspaceModel, in runtime: MCPDomainRuntime? = nil) async throws -> DomainCommandOutcome {
+        let targetRuntime = runtime ?? makeRuntime()
+        let fileURL = workspaceURL(for: model)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(model)

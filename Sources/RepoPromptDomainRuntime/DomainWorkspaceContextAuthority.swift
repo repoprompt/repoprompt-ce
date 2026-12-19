@@ -49,6 +49,12 @@ package struct DomainWorkspaceStore: Sendable {
         await authority.readySnapshot()
     }
 
+    /// May run inside `createAgentWorkspace`'s `validatesOrigin`. Never call `acquireCatalogMutation()`
+    /// here or in the probe: the caller already holds that gate and would deadlock.
+    package func unavailableWorkspacesAreProvenAbsent(_ ids: Set<UUID>) async -> Bool {
+        await authority.unavailableWorkspacesAreProvenAbsent(ids)
+    }
+
     /// A stale registration with neither a workspace document nor session storage cannot
     /// contribute a carrier or a persisted child. Probe off the authority actor and only
     /// for explicit retirement checks. Permission errors and ambiguous locations block.
@@ -992,13 +998,26 @@ actor DomainWorkspaceContextAuthority {
         return registration
     }
 
+    private func unavailableDocumentCandidate(_ id: UUID) -> DomainPersistenceBootstrap.UnavailableWorkspace? {
+        guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
+              records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL,
+              entry.fileURL.lastPathComponent == "workspace.json" else { return nil }
+        return entry
+    }
+
     func unavailableDocumentURLs(for ids: Set<UUID>) -> [URL] {
-        ids.compactMap { id in
-            guard let entry = unavailableWorkspaces[id], entry.reason == "workspace_document_unavailable",
-                  records[id] == nil, !deletedWorkspaceIDs.contains(id), entry.fileURL.isFileURL,
-                  entry.fileURL.lastPathComponent == "workspace.json" else { return nil }
-            return entry.fileURL
-        }
+        ids.compactMap { unavailableDocumentCandidate($0)?.fileURL }
+    }
+
+    func unavailableWorkspacesAreProvenAbsent(_ ids: Set<UUID>) async -> Bool {
+        guard !ids.isEmpty else { return true }
+        guard didBootstrap, health.acceptsMutations, !Task.isCancelled else { return false }
+        let revision = catalogRevision
+        let candidates = ids.compactMap { unavailableDocumentCandidate($0) }
+        guard candidates.count == ids.count, await persistence.unavailableDocumentsAreProvenAbsent(candidates),
+              !Task.isCancelled, health.acceptsMutations, revision == catalogRevision else { return false }
+        // Recovery may replace a registration without changing the durable catalog revision.
+        return candidates.allSatisfy { unavailableDocumentCandidate($0.workspaceID) == $0 }
     }
 
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {

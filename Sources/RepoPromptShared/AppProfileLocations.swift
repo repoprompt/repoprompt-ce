@@ -83,6 +83,15 @@ public struct AppProfileLocations: Sendable {
         }
     }
 
+    /// Read-only guard for paths outside debug-owned metadata roots: refuses any path
+    /// that targets, resolves into, or contains a protected release-state root.
+    /// Callers walking untrusted paths must still reject symlinks with `lstat`.
+    public func validateNonReleasePath(_ url: URL) throws {
+        guard identity.buildFlavor == .debug else { return }
+        guard url.isFileURL, url.path.hasPrefix("/") else { throw ProfileLocationError.invalidRoot(url.path) }
+        try validateProtectedPath(url, additionalReleaseRoots: protectedCustomRoots, rejectAncestors: true)
+    }
+
     /// Rejects symlinks in application-owned descendants before a store follows
     /// imported or persisted absolute references. This is accidental-write protection,
     /// not an OS security boundary against a malicious same-user process.
@@ -229,5 +238,11 @@ public final class AppMetadataPathPolicy: @unchecked Sendable {
             }
         }
         throw ProfileLocationError.outsideOwnedRoot(url.path)
+    }
+
+    /// Read-only guard for paths outside admitted metadata roots (such as
+    /// temporary-directory absence probes); full `validate` remains required for reads and writes.
+    public func validateReadOnlyNonReleasePath(_ url: URL) throws {
+        try locations.validateNonReleasePath(url)
     }
 }
