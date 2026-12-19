@@ -881,10 +881,10 @@ extension AgentComposerView {
     func sendMessage() {
         guard let tabID = currentTabID,
               let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID)), !native.hasMarkedText else { return }
-        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true)
+        submitMessage(rawDraftSnapshot: native.text, restoreFocus: true, manual: true)
     }
 
-    func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool) {
+    func submitMessage(rawDraftSnapshot: String, restoreFocus: Bool, manual: Bool = false) {
         retireUnownedSubmissionLatch()
         guard !isSubmissionPending else {
             logViewSubmitRejection(reason: "local_attempt_latched", target: renderedSubmitTarget)
@@ -933,6 +933,8 @@ extension AgentComposerView {
         if actions.prepareReprompt(submitTarget, rawDraftSnapshot) {
             return
         }
+        if manual, submitTarget.route == .existingAgentSession, hasPendingAttachments || !props.queuedMessages.isEmpty,
+           queueComposerSnapshot(submitTarget, text: rawDraftSnapshot, onlyForFollowUp: true) { return }
         guard let attempt = submissionLatch.begin(
             target: submitTarget,
             rawDraftSnapshot: rawDraftSnapshot

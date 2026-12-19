@@ -47,6 +47,14 @@ final class AgentSessionAppScopeServices: AgentSessionScopeAppDelegate {
         handoff.providerSwitchBlocksSave(for: session)
     }
 
+    func protectQueuedFiles(for session: AgentTabSession, reservationID: UUID) {
+        attachments.protectQueuedFiles(session, reservationID: reservationID)
+    }
+
+    func settleQueuedFiles(for session: AgentTabSession, reservationID: UUID, sent: Bool) {
+        attachments.settleQueuedFiles(session, reservationID: reservationID, sent: sent)
+    }
+
     func pendingAttachmentSweepProtection() -> (sessionIDs: Set<UUID>, temporaryPaths: Set<String>) {
         attachments.sweepProtection
     }

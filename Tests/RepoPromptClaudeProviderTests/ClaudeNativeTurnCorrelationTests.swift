@@ -1441,6 +1441,10 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         var burst = try JSONSerialization.data(withJSONObject: malformed)
         try burst.append(JSONSerialization.data(withJSONObject: result([b], text: "must not appear")))
         await controller.test_receiveConfigurationResponseLine(burst)
+        do {
+            _ = try await controller.sendUserMessage("queued after correlation failure")
+            XCTFail("A failed correlation must refuse the next input before writing")
+        } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
         let events = await failureEvents(controller)
         let answers = completions(events)
         XCTAssertEqual(answers.map(\.0), [[b]])

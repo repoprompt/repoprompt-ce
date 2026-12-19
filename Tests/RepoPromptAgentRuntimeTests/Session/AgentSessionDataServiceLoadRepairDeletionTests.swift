@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptVCS
 import XCTest
 
@@ -862,6 +863,51 @@ private actor Issue863TestAsyncGate {
 }
 
 final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
+    func testMalformedQueuedAttachmentsCannotEraseOtherDraftsDuringLoadRepair() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let session = fixture.session(name: "Unreadable queue")
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let queue: [[String: Any]] = [
+            ["text": "keep me", "tags": []],
+            ["text": "future payload", "tags": [], "attachments": 42]
+        ]
+        object["pendingComposerQueueRecovery"] = queue
+        let source = try JSONSerialization.data(withJSONObject: object)
+        try source.write(to: url, options: .atomic)
+        do {
+            _ = try await fixture.service.loadAgentSession(from: url)
+            XCTFail("An incompatible queue cannot be replaced with an empty queue")
+        } catch let AgentSessionDataError.loadFailed(error) {
+            guard case let DecodingError.typeMismatch(_, context) = error else { throw error }
+            XCTAssertEqual(context.codingPath.last?.stringValue, "attachments")
+        }
+        XCTAssertEqual(try Data(contentsOf: url), source)
+    }
+
+    func testSessionWriterRepairsAndReleasesQueuedFileProtection() async throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        var session = fixture.session(name: "Queued")
+        let root = AgentAttachmentStore.managedStorageRootURL(for: FileManager.default.temporaryDirectory)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("\(UUID()).txt")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("contents".utf8).write(to: file)
+        let attachment = AgentFileAttachment(source: .localFile(path: file.path), kind: .text)
+        session.pendingComposerQueueRecovery = [.init(text: "later", attachments: [attachment], tags: [], workflow: nil)]
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let marker = AgentSessionAttachmentStore.queuedFileMarker(for: url, temporaryRoot: root)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: marker)), [file.lastPathComponent])
+        try Data("invalid".utf8).write(to: marker, options: .atomic)
+        _ = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: Data(contentsOf: marker)), [file.lastPathComponent])
+        try await fixture.service.deleteAgentSession(id: session.id, for: fixture.workspace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testDelayedFlushCannotOverwriteReassignedWorkspaceIndex() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }

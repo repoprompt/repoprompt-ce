@@ -10,6 +10,21 @@ import XCTest
 /// match" rule is exercised here without constructing windows.
 final class AgentSessionLinkEndpointResolverTests: XCTestCase {
     @MainActor
+    func testLoadedSessionRestoresBeforeFocusingOnlyTheTarget() {
+        for minimized in [false, true] {
+            for backgrounded in [false, true] {
+                var effects: [String] = []
+                AppDeepLinkRouter.revealLoadedSession(
+                    minimized: minimized, backgrounded: backgrounded,
+                    deminiaturize: { effects.append("reveal") },
+                    restore: { effects.append("restore") }, focus: { effects.append("focus") }
+                )
+                XCTAssertEqual(effects, (minimized ? ["reveal"] : []) + [backgrounded ? "restore" : "focus"])
+            }
+        }
+    }
+
+    @MainActor
     func testAttributionLiveSourceRoutesToItsExactWindowAndSession() async {
         let sourceID = UUID()
         for windowID in [1, 2] {

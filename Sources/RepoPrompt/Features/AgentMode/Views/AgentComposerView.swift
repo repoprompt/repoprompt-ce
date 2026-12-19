@@ -891,8 +891,8 @@ struct AgentComposerView: View, Equatable {
 
     private var canTriggerQueueButton: Bool {
         props.canQueueWhileRunning
-            && !hasPendingFileAttachments
-            && (!isInputEmpty || hasPendingTaggedFileAttachments || props.hasSelectedWorkflow)
+            && (!hasPendingFileAttachments || props.selectedAgent != .codexExec)
+            && (!isInputEmpty || hasPendingAttachments || props.hasSelectedWorkflow)
     }
 
     private var queueMessageChip: some View {
@@ -916,14 +916,29 @@ struct AgentComposerView: View, Equatable {
     }
 
     private func queueComposerMessageFromEditor() -> Bool {
-        guard let tabID = currentTabID else { return false }
-        let liveText = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))?.text ?? localInputText
-        switch actions.queueMessage(tabID, liveText) {
+        guard let target = renderedSubmitTarget, !isSubmissionPending else { return false }
+        let tabID = target.tabID
+        let native = nativeComposerEditor.snapshot(matching: AnyHashable(tabID))
+        guard native?.hasMarkedText != true else { return true }
+        let liveText = native?.text ?? localInputText
+        setLocalInputText(liveText)
+        actions.storeDraft(tabID, liveText, acknowledgedDraftRestorationSequenceByTab[tabID] ?? 0)
+        return queueComposerSnapshot(target, text: liveText, onlyForFollowUp: false)
+    }
+
+    func queueComposerSnapshot(_ target: AgentComposerSubmitTarget, text: String, onlyForFollowUp: Bool) -> Bool {
+        let revision = submissionLatch.inputRevision
+        switch actions.queueMessage(target, text, onlyForFollowUp) {
         case .queued:
-            setLocalInputText("")
-            resetTextFieldTrigger = true
+            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
+                setLocalInputText("", isExternalUpdate: true)
+                resetTextFieldTrigger = true
+            }
             return true
         case let .refused(message):
+            if currentTabID == target.tabID, submissionLatch.inputRevision == revision {
+                loadDraftFromSession(for: target.tabID)
+            }
             showSteeringUnsupportedNotice(message)
             return true
         case .notEligible:

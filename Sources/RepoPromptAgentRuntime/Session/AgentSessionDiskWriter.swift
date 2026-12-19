@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptShared
 
 package actor AgentSessionDiskWriter {
@@ -29,6 +30,7 @@ package actor AgentSessionDiskWriter {
         let data: Data
         let protectsSubscriptionBinding: Bool
         let location: WorkspaceSessionLocation?
+        let queuedFiles: [AgentFileAttachment]?
         let validate: @Sendable () throws -> Void
     }
 
@@ -93,13 +95,21 @@ package actor AgentSessionDiskWriter {
     #endif
 
     /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
-    package func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false, location: WorkspaceSessionLocation? = nil, isLoadRepair: Bool = false, validate: @escaping @Sendable () throws -> Void = {}) async throws -> Receipt? {
+    package func enqueueAndWait(
+        data: Data, url: URL, protectsSubscriptionBinding: Bool = false,
+        location: WorkspaceSessionLocation? = nil, isLoadRepair: Bool = false,
+        queuedFiles: [AgentFileAttachment]? = nil,
+        validate: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> Receipt? {
         let url = url.standardizedFileURL
         // A repair observes older bytes. Never let it replace a queued save, even if
         // the repair would later refuse to commit because those bytes changed.
         if isLoadRepair, pendingByURL[url] != nil { throw AgentSessionDataService.StrictSaveError.superseded }
         sequence += 1
-        let write = Write(sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding, location: location, validate: validate)
+        let write = Write(
+            sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding,
+            location: location, queuedFiles: queuedFiles, validate: validate
+        )
         return try await withCheckedThrowingContinuation { continuation in
             var pending = pendingByURL[url] ?? PendingWrite(
                 pendingWrite: nil,
@@ -246,8 +256,15 @@ package actor AgentSessionDiskWriter {
                             throw ProtectedDestinationError.subscriptionAccountBinding
                         }
                     }
-                    try write.validate()
-                    try write.data.write(to: url, options: .atomic)
+                    let commit = {
+                        try write.validate()
+                        try write.data.write(to: url, options: .atomic)
+                    }
+                    if let queue = write.queuedFiles {
+                        try AgentSessionAttachmentStore.commitQueuedFiles(queue, sessionURL: url, commit: commit)
+                    } else {
+                        try commit()
+                    }
                     let stamp = write.protectsSubscriptionBinding ? (try? FileStamp.read(url)) : nil
                     return .success(Self.receipt(sequence: write.sequence, data: write.data, url: url, stamp: stamp))
                 } catch {

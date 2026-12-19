@@ -630,11 +630,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         delivery: NativeAgentRuntimeUserMessageDelivery = .standard,
         isolatedCompactConversation: String? = nil
     ) throws -> UUID {
-        guard hasActiveSession else {
-            throw ControllerError.processNotRunning
-        }
-        guard !correlationFailed, !isShuttingDown else { throw ControllerError.processNotRunning }
-        guard permissionIntent.withLock({ $0.revision }) == appliedPermissionRevision else {
+        // Only these guards prove no write occurred. A transport error from sendLine can be ambiguous.
+        guard hasActiveSession, !correlationFailed, !isShuttingDown,
+              permissionIntent.withLock({ $0.revision }) == appliedPermissionRevision
+        else {
             throw ControllerError.configurationNotCurrent
         }
         let id = UUID()

@@ -234,6 +234,7 @@ final class ClaudeIntegratedAgentModeRunner {
             initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun,
             consumesQueuedEstimate: initialUserItemID == nil
         )
+        if let attachmentReservationID { startOutcome?.onQueuedFileReservation?(attachmentReservationID) }
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()
         session.codexReasoningSegmentsByKey.removeAll()
@@ -297,7 +298,10 @@ final class ClaudeIntegratedAgentModeRunner {
         let rollbackUserItemID = providerControlCommand == nil && selfCompactDispatchID == nil && !isPeriodic
             ? initialUserItemID
             : nil
+        let queuedDelivery = startOutcome?.installQueuedClaudeDelivery()
         session.agentTask = Task { [weak self, weak session, weak startOutcome, hooks] in
+            var attempted = false
+            defer { queuedDelivery?(attempted) }
             let dispatchObservation = providerLaunchInput?.dispatchObservation
             defer { dispatchObservation?.finish() }
             guard let session else { return }
@@ -414,10 +418,12 @@ final class ClaudeIntegratedAgentModeRunner {
                         // A replacement process's MCP child needs this run's one-shot admission
                         // policy re-armed; the lease that installed it still owns it here.
                         reinstallRunRoutingPolicy: { await lease.reinstallPolicyForReplacementProcess() },
+                        inputAttemptChanged: { attempted = $0 },
                         providerLaunchInput: providerLaunchInput,
                         routingLease: lease,
                         overflowEvidence: (receipt, { overflowInput = $0 })
                     )
+                    queuedDelivery?(sendOutcome == .sent || attempted)
                     if sendOutcome == .sent {
                         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                     } else {
@@ -455,8 +461,10 @@ final class ClaudeIntegratedAgentModeRunner {
                         return .superseded
                     }
 
-                    self.hooks.attachments.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
-                    self.hooks.attachments.markAttachmentsConsumed(session, attachmentReservationID)
+                    if queuedDelivery == nil {
+                        self.hooks.attachments.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
+                        self.hooks.attachments.markAttachmentsConsumed(session, attachmentReservationID)
+                    }
                     _ = await lease.releaseWhenRouted()
 
                     session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
@@ -547,7 +555,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     }
                     // Route refusals happen before any provider write, so the user's message was never
                     // sent. Mirror Codex: withdraw the unsent row and hand the text back for a resend.
-                    if outcome.kind == .failed, !didSendToProvider,
+                    if queuedDelivery == nil, outcome.kind == .failed, !didSendToProvider,
                        routeRefusalMessage != nil,
                        let rollbackUserItemID
                     {
