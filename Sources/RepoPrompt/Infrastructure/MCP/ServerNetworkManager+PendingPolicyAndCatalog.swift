@@ -141,11 +141,10 @@ extension ServerNetworkManager {
         }
     }
 
-    func notifyToolListChanged(connectionID: UUID) async {
+    func notifyToolListChanged(connectionID: UUID, force: Bool = false) async {
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return }
-        if runCatalogSocketIsCurrent(incarnation), let mgr = connections[connectionID] {
-            await mgr.notifyToolListChanged()
-        }
+        let drainTask = enqueueToolListChangedNotification(for: incarnation, force: force)
+        await drainTask?.value
     }
 
     /// Sends a progress notification to a specific connection.
@@ -315,7 +314,7 @@ extension ServerNetworkManager {
         }
     }
 
-    private func isCurrentTicket(_ ticket: String, receipt: MCPRunRoutingCleanupReceipt?) -> Bool {
+    func isCurrentTicket(_ ticket: String, receipt: MCPRunRoutingCleanupReceipt?) -> Bool {
         guard let receipt, receipt.runBindingTicket == ticket, ownsRunRegistration(receipt) else { return false }
         return runRoutingAuthorityGenerationByRunID[receipt.runID] == receipt.routingAuthorityGeneration
             && revocationFenceGenerationByRunID[receipt.runID] != receipt.routingAuthorityGeneration
@@ -1427,12 +1426,14 @@ extension ServerNetworkManager {
             admittedPolicyRunIDs.insert(policyRunID)
         } else {
             admittedPolicyRunIDs.remove(policyRunID)
+            antigravityToolListPacer.dropWaiters(runID: policyRunID)
         }
         if let runPolicyState = restorePoint.runPolicyState, !registrationWasRetired {
             setRunPolicyState(runPolicyState, for: policyRunID)
         } else {
             runPolicyStateByRunID.removeValue(forKey: policyRunID)
             runCatalogCausalWatermarkByRunID.removeValue(forKey: policyRunID)
+            antigravityToolListPacer.dropWaiters(runID: policyRunID)
         }
         if let runWindowID = restorePoint.runWindowID, !registrationWasRetired {
             presentationWindowByRun[policyRunID] = runWindowID

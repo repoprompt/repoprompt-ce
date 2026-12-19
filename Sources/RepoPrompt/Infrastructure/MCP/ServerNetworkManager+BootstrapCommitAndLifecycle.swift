@@ -1038,6 +1038,8 @@ extension ServerNetworkManager {
         runCatalogListSuccessByConnectionID.removeAll()
         runCatalogCausalWatermarkByRunID.removeAll()
         runCatalogWaitersByRunID.removeAll()
+        toolListChangedDeliveries.cancelAll()
+        antigravityToolListPacer.dropAllWaiters()
         for projection in invalidatedProjections {
             await MainActor.run {
                 WindowStatesManager.shared.sessionLinkHost.agentSessionLinkPublishRunCatalogProjection(projection)

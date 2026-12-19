@@ -343,6 +343,102 @@ enum MCPRunRouteAuthorityDecision: Equatable {
     case revocationFenced
 }
 
+/// Tracks how identity was derived for each connection.
+struct MCPConnectionIdentityContext {
+    enum Source {
+        case unknown // nothing yet
+        case filesystemMeta // from meta.json
+        case handshake // from MCP initialize
+    }
+
+    var clientName: String?
+    var capabilityToken: String?
+    var source: Source
+    var hasHandshake: Bool
+    var lastUpdated: Date
+    var verifiedAgentHelper: MCPApprovalProcessIdentity?
+}
+
+/// Connection waiter continuations (replaces polling in waitForNewConnection).
+struct MCPConnectionWaiter {
+    let lifecycleGeneration: UInt64
+    let clientName: String?
+    let excludeExisting: Set<UUID>
+    let continuation: CheckedContinuation<UUID?, Never>
+    var timeoutTask: Task<Void, Never>?
+}
+
+/// Exact active-tool scopes per window. Every scope has an identity so overlapping
+/// connections, cancellation cleanup, and deferred completions cannot clear each other.
+struct MCPActiveToolScopeRecord {
+    let connectionID: UUID
+    let toolName: String
+    let sequence: UInt64
+}
+
+struct MCPActiveToolScopeHandle {
+    let windowID: Int
+    let scopeID: UUID
+}
+
+/// Connection value/stats (for admission fairness).
+struct MCPConnectionStats {
+    let createdAt: Date
+    var totalToolCalls: Int
+    var lastToolCallAt: Date?
+}
+
+/// Tool call history (for dashboard display).
+struct MCPToolCallHistoryEntry {
+    let timestamp: Date
+    let toolName: String
+    let clientName: String
+    let connectionID: UUID
+}
+
+/// Tracks bootstrap connections that have been accepted but not yet committed (registered).
+/// This prevents burst scenarios where multiple concurrent accepts could exceed maxGlobalConnections.
+struct MCPBootstrapAdmissionClaim {
+    let connectionID: UUID
+    let lifecycleGeneration: UInt64
+    var replacementCredit: MCPBootstrapReplacementCredit?
+}
+
+struct MCPBootstrapReplacementCredit {
+    let sessionToken: String
+    let predecessorConnectionID: UUID
+    let predecessorConnectionIdentity: ObjectIdentifier
+    let predecessorLifecycleGeneration: UInt64
+    let tokenBindingGeneration: UInt64
+}
+
+struct MCPBootstrapReservation {
+    let connectionID: UUID
+    let lifecycleGeneration: UInt64
+    let sessionToken: String
+    var createdAt: Date
+    var replacementCredit: MCPBootstrapReplacementCredit?
+    var committingConnection: BootstrapSocketConnectionManager?
+
+    var isCommitting: Bool {
+        committingConnection != nil
+    }
+}
+
+struct MCPGlobalAdmissionLoadSnapshot {
+    let registeredConnectionCount: Int
+    let reservationCount: Int
+    let creditedPredecessorConnectionIDs: Set<UUID>
+
+    var replacementCreditCount: Int {
+        creditedPredecessorConnectionIDs.count
+    }
+
+    var effectiveLoad: Int {
+        registeredConnectionCount + reservationCount - replacementCreditCount
+    }
+}
+
 /// Monotonic timing and sleep dependencies for bootstrap readiness and restart policy.
 /// Production uses system uptime; focused lifecycle tests inject deterministic time.
 struct MCPBootstrapLifecycleTiming {

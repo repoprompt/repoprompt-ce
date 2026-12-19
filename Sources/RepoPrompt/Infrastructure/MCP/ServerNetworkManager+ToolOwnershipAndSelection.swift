@@ -936,6 +936,7 @@ extension ServerNetworkManager {
 
     func setConnectionRunID(_ runID: UUID?, for connectionID: UUID) {
         if runIDByConnectionID[connectionID] != runID {
+            antigravityToolListPacer.dropWaiters(connectionID: connectionID)
             if !connectionsBeingRemoved.contains(connectionID), let previous = runIDByConnectionID[connectionID] {
                 advanceRunCatalogCausalWatermark(for: previous)
             }

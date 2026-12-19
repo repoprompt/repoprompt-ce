@@ -1113,6 +1113,7 @@ extension ServerNetworkManager {
                 }
             }
             deferredTransports.removeValue(forKey: runID)
+            antigravityToolListPacer.dropWaiters(runID: runID)
             runRoutingAuthorityGenerationByRunID[runID] = receipt.routingAuthorityGeneration
             revocationFenceGenerationByRunID.removeValue(forKey: runID)
             policy.cleanupReceipt = receipt
