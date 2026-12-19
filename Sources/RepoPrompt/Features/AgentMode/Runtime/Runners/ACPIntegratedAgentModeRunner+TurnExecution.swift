@@ -203,26 +203,21 @@ extension ACPIntegratedAgentModeRunner {
             let isRowlessSystemOrWakeTurn = dedicatedNoteID != nil
                 || session.oversight.pendingAutoWakeOwnsTransportBoundary
             let trimmedInitialUserMessage = initialUserMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-            let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if !isRowlessSystemOrWakeTurn {
-                if let explicit = startOutcome?.acpInitialProvenance {
-                    explicit
-                } else if !trimmedInitialUserMessage.isEmpty {
-                    [AgentACPSteeringAttemptLedger.ReplayableUserIntent(
-                        sourceID: UUID(),
-                        providerText: initialUserMessage
-                    )]
-                } else {
-                    []
-                }
+            let initialProvenance: [AgentACPSteeringAttemptLedger.ReplayableUserIntent] = if isRowlessSystemOrWakeTurn {
+                []
+            } else if let explicit = startOutcome?.acpInitialProvenance {
+                explicit
+            } else if !trimmedInitialUserMessage.isEmpty {
+                [AgentACPSteeringAttemptLedger.ReplayableUserIntent(sourceID: UUID(), providerText: initialUserMessage)]
             } else {
                 []
             }
             let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
                 Task { @MainActor in
+                    // Confirm dispatch once the complete prompt frame is written, not at turn completion.
+                    dispatchObservation?.confirmDispatch()
                     delivery?.finish()
-                    guard let session, let activeLedger,
-                          session.acpSteeringAttemptLedger === activeLedger
-                    else { return }
+                    guard let session, let activeLedger, session.acpSteeringAttemptLedger === activeLedger else { return }
                     activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
                 }
             }
@@ -247,7 +242,12 @@ extension ACPIntegratedAgentModeRunner {
                     dispatchObservation?.confirmNotAttempted()
                     recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
                 } else {
-                    dispatchObservation?.finish()
+                    // A fast failure can reach the main actor before the write callback above.
+                    if writeReceipt.wasWritten {
+                        dispatchObservation?.confirmDispatch()
+                    } else {
+                        dispatchObservation?.finish()
+                    }
                     await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
                 }
                 throw error
