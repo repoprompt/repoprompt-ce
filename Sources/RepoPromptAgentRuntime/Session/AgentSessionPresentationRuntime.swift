@@ -467,3 +467,27 @@ package final class AgentSessionPresentationRuntime {
         )
     }
 }
+
+package extension AgentSessionRuntimeStore {
+    internal typealias IndexCommits = PassthroughSubject<(WriterIdentity, AgentSessionIndexEntry), Never>
+
+    internal func publishIndexCommit(_ receipt: AgentSessionSaveRuntime.Receipt, writer: Writer, count: Int) {
+        let payload = receipt.payload
+        guard let parent = payload.parentSessionID, parent == writer.session.parentSessionID,
+              receipt.writerIdentity == writer.identity, receipt.binding == writer.restoration,
+              payload.id == writer.identity.sessionID, payload.workspaceID == writer.identity.workspaceID,
+              payload.composeTabID == writer.binding.tabID,
+              indexedRetainedChild(workspaceID: writer.identity.workspaceID, sessionID: payload.id)?.identity == writer.identity else { return }
+        indexCommits.send((writer.identity, AgentSessionRestoreSupport.buildSidebarIndexEntry(
+            from: payload, tabID: writer.binding.tabID, name: payload.name, itemCount: count
+        )))
+    }
+
+    func observeIndexCommits(_ receive: @escaping (WriterIdentity, AgentSessionIndexEntry) -> Void) -> AnyCancellable {
+        indexCommits.sink { [weak self] identity, entry in
+            // A previous subscriber can synchronously replace the binding.
+            guard self?.indexedRetainedChild(workspaceID: identity.workspaceID, sessionID: entry.id)?.identity == identity else { return }
+            receive(identity, entry)
+        }
+    }
+}

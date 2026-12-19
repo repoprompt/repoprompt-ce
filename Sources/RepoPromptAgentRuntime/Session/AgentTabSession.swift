@@ -1860,6 +1860,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var parentSessionID: UUID? {
         didSet {
             if parentSessionID != nil { oversight.overseerActivation = nil }
+            if parentSessionID != oldValue { invalidateWriterState() }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
     }

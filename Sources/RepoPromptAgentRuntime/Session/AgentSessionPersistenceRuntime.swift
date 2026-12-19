@@ -637,6 +637,7 @@ package final class AgentSessionPersistenceRuntime {
                     )
                 }
             #endif
+            writer.scope.store.publishIndexCommit(receipt, writer: writer, count: canonicalItemCount)
             let durableBindingToken = receipt.binding
             guard permits(expectation, tabID: tabID), session.currentRestorationBindingToken == durableBindingToken else {
                 if operationIsCurrent?() != false, permits(expectation, tabID: tabID) {

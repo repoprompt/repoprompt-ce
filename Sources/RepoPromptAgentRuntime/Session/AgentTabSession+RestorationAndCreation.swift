@@ -45,6 +45,7 @@ package extension AgentTabSession {
             }
             bindingRestoration.restorationReadiness = newValue
             if oldValue != restorationReadiness {
+                invalidateWriterState()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
             }

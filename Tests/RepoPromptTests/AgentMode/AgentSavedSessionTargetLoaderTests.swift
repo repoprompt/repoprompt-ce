@@ -576,6 +576,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         acceptedChild = launchedHost
                         XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
                         XCTAssertEqual(launchedWriter.session.mcpControlContext?.taskLabelKind, .engineer)
+                        let control = try XCTUnwrap(launchedHost.retainedControlRegistration)
+                        XCTAssertTrue(launchedWriter.isRetainedTranscriptSource)
+                        let reader = AgentRunningSessionTranscript(writer: launchedWriter, title: "Engineer")
                         let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
                         try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
                         try await childGate.waitUntilEntered()
@@ -588,6 +591,12 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         childGate.release()
                         let finished = try await invoke("agent_run", ["op": .string("wait"), "session_id": reference, "timeout": .int(20)])
                         XCTAssertEqual(finished.objectValue?["status"], .string("completed"))
+                        try await AsyncTestWait.waitUntil("child reader observes completion without taking control") {
+                            reader.snapshot?.runState == .completed && reader.snapshot?.workingRows.isEmpty == false
+                        }
+                        XCTAssertEqual(launchedHost.retainedControlRegistration, control)
+                        XCTAssertEqual(launchedWriter.session.mcpControlContext?.registration, control)
+                        XCTAssertTrue(launchedWriter.isCurrent)
                         let verified = try await invoke("read_file", ["path": .string(artifact.path)])
                         XCTAssertEqual(verified.objectValue?["content"], .string("Verification complete"))
                         let spawn = try await AgentRunHostAdmission(host: host, invocation: .trustedLocal(toolName: "agent_run", metadata: metadata))
@@ -846,6 +855,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let child = provisional.command.writer.session
                     XCTAssertEqual(child.parentSessionID, fixture.sessionID)
                     XCTAssertEqual(child.ownedSubagentOf, fixture.sessionID)
+                    XCTAssertEqual(host.scope.store.writerRunState(
+                        workspaceID: workspace.id, tabID: child.tabID, sessionID: childID
+                    )?.parentSessionID, fixture.sessionID)
                     XCTAssertNotEqual(provisional.host.routeID, host.routeID)
                     XCTAssertThrowsError(try provisional.command.writer.admitCommand().get(), "Publishing a carrier cannot admit provider execution") {
                         XCTAssertEqual($0 as? AgentSessionRuntimeStore.CommandRejection, .restorationUnavailable)

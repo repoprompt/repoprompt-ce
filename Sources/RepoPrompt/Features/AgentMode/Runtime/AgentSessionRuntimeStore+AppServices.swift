@@ -27,6 +27,10 @@ final class AgentSessionAppScopeServices: AgentSessionScopeAppDelegate {
         self.scope = scope
     }
 
+    var retainedCarrierSessionID: UUID? {
+        scope.executableHost?.workspaceActivation?.retainedCarrierSessionID
+    }
+
     func applyPermissionProfileChange(to session: AgentTabSession) {
         scope.executableHost?.applyPermissionProfileChange(to: session)
     }

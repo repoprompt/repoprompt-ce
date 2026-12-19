@@ -12,6 +12,7 @@ package protocol AgentSessionExecutableHost: AgentSessionDrainOwner {}
 /// save, drain, and observation without pulling app sub-runtimes into `RepoPromptAgentRuntime`.
 @MainActor
 package protocol AgentSessionScopeAppDelegate: AnyObject {
+    var retainedCarrierSessionID: UUID? { get }
     func applyPermissionProfileChange(to session: AgentTabSession)
     func installSessionStateObservation(for session: AgentTabSession)
     func adoptReadyApprovalPayload(for session: AgentTabSession)
@@ -42,6 +43,10 @@ package protocol AgentSessionScopeAppDelegate: AnyObject {
 }
 
 package extension AgentSessionScopeAppDelegate {
+    var retainedCarrierSessionID: UUID? {
+        nil
+    }
+
     func applyPermissionProfileChange(to _: AgentTabSession) {}
     func installSessionStateObservation(for _: AgentTabSession) {}
     func adoptReadyApprovalPayload(for _: AgentTabSession) {}
@@ -345,17 +350,39 @@ package final class AgentSessionRuntimeStore {
     package struct WriterRunState: Equatable {
         package let identity: WriterIdentity
         package let state: AgentSessionRunState
+        package let parentSessionID: UUID?
     }
 
-    package func writerRunState(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> WriterRunState? {
+    let indexCommits = IndexCommits()
+
+    private func indexedWriter(workspaceID: UUID, sessionID: UUID) -> Writer? {
         guard let ids = scopeIDsBySessionID[sessionID],
               case let .unique(writer) = resolveWriter(
                   sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: ids.compactMap { scopes[$0] }
               ),
-              writer.session.tabID == tabID, !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
-              writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
               deletionStatus(sessionID) == .live else { return nil }
-        return WriterRunState(identity: writer.identity, state: writer.session.runState)
+        return writer
+    }
+
+    private func retainedParent(of writer: Writer) -> UUID? {
+        guard writer.scope.appDelegate?.retainedCarrierSessionID == writer.identity.sessionID,
+              let parent = writer.session.parentSessionID, parent != writer.identity.sessionID else { return nil }
+        return parent
+    }
+
+    func indexedRetainedChild(workspaceID: UUID, sessionID: UUID) -> Writer? {
+        guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+              retainedParent(of: writer) != nil else { return nil }
+        return writer
+    }
+
+    package func writerRunState(workspaceID: UUID, tabID: UUID, sessionID: UUID) -> WriterRunState? {
+        guard let writer = indexedWriter(workspaceID: workspaceID, sessionID: sessionID),
+              writer.session.tabID == tabID, writer.binding.tabID == tabID,
+              !writer.scope.isRetiring, !writer.scope.isAwaitingWorkspaceAdoption,
+              writer.scope.sessionRemovalDrains[ObjectIdentifier(writer.session)] == nil,
+              laneArchiveTargets[sessionID] == nil else { return nil }
+        return WriterRunState(identity: writer.identity, state: writer.session.runState, parentSessionID: retainedParent(of: writer))
     }
 
     /// Retain the executable owner, not merely the weak writer census, through recovery.

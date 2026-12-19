@@ -398,6 +398,17 @@ class WindowStatesManager: ObservableObject {
     // ──────────────────────────────────────────────────────────────
 
     nonisolated let routingSnapshotStore: WindowRoutingSnapshotStore
+    /// Only selected peer transcripts subscribe. Each resolver uses the carrier index for its own session.
+    lazy var sessionCarrierChanges: AnyPublisher<Void, Never> = $allWindows.map { windows in
+        Publishers.MergeMany(windows.map { window in
+            window.workspaceManager.$workspaces.dropFirst().map { _ in () }
+        }).prepend(())
+    }
+    .switchToLatest()
+    .receive(on: DispatchQueue.main)
+    .share()
+    .eraseToAnyPublisher()
+
     /// All active windows in the order they were created
     @Published var allWindows: [WindowState] = [] {
         didSet {

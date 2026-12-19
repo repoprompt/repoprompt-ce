@@ -152,7 +152,7 @@ enum AgentSharedSessionRouter {
                    window.promptManager.activeComposeTabID == route.tabID,
                    let projection = vm.ui.sharedSession.current, projection.tabID == route.tabID,
                    projection.sessionID == sessionID, projection.isCurrent(), projection.transcript.snapshot != nil,
-                   (!projection.isRetainedSession && route.interactionID == nil) || projection.hasInteractiveRoute
+                   (route.interactionID == nil && (!projection.isRetainedSession || canReadRunningTranscript)) || projection.hasInteractiveRoute
                 {
                     window.finishAgentRoutePresentation(route)
                     return .routed
