@@ -25,6 +25,41 @@ private func collectACPEvents(
 }
 
 final class ACPAgentSessionControllerHostTests: XCTestCase {
+    func testPromptUsageRejectsMalformedCountersAndOverflowingTotals() async throws {
+        let provider = FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
+        let request = ACPRunRequest(
+            agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil
+        )
+        let host = RecordingHost()
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host)
+        let valid = await controller.messageStopResult(
+            from: ["usage": ["inputTokens": 100, "cachedReadTokens": 30, "cachedWriteTokens": 5]],
+            sessionID: "fixture", stopReason: nil
+        )
+        XCTAssertEqual(valid.contextUsedTokens, 135)
+        for raw in ["1e100", "9223372036854775808", "1.5", "true", "-1"] {
+            let invalid = try await controller.messageStopResult(
+                from: ["usage": [
+                    "inputTokens": JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed),
+                    "cachedReadTokens": 5,
+                    "outputTokens": 4
+                ]],
+                sessionID: "fixture", stopReason: nil
+            )
+            XCTAssertNil(invalid.promptTokens, raw)
+            XCTAssertNil(invalid.contextUsedTokens, raw)
+            XCTAssertEqual(invalid.completionTokens, 4)
+        }
+        for key in ["cachedReadTokens", "cachedWriteTokens"] {
+            let overflow = await controller.messageStopResult(
+                from: ["usage": ["inputTokens": Int.max, key: 1]], sessionID: "fixture", stopReason: nil
+            )
+            XCTAssertNil(overflow.contextUsedTokens)
+            XCTAssertEqual(overflow.promptTokens, Int.max)
+        }
+        await controller.shutdown()
+    }
+
     func testACPBootstrapRefusesDevinNewAndColdResumeWithoutFixtureOptIn() async throws {
         for resumeID in [nil, "persisted-devin-session"] as [String?] {
             let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ACPRefusal-\(UUID().uuidString)", isDirectory: true)

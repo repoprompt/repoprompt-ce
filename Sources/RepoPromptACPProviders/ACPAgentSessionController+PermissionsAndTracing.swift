@@ -16,11 +16,10 @@ extension ACPAgentSessionController {
         // `usage` remains the preferred ACP-standard location.
         let usage = (response["usage"] as? [String: Any])
             ?? ((response["_meta"] as? [String: Any])?["usage"] as? [String: Any])
-        let inputTokens = intValue(usage?["inputTokens"])
-        let outputTokens = intValue(usage?["outputTokens"])
-        let cachedReadTokens = intValue(usage?["cachedReadTokens"])
-        let cachedWriteTokens = intValue(usage?["cachedWriteTokens"])
-        let hasContextBreakdown = inputTokens != nil || cachedReadTokens != nil || cachedWriteTokens != nil
+        let inputTokens = ACPRuntimeEventParsing.tokenCount(usage?["inputTokens"])
+        let outputTokens = ACPRuntimeEventParsing.tokenCount(usage?["outputTokens"])
+        let cachedReadTokens = ACPRuntimeEventParsing.tokenCount(usage?["cachedReadTokens"])
+        let cachedWriteTokens = ACPRuntimeEventParsing.tokenCount(usage?["cachedWriteTokens"])
         let contextUsedTokens: Int?
         let modelContextWindow: Int?
         if provider.providerID == .grokBuild {
@@ -48,9 +47,14 @@ extension ACPAgentSessionController {
             modelContextWindow = modelOption?.contextWindowTokens ?? 0
         } else {
             modelContextWindow = nil
-            contextUsedTokens = hasContextBreakdown
-                ? max(0, inputTokens ?? 0) + max(0, cachedReadTokens ?? 0) + max(0, cachedWriteTokens ?? 0)
-                : nil
+            // A partial or overflowing breakdown cannot establish a new context estimate.
+            let (read, readOverflow) = (inputTokens ?? 0).addingReportingOverflow(cachedReadTokens ?? 0)
+            let (total, writeOverflow) = read.addingReportingOverflow(cachedWriteTokens ?? 0)
+            let malformed = (usage?["inputTokens"] != nil && inputTokens == nil)
+                || (usage?["cachedReadTokens"] != nil && cachedReadTokens == nil)
+                || (usage?["cachedWriteTokens"] != nil && cachedWriteTokens == nil)
+            let hasBreakdown = inputTokens != nil || cachedReadTokens != nil || cachedWriteTokens != nil
+            contextUsedTokens = hasBreakdown && !malformed && !readOverflow && !writeOverflow ? total : nil
         }
         let providerSessionID = providerSessionIdentity.loadSessionID ?? sessionID
         return AIStreamResult(
@@ -63,23 +67,6 @@ extension ACPAgentSessionController {
             modelContextWindow: modelContextWindow,
             contextUsedTokens: contextUsedTokens
         )
-    }
-
-    func intValue(_ value: Any?) -> Int? {
-        switch value {
-        case let int as Int:
-            int
-        case let int64 as Int64:
-            Int(int64)
-        case let double as Double:
-            Int(double)
-        case let number as NSNumber:
-            number.intValue
-        case let string as String:
-            Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
-            nil
-        }
     }
 
     func normalizedACPModelString(_ value: String?) -> String? {
@@ -676,9 +663,9 @@ extension ACPAgentSessionController {
         }
 
         let usage = response["usage"] as? [String: Any]
-        let inputTokens = intValue(usage?["inputTokens"]) ?? 0
-        let outputTokens = intValue(usage?["outputTokens"]) ?? 0
-        let totalTokens = intValue(usage?["totalTokens"]) ?? 0
+        let inputTokens = ACPRuntimeEventParsing.tokenCount(usage?["inputTokens"]) ?? 0
+        let outputTokens = ACPRuntimeEventParsing.tokenCount(usage?["outputTokens"]) ?? 0
+        let totalTokens = ACPRuntimeEventParsing.tokenCount(usage?["totalTokens"]) ?? 0
         let stopDescription = stopReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? stopReason! : "unknown"
         let stderrDescription = activePromptOpenCodeStderrError.map {
             " OpenCode stderr reported: \($0)."
@@ -706,9 +693,9 @@ extension ACPAgentSessionController {
 
     func openCodePromptUsageIndicatesNoModelTokens(_ response: [String: Any]) -> Bool {
         guard let usage = response["usage"] as? [String: Any] else { return false }
-        let inputTokens = intValue(usage["inputTokens"])
-        let outputTokens = intValue(usage["outputTokens"])
-        let totalTokens = intValue(usage["totalTokens"])
+        let inputTokens = ACPRuntimeEventParsing.tokenCount(usage["inputTokens"])
+        let outputTokens = ACPRuntimeEventParsing.tokenCount(usage["outputTokens"])
+        let totalTokens = ACPRuntimeEventParsing.tokenCount(usage["totalTokens"])
         if let totalTokens {
             return totalTokens == 0
         }

@@ -1140,7 +1140,7 @@ extension AgentSessionLinkExecutionRuntime {
             session.oversight.pendingAutoWake = current
         }
         if !supportHolds || claim.routineQuietMode != nil && finalized?.routineQuietMode != claim.routineQuietMode {
-            session.quietLedger.noteOccurrence(owner: owner)
+            session.quietLedger.noteOccurrence(owner: owner, reason: .proof)
         }
         return proof.replacingClaim(finalized)
     }
@@ -1233,7 +1233,7 @@ extension AgentSessionLinkExecutionRuntime {
         if finalized?.routineQuietMode != nil, released.claim?.routineQuietMode != finalized?.routineQuietMode,
            let owner = session.activeRunOwnership, session.isCurrentRunAttemptForCurrentBinding(owner)
         {
-            session.quietLedger.noteOccurrence(owner: owner)
+            session.quietLedger.noteOccurrence(owner: owner, reason: .handoff)
         }
         if let attempt = session.oversight.pendingAutoWake, attempt.isPeriodic,
            attempt.phase == .dispatching, attempt.periodicProducerDispatchID == dispatchID

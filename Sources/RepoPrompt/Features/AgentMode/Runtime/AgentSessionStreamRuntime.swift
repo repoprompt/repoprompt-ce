@@ -756,7 +756,7 @@ final class AgentSessionStreamRuntime {
                session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
                !delta.utf8.allSatisfy(AgentQuietCheckInMode.isTokenBoundaryWhitespace)
             {
-                session.quietLedger.noteOccurrence(owner: owner)
+                session.quietLedger.noteOccurrence(owner: owner, reason: .discardedDelta)
             }
             return false
         }

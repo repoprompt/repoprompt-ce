@@ -115,7 +115,7 @@ extension ACPIntegratedAgentModeRunner {
         let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
             { [weak session] in
                 guard let session, isTrackerCurrent() else { return }
-                session.quietLedger.noteOccurrence(owner: owner)
+                session.quietLedger.noteOccurrence(owner: owner, reason: .hostRequest)
             }
         } else {
             nil
@@ -199,7 +199,7 @@ extension ACPIntegratedAgentModeRunner {
         guard let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
               let runID = toolTrackingState.runIDByTabID[session.tabID],
               session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
-        session.quietLedger.noteOccurrence(owner: owner)
+        session.quietLedger.noteOccurrence(owner: owner, reason: .hostTool)
     }
 
     private func handleTrackerToolCall(

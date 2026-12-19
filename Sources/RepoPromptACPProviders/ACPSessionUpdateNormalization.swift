@@ -4,6 +4,21 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 package enum ACPRuntimeEventParsing {
+    /// Token counts from either stream updates or prompt responses must fit without rounding.
+    static func tokenCount(_ value: Any?) -> Int? {
+        if let string = value as? String {
+            guard let count = Int(string.trimmingCharacters(in: .whitespacesAndNewlines)), count >= 0 else { return nil }
+            return count
+        }
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        // NSNumber can clamp a floating 2^63 to Int.max during bridging. Keep
+        // integer and high-precision decimal counters out of Double entirely.
+        let floating = !(number is NSDecimalNumber) && CFNumberIsFloatType(number as CFNumber)
+        let count = floating ? Int(exactly: number.doubleValue) : Int(number.stringValue)
+        guard let count, count >= 0 else { return nil }
+        return count
+    }
+
     /// Unlike text extraction, this proves that no sibling content was discarded.
     package static func isCompleteTextContent(_ value: Any?) -> Bool {
         if value is String {
@@ -367,8 +382,8 @@ package enum ACPDefaultSessionUpdateNormalizer {
     }
 
     private static func normalizeUsageUpdate(_ payload: [String: Any]) -> [NormalizedAgentRuntimeEvent] {
-        let used = intValue(payload["used"])
-        let size = intValue(payload["size"])
+        let used = ACPRuntimeEventParsing.tokenCount(payload["used"])
+        let size = ACPRuntimeEventParsing.tokenCount(payload["size"])
         let cost = costAmount(from: payload["cost"])
         guard used != nil || size != nil || cost != nil else { return [] }
         return [
@@ -389,23 +404,6 @@ package enum ACPDefaultSessionUpdateNormalizer {
             return doubleValue(cost["amount"])
         }
         return doubleValue(value)
-    }
-
-    private static func intValue(_ value: Any?) -> Int? {
-        switch value {
-        case let int as Int:
-            int
-        case let int64 as Int64:
-            Int(int64)
-        case let double as Double:
-            Int(double)
-        case let number as NSNumber:
-            number.intValue
-        case let string as String:
-            Int(string.trimmingCharacters(in: .whitespacesAndNewlines))
-        default:
-            nil
-        }
     }
 
     private static func doubleValue(_ value: Any?) -> Double? {
