@@ -1,17 +1,9 @@
-// Exported Swift 5 package values need explicit cross-module Sendable contracts.
-// swiftformat:disable redundantSendable
-import RepoPromptShared
-
 //
 //  MCPBootstrapMessages.swift
-//  RepoPrompt
+//  RepoPromptShared
 //
-//  Shared bootstrap socket handshake message types.
-//  Used by both the app (BootstrapSocketServer) and CLI (repoprompt-mcp).
-//
-//  IMPORTANT: This file must be included in both targets:
-//  - RepoPrompt (app)
-//  - repoprompt-mcp (CLI)
+//  Single-sourced bootstrap socket handshake message types shared by
+//  RepoPromptMCPServer (app) and RepoPromptMCPCore (CLI).
 //
 
 import Foundation
@@ -164,7 +156,7 @@ public struct MCPBootstrapResponse: Codable, Sendable {
 // MARK: - Error Codes
 
 /// Known error codes for programmatic error handling.
-public enum MCPBootstrapErrorCode: String {
+public enum MCPBootstrapErrorCode: String, Sendable {
     case approvalDenied = "approval_denied"
     case protocolVersionMismatch = "protocol_version_mismatch"
     case serverNotReady = "server_not_ready"

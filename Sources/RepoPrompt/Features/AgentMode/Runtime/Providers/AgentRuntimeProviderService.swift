@@ -8,6 +8,7 @@ import RepoPromptCodexProvider
 import RepoPromptMCPServer
 import RepoPromptProcess
 import RepoPromptSettingsCore
+import RepoPromptShared
 
 /// Factory/service responsible for instantiating provider runtimes.
 final class AgentRuntimeProviderService {

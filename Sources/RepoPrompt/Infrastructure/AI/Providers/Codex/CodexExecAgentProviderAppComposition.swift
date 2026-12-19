@@ -5,6 +5,7 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptProcess
+import RepoPromptShared
 
 extension CodexExecAgentConfig {
     init(

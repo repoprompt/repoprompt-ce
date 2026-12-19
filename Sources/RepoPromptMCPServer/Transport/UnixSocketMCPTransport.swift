@@ -1761,7 +1761,9 @@ public actor UnixSocketMCPTransport: Transport {
         let newReader = NewlineDelimitedSocketReader(
             fd: fd,
             queue: readQueue,
-            logger: log,
+            onReadError: { err in
+                log.error("NewlineDelimitedSocketReader read error: \(err)")
+            },
             onFrame: { [weak self] frame in
                 guard let self else { return }
                 let ingressValidation = MCPExplicitNullRequestIDIngressValidation.validate(frame)

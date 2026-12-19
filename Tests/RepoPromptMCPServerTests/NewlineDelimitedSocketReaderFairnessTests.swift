@@ -1,8 +1,8 @@
 import Darwin
 import Dispatch
 import Foundation
-import Logging
 @testable import RepoPromptMCPServer
+import RepoPromptShared
 import XCTest
 
 final class NewlineDelimitedSocketReaderFairnessTests: XCTestCase {
@@ -51,7 +51,6 @@ final class NewlineDelimitedSocketReaderFairnessTests: XCTestCase {
         NewlineDelimitedSocketReader(
             fd: -1,
             queue: queue,
-            logger: Logger(label: "NewlineDelimitedSocketReaderFairnessTests"),
             chunkSize: 64,
             maxReadCallsPerEvent: 32,
             readOperation: readOperation,

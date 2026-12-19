@@ -13,6 +13,8 @@ import MCP
 import RepoPromptShared
 import SystemPackage
 
+public typealias ReadSourceFDPreflight = RepoPromptShared.ReadSourceFDPreflight
+
 #if canImport(Darwin)
     import Darwin
 #elseif canImport(Glibc)
@@ -549,7 +551,9 @@ public actor BootstrapSocketMCPTransport: Transport {
         let newReader = NewlineDelimitedSocketReader(
             fd: fd,
             queue: readQueue,
-            logger: log,
+            onReadError: { err in
+                log.error("NewlineDelimitedSocketReader read error: \(err)")
+            },
             onFrame: { [weak self] frame in
                 guard case let .overflow(error) = gate.offer(frame, to: cont) else { return }
                 guard let transport = self else { return }
