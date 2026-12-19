@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 
 /// Request-scoped managed responses. Endpoint and grant proofs are supplied separately;
 /// the runtime owns parsing, exact-object checks and the synchronous submission boundary.

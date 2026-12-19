@@ -4,6 +4,7 @@ import MCP
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import XCTest
 
 @MainActor

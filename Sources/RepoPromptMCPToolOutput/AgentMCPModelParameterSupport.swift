@@ -268,32 +268,6 @@ package enum AgentMCPModelParameterSupport {
         )
     }
 
-    /// Accept OpenCode metadata only when the observation is `.available`, its key matches the
-    /// requested normalized workspace+model exactly, and the advertised set matches that model
-    /// unambiguously. Missing or mismatched context yields no parameter set — never a fall back
-    /// to the provider-global registry, whose per-provider snapshot cannot represent the
-    /// demand-scoped `(workspace, model)` authority.
-    package static func openCodeParameterSet(
-        selectedModelRaw: String,
-        workspacePath: String?,
-        observation: OpenCodeACPModelParameterSnapshot?
-    ) -> ACPModelParameterSet? {
-        guard let observation,
-              case let .available(parameterSet) = observation.state
-        else { return nil }
-        let targetIdentity = ACPModelParameterIdentity.canonicalBaseModelRaw(
-            selectedModelRaw,
-            providerID: .openCode
-        )
-        let expectedKey = OpenCodeACPModelParameterKey(workspacePath: workspacePath, modelRaw: selectedModelRaw)
-        guard observation.key == expectedKey else { return nil }
-        guard ACPModelParameterIdentity.canonicalBaseModelRaw(
-            parameterSet.baseModelRaw,
-            providerID: .openCode
-        ) == targetIdentity else { return nil }
-        return parameterSet
-    }
-
     /// A one-shot OpenCode parameter observation reduced to its usable parameter set. Only a
     /// terminal `.available` observation whose key matches the requested (workspace, model)
     /// yields metadata; every other outcome is nil. Cancellation propagates (never converted to
@@ -306,11 +280,7 @@ package enum AgentMCPModelParameterSupport {
         oneShot provider: OneShotObservationProvider
     ) async throws -> ACPModelParameterSet? {
         let snapshot = try await provider(workspacePath, modelRaw, forceRefresh)
-        return openCodeParameterSet(
-            selectedModelRaw: modelRaw,
-            workspacePath: workspacePath,
-            observation: snapshot
-        )
+        return snapshot.parameterSet(workspacePath: workspacePath, modelRaw: modelRaw)
     }
 
     /// Merge an inherited (role-pin) baseline with explicit request parameters. `normalized`

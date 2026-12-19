@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 
 // The `agent_session_link` MCP tool surface: argument validation, operation dispatch, the
 // per-response untrusted-content notice, and response rendering.

@@ -142,31 +142,34 @@ final class AgentSessionLinkResponseRendererTests: XCTestCase {
     }
 
     func testModelParameterSupportRejectsNonACPAndDuplicateConfigIDs() {
-        XCTAssertThrowsError(
-            try AgentMCPModelParameterSupport.resolve(
-                value: .object(["reasoning": .string("high")]),
-                agent: .codexExec,
-                modelRaw: "gpt-5",
-                cursorParameterSet: { _ in nil }
-            )
-        )
-        XCTAssertThrowsError(
-            try AgentMCPModelParameterSupport.resolve(
-                value: .array([
-                    .object(["config_id": .string("reasoning"), "value": .string("high")]),
-                    .object(["config_id": .string("reasoning"), "value": .string("low")])
-                ]),
-                agent: .cursor,
-                modelRaw: "default",
-                cursorParameterSet: { _ in nil }
-            )
-        )
-        XCTAssertTrue(
-            AgentMCPModelParameterSupport.definitions(
-                agent: .claudeCode,
-                modelRaw: "sonnet",
-                cursorParameterSet: { _ in nil }
-            ).isEmpty
-        )
+        let noLookup: (String) -> ACPModelParameterSet? = { _ in
+            XCTFail("Rejected requests must not consult Cursor metadata")
+            return nil
+        }
+        let high: Value = .object(["config_id": .string("reasoning"), "value": .string("high")])
+        let low: Value = .object(["config_id": .string("reasoning"), "value": .string("low")])
+        XCTAssertThrowsError(try AgentMCPModelParameterSupport.resolve(
+            value: .array([high]),
+            agent: .codexExec,
+            modelRaw: "gpt-5",
+            cursorParameterSet: noLookup
+        )) { error in
+            guard case let MCPError.invalidParams(message) = error else { return XCTFail("Unexpected error \(error)") }
+            XCTAssertEqual(message, "model_parameters are supported only for ACP models.")
+        }
+        XCTAssertThrowsError(try AgentMCPModelParameterSupport.resolve(
+            value: .array([high, low]),
+            agent: .cursor,
+            modelRaw: "default",
+            cursorParameterSet: noLookup
+        )) { error in
+            guard case let MCPError.invalidParams(message) = error else { return XCTFail("Unexpected error \(error)") }
+            XCTAssertEqual(message, "model_parameters contains duplicate config_id 'reasoning'.")
+        }
+        XCTAssertTrue(AgentMCPModelParameterSupport.definitions(
+            agent: .claudeCode,
+            modelRaw: "sonnet",
+            cursorParameterSet: noLookup
+        ).isEmpty)
     }
 }

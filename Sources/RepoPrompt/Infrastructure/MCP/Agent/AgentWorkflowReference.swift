@@ -1,5 +1,7 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
+import RepoPromptMCPToolOutput
 
 /// MCP parsing and app-store resolution extensions for `AgentWorkflowReference`.
 extension AgentWorkflowReference {

@@ -73,6 +73,15 @@ package struct OpenCodeACPModelParameterSnapshot: Equatable {
         self.state = state
         self.updatedAt = updatedAt
     }
+
+    /// Only use metadata for the requested workspace and model. A nil workspace is distinct.
+    package func parameterSet(workspacePath: String?, modelRaw: String) -> ACPModelParameterSet? {
+        guard case let .available(set) = state,
+              key == OpenCodeACPModelParameterKey(workspacePath: workspacePath, modelRaw: modelRaw),
+              ACPModelIdentityNormalization.caseInsensitive(set.baseModelRaw) == key.canonicalBaseModelRaw
+        else { return nil }
+        return set
+    }
 }
 
 /// The outcome of one OpenCode model discovery pass: the bootstrap catalog (always, when the

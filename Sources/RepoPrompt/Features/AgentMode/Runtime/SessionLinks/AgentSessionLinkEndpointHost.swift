@@ -106,7 +106,7 @@ final class AgentSessionLinkObservationToken {
 ///
 // MARK: - Endpoint host
 
-/// Per-observer Auto-wake configuration snapshot returned by `AgentSessionLinkRuntimeHost`.
+/// Per-observer Auto-wake configuration snapshot returned by `AgentSessionLinkWakePolicyHost`.
 struct AgentSessionLinkAutoWakeSelection: Equatable {
     let enabled: Bool
     let targetSessionIDs: Set<UUID>
@@ -150,7 +150,7 @@ extension PreparedAgentSessionRuntimeRegistry {
 }
 
 /// Minimal presentation, sheet-window, prepared-runtime, and launch-restoration topology host.
-/// Separates window/UI ownership from runtime-store command execution (`AgentSessionLinkRuntimeHost`).
+/// Separates window/UI ownership from runtime-store command execution.
 @MainActor
 protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
     func retryRetainedAgentHostDrain(warningID: String) async
@@ -539,16 +539,7 @@ protocol AgentSessionLinkCommandHost: AnyObject {
     ) async -> AgentSessionLinkInteractionResponseOutcome
 }
 
-/// Process-owned runtime command, query, and publication surface backed by `AgentSessionRuntimeStore`
-/// and `AgentSessionLinkExecutionRuntime` (independent of window presentation in production).
-@MainActor
-protocol AgentSessionLinkRuntimeHost:
-    AgentSessionLinkEndpointQueryHost,
-    AgentSessionLinkPublicationHost,
-    AgentSessionLinkWakePolicyHost,
-    AgentSessionLinkCommandHost {}
-
-extension AgentSessionLinkRuntimeHost {
+extension AgentSessionLinkWakePolicyHost {
     func agentSessionLinkAutoWakeOnUpdatesEnabled(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> Bool {
@@ -597,7 +588,12 @@ extension AgentSessionLinkRuntimeHost {
 
 /// Composed host surface for `AgentSessionLinkRuntimeBridge` and test doubles.
 @MainActor
-protocol AgentSessionLinkEndpointHost: AgentSessionLinkPresentationHost, AgentSessionLinkRuntimeHost {}
+protocol AgentSessionLinkEndpointHost:
+    AgentSessionLinkPresentationHost,
+    AgentSessionLinkEndpointQueryHost,
+    AgentSessionLinkPublicationHost,
+    AgentSessionLinkWakePolicyHost,
+    AgentSessionLinkCommandHost {}
 
 /// Defaults for the launch-restoration surface.
 ///

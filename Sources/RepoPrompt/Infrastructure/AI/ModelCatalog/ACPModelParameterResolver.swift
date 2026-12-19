@@ -3,6 +3,7 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
+/// Resolves advertised parameters for both the composer and MCP through the same live catalog.
 enum ACPModelParameterResolver {
     static func resolve(
         providerID: ACPProviderID,
@@ -59,6 +60,10 @@ enum ACPModelParameterResolver {
         }
     }
 
+    static func cursorParameterSet(for modelRaw: String) -> ACPModelParameterSet? {
+        parameterSet(providerID: .cursor, selectedModelRaw: modelRaw)
+    }
+
     static func parameterSet(
         providerID: ACPProviderID,
         selectedModelRaw: String,
@@ -82,11 +87,7 @@ enum ACPModelParameterResolver {
             // can supply effort choices without an advertised runtime parameter set.
             return CursorAIModelCatalog.parameterSet(for: selectedModelRaw)
         case .openCode:
-            return AgentMCPModelParameterSupport.openCodeParameterSet(
-                selectedModelRaw: selectedModelRaw,
-                workspacePath: workspacePath,
-                observation: openCodeParameters
-            )
+            return openCodeParameters?.parameterSet(workspacePath: workspacePath, modelRaw: selectedModelRaw)
         default:
             return nil
         }

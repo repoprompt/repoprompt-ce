@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 
 extension AgentRunHostAdmission {
     /// One read's exact target. Epochs can advance within the captured registration, but a
