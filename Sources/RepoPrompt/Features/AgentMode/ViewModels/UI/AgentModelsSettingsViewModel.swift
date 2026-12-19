@@ -1136,18 +1136,30 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         var profile = live.profile
         mutation(&profile)
 
+        // A store without the application bridge still needs the queued refresh as a fallback.
+        let store = settingsManager.globalSettingsStore
+        let expected = AgentModelsSettingsNotification.userInfo(scope: liveScope) as NSDictionary
+        var deliveredStore: ObjectIdentifier?
+        let delivery = notificationCenter.publisher(for: .agentModelsSettingsDidChange).sink { notice in
+            guard notice.object as? GlobalSettingsStore === store,
+                  let info = notice.userInfo,
+                  expected.isEqual(to: info)
+            else { return }
+            deliveredStore = ObjectIdentifier(store)
+        }
         switch liveScope {
         case .global:
-            guard settingsManager.globalSettingsStore.setGlobalAgentModelsProfileWithDeferredSave(
+            guard store.setGlobalAgentModelsProfileWithDeferredSave(
                 profile,
                 contextBuilderWriteIntent: contextBuilderWriteIntent
             ) else { return false }
         case let .workspace(workspaceID):
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }
+        delivery.cancel()
         reloadScopedState()
         refresh()
-        postShouldRefresh(reason: reason, scope: liveScope)
+        postShouldRefresh(reason: reason, scope: liveScope, deliveredStore: deliveredStore)
         return true
     }
 
@@ -1159,15 +1171,11 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// erase a pin written by the role-defaults popover.
     @discardableResult
     private func updateRoleDefaultOverrides(_ edit: (inout [String: String]) -> Void) -> Bool {
-        let committed = updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
+        updateSelectedProfile(reason: "agent_models.role_defaults") { profile in
             var overrides = profile.mcpAgentRoleOverrides ?? [:]
             edit(&overrides)
             profile.mcpAgentRoleOverrides = overrides.isEmpty ? nil : overrides
         }
-        if committed {
-            postAgentRoleDefaultsChanged()
-        }
-        return committed
     }
 
     private func setContextBuilderSelection(agent: AgentProviderKind, modelRaw: String) {
@@ -1180,7 +1188,11 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         }
     }
 
-    private func postShouldRefresh(reason: String, scope: AgentModelsEditingScope) {
+    private func postShouldRefresh(
+        reason: String,
+        scope: AgentModelsEditingScope,
+        deliveredStore: ObjectIdentifier? = nil
+    ) {
         // A workspace switch before delivery must not redirect the accepted edit.
         let sourceWorkspaceID = workspaceID
         DispatchQueue.main.async { [weak self] in
@@ -1190,6 +1202,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 sourceWorkspaceID: sourceWorkspaceID
             )
             userInfo["reason"] = reason
+            userInfo[AgentModelsSettingsNotification.deliveredStoreKey] = deliveredStore
             notificationCenter.post(
                 name: .recommendationsShouldRefresh,
                 object: nil,
