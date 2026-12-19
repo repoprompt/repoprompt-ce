@@ -275,4 +275,25 @@ package extension AgentSessionLinkObservationProjection {
             context: session.observationContextLoad
         )
     }
+
+    static func runFacts(
+        for session: AgentTabSession,
+        capturedStatus: DomainAgentSessionLinkStatus
+    ) -> AgentRunQuietFacts? {
+        guard session.permitsBoundOperationAndSave else { return nil }
+        // The published status, not a later mutable runState, chooses the cutoff.
+        let state: AgentSessionRunState = switch capturedStatus {
+        case .idle: .idle
+        case .running: .running
+        case .awaitingUser: .waitingForUser
+        }
+        guard let facts = session.quietRunFacts(capturedState: state) else { return nil }
+        let instructionWait = session.runState == .waitingForUser
+            && session.instructionContinuation != nil && session.instructionWaitID != nil
+        return AgentRunQuietFacts(
+            settledThrough: facts.settledThrough,
+            ordinaryThrough: facts.ordinaryThrough,
+            supplementalNeedsUser: session.pendingCodexHookReview != nil || instructionWait
+        )
+    }
 }

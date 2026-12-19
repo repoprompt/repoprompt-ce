@@ -1040,7 +1040,7 @@ extension ServerNetworkManager {
         runCatalogWaitersByRunID.removeAll()
         for projection in invalidatedProjections {
             await MainActor.run {
-                WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
+                WindowStatesManager.shared.sessionLinkHost.agentSessionLinkPublishRunCatalogProjection(projection)
             }
         }
     }

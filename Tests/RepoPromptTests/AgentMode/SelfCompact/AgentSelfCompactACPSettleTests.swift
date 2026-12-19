@@ -459,7 +459,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
 
         // Nobody else inherits the exemption: another request's note and ordinary overseer delivery.
         XCTAssertTrue(noteSnapshot(for: UUID()).backgroundCompactionSettling)
-        let overseer = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let overseer = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         XCTAssertTrue(overseer.backgroundCompactionSettling)

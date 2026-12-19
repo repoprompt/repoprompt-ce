@@ -223,7 +223,7 @@ enum WindowStateCompositionFactory {
         }
         host.scope.persistence.composition = persistence
         host.scope.persistence.observeRetainedVisibleDrain = { drain in
-            WindowStatesManager.shared.observeAgentHostDrainRecovery(drain)
+            WindowStatesManager.shared.sessionLinkHost.observeAgentHostDrainRecovery(drain)
         }
         let perf = AppAgentModePerfRecorder()
         host.scope.persistence.perfRecorder = perf
@@ -354,7 +354,7 @@ enum WindowStateCompositionFactory {
                 client: $0,
                 catalogStore: workspaceCatalogStore
             ) { records in
-                WindowStatesManager.shared.publishCanonicalOversightMetadata(records)
+                WindowStatesManager.shared.sessionLinkHost.publishCanonicalOversightMetadata(records)
             }
         }
         if let bridge = domainWorkspacePresentationBridge {
@@ -516,7 +516,7 @@ enum WindowStateCompositionFactory {
         }
         agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
         agentModeViewModel.repromptService = .live(keyManager: keyManager)
-        agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared
+        agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared.sessionLinkHost
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in
             guard let id = session.activeAgentSessionID else { return false }
             if let binding = session.persistentSessionBindingIdentity,

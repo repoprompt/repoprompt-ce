@@ -5163,7 +5163,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             observer.installRunID(runID)
             let attempt = observer.beginRunAttempt(source: "set-model transport fixture")
             defer { _ = observer.endRunAttempt(ifCurrent: attempt, source: "set-model transport cleanup") }
-            let host = WindowStatesManager.shared
+            let host = WindowStatesManager.shared.sessionLinkHost
             host.attachAgentSessionLinkBridge()
             let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
             guard case let .reserved(reservation, _) = await authority.reserveLink(observer: observerEndpoint, target: targetEndpoint),

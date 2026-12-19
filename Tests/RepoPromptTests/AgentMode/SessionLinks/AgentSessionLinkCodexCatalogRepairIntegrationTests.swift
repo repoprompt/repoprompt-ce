@@ -202,7 +202,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             }
             if surfaceTransition == .toolbar {
                 XCTAssertTrue(names.contains(MCPWindowToolName.sessionAdmin), "An eligible session can request a scope from its first turn")
-                let host = WindowStatesManager.shared
+                let host = WindowStatesManager.shared.sessionLinkHost
                 let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                     runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
                 ))
@@ -920,7 +920,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
             }
             try await AsyncTestWait.waitUntil("both lane owners are ready for retirement", timeout: 15) {
-                laneEndpoints.allSatisfy { WindowStatesManager.shared.agentSessionLinkRetirementReadiness(endpoint: $0) }
+                laneEndpoints.allSatisfy { WindowStatesManager.shared.sessionLinkHost.agentSessionLinkRetirementReadiness(endpoint: $0) }
             }
             let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
             let presentation = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)

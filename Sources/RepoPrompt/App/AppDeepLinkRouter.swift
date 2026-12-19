@@ -111,7 +111,7 @@ final class AppDeepLinkRouter {
 
     func routeLoadedAgentSession(sessionID: UUID) async {
         await Self.routeLoadedAgentSession(sessionID: sessionID, resolve: { sessionID in
-            self.windowStatesManager.agentSessionLinkCandidates(
+            self.windowStatesManager.sessionLinkHost.agentSessionLinkCandidates(
                 forSessionIDs: [sessionID], includeLocation: false
             )[sessionID] ?? []
         }, isAvailable: { candidate in

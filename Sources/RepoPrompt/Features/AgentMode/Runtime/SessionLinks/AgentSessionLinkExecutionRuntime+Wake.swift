@@ -1595,7 +1595,7 @@ extension AgentSessionLinkExecutionRuntime {
         }
         // A .sending marker already owned by this live run means the handover is in flight on the
         // very turn this continuation resumes; refusing here would deadlock the wake's own turn.
-        let switchInFlightOnActiveRun = Self.providerSwitchIsInFlightOnActiveRun(session)
+        let switchInFlightOnActiveRun = AgentSessionLinkDeliveryReadiness.providerSwitchIsInFlightOnActiveRun(session)
         if !switchInFlightOnActiveRun, case .failure = await providerSwitchSendAdmission(
             session: session, input: claim.fragment, skipsAugmentation: true,
             inputAlreadyIncludesSupplement: true, autoWakeID: wakeID,

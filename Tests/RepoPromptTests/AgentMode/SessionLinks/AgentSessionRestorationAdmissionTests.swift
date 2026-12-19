@@ -180,7 +180,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTab)])
         let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
         let targetBinding = try XCTUnwrap(target.persistentSessionBindingIdentity)
-        let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        let windowManager = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        defer { withExtendedLifetime(windowManager) {} }
+        let registry = windowManager.sessionLinkHost
         fixture.vm.preparedSessionRuntimes = registry
         let intent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
         let gate = TestReleaseFence(name: "rebind worktree release")

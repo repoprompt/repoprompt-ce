@@ -13,7 +13,7 @@ extension AgentModeViewModel {
         return try command.commitDelegationPlacement(
             organizationalParentID: organizationalParentID, delegationScopeID: delegationScopeID
         ) { writer in
-            WindowStatesManager.shared.projectDelegationPlacement(writer)
+            WindowStatesManager.shared.sessionLinkHost.projectDelegationPlacement(writer)
             // An isolated composition may not be registered as a window yet.
             if var entry = ownerValidatedSessionIndex[sessionID] {
                 entry.organizationalParentID = organizationalParentID

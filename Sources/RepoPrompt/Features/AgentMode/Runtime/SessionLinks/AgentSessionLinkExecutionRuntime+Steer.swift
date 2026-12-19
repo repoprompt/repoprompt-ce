@@ -74,7 +74,7 @@ extension AgentSessionLinkExecutionRuntime {
         let pendingPromptExists = session.pendingApplyEditsReview != nil
             || scope?.mcp.mcpPendingInteraction(for: session).map { $0.kind != .instruction } == true
         return AgentSessionLinkSteerAdmission.evaluate(
-            readiness: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            readiness: AgentSessionLinkDeliveryReadiness.snapshot(
                 session: session,
                 endpointMatchesGrant: liveness.targetEndpointIsLive,
                 isClosing: liveness.targetWindowIsClosing

@@ -677,13 +677,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             XCTAssertEqual(session.draftText, "Newer draft")
             XCTAssertTrue(session.items.contains { $0.id == rejectedID })
             XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
             return
         }
         if scenario == .saveFailure {
             XCTAssertTrue(refusedSave)
             XCTAssertNil(readySave)
-            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+            XCTAssertTrue(AgentSessionLinkDeliveryReadiness.providerSwitchUnconfirmed(session))
             XCTAssertEqual(session.draftText, text)
             return
         }
@@ -714,7 +714,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         XCTAssertEqual(session.items.prefix(historyIDs.count).map(\.id), historyIDs)
         XCTAssertFalse(session.items.contains { $0.id == rejectedID })
-        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+        XCTAssertFalse(AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(session))
         try await submitDraft()
         try await AsyncTestWait.waitUntil("Explicit retry clears the handover", timeout: 10) {
             session.pendingHandoff.providerSwitchDelivery == nil && fixture.factory.controllers.contains { $0.startedTurnCount > 0 }

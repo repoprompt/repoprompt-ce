@@ -21,7 +21,7 @@ enum AgentSessionLaneMCPToolService {
         workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,
         observer: DomainAgentSessionLinkEndpointIdentity? = nil
     ) -> AgentSessionLaneDestinationResolution {
-        let owners = WindowStatesManager.shared
+        let owners = WindowStatesManager.shared.sessionLinkHost
         let selectorID = workspaceSelector.flatMap(UUID.init(uuidString:))
         let isNamedSelector = workspaceSelector != nil && selectorID == nil
         var canonicalNamedDestination: Destination?

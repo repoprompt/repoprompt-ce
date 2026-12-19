@@ -176,4 +176,23 @@ final class AgentSessionLinkObservationProjectionTests: XCTestCase {
         XCTAssertEqual(closing.board.sendBlockers, [AgentSessionLinkSendBlocker.candidateClosing.rawValue])
         XCTAssertFalse(closing.board.subagentCountsKnown)
     }
+
+    @MainActor
+    func testRunFactsFailsClosedWhenSessionDoesNotPermitBoundOperations() {
+        let tabID = UUID()
+        let session = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+        let binding = AgentPersistentSessionBindingIdentity(
+            tabID: tabID,
+            sessionID: UUID(),
+            generation: UUID(),
+            workspaceID: UUID()
+        )
+        let token = AgentSessionRestorationBindingToken(
+            bindingIdentity: binding,
+            bindingTransitionGeneration: 0
+        )
+        session.bindingRestoration.persistentSessionBindingIdentity = binding
+        session.bindingRestoration.restorationReadiness = .pending(token)
+        XCTAssertNil(AgentSessionLinkObservationProjection.runFacts(for: session, capturedStatus: .idle))
+    }
 }

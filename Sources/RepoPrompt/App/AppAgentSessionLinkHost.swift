@@ -31,7 +31,84 @@ import RepoPromptShared
     }
 #endif
 
-extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessionRuntimeRegistry {
+/// App-owned runtime host for cross-window session-link routing, observation, and prepared saved targets.
+///
+/// Separates `AgentSessionLinkEndpointHost` and `PreparedAgentSessionRuntimeRegistry` orchestration
+/// from `WindowStatesManager`'s AppKit/SwiftUI window lifecycle responsibilities.
+@MainActor
+final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgentSessionRuntimeRegistry {
+    private weak var windowManager: WindowStatesManager?
+    let agentRuntimeStore: AgentSessionRuntimeStore
+    let workspaceActivityCoordinator: WorkspaceActivityCoordinator
+
+    // Admission/visit bookkeeping only. Exact saved execution is retained by the runtime store.
+    var preparedOversightPreparationInFlight: [UUID: Int] = [:]
+    var preparedOversightUIVisits: Set<UUID> = []
+    var preparedOversightCleanupTask: Task<Void, Never>?
+    var preparedOversightCleanupDirty = false
+    var preparedOversightConsentPairs: [UUID: Set<AgentSessionOversightIntent>] = [:]
+    var preparedOversightRunObservations: [UUID: AgentSessionLinkObservationToken] = [:]
+    var preparedOversightPendingVisits: [UUID: @MainActor () async -> Void] = [:]
+    var canonicalDeferredVisitTickets: [UUID: UUID] = [:]
+    #if DEBUG
+        var test_scheduleCanonicalVisitResume: ((@escaping @MainActor () async -> Void) -> Void)?
+        var test_savedHostProviderEnvironments: [UUID: AppSavedAgentSessionExecution.ProviderEnvironment] = [:]
+        var test_savedHostRootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?
+    #endif
+
+    init(
+        windowManager: WindowStatesManager,
+        agentRuntimeStore: AgentSessionRuntimeStore,
+        workspaceActivityCoordinator: WorkspaceActivityCoordinator
+    ) {
+        self.windowManager = windowManager
+        self.agentRuntimeStore = agentRuntimeStore
+        self.workspaceActivityCoordinator = workspaceActivityCoordinator
+    }
+
+    var isTerminating: Bool {
+        windowManager?.isTerminating ?? true
+    }
+
+    var allWindows: [WindowState] {
+        windowManager?.allWindows ?? []
+    }
+
+    func window(withID id: Int) -> WindowState? {
+        windowManager?.window(withID: id)
+    }
+
+    func modelRoutingWindow(withID id: Int) -> WindowState? {
+        windowManager?.modelRoutingWindow(withID: id)
+    }
+
+    func notifyAgentSessionLinkTopologyChanged() {
+        windowManager?.notifyAgentSessionLinkTopologyChanged()
+    }
+
+    func attachAgentSessionLinkBridge() {
+        AgentSessionLinkRuntimeBridge.shared.attach(host: self)
+    }
+
+    func cancelCleanupForTermination() {
+        preparedOversightCleanupTask?.cancel()
+    }
+
+    func clearDeferredVisitTickets() {
+        canonicalDeferredVisitTickets.removeAll()
+    }
+
+    func resetAfterShutdown() {
+        preparedOversightConsentPairs.removeAll()
+        preparedOversightRunObservations.values.forEach { $0.invalidate() }
+        preparedOversightRunObservations.removeAll()
+        preparedOversightPendingVisits.removeAll()
+        preparedOversightPreparationInFlight.removeAll()
+        preparedOversightUIVisits.removeAll()
+        preparedOversightCleanupTask?.cancel()
+        preparedOversightCleanupTask = nil
+    }
+
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
         self
     }
@@ -616,8 +693,13 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkRunFacts(
         for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
     ) -> AgentRunQuietFacts? {
-        resolvedModelRoutingRuntime(for: candidate.domainEndpoint)?
-            .agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        guard let runtime = resolvedModelRoutingRuntime(for: candidate.domainEndpoint),
+              case let .success(writer) = runtime.transcriptWriter(for: candidate)
+        else { return nil }
+        return AgentSessionLinkObservationProjection.runFacts(
+            for: writer.session,
+            capturedStatus: capturedStatus
+        )
     }
 
     func agentSessionLinkObservationSnapshot(
@@ -970,7 +1052,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         readerSessionID: UUID?
     ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
         guard !isTerminating,
-              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+              case let .unique(writer) = agentRuntimeStore.resolveWriter(
                   sessionID: candidate.sessionID, expectedWorkspaceID: candidate.workspaceID
               ), let runtime = writer.scope.linkExecution
         else { return .failure(.endpointInvalidated) }
@@ -1170,7 +1252,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkEndpointCandidate? {
         guard !isTerminating,
-              case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+              case let .unique(writer) = agentRuntimeStore.resolveWriter(
                   sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
               ), let runtime = writer.scope.linkExecution else { return nil }
         return runtime.agentSessionLinkModelCandidate(for: endpoint)
@@ -1374,7 +1456,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {
-        agentSessionOversightRestoreTopologyState
+        windowManager?.agentSessionOversightRestoreTopologyState ?? .pending
     }
 
     /// Fans a restoration hydration request out to every non-closing window. Each window loads only
@@ -1398,53 +1480,6 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         guard !isTerminating else { return }
         for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkApplyPersistencePresentation(presentation)
-        }
-    }
-
-    // MARK: - Attachment and lifecycle invalidation
-
-    /// Attaches the process-wide bridge to this manager. Idempotent; safe to call on every window
-    /// registration.
-    func attachAgentSessionLinkBridge() {
-        AgentSessionLinkRuntimeBridge.shared.attach(host: self)
-    }
-
-    /// Republishes the outer restore topology to the launch coordinator.
-    ///
-    /// Called from the restore-gate transitions and from window registration/unregistration. The
-    /// event carries nothing: the coordinator rereads the current level snapshot every pass.
-    func notifyAgentSessionLinkTopologyChanged() {
-        guard !isTerminating else { return }
-        AgentSessionLinkRuntimeBridge.shared.noteTopologyMayHaveChanged()
-    }
-
-    /// Window close/unregister. Revokes every link with either endpoint in that window.
-    ///
-    /// Fired before the surviving endpoints repaint so both sides observe one authority transition.
-    func invalidateAgentSessionLinks(forClosedWindowID windowID: Int) {
-        guard !isTerminating else { return }
-        Task { @MainActor in
-            await AgentSessionLinkRuntimeBridge.shared.invalidateWindow(windowID, reason: .windowClosed)
-        }
-    }
-
-    /// Workspace switch on one window. Only links bound to the window's previous workspace are
-    /// revoked; links held by other windows on that workspace survive. Non-deletion switches park
-    /// exact saved ownership before revocation so returning to that workspace can restore them.
-    func invalidateAgentSessionLinks(forWindowID windowID: Int, leavingWorkspaceID workspaceID: UUID) {
-        guard !isTerminating else { return }
-        if !workspaceActivityCoordinator.isDeleting(workspaceID: workspaceID) {
-            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
-                windowID: windowID,
-                workspaceID: workspaceID
-            )
-        }
-        Task { @MainActor in
-            await AgentSessionLinkRuntimeBridge.shared.invalidateWorkspace(
-                workspaceID,
-                windowID: windowID,
-                reason: .workspaceSwitched
-            )
         }
     }
 }

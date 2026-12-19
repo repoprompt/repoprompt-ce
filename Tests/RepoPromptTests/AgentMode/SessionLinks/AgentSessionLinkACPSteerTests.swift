@@ -861,7 +861,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
         XCTAssertEqual(fixture.session.pendingInstructions.map(\.providerText), ["pre-Stop payload 3"])
         XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "typed draft 2")
-        let snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: fixture.session, endpointMatchesGrant: true, isClosing: false
         )
         XCTAssertEqual(AgentSessionLinkStopAdmission.classify(snapshot), .pendingStart)

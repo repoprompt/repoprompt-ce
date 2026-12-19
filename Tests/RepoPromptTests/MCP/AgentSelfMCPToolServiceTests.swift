@@ -530,7 +530,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
 
                     // 1. Catalog lookup resolves the independent host's session, grants top-level self_configure_wake,
                     //    and rejects a sub-agent.
-                    XCTAssertTrue(WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint) === session)
+                    XCTAssertTrue(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCatalogSession(for: endpoint) === session)
                     let topLevelSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
                     let topLevelGrants = try XCTUnwrap(topLevelSnapshot)
                     XCTAssertTrue(topLevelGrants.canConfigureOwnWake)
@@ -575,7 +575,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
 
                     // 4. Invalidated workspaceActivation is denied and drops catalog session lookup.
                     await activation.release()
-                    XCTAssertNil(WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint))
+                    XCTAssertNil(WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCatalogSession(for: endpoint))
                     let invalidatedResult: Value = try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
                         try await host.executeHostSelfConfigureWake(["keep_alive_enabled": .bool(false)], invocation: liveInvocation)
                     }

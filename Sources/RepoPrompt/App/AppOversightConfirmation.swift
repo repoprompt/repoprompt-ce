@@ -58,7 +58,7 @@ final class AppOversightConfirmation: ObservableObject {
 
     convenience init(manager: WindowStatesManager) {
         self.init(
-            resolve: { manager.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
+            resolve: { manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: $0, includeLocation: $1) },
             workspaceName: { candidate in
                 manager.modelRoutingWindow(withID: candidate.windowID)?
                     .workspaceManager.workspace(withID: candidate.workspaceID)?.name

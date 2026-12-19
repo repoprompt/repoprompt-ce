@@ -866,7 +866,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
             _ = try? await response.value
         }
         let request = request()
-        let host = WindowStatesManager.shared
+        let host = WindowStatesManager.shared.sessionLinkHost
         XCTAssertNil(host.window(withID: f.candidate.windowID))
         let outcome = await host.agentSessionLinkPerformSteer(
             to: f.candidate, request: request, liveness: { Self.live }, commitAuthorization: { .committed }

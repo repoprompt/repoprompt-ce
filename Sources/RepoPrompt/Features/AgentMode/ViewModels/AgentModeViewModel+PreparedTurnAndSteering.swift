@@ -109,7 +109,7 @@ extension AgentModeViewModel {
         guard let session = sessions[tabID], session.activeAgentSessionID == expectedSessionID,
               stopFence.permitsQueuedDelivery(to: session),
               let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) else { return .retry }
-        var readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        var readiness = AgentSessionLinkDeliveryReadiness.snapshot(
             session: session, endpointMatchesGrant: true, isClosing: false
         )
         if session.runState == .waitingForUser, session.instructionContinuation != nil {
@@ -143,7 +143,7 @@ extension AgentModeViewModel {
                     && self.composerSubmitRuntime.isCurrent(claim)
                     && !deletion.isPermanentlyDeleted(sessionID: expectedSessionID)
                     && !deletion.isDeletionInProgress(sessionID: expectedSessionID)
-                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+                    && AgentSessionLinkDeliveryReadiness.failure(snapshot: AgentSessionLinkDeliveryReadiness.snapshot(
                         session: session, endpointMatchesGrant: true, isClosing: false, ignoresComposerSubmissionInFlight: true,
                         ignoresProviderSwitchStalenessAfterAcceptance: true
                     )) == nil
@@ -364,7 +364,7 @@ extension AgentModeViewModel {
         // everything else keeps the busy refusal until physical acceptance clears the marker.
         let switchInFlightOnActiveRun = session.pendingHandoff.providerSwitchDelivery == .sending
             && session.runState == .waitingForUser && session.instructionContinuation != nil
-            && AgentSessionLinkExecutionRuntime.providerSwitchHasOwnedCarryingAttempt(session)
+            && AgentSessionLinkDeliveryReadiness.providerSwitchHasOwnedCarryingAttempt(session)
             && session.pendingHandoff.providerSwitchDispatch?.dispatchID != nil
         let requiresAttachmentAdmission = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
             && !taggedFilesToSend.isEmpty && preparedTaggedInput == nil

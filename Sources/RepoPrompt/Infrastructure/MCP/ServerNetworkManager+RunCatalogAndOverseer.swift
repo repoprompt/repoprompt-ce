@@ -807,7 +807,7 @@ extension ServerNetworkManager {
             await debugSuspendRunCatalogPublicationBeforeMainActorIfRequested()
         #endif
         await MainActor.run {
-            WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
+            WindowStatesManager.shared.sessionLinkHost.agentSessionLinkPublishRunCatalogProjection(projection)
         }
         guard runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision else {
             return

@@ -460,7 +460,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             XCTAssertTrue(host.scope.sessions.isEmpty)
         }
         do {
-            _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+            _ = try await WindowStatesManager.shared.sessionLinkHost.agentSessionLinkCreateLane(
                 destinationWindowID: host.routeID, workspaceID: working.id, creatorSessionID: creatorID,
                 sessionName: "Unavailable export", selection: selection, workflow: AgentWorkflow.oracleExport.definition,
                 authorizesPublication: { true }
@@ -2447,7 +2447,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         session.runState = .running
 
         XCTAssertNil(host.workspaceActivation?.retainedCarrierSessionID)
-        let samples = WindowStatesManager.shared.savedHostStatusSamples()
+        let samples = WindowStatesManager.shared.sessionLinkHost.savedHostStatusSamples()
         let sample = try XCTUnwrap(samples.first(where: { $0.candidate.sessionID == sessionID }))
         XCTAssertEqual(sample.candidate.workspaceID, fixture.workspace.id)
         XCTAssertNotNil(sample.status)

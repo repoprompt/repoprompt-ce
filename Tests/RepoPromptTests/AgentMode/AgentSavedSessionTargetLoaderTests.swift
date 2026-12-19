@@ -449,10 +449,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 let builderCount = ContextBuilderAgentViewModel.constructionCountForTesting
                 let promptCount = PromptViewModel.constructionCountForTesting
                 let workspaceCount = WorkspaceManagerViewModel.constructionCountForTesting
-                windows.beginPreparedOversightPreparation(fixture.sessionID)
+                windows.sessionLinkHost.beginPreparedOversightPreparation(fixture.sessionID)
                 var holdingPreparation = true
-                defer { if holdingPreparation { windows.endPreparedOversightPreparation(fixture.sessionID) } }
-                let loaded = await windows.prepareSavedOversightTarget(fixture.sessionID, providerEnvironment: providerEnvironment, isStillAuthorized: { true })
+                defer { if holdingPreparation { windows.sessionLinkHost.endPreparedOversightPreparation(fixture.sessionID) } }
+                let loaded = await windows.sessionLinkHost.prepareSavedOversightTarget(fixture.sessionID, providerEnvironment: providerEnvironment, isStillAuthorized: { true })
                 let writer = try loaded.get()
                 let host = try XCTUnwrap(writer.scope.executableHost)
                 try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
@@ -472,7 +472,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertNotNil(host.scope.linkExecution)
                     let registered = await host.route.hasActiveCatalog()
                     XCTAssertTrue(registered)
-                    let reused = try await windows.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
+                    let reused = try await windows.sessionLinkHost.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
                     XCTAssertEqual(reused.identity, writer.identity)
                     XCTAssertTrue(reused.scope.executableHost === host)
                     XCTAssertEqual(writer.session.selectedAgent, .openCode)
@@ -687,7 +687,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertNil(host.route.registeredModelObserverEndpoint(
                         registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: writer.session.tabID
                     ), "A valid connection must not resolve an observer for another workspace")
-                    let candidate = try XCTUnwrap(windows.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
+                    let candidate = try XCTUnwrap(windows.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
                     let laneTask = AgentSessionLinkSendRequest(
                         linkID: UUID(), linkGeneration: 1, observerEndpoint: endpoint, observerDisplayName: nil,
                         message: "Review this change", workflow: AgentWorkflow.oracleExport.definition, framing: .management
@@ -706,23 +706,23 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     }
                     defer { question.cancel() }
                     try await AsyncTestWait.waitUntil("the registered question is pending on the exact saved writer") {
-                        windows.agentSessionLinkPendingInteraction(for: candidate).interaction != nil
+                        windows.sessionLinkHost.agentSessionLinkPendingInteraction(for: candidate).interaction != nil
                     }
-                    let interaction = try XCTUnwrap(windows.agentSessionLinkPendingInteraction(for: candidate).interaction)
+                    let interaction = try XCTUnwrap(windows.sessionLinkHost.agentSessionLinkPendingInteraction(for: candidate).interaction)
                     let payload = try AgentRunMCPToolService.parseResponsePayload(args: ["answers": .object(["response": .string("Continue")])])
-                    let wrong = await windows.agentSessionLinkRespondToPendingInteraction(
+                    let wrong = await windows.sessionLinkHost.agentSessionLinkRespondToPendingInteraction(
                         for: candidate, request: .init(interactionID: UUID(), payload: payload), authorize: { true }
                     )
                     XCTAssertEqual(wrong, .interactionMismatch(currentInteractionID: interaction.id))
                     let request = AgentSessionLinkInteractionResponseRequest(interactionID: interaction.id, payload: payload)
-                    let denied = await windows.agentSessionLinkRespondToPendingInteraction(for: candidate, request: request, authorize: { false })
+                    let denied = await windows.sessionLinkHost.agentSessionLinkRespondToPendingInteraction(for: candidate, request: request, authorize: { false })
                     XCTAssertEqual(denied, .unavailable)
-                    XCTAssertEqual(windows.agentSessionLinkPendingInteraction(for: candidate).interaction?.id, interaction.id)
-                    let answered = await windows.agentSessionLinkRespondToPendingInteraction(for: candidate, request: request, authorize: { true })
+                    XCTAssertEqual(windows.sessionLinkHost.agentSessionLinkPendingInteraction(for: candidate).interaction?.id, interaction.id)
+                    let answered = await windows.sessionLinkHost.agentSessionLinkRespondToPendingInteraction(for: candidate, request: request, authorize: { true })
                     XCTAssertEqual(answered, .submitted(kind: .question, decision: "answered"))
                     let response = try await question.value
                     XCTAssertTrue(String(describing: response).contains("Continue"), "\(response)")
-                    XCTAssertNil(windows.agentSessionLinkPendingInteraction(for: candidate).interaction)
+                    XCTAssertNil(windows.sessionLinkHost.agentSessionLinkPendingInteraction(for: candidate).interaction)
                     let editArgs: [String: Value] = [
                         "path": .string(file.path), "search": .string("{ 42 }"), "replace": .string("{ 43 }"),
                         "operation_id": .string("saved-host-edit-witness")
@@ -1510,7 +1510,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 }
                 await closeParent()
                 holdingPreparation = false
-                windows.endPreparedOversightPreparation(fixture.sessionID)
+                windows.sessionLinkHost.endPreparedOversightPreparation(fixture.sessionID)
                 try await AsyncTestWait.waitUntil("ordinary saved-host completion retires its owner", timeout: 15) {
                     writer.scope.hasReleasedWriterClaims && host.route.isClosing && writer.scope.retainedDrain == nil
                 }
@@ -1764,9 +1764,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         try await CanonicalSavedWorkspaceFixture.run(fixture.placement.workspace) { workspace in
             try await fixture.save()
             let manager = WindowStatesManager.shared
-            manager.beginPreparedOversightPreparation(fixture.sessionID)
-            defer { manager.endPreparedOversightPreparation(fixture.sessionID) }
-            let writer = try await manager.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
+            manager.sessionLinkHost.beginPreparedOversightPreparation(fixture.sessionID)
+            defer { manager.sessionLinkHost.endPreparedOversightPreparation(fixture.sessionID) }
+            let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
             let host = try XCTUnwrap(writer.scope.executableHost)
             let session = writer.session
             let route = host.route
@@ -1830,15 +1830,15 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
             let original = try Data(contentsOf: file)
             let manager = WindowStatesManager.shared
             manager.attachAgentSessionLinkBridge()
-            manager.beginPreparedOversightPreparation(fixture.sessionID)
+            manager.sessionLinkHost.beginPreparedOversightPreparation(fixture.sessionID)
             var holding = true
             @MainActor func releasePreparation() {
                 guard holding else { return }
                 holding = false
-                manager.endPreparedOversightPreparation(fixture.sessionID)
+                manager.sessionLinkHost.endPreparedOversightPreparation(fixture.sessionID)
             }
             defer { releasePreparation() }
-            let writer = try await manager.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
+            let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(fixture.sessionID, isStillAuthorized: { true }).get()
             let host = try XCTUnwrap(writer.scope.executableHost)
             do {
                 try FileManager.default.removeItem(at: file)
@@ -1852,12 +1852,12 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 }
                 let drain = try XCTUnwrap(writer.scope.retainedDrain)
                 XCTAssertFalse(host.route.isClosing)
-                manager.queuePreparedRuntimeVisit(fixture.sessionID) { XCTFail("A deleted transcript must not resume its visit") }
+                manager.sessionLinkHost.queuePreparedRuntimeVisit(fixture.sessionID) { XCTFail("A deleted transcript must not resume its visit") }
                 try FileManager.default.removeItem(at: file)
                 try original.write(to: file, options: .atomic)
                 XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
                 try await service.deleteAgentSession(id: fixture.sessionID, for: workspace)
-                manager.schedulePreparedOversightCleanup()
+                manager.sessionLinkHost.schedulePreparedOversightCleanup()
                 try await AsyncTestWait.waitUntil("physical deletion settles the original saved host") {
                     drain.outcome == .released && writer.scope.retainedDrain == nil && host.route.isClosing
                 }
@@ -2236,9 +2236,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         try await CanonicalSavedWorkspaceFixture.run(f.placement.workspace) { workspace in
             try await f.save()
             let manager = WindowStatesManager.shared
-            manager.beginPreparedOversightPreparation(f.sessionID)
-            defer { manager.endPreparedOversightPreparation(f.sessionID) }
-            let initialWriter = try await manager.prepareSavedOversightTarget(f.sessionID) { true }.get()
+            manager.sessionLinkHost.beginPreparedOversightPreparation(f.sessionID)
+            defer { manager.sessionLinkHost.endPreparedOversightPreparation(f.sessionID) }
+            let initialWriter = try await manager.sessionLinkHost.prepareSavedOversightTarget(f.sessionID) { true }.get()
             let scope = initialWriter.scope
             let coldSession = scope.makeSession(tabID: f.tab.id)
             coldSession.installPersistentSessionBinding(.init(tabID: f.tab.id, sessionID: f.sessionID, workspaceID: workspace.id))
@@ -2246,10 +2246,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
             scope.replaceSessions([f.tab.id: coldSession])
 
             let expected = try XCTUnwrap(AgentSavedSessionTargetLoader.interruptedFailure(for: coldSession))
-            let check = await manager.checkSavedOversightTarget(f.sessionID)
+            let check = await manager.sessionLinkHost.checkSavedOversightTarget(f.sessionID)
             XCTAssertEqual(check, expected)
 
-            let prepared = await manager.prepareSavedOversightTarget(f.sessionID) { true }
+            let prepared = await manager.sessionLinkHost.prepareSavedOversightTarget(f.sessionID) { true }
             guard case let .failure(preparedFailure) = prepared else {
                 return XCTFail("expected interrupted preparation failure, got \(prepared)")
             }

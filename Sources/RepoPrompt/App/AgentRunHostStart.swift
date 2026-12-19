@@ -173,10 +173,10 @@ extension AgentRunHostAdmission {
         else { throw MCPError.internalError("The Agent session target is still provisional. Retry after it settles.") }
         defer { admissions.releaseProvisionalSession(workspaceID: workspaceID, sessionID: sessionID, ownerID: reservation) }
         let manager = WindowStatesManager.shared
-        manager.beginPreparedOversightPreparation(sessionID)
-        defer { manager.endPreparedOversightPreparation(sessionID) }
+        manager.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
+        defer { manager.sessionLinkHost.endPreparedOversightPreparation(sessionID) }
         let environment = try captureContinuationProviderEnvironment()
-        let prepared = await manager.prepareSavedOversightTarget(
+        let prepared = await manager.sessionLinkHost.prepareSavedOversightTarget(
             sessionID, providerEnvironment: environment, workspaceID: workspaceID,
             allowsParent: allowsParent, isStillAuthorized: { sourceIsCurrent }
         )
@@ -268,7 +268,7 @@ extension AgentRunHostAdmission {
                let lease = admission?.stampLease, AgentSessionLinkRuntimeBridge.shared.delegationScopes.isCurrent(lease)
             {
                 let commit = try target.commitDelegationPlacement(organizationalParentID: creator, delegationScopeID: scopeID) { writer in
-                    manager.projectDelegationPlacement(writer)
+                    manager.sessionLinkHost.projectDelegationPlacement(writer)
                 }
                 try await commit.persisted()
             } else if adoptedParent, case let .failure(failure) = await writer.scope.persistence.flushSaveRequired(writer: writer) {

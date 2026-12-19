@@ -1006,9 +1006,9 @@ import XCTest
                         items: [AgentChatItemPersist(from: original)]
                     ), for: active)
 
-                    manager.beginPreparedOversightPreparation(sessionID)
-                    defer { manager.endPreparedOversightPreparation(sessionID) }
-                    let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                    manager.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
+                    defer { manager.sessionLinkHost.endPreparedOversightPreparation(sessionID) }
+                    let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
                     try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
                     let viewModel = window.agentModeViewModel
                     _ = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
@@ -1167,36 +1167,36 @@ import XCTest
             }
 
             func hasPreparedRuntime(_ id: UUID) -> Bool {
-                manager.hasPreparedRuntime(id)
+                manager.sessionLinkHost.hasPreparedRuntime(id)
             }
 
             func claimPreparedRuntimeVisit(_ id: UUID) -> Bool {
-                manager.claimPreparedRuntimeVisit(id)
+                manager.sessionLinkHost.claimPreparedRuntimeVisit(id)
             }
 
             func finishPreparedRuntimeVisit(_ id: UUID) {
-                manager.finishPreparedRuntimeVisit(id)
+                manager.sessionLinkHost.finishPreparedRuntimeVisit(id)
             }
 
             func beginPreparedOversightPreparation(_ id: UUID) {
-                manager.beginPreparedOversightPreparation(id)
+                manager.sessionLinkHost.beginPreparedOversightPreparation(id)
             }
 
             func endPreparedOversightPreparation(_ id: UUID) {
-                manager.endPreparedOversightPreparation(id)
+                manager.sessionLinkHost.endPreparedOversightPreparation(id)
             }
 
             func releasePreparedOversightOwnerForVisit(sessionID: UUID, preparingReplacement: Bool) async -> Bool {
                 guard !endedPreparation, sessionID == transcript.sessionID, !preparingReplacement else {
-                    return await manager.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: preparingReplacement)
+                    return await manager.sessionLinkHost.releasePreparedOversightOwnerForVisit(sessionID: sessionID, preparingReplacement: preparingReplacement)
                 }
                 endedPreparation = true
                 XCTAssertNotNil(transcript.snapshot)
-                manager.endPreparedOversightPreparation(sessionID)
-                _ = await manager.releasePreparedOversightOwnerForVisit(sessionID: sessionID)
+                manager.sessionLinkHost.endPreparedOversightPreparation(sessionID)
+                _ = await manager.sessionLinkHost.releasePreparedOversightOwnerForVisit(sessionID: sessionID)
                 do {
                     try await AsyncTestWait.waitUntil("writer release delivered during handoff") {
-                        self.transcript.snapshot == nil && !self.manager.hasPreparedRuntime(sessionID)
+                        self.transcript.snapshot == nil && !self.manager.sessionLinkHost.hasPreparedRuntime(sessionID)
                     }
                     sawRelease = true
                 } catch {
@@ -1206,11 +1206,11 @@ import XCTest
             }
 
             func queuePreparedRuntimeVisit(_ id: UUID, resume: @escaping @MainActor () async -> Void) {
-                manager.queuePreparedRuntimeVisit(id, resume: resume)
+                manager.sessionLinkHost.queuePreparedRuntimeVisit(id, resume: resume)
             }
 
             func prepareScopedSavedTarget(_ id: UUID, isStillAuthorized: @escaping @MainActor () -> Bool) async -> Bool {
-                await manager.prepareScopedSavedTarget(id, isStillAuthorized: isStillAuthorized)
+                await manager.sessionLinkHost.prepareScopedSavedTarget(id, isStillAuthorized: isStillAuthorized)
             }
         }
 
@@ -1244,14 +1244,14 @@ import XCTest
                         items: [AgentChatItemPersist(from: original)]
                     ), for: active)
                     let manager = WindowStatesManager.shared
-                    manager.beginPreparedOversightPreparation(sessionID)
+                    manager.sessionLinkHost.beginPreparedOversightPreparation(sessionID)
                     var held = true
                     var visit: LateCleanupVisit?
                     defer {
-                        first.agentModeViewModel.preparedSessionRuntimes = manager
-                        if held, visit?.endedPreparation != true { manager.endPreparedOversightPreparation(sessionID) }
+                        first.agentModeViewModel.preparedSessionRuntimes = manager.sessionLinkHost
+                        if held, visit?.endedPreparation != true { manager.sessionLinkHost.endPreparedOversightPreparation(sessionID) }
                     }
-                    let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                    let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
                     try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: sessionID)
                     let originalRun = UUID()
                     writer.session.installRunID(originalRun)
@@ -1304,7 +1304,7 @@ import XCTest
                     writer.session.runState = .completed
                     writer.scope.presentation.runStateChanged(writer.session)
                     if !lateCleanup {
-                        manager.endPreparedOversightPreparation(sessionID)
+                        manager.sessionLinkHost.endPreparedOversightPreparation(sessionID)
                         held = false
                     }
                     try await AsyncTestWait.waitUntil("visible reader takes over after release", timeout: 15) {
@@ -1362,9 +1362,9 @@ import XCTest
                     XCTAssertNil(viewModel.ui.runningSessionTranscript.transcript)
                     await window.workspaceManager.debugDrainScheduledSaves()
 
-                    manager.beginPreparedOversightPreparation(runningID)
-                    defer { manager.endPreparedOversightPreparation(runningID) }
-                    let writer = try await manager.prepareSavedOversightTarget(runningID, isStillAuthorized: { true }).get()
+                    manager.sessionLinkHost.beginPreparedOversightPreparation(runningID)
+                    defer { manager.sessionLinkHost.endPreparedOversightPreparation(runningID) }
+                    let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(runningID, isStillAuthorized: { true }).get()
                     try fixture.ownSavedHostForCleanup(XCTUnwrap(writer.scope.executableHost), sessionID: runningID)
                     let runID = UUID()
                     writer.session.installRunID(runID)
@@ -1404,7 +1404,7 @@ import XCTest
                         try await fixture.awaitCaughtUpWithCatalogBaseline(window)
                         let result = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                         XCTAssertTrue(result.didSwitch)
-                        window.agentModeViewModel.preparedSessionRuntimes = manager
+                        window.agentModeViewModel.preparedSessionRuntimes = manager.sessionLinkHost
                         XCTAssertEqual(window.promptManager.activeComposeTabID, foreground.id)
                     }
                     let active = try XCTUnwrap(latest.workspaceManager.activeWorkspace)
@@ -1412,24 +1412,24 @@ import XCTest
                         id: targetID, workspaceID: workspace.id, composeTabID: carrier.id, name: "Saved payload title",
                         items: [AgentChatItemPersist(from: AgentChatItem(kind: .assistant, text: "Original durable transcript", sequenceIndex: 0))]
                     ), for: active)
-                    manager.beginPreparedOversightPreparation(targetID)
+                    manager.sessionLinkHost.beginPreparedOversightPreparation(targetID)
                     var holdingPreparation = true
                     @MainActor func releasePreparation() {
                         if holdingPreparation {
                             holdingPreparation = false
-                            manager.endPreparedOversightPreparation(targetID)
+                            manager.sessionLinkHost.endPreparedOversightPreparation(targetID)
                         }
                     }
                     defer { releasePreparation() }
-                    let writer = try await manager.prepareSavedOversightTarget(targetID, isStillAuthorized: { true }).get()
+                    let writer = try await manager.sessionLinkHost.prepareSavedOversightTarget(targetID, isStillAuthorized: { true }).get()
                     let host = try XCTUnwrap(writer.scope.executableHost)
                     fixture.ownSavedHostForCleanup(host, sessionID: targetID)
                     let links = try XCTUnwrap(host.scope.linkExecution)
                     let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: carrier.id))
-                    let candidate = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                    let candidate = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                     XCTAssertEqual(candidate.displayName, "Saved payload title")
                     XCTAssertEqual(candidate.locationLabel, "\(workspace.name) (main)")
-                    XCTAssertNil(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: false)?.locationLabel)
+                    XCTAssertNil(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: false)?.locationLabel)
                     let parent = UUID()
                     do {
                         let firstVisit = await first.navigateAgentDeepLinkTab(carrier.id, sessionID: targetID, workspaceID: workspace.id)
@@ -1456,8 +1456,8 @@ import XCTest
                         XCTAssertEqual(latest.promptManager.activeComposeTabID, foreground.id)
                         XCTAssertNil(latest.agentModeViewModel.sessions[carrier.id])
                         try FileManager.default.removeItem(at: file)
-                        let warningID = WindowStatesManager.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
-                        await manager.retryRetainedAgentHostDrain(warningID: warningID)
+                        let warningID = AppAgentSessionLinkHost.agentHostRecoveryWarningPrefix + drain.recoveryID.uuidString
+                        await manager.sessionLinkHost.retryRetainedAgentHostDrain(warningID: warningID)
                         try await AsyncTestWait.waitUntil("latest deferred visit attaches the durable transcript") {
                             latest.promptManager.activeComposeTabID == carrier.id
                                 && latest.agentModeViewModel.sessions[carrier.id]?.permitsBoundOperationAndSave == true
@@ -2676,12 +2676,12 @@ import XCTest
 
                 let failed = Signal("missing workspace restore finished")
                 unassigned.applyWindowRestoreEntry(f.restoreEntry(for: UUID(), window: unassigned)) { failed.fire() }
-                XCTAssertTrue(windows.agentSessionLinkDiscoveryStates().contains { !$0.isComplete })
+                XCTAssertTrue(windows.sessionLinkHost.agentSessionLinkDiscoveryStates().contains { !$0.isComplete })
                 try await f.wait(failed)
                 XCTAssertNil(unassigned.workspaceManager.activeWorkspaceID)
                 XCTAssertEqual(unassigned.agentModeViewModel.agentSessionLinkDiscoveryState.epoch.generation, 0)
 
-                let discovery = windows.agentSessionLinkDiscoveryStates()
+                let discovery = windows.sessionLinkHost.agentSessionLinkDiscoveryStates()
                 XCTAssertEqual(discovery.map(\.epoch.windowID), [restored.windowID])
                 XCTAssertTrue(discovery.allSatisfy(\.isComplete))
             }
@@ -6744,7 +6744,7 @@ import XCTest
                 let links = try XCTUnwrap(host.scope.linkExecution)
                 let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
                 let manager = WindowStatesManager.shared
-                let restoredCandidate = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let restoredCandidate = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(restoredCandidate.displayName, tab.name)
                 XCTAssertEqual(restoredCandidate.locationLabel, "\(workspace.name) (main)")
 
@@ -6757,7 +6757,7 @@ import XCTest
                         && metadata?.contexts.first(where: { $0.identity.contextID == tab.id })?.name == "Renamed oversight lane"
                 }
                 try await fixture.awaitCaughtUpWithCatalogBaseline(window)
-                let candidates = manager.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID]
+                let candidates = manager.sessionLinkHost.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID]
                 XCTAssertEqual(candidates?.count, 1)
                 let renamed = try XCTUnwrap(candidates?.first)
                 XCTAssertEqual(renamed.domainEndpoint, endpoint)
@@ -6771,7 +6771,7 @@ import XCTest
                     logicalRootPath: workspace.repoPaths.first ?? "/nonexistent/test-root", worktreeID: worktreeID,
                     worktreeRootPath: "/nonexistent/oversight-test-worktree", visualLabel: "Review checkout", source: "test"
                 )], to: restored)
-                let bound = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let bound = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(bound.locationLabel, "Review checkout")
                 try assertNewLaneUpdate(target: bound, label: "Review checkout: Renamed oversight lane")
                 vm.test_commitWorktreeBindings([], to: restored)
@@ -6782,7 +6782,7 @@ import XCTest
                 let otherReady = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
                 XCTAssertTrue(otherReady)
                 XCTAssertFalse(host.scope.presentation.hasPresenter(for: restored))
-                let retained = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let retained = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(retained.displayName, renamed.displayName)
                 XCTAssertEqual(retained.locationLabel, renamed.locationLabel)
 
@@ -6807,7 +6807,7 @@ import XCTest
                     return XCTFail("Canonical rename failed: \(saved.disposition), \(String(describing: saved.errorCode))")
                 }
                 try await fixture.awaitCatalogProjection(window)
-                let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let reloaded = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(reloaded.displayName, "Canonical lane name")
                 XCTAssertEqual(reloaded.locationLabel, "Canonical workspace name (main)")
 
@@ -6954,7 +6954,7 @@ import XCTest
             let manager = WindowStatesManager.shared
             for coveringPreparation in [1, 2] {
                 await window.joinDomainWorkspaceBridgeForTesting()
-                let previous = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let previous = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 let snapshot = await authority.canonicalWorkspaceSnapshot(endpoint.workspaceID)
                 let record = try XCTUnwrap(snapshot)
                 let workspaceName = "Covered workspace \(coveringPreparation)"
@@ -6996,7 +6996,7 @@ import XCTest
                     rootMapPolicy: .snapshotMetadata
                 ).receipt)
                 XCTAssertEqual(covering.kind, .full)
-                let stillRetained = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let stillRetained = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(stillRetained.displayName, previous.displayName)
                 XCTAssertEqual(stillRetained.locationLabel, previous.locationLabel)
                 gate.release()
@@ -7004,7 +7004,7 @@ import XCTest
                 let accepted = try await fixture.awaitCatalogProjection(window)
                 XCTAssertEqual(preparations, coveringPreparation)
                 XCTAssertEqual(accepted.catalogReceipt?.kind, .metadata)
-                let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let reloaded = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
                 XCTAssertEqual(reloaded.displayName, laneName)
                 XCTAssertEqual(reloaded.locationLabel, "\(workspaceName) (main)")
             }
@@ -7016,7 +7016,7 @@ import XCTest
                 persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
             )
             let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
-            let observation = WindowStatesManager.shared.agentSessionLinkObservationSnapshot(for: target)
+            let observation = WindowStatesManager.shared.sessionLinkHost.agentSessionLinkObservationSnapshot(for: target)
             let inventory = AgentSessionLinkPromptInventory(observerSessionID: observer.sessionID, linkSetRevision: 1, items: [
                 .init(targetSessionID: target.sessionID, displayName: observation.displayName, capabilityNames: ["poll", "read", "wait"])
             ])
@@ -8210,7 +8210,7 @@ import XCTest
         func ownSavedHostForCleanup(_ host: AgentSessionRuntimeHost, sessionID: UUID) {
             // Ending a preparation schedules cleanup but does not await the writer.
             joinHostForCleanup(host) {
-                WindowStatesManager.shared.startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
+                WindowStatesManager.shared.sessionLinkHost.startSavedHostRetirement(host, sessionID: sessionID, destructive: false)
             }
         }
 

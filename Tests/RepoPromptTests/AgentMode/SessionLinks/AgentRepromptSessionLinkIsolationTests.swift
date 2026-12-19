@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
@@ -125,10 +126,10 @@ final class AgentRepromptSessionLinkIsolationTests: XCTestCase {
         let fixture = try await AgentRepromptTestFixture()
         defer { fixture.cleanUp() }
         let claim = try fixture.claim(text: "Local draft")
-        let held = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: fixture.session, endpointMatchesGrant: true, isClosing: false)
+        let held = AgentSessionLinkDeliveryReadiness.snapshot(session: fixture.session, endpointMatchesGrant: true, isClosing: false)
         XCTAssertTrue(held.isComposerSubmissionInFlight)
         fixture.viewModel.releaseComposerSubmitClaim(claim)
-        let released = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: fixture.session, endpointMatchesGrant: true, isClosing: false)
+        let released = AgentSessionLinkDeliveryReadiness.snapshot(session: fixture.session, endpointMatchesGrant: true, isClosing: false)
         XCTAssertFalse(released.isComposerSubmissionInFlight)
     }
 }
