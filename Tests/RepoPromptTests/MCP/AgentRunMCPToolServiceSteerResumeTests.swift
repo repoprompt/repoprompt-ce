@@ -6,6 +6,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext

@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 
 extension AgentRunHostAdmission {
     @MainActor

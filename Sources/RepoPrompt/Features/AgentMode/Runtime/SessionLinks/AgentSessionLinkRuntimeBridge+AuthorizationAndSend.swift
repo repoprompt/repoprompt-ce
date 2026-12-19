@@ -8,6 +8,41 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 
+/// Which delivery one ledger-backed call performs.
+enum AgentSessionLinkCommandDelivery {
+    /// Ordinary attributed coordination (`send`): idle-only, coordination framing.
+    case attributedSend
+    /// The user-delegated `steer`: management framing, active or idle target, and a commit fence
+    /// that also re-proves the management delegation.
+    case managedSteer
+
+    @MainActor
+    func deliver(
+        through host: any AgentSessionLinkCommandHost,
+        to candidate: AgentSessionLinkEndpointCandidate,
+        request: AgentSessionLinkSendRequest,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkSendTransactionOutcome {
+        switch self {
+        case .attributedSend:
+            await host.agentSessionLinkPerformSend(
+                to: candidate,
+                request: request,
+                liveness: liveness,
+                commitAuthorization: commitAuthorization
+            )
+        case .managedSteer:
+            await host.agentSessionLinkPerformSteer(
+                to: candidate,
+                request: request,
+                liveness: liveness,
+                commitAuthorization: commitAuthorization
+            )
+        }
+    }
+}
+
 @MainActor
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - Operation-time authorization
@@ -945,15 +980,6 @@ extension AgentSessionLinkRuntimeBridge {
         case resolved(AgentWorkflowDefinition?)
     }
 
-    /// Which delivery one ledger-backed call performs.
-    enum DeliveryKind {
-        /// Ordinary attributed coordination (`send`): idle-only, coordination framing.
-        case attributedSend
-        /// The user-delegated `steer`: management framing, active or idle target, and a commit fence
-        /// that also re-proves the management delegation.
-        case managedSteer
-    }
-
     /// Main-actor hooks a queued drain installs around the authority commit fence.
     ///
     /// Immediate sends pass none: there is no pending entry to invalidate, so the fence is the
@@ -1032,7 +1058,7 @@ extension AgentSessionLinkRuntimeBridge {
         workflow workflowInput: SendWorkflowInput,
         commitFence: SendCommitFence?,
         startStopFence: AgentRunStartStopFence? = nil,
-        delivery: DeliveryKind = .attributedSend
+        delivery: AgentSessionLinkCommandDelivery = .attributedSend
     ) async -> SendOutcome {
         guard let host else { return .rejected(.denied) }
         // The observer's own live candidate supplies the attribution name. Requiring an exact
@@ -1124,23 +1150,13 @@ extension AgentSessionLinkRuntimeBridge {
             }
             return outcome
         }
-        let outcome: AgentSessionLinkSendTransactionOutcome = switch delivery {
-        case .attributedSend:
-            await host.agentSessionLinkPerformSend(
-                to: target.candidate,
-                request: request,
-                liveness: liveness,
-                commitAuthorization: commitAuthorization
-            )
-        case .managedSteer:
-            await host.agentSessionLinkPerformSteer(
-                to: target.candidate,
-                request: request,
-                liveness: liveness,
-                commitAuthorization: commitAuthorization
-            )
-        }
-
+        let outcome = await delivery.deliver(
+            through: host,
+            to: target.candidate,
+            request: request,
+            liveness: liveness,
+            commitAuthorization: commitAuthorization
+        )
         return await settleSendOutcome(outcome, target: target, reservation: reservation, includeCompactionStatus: false)
     }
 
@@ -1266,7 +1282,7 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func authorizedObserver(
-        target: AuthorizedTarget, host: AgentSessionLinkEndpointHost
+        target: AuthorizedTarget, host: any AgentSessionOversightLaunchHost
     ) async -> AgentSessionLinkEndpointCandidate? {
         guard let observer = host.agentSessionLinkCandidates()
             .first(where: { $0.domainEndpoint == target.lease.observer })

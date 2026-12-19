@@ -30,6 +30,33 @@ package struct AgentModelCatalogSelection {
     }
 }
 
+// swiftformat:disable:next redundantSendable
+package enum AgentModelCatalogAdmissionError: Error, Equatable, Sendable {
+    case invalidID, unavailable, catalogueUnavailable, unadvertised
+
+    package var diagnosticCode: String {
+        switch self {
+        case .invalidID: "model_id_invalid"
+        case .unavailable: "model_agent_unavailable"
+        case .catalogueUnavailable: "model_catalog_unavailable"
+        case .unadvertised: "model_not_advertised"
+        }
+    }
+
+    package var message: String {
+        switch self {
+        case .invalidID:
+            "model_id must be an exact compound ID from agent_manage.list_agents, not a role."
+        case .unavailable:
+            "The selected agent is unavailable in the destination window. Refresh agent_manage.list_agents there."
+        case .catalogueUnavailable:
+            "The in-memory model catalogue is unavailable. Refresh agent_manage.list_agents in the destination window, then retry; this operation does not discover models."
+        case .unadvertised:
+            "model_id is not in the current advertised catalogue. Refresh agent_manage.list_agents in the destination window and use an exact returned model_id."
+        }
+    }
+}
+
 package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: AnyObject, Availability>: @unchecked Sendable {
     /// Construction must be pure: factories run under their respective slot locks and must not
     /// invoke storage, invalidation, the backend registrar, or other runtime operations.
@@ -232,30 +259,5 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
     }
 
     package typealias Selection = AgentModelCatalogSelection
-
-    package enum AdmissionError: Error, Equatable {
-        case invalidID, unavailable, catalogueUnavailable, unadvertised
-
-        package var diagnosticCode: String {
-            switch self {
-            case .invalidID: "model_id_invalid"
-            case .unavailable: "model_agent_unavailable"
-            case .catalogueUnavailable: "model_catalog_unavailable"
-            case .unadvertised: "model_not_advertised"
-            }
-        }
-
-        package var message: String {
-            switch self {
-            case .invalidID:
-                "model_id must be an exact compound ID from agent_manage.list_agents, not a role."
-            case .unavailable:
-                "The selected agent is unavailable in the destination window. Refresh agent_manage.list_agents there."
-            case .catalogueUnavailable:
-                "The in-memory model catalogue is unavailable. Refresh agent_manage.list_agents in the destination window, then retry; this operation does not discover models."
-            case .unadvertised:
-                "model_id is not in the current advertised catalogue. Refresh agent_manage.list_agents in the destination window and use an exact returned model_id."
-            }
-        }
-    }
+    package typealias AdmissionError = AgentModelCatalogAdmissionError
 }
