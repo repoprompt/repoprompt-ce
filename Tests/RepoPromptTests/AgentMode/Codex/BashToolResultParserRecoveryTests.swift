@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import XCTest
 
@@ -57,7 +58,7 @@ final class CodexCommandExecutionTranscriptProjectionTests: XCTestCase {
             appendedOutput: "booting\n"
         )
 
-        XCTAssertTrue(CodexNativeSessionController.applyCommandExecutionRunningUpdate(update, to: &items))
+        XCTAssertTrue(CodexCommandExecutionTranscriptProjector.applyCommandExecutionRunningUpdate(update, to: &items))
 
         XCTAssertEqual(items[0].id, originalID)
         XCTAssertEqual(items[0].kind, .toolResult)
@@ -86,7 +87,7 @@ final class CodexCommandExecutionTranscriptProjectionTests: XCTestCase {
             appendedOutput: "late"
         )
 
-        XCTAssertFalse(CodexNativeSessionController.applyCommandExecutionRunningUpdate(update, to: &items))
+        XCTAssertFalse(CodexCommandExecutionTranscriptProjector.applyCommandExecutionRunningUpdate(update, to: &items))
         XCTAssertEqual(items, [completed])
     }
 
@@ -107,7 +108,7 @@ final class CodexCommandExecutionTranscriptProjectionTests: XCTestCase {
             appendedOutput: "unscoped"
         )
 
-        XCTAssertFalse(CodexNativeSessionController.applyCommandExecutionRunningUpdate(update, to: &updated))
+        XCTAssertFalse(CodexCommandExecutionTranscriptProjector.applyCommandExecutionRunningUpdate(update, to: &updated))
         XCTAssertEqual(updated, items)
     }
 }

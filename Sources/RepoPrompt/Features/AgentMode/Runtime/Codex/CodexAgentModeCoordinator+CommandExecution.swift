@@ -673,7 +673,7 @@ extension CodexAgentModeCoordinator {
         var item = session.items[index]
         let baseJSON = liveState.renderedResultJSON
         let finalJSON: String = if let resultJSON, !resultJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            CodexNativeSessionController.mergeCommandExecutionCompletionPayload(
+            CodexRolloutSignals.mergeCommandExecutionCompletionPayload(
                 existing: baseJSON,
                 incoming: resultJSON,
                 argsJSON: argsJSON ?? item.toolArgsJSON

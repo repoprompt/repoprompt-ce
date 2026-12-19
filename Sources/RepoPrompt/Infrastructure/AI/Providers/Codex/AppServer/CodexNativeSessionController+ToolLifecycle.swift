@@ -102,8 +102,8 @@ extension CodexNativeSessionController {
                 isError: isError,
                 mcpIdentity: mcpIdentity
             ))
-            if Self.normalizedExternalToolName(name) != "bash",
-               let runningUpdate = Self.commandExecutionRunningUpdate(
+            if CodexRolloutSignals.normalizedExternalToolName(name) != "bash",
+               let runningUpdate = CodexRolloutSignals.commandExecutionRunningUpdate(
                    fromToolName: name,
                    argsJSON: argsJSON,
                    resultJSON: resultJSON,
@@ -275,57 +275,6 @@ extension CodexNativeSessionController {
         let dedupKey: String
     }
 
-    struct PersistedCommandSignals {
-        var runningProcessIDs: Set<String> = []
-        var runningCallIDs: Set<String> = []
-        var terminalProcessIDs: Set<String> = []
-        var terminalCallIDs: Set<String> = []
-        var outputByProcessID: [String: String] = [:]
-        var outputByCallID: [String: String] = [:]
-        var outstandingBlockingNativeToolNameByCallID: [String: String] = [:]
-    }
-
-    static let blockingNativeToolNames: Set<String> = ["wait_agent"]
-
-    static func commandExecutionRunningUpdate(
-        fromToolName toolName: String,
-        argsJSON: String?,
-        resultJSON: String?,
-        isError: Bool?
-    ) -> CommandExecutionRunningUpdate? {
-        let normalizedToolName = normalizedExternalToolName(toolName)
-        if normalizedToolName == "write_stdin" {
-            guard let sessionID = writeStdinSessionID(from: argsJSON) else { return nil }
-            guard writeStdinResultIndicatesRunning(resultJSON: resultJSON, isError: isError) else { return nil }
-            return CommandExecutionRunningUpdate(
-                invocationID: nil,
-                processID: "session:\(sessionID)",
-                appendedOutput: nil,
-                sealsAssistantBoundary: writeStdinIsPoll(argsJSON: argsJSON)
-            )
-        }
-
-        guard normalizedToolName == "bash" else { return nil }
-        if commandExecutionResultIndicatesRunning(raw: resultJSON) {
-            let processID = commandExecutionProcessID(from: resultJSON)
-            let appendedOutput = commandExecutionOutputText(from: resultJSON)
-            if processID != nil || appendedOutput?.isEmpty == false {
-                return CommandExecutionRunningUpdate(
-                    invocationID: nil,
-                    processID: processID,
-                    appendedOutput: appendedOutput
-                )
-            }
-        }
-
-        guard let resultJSON, let parsed = parseExecCommandRunningOutput(raw: resultJSON) else { return nil }
-        return CommandExecutionRunningUpdate(
-            invocationID: nil,
-            processID: parsed.processID,
-            appendedOutput: parsed.output
-        )
-    }
-
     static func isItemLifecycleNotificationMethod(_ method: String) -> Bool {
         method == "item/started" || method == "item/completed"
     }
@@ -349,13 +298,13 @@ extension CodexNativeSessionController {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         let fallbackStatus = normalizedStatus.isEmpty ? "completed" : normalizedStatus
-        guard var object = jsonObject(from: raw) else {
+        guard var object = JSONDictionaryHelpers.object(from: raw) else {
             return #"{"type":"commandExecution","status":"\#(fallbackStatus)"}"#
         }
         if object.isEmpty {
             return #"{"type":"commandExecution","status":"\#(fallbackStatus)"}"#
         }
-        if dictString(object, key: "type")?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+        if JSONDictionaryHelpers.string(object, key: "type")?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             object["type"] = "commandExecution"
         }
         object["status"] = fallbackStatus
@@ -365,9 +314,9 @@ extension CodexNativeSessionController {
         object.removeValue(forKey: "process_id")
 
         let resolvedExitCode =
-            dictInt(object, key: "exitCode")
-                ?? dictInt(object, key: "exit_code")
-                ?? dictInt(object, key: "code")
+            JSONDictionaryHelpers.int(object, key: "exitCode")
+                ?? JSONDictionaryHelpers.int(object, key: "exit_code")
+                ?? JSONDictionaryHelpers.int(object, key: "code")
         if let resolvedExitCode, resolvedExitCode >= 0 {
             object["exitCode"] = resolvedExitCode
         } else {
@@ -389,7 +338,7 @@ extension CodexNativeSessionController {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return true
         }
-        guard let object = jsonObject(from: raw) else {
+        guard let object = JSONDictionaryHelpers.object(from: raw) else {
             return false
         }
         return object.isEmpty
@@ -444,9 +393,9 @@ extension CodexNativeSessionController {
                         return Self.minimalCompletedCommandExecutionResultJSON
                     }
                     if isCompleted,
-                       let object = Self.jsonObject(from: commandResultJSON),
-                       let statusWord = Self.commandExecutionStatusWord(from: object),
-                       Self.commandExecutionTerminalStatusWords.contains(statusWord)
+                       let object = JSONDictionaryHelpers.object(from: commandResultJSON),
+                       let statusWord = CodexRolloutSignals.commandExecutionStatusWord(from: object),
+                       CodexRolloutSignals.commandExecutionTerminalStatusWords.contains(statusWord)
                     {
                         return Self.withCommandExecutionTerminalCompletionStatus(
                             raw: commandResultJSON,
@@ -454,7 +403,7 @@ extension CodexNativeSessionController {
                         )
                     }
                     if isCompleted,
-                       !Self.commandExecutionResultIndicatesTerminal(raw: commandResultJSON)
+                       !CodexRolloutSignals.commandExecutionResultIndicatesTerminal(raw: commandResultJSON)
                     {
                         return Self.withCommandExecutionCompletedStatus(raw: commandResultJSON)
                     }
@@ -469,7 +418,7 @@ extension CodexNativeSessionController {
                 return jsonString(from: candidate) ?? "{}"
             }()
             let normalizedResultJSON = isCommandLike
-                ? Self.sanitizedCommandExecutionResultJSON(completedResultJSON)
+                ? CodexRolloutSignals.sanitizedCommandExecutionResultJSON(completedResultJSON)
                 : completedResultJSON
             let dedupKey = toolDedupKey(
                 itemID: itemID,
@@ -535,9 +484,9 @@ extension CodexNativeSessionController {
             }
 
             let resultJSON = normalizedCommandExecutionResultJSON(from: candidate)
-            let object = Self.jsonObject(from: resultJSON) ?? [:]
-            let exitCode = Self.commandExecutionExitCode(from: object)
-            let status = Self.commandExecutionStatusWord(from: object)
+            let object = JSONDictionaryHelpers.object(from: resultJSON) ?? [:]
+            let exitCode = CodexRolloutSignals.commandExecutionExitCode(from: object)
+            let status = CodexRolloutSignals.commandExecutionStatusWord(from: object)
             let isError = Self.commandExecutionEndIsError(exitCode: exitCode, status: status)
             let dedupKey = itemID ?? toolDedupKey(
                 itemID: nil,
@@ -613,16 +562,16 @@ extension CodexNativeSessionController {
         if let durationMs = intValue(candidate["durationMs"]) ?? intValue(candidate["duration_ms"]), durationMs >= 0 {
             payload["durationMs"] = durationMs
         }
-        if let output = stringValue(from: candidate, keys: Self.commandExecutionOutputKeys),
+        if let output = stringValue(from: candidate, keys: CodexRolloutSignals.commandExecutionOutputKeys),
            !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            payload["aggregatedOutput"] = Self.sanitizeCommandOutput(output)
+            payload["aggregatedOutput"] = CodexRolloutSignals.sanitizeCommandOutput(output)
         }
         let commandActions = candidate["commandActions"] ?? candidate["command_actions"]
         if let commandActions, JSONSerialization.isValidJSONObject(["commandActions": commandActions]) {
             payload["commandActions"] = commandActions
         }
-        return CommandExecutionPayloadHelper.encodeJSONObject(payload)
+        return CodexRolloutSignals.CommandExecutionPayloadHelper.encodeJSONObject(payload)
             ?? Self.minimalCompletedCommandExecutionResultJSON
     }
 
@@ -719,7 +668,7 @@ extension CodexNativeSessionController {
         let invocationID = invocationID(from: itemID)
         let rawOutput = rawStringValue(from: message, keys: ["delta", "output", "text", "message", "content"])
         let sanitizedOutput: String? = rawOutput.map { output in
-            let sanitized = Self.sanitizeCommandOutput(output)
+            let sanitized = CodexRolloutSignals.sanitizeCommandOutput(output)
             if sanitized.isEmpty,
                !output.isEmpty,
                output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -738,7 +687,7 @@ extension CodexNativeSessionController {
             status: "running"
         )
         if let sanitizedOutput {
-            state.accumulatedOutput = Self.cappedRunningOutput(state.accumulatedOutput + sanitizedOutput)
+            state.accumulatedOutput = CodexRolloutSignals.cappedRunningOutput(state.accumulatedOutput + sanitizedOutput)
         }
         state.status = "running"
         let resultJSON = applyPatchRunningResultJSON(
@@ -807,7 +756,7 @@ extension CodexNativeSessionController {
         accumulatedOutput: String,
         status: String
     ) -> String {
-        var object = Self.jsonObject(from: raw) ?? [:]
+        var object = JSONDictionaryHelpers.object(from: raw) ?? [:]
         object["status"] = status
         object["summary_only"] = false
         if object["changes"] == nil {
@@ -850,10 +799,10 @@ extension CodexNativeSessionController {
             return (raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), nil)
         }
         if let object = raw as? [String: Any] {
-            let kind = dictString(object, key: "type")?
+            let kind = JSONDictionaryHelpers.string(object, key: "type")?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased() ?? "update"
-            let movePath = dictString(object, key: "movePath") ?? dictString(object, key: "move_path")
+            let movePath = JSONDictionaryHelpers.string(object, key: "movePath") ?? JSONDictionaryHelpers.string(object, key: "move_path")
             return (kind, movePath)
         }
         return ("update", nil)
@@ -900,7 +849,7 @@ extension CodexNativeSessionController {
 
     /// Extracts the `status` field from an apply_patch result JSON string.
     static func applyPatchStatusWord(from raw: String?) -> String? {
-        guard let object = jsonObject(from: raw) else { return nil }
+        guard let object = JSONDictionaryHelpers.object(from: raw) else { return nil }
         guard let status = (object["status"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased(),
@@ -959,7 +908,7 @@ extension CodexNativeSessionController {
         }
         let resultJSON = jsonString(from: message["result"] ?? [:])
             ?? "{}"
-        let isError = Self.mcpToolResultIsError(message["result"])
+        let isError = CodexRolloutSignals.mcpToolResultIsError(message["result"])
         let dedupKey = toolDedupKey(
             itemID: callID,
             toolName: toolName,
@@ -1001,7 +950,7 @@ extension CodexNativeSessionController {
         let chunk = stringValue(from: message, keys: ["chunk"])
         let output = decodeExecCommandOutputChunk(chunk)
             ?? stringValue(from: message, keys: ["delta", "output", "text", "message", "content"])
-        let sanitizedOutput = output.map(Self.sanitizeCommandOutput)
+        let sanitizedOutput = output.map(CodexRolloutSignals.sanitizeCommandOutput)
         let trimmedOutput = sanitizedOutput?.trimmingCharacters(in: .whitespacesAndNewlines)
         return CommandExecutionRunningUpdate(
             invocationID: invocationID(from: callID),
@@ -1067,7 +1016,7 @@ extension CodexNativeSessionController {
         ]),
             !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
-            payload["aggregatedOutput"] = Self.sanitizeCommandOutput(output)
+            payload["aggregatedOutput"] = CodexRolloutSignals.sanitizeCommandOutput(output)
         }
 
         let resultJSON = jsonString(from: payload) ?? Self.minimalCompletedCommandExecutionResultJSON
@@ -1187,7 +1136,7 @@ extension CodexNativeSessionController {
             if resolvedOutput == nil {
                 for key in outputKeys {
                     if let output = stringValue(from: candidate, keys: [key]) {
-                        let sanitized = Self.sanitizeCommandOutput(output)
+                        let sanitized = CodexRolloutSignals.sanitizeCommandOutput(output)
                         let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
                             resolvedOutput = sanitized
@@ -1212,244 +1161,18 @@ extension CodexNativeSessionController {
         )
     }
 
-    static func normalizedExternalToolName(_ raw: String?) -> String? {
-        guard let acceptedName = AgentToolNamePolicy.accepted(raw) else { return nil }
-        let trimmed = acceptedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let lowered = trimmed.lowercased()
-        let suffix = lowered.split(separator: ".").last.map(String.init) ?? lowered
-        if suffix == "local_shell" || suffix == "shell" || suffix == "unified_exec" || suffix == "exec_command" || suffix == "run_shell_command" {
-            return "bash"
-        }
-        if suffix == "filechange" || suffix == "file_change" {
-            return "apply_patch"
-        }
-        return suffix
+    func invocationID(from rawItemID: String?) -> UUID? {
+        CodexRolloutSignals.stableInvocationID(from: rawItemID)
     }
 
-    static func writeStdinSessionID(from argsJSON: String?) -> String? {
-        guard let object = jsonObject(from: argsJSON) else { return nil }
-        for key in ["session_id", "sessionId", "sessionID"] {
-            if let string = dictString(object, key: key), !string.isEmpty {
-                return string
-            }
-            if let number = object[key] as? NSNumber {
-                return number.stringValue
-            }
-        }
-        return nil
+    func toolItemCandidates(from params: [String: Any]) -> [[String: Any]] {
+        CodexRolloutSignals.toolItemCandidates(fromParams: params)
     }
 
-    static func writeStdinIsPoll(argsJSON: String?) -> Bool {
-        guard let object = jsonObject(from: argsJSON) else { return false }
-        if let chars = dictString(object, key: "chars") {
-            return chars.isEmpty
-        }
-        return false
-    }
-
-    static func writeStdinResultIndicatesRunning(
-        resultJSON: String?,
-        isError: Bool?
-    ) -> Bool {
-        guard isError != true else { return false }
-        guard let object = writeStdinResultObject(from: resultJSON) else { return false }
-        if commandExecutionExitCode(from: object) != nil {
-            return false
-        }
-        if let error = dictString(object, key: "error")?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !error.isEmpty
-        {
-            return false
-        }
-        if let status = dictString(object, key: "status")?
+    func normalizedTypeString(from candidate: [String: Any]) -> String {
+        let raw = stringValue(from: candidate, keys: ["type", "itemType", "item_type"]) ?? ""
+        return raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        {
-            if commandExecutionRunningStatusWords.contains(status) {
-                return true
-            }
-            if commandExecutionTerminalStatusWords.contains(status) {
-                return false
-            }
-        }
-        return false
-    }
-
-    static func writeStdinResultObject(from raw: String?) -> [String: Any]? {
-        guard let object = jsonObject(from: raw) else { return nil }
-        if object["Ok"] != nil || object["Err"] != nil {
-            if let extracted = textFromMCPToolResult(object),
-               let extractedObject = jsonObject(from: extracted)
-            {
-                return extractedObject
-            }
-        }
-        return object
-    }
-
-    static func commandExecutionProcessID(from raw: String?) -> String? {
-        guard let object = jsonObject(from: raw) else { return nil }
-        for key in ["processId", "process_id"] {
-            if let value = dictString(object, key: key), !value.isEmpty {
-                return value
-            }
-            if let number = object[key] as? NSNumber {
-                return number.stringValue
-            }
-        }
-        return nil
-    }
-
-    static func canonicalCommandProcessIDs(for rawProcessID: String?) -> [String] {
-        guard let rawProcessID = rawProcessID?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawProcessID.isEmpty
-        else {
-            return []
-        }
-        let lowercased = rawProcessID.lowercased()
-        if lowercased.hasPrefix("session:") {
-            let bare = String(rawProcessID.dropFirst("session:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if bare.isEmpty {
-                return [rawProcessID]
-            }
-            if bare == rawProcessID {
-                return [rawProcessID]
-            }
-            return [rawProcessID, bare]
-        }
-        return [rawProcessID, "session:\(rawProcessID)"]
-    }
-
-    static func commandExecutionCallID(from raw: String?) -> String? {
-        guard let object = jsonObject(from: raw) else { return nil }
-        for key in ["id", "callId", "call_id"] {
-            if let value = dictString(object, key: key), !value.isEmpty {
-                return value
-            }
-        }
-        return nil
-    }
-
-    enum CommandExecutionPayloadHelper {
-        static func object(from raw: String?) -> [String: Any] {
-            CodexNativeSessionController.jsonObject(from: raw) ?? [:]
-        }
-
-        static func seedAggregatedOutputIfNeeded(object: inout [String: Any], raw: String?) {
-            guard object.isEmpty,
-                  let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty else { return }
-            let sanitizedRaw = CodexNativeSessionController.sanitizeCommandOutput(raw)
-            guard !sanitizedRaw.isEmpty else { return }
-            object["aggregatedOutput"] = sanitizedRaw
-        }
-
-        static func markRunning(object: inout [String: Any], processID: String?) {
-            object["type"] = (CodexNativeSessionController.dictString(object, key: "type")?.isEmpty == false)
-                ? object["type"]
-                : "commandExecution"
-            object["status"] = "running"
-            object.removeValue(forKey: "exitCode")
-            object.removeValue(forKey: "exit_code")
-            object.removeValue(forKey: "code")
-
-            let existingProcessID =
-                CodexNativeSessionController.dictString(object, key: "processId")
-                    ?? CodexNativeSessionController.dictString(object, key: "process_id")
-            if let processID, !processID.isEmpty {
-                object["processId"] = processID
-            } else if let existingProcessID, !existingProcessID.isEmpty {
-                object["processId"] = existingProcessID
-            }
-            object.removeValue(forKey: "process_id")
-        }
-
-        static func mergeAggregatedOutput(object: inout [String: Any], appendOutput: String?) {
-            var aggregatedOutput =
-                CodexNativeSessionController.dictString(object, key: "aggregatedOutput")
-                    ?? CodexNativeSessionController.dictString(object, key: "aggregated_output")
-                    ?? outputText(from: object)
-                    ?? ""
-            // Avoid re-sanitizing the full accumulated transcript on every delta append.
-            // Sanitize existing output only when it still contains control/escape markers.
-            if !aggregatedOutput.isEmpty, containsControlOrEscapeMarkers(aggregatedOutput) {
-                aggregatedOutput = CodexNativeSessionController.sanitizeCommandOutput(aggregatedOutput)
-            }
-            if let appendOutput, !appendOutput.isEmpty {
-                let sanitizedAppend = CodexNativeSessionController.sanitizeCommandOutput(appendOutput)
-                if !sanitizedAppend.isEmpty {
-                    aggregatedOutput += sanitizedAppend
-                }
-            }
-            if !aggregatedOutput.isEmpty {
-                object["aggregatedOutput"] = CodexNativeSessionController.cappedRunningOutput(aggregatedOutput)
-            }
-            object.removeValue(forKey: "aggregated_output")
-        }
-
-        static func outputText(from object: [String: Any]) -> String? {
-            for key in CodexNativeSessionController.commandExecutionOutputKeys {
-                if let value = CodexNativeSessionController.dictString(object, key: key) {
-                    let sanitized = CodexNativeSessionController.sanitizeCommandOutput(value)
-                    let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        return sanitized
-                    }
-                }
-            }
-            return nil
-        }
-
-        static func sanitizeOutputFields(in object: inout [String: Any]) -> Bool {
-            var didChange = false
-            for key in CodexNativeSessionController.commandExecutionOutputKeys {
-                guard let value = CodexNativeSessionController.dictString(object, key: key) else { continue }
-                let sanitized = CodexNativeSessionController.sanitizeCommandOutput(value)
-                guard sanitized != value else { continue }
-                object[key] = sanitized
-                didChange = true
-            }
-            return didChange
-        }
-
-        static func encodeJSONObject(_ object: [String: Any]) -> String? {
-            guard JSONSerialization.isValidJSONObject(object),
-                  let data = try? JSONSerialization.data(withJSONObject: object, options: []),
-                  let json = String(data: data, encoding: .utf8)
-            else {
-                return nil
-            }
-            return json
-        }
-
-        private static func containsControlOrEscapeMarkers(_ text: String) -> Bool {
-            text.contains("\u{001B}")
-                || text.contains("\u{009B}")
-                || text.contains("\u{0008}")
-                || text.contains("\r")
-        }
-    }
-
-    static func withCommandExecutionRunningStatus(
-        raw: String?,
-        processID: String?,
-        appendOutput: String?
-    ) -> String {
-        var object = CommandExecutionPayloadHelper.object(from: raw)
-        CommandExecutionPayloadHelper.seedAggregatedOutputIfNeeded(object: &object, raw: raw)
-        CommandExecutionPayloadHelper.markRunning(object: &object, processID: processID)
-        CommandExecutionPayloadHelper.mergeAggregatedOutput(object: &object, appendOutput: appendOutput)
-        return CommandExecutionPayloadHelper.encodeJSONObject(object)
-            ?? (raw ?? "{\"type\":\"commandExecution\",\"status\":\"running\"}")
-    }
-
-    static func cappedRunningOutput(_ raw: String) -> String {
-        guard raw.count > maxRunningAggregatedOutputCharacters else { return raw }
-        let suffix = String(raw.suffix(maxRunningAggregatedOutputCharacters))
-        if suffix.hasPrefix(runningOutputTruncationMarker) {
-            return suffix
-        }
-        return runningOutputTruncationMarker + suffix
     }
 }

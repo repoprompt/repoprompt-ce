@@ -67,7 +67,6 @@ final class CodexNativeSessionController {
         }
     #endif
 
-    static let maxRunningAggregatedOutputCharacters = 24000
     static let maxCompletedCanonicalItemScopes = 512
     static let maxCanonicalCompletionTurnIDs = 128
     static let maxPendingTurnFailures = 64
@@ -80,7 +79,6 @@ final class CodexNativeSessionController {
     var computerUseScopePrepared = false
     var computerUseAcceptedClientPath: String?
     var effectiveComputerUseServerNames: [String] = []
-    static let runningOutputTruncationMarker = "\n...(output truncated)...\n"
     static let removedSyntheticNotificationMethods: Set<String> = [
         "item/file_change/output_delta",
         "codex/event/item_fileChange_outputDelta",

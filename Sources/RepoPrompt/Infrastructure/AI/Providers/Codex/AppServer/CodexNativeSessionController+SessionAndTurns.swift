@@ -488,7 +488,7 @@ extension CodexNativeSessionController {
             return []
         }
         return await Task.detached(priority: .utility) {
-            Self.persistedOutstandingBlockingNativeToolCallNames(fromRolloutPath: path)
+            CodexRolloutSignals.persistedOutstandingBlockingNativeToolCallNames(fromRolloutPath: path)
         }.value
     }
 
@@ -1442,7 +1442,7 @@ extension CodexNativeSessionController {
         return .init(
             turnID: turnID,
             itemID: itemID,
-            invocationID: stableInvocationID(from: itemID),
+            invocationID: CodexRolloutSignals.stableInvocationID(from: itemID),
             kind: kind,
             toolName: firstString(in: item, keys: ["tool", "name"]),
             processID: firstString(in: item, keys: ["processId", "process_id"]),

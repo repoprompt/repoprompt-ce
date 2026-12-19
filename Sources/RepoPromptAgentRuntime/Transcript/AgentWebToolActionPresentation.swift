@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 
 package struct AgentWebToolActionInput {
     package let rawToolName: String?

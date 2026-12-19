@@ -124,7 +124,7 @@ final class CodexRuntimeAuthorityTests: XCTestCase {
         try frame.write(to: compressed)
 
         for path in [plain.path, compressed.path] {
-            let signals = CodexNativeSessionController.loadPersistedCommandSignals(fromRolloutPath: path)
+            let signals = CodexRolloutSignals.loadPersistedCommandSignals(fromRolloutPath: path)
             XCTAssertEqual(signals.outstandingBlockingNativeToolNameByCallID, ["fixture-call": "wait_agent"])
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: plain.path), "Reading must not materialize JSONL")
