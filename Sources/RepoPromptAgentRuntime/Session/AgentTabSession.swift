@@ -1890,6 +1890,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var hasLoadedPersistedState: Bool = false {
         didSet {
             if oldValue != hasLoadedPersistedState {
+                invalidateWriterState()
                 noteMonitorObservationInputsChanged()
                 AgentSessionLinkCandidateReadinessSignal.didChange()
             }

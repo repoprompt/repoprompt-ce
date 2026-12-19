@@ -184,7 +184,8 @@ package extension AgentSessionLinkObservationProjection {
     static func laneBoard(
         for session: AgentTabSession,
         blockers: [AgentSessionLinkSendBlocker],
-        subagentCounts: (running: Int, finished: Int)?
+        subagentCounts: (running: Int, finished: Int)?,
+        children: [DomainAgentSessionLaneBoard.Child] = []
     ) -> DomainAgentSessionLaneBoard {
         let runOutcome: DomainAgentSessionLaneBoard.RunOutcome = switch session.runState {
         case .idle: .none
@@ -206,7 +207,7 @@ package extension AgentSessionLinkObservationProjection {
             sendBlockers: blockers.map(\.rawValue),
             subagentRunning: subagentCounts?.running ?? 0,
             subagentFinished: subagentCounts?.finished ?? 0,
-            subagentCountsKnown: subagentCounts != nil
+            subagentCountsKnown: subagentCounts != nil, children: children
         )
     }
 
@@ -247,7 +248,8 @@ package extension AgentSessionLinkObservationProjection {
     static func observationSnapshot(
         for session: AgentTabSession,
         candidate: AgentSessionLinkEndpointCandidate,
-        subagentCounts: (running: Int, finished: Int)?
+        subagentCounts: (running: Int, finished: Int)?,
+        children: [DomainAgentSessionLaneBoard.Child] = []
     ) -> DomainAgentSessionObservationSnapshot {
         let projection = statusProjection(for: session)
         let blockers = sendBlockers(sendReadinessInputs(
@@ -263,7 +265,7 @@ package extension AgentSessionLinkObservationProjection {
             board: laneBoard(
                 for: session,
                 blockers: blockers,
-                subagentCounts: subagentCounts
+                subagentCounts: subagentCounts, children: children
             ),
             idleForSend: blockers.isEmpty,
             waitingOn: session.oversight.waitingOn,

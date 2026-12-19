@@ -540,7 +540,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         synchronizeRunPresentationAttachments(previous: previous)
-        rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
+        rebuildAgentSessionLinkSubagentCensus()
         syncSidebarUIState(refresh: true, reason: .sessionList)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
         // delete, MCP control teardown) instead of five separate call sites that could drift.
@@ -579,11 +579,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// Passive board census, rebuilt once when a source changes rather than once per target.
     var agentSessionLinkSubagentCensus = AgentSessionLinkSubagentCensus(persisted: [], index: [], live: [])
-    var agentSessionLinkCensusWorkspaceID: UUID?
-    var agentSessionLinkPersistedSubagentMeta: [AgentSessionMeta] = []
-    var agentSessionLinkPersistedSubagentWorkspaceID: UUID?
+    var agentSessionLinkCensusWorkspace: AgentSessionWorkspaceDescriptor?
+    var agentSessionLinkCensusMetadata = AgentSessionLinkCensusMetadata()
     var agentSessionLinkSubagentRefreshGeneration: UInt64 = 0
-    var agentSessionLinkChildRunSubscriptions: [UUID: AnyCancellable] = [:]
 
     /// Cache-first durable child metadata for the lane-board census: the in-memory metadata index, or
     /// one index-file read on a cold cache. Never backfills or reconciles; `nil` means unavailable.
@@ -1426,9 +1424,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         setupObservers()
-        runtimeSessionStore.store.writerRunStateChanges
-            .sink { [weak self] in self?.sidebarWriters.refresh($0, in: self) }
-            .store(in: &cancellables)
+        observeSessionWriters()
         observeRepromptModelCatalog()
         modelRouterRuntime?.objectWillChange
             .receive(on: RunLoop.main)
@@ -1453,6 +1449,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 _ = runService
             }
         #endif
+    }
+
+    private func observeSessionWriters() {
+        runtimeSessionStore.store.writerRunStateChanges
+            .sink { [weak self] ids in
+                guard let self else { return }
+                sidebarWriters.refresh(ids, in: self)
+                refreshAgentSessionLinkSubagentWriters(ids)
+            }
+            .store(in: &cancellables)
     }
 
     #if DEBUG
@@ -1622,6 +1628,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
+            observeSessionWriters()
             observeRepromptModelCatalog()
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)

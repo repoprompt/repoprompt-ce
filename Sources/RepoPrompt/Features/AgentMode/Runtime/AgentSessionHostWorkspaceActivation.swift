@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
@@ -22,6 +23,14 @@ final class AgentSessionHostWorkspaceActivation {
     let key: Key
     let authority: DomainWorkspaceAuthorityClient
     let activations: AgentWorkspaceSessionIndexStore
+    var linkCensus: AgentSessionLinkCensusObservation? {
+        didSet {
+            if let oversightWorkingRevision {
+                linkCensus?.acceptTabs(oversightClaims, revision: oversightWorkingRevision, workspace: censusWorkspace, attaching: true)
+            }
+        }
+    }
+
     private let resources: AgentHostWorkspaceResources
     private let settings: APISettingsRuntimeLease
     private let savedTarget: AgentSavedSessionTargetLoader.Target?
@@ -61,7 +70,11 @@ final class AgentSessionHostWorkspaceActivation {
     private var oversightTabTitles: [UUID: OversightTabTitle] = [:]
 
     func oversightTitle(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> String? {
-        guard let title = oversightTabTitles[endpoint.tabID], title.sessionID == endpoint.sessionID else { return nil }
+        oversightTitle(tabID: endpoint.tabID, sessionID: endpoint.sessionID)
+    }
+
+    func oversightTitle(tabID: UUID, sessionID: UUID) -> String? {
+        guard let title = oversightTabTitles[tabID], title.sessionID == sessionID else { return nil }
         return title.name
     }
 
@@ -77,6 +90,8 @@ final class AgentSessionHostWorkspaceActivation {
     private(set) var oversightPrimaryRoot: String?
     private(set) var oversightWorkspaceName: String?
     private var oversightWorkingRevision: UInt64?
+    private var oversightClaims: [DomainProtectedAgentIdentity] = []
+    private(set) var censusWorkspace: AgentSessionWorkspaceDescriptor?
 
     /// Accepts committed metadata only. An unsaved edit or a lagging presenter's copy cannot
     /// replace the name used in a newly dispatched Lane update.
@@ -103,6 +118,9 @@ final class AgentSessionHostWorkspaceActivation {
                 if oversightTabTitles.updateValue(title, forKey: tabID) != title { tabs.insert(tabID) }
             }
         }
+        oversightClaims = metadata.agentIdentityClaims
+        censusWorkspace = AgentSessionWorkspaceDescriptor(censusDocument: snapshot.document)
+        linkCensus?.acceptTabs(oversightClaims, revision: revision, workspace: censusWorkspace, titlesChanged: !tabs.isEmpty)
         return (tabs, oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot)
     }
 
@@ -669,5 +687,112 @@ final class AgentSessionHostWorkspaceActivation {
             await resources.files.unloadRoots(ids: rootIDs)
         }
         settings.release()
+    }
+}
+
+private extension AgentSessionWorkspaceDescriptor {
+    /// Use the authority's validated metadata, never a view's possibly unsaved workspace.
+    init?(censusDocument document: DomainWorkspaceDocument) {
+        let metadata = document.metadata
+        guard metadata.workspaceID == document.workspaceID else { return nil }
+        self.init(
+            id: document.workspaceID, name: metadata.name, isEphemeral: metadata.isEphemeral,
+            customStoragePath: metadata.customStoragePath, registeredDocumentURL: document.fileURL.standardizedFileURL,
+            registeredStorageRoot: WorkspaceModel.registeredStorageRoot(for: document.fileURL, customStoragePath: metadata.customStoragePath)
+        )
+    }
+}
+
+/// Connect the workspace census to the retained hosts and their live index publishers.
+@MainActor
+final class AgentSessionLinkCensusObservation {
+    private weak var runtime: AgentSessionRuntimeStore?
+    private var store: AgentSessionLinkCensusStore
+    private var bindings: AnyCancellable?
+    private var subscriptions: [AnyCancellable] = []
+    let changed = PassthroughSubject<Set<UUID>, Never>()
+
+    init(workspaceID: UUID, runtime: AgentSessionRuntimeStore) {
+        store = AgentSessionLinkCensusStore(workspaceID: workspaceID)
+        self.runtime = runtime
+        bindings = runtime.writerRunStateChanges.sink { [weak self] ids in
+            self?.writersChanged(ids)
+        }
+    }
+
+    func snapshot(for workspace: AgentSessionWorkspaceDescriptor?) -> AgentSessionLinkSubagentCensus? {
+        store.snapshot(for: workspace)
+    }
+
+    private func writersChanged(_ ids: Set<UUID>) {
+        guard let runtime else { return }
+        let workspaceID = store.workspaceID
+        guard let parents = store.updateWriters(ids, current: {
+            runtime.censusWriter(workspaceID: workspaceID, sessionID: $0)
+        }) else {
+            rebuild(reconcile: true)
+            return
+        }
+        if !parents.isEmpty { changed.send(parents) }
+    }
+
+    func acceptTabs(
+        _ claims: [DomainProtectedAgentIdentity], revision: UInt64, workspace: AgentSessionWorkspaceDescriptor?,
+        titlesChanged: Bool = false, attaching: Bool = false
+    ) {
+        switch store.acceptTabs(claims, revision: revision, workspace: workspace, titlesChanged: titlesChanged, attaching: attaching) {
+        case .unchanged: break
+        case .rebuild: rebuild()
+        case .reconnect: rebuild(reconcile: true)
+        }
+    }
+
+    func prime(from activation: AgentSessionHostWorkspaceActivation) {
+        guard let generation = store.primeGeneration else { return }
+        Task { [weak self, weak activation] in
+            guard let self, let activation, generation == store.primeGeneration else { return }
+            await refresh(from: activation)
+        }
+    }
+
+    func refresh(from activation: AgentSessionHostWorkspaceActivation) async {
+        guard activation.isCurrent, activation.workspaceLease != nil,
+              let request = store.beginRefresh(for: activation.censusWorkspace) else { return }
+        let rows = try? await AgentSessionDataService.shared.linkCensusMetadata(for: request.workspace)
+        guard !Task.isCancelled, activation.isCurrent, activation.workspaceLease != nil,
+              activation.censusWorkspace == request.workspace, store.finishRefresh(request, rows: rows) else { return }
+        rebuild()
+    }
+
+    func rebuild(reconcile: Bool = false) {
+        guard let runtime else { return }
+        var index = AgentSessionLinkCensusStore.Index()
+        var sessions: [AgentSessionLinkSubagentCensus.LiveInput] = []
+        if reconcile || store.workspace == nil { subscriptions.removeAll() }
+        if let workspace = store.workspace {
+            sessions = runtime.censusSessions(workspaceID: workspace.id)
+            for host in runtime.retainedExecutionHosts {
+                guard let activation = host.workspaceActivation, activation.censusWorkspace == workspace, activation.isCurrent else { continue }
+                let source = activation.activations
+                let snapshot = source.censusIndex(for: workspace)
+                index.merge(entries: snapshot.entries, ready: snapshot.ready)
+                for session in host.scope.sessions.values {
+                    guard let id = session.activeAgentSessionID else { continue }
+                    index.titles[id] = activation.oversightTitle(tabID: session.tabID, sessionID: id)
+                }
+                if reconcile {
+                    observe(source.$sessionIndex)
+                    observe(source.$sessionListCacheReady.removeDuplicates())
+                }
+            }
+        }
+        let parents = store.rebuild(index: index, sessions: sessions, isDeleted: { runtime.deletionStatus($0) == .deleted })
+        if let parents { changed.send(parents) }
+    }
+
+    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
+        publisher.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink { [weak self] in
+            MainActor.assumeIsolated { self?.rebuild() }
+        }.store(in: &subscriptions)
     }
 }

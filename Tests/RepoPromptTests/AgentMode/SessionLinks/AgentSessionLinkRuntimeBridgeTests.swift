@@ -10568,6 +10568,36 @@ extension AgentSessionLinkRuntimeBridgeTests {
         }
     }
 
+    func testChildActivityRefreshesPollWithoutPublicChangeOrPassiveDebt() async throws {
+        let fixture = makeFixture()
+        let child = UUID()
+        func publish(activity: Date) {
+            fixture.host.snapshotOverrides[fixture.target.sessionID] = .init(
+                sessionID: fixture.target.sessionID, displayName: "Worker", providerDisplayName: nil, status: .idle,
+                board: .init(
+                    runOutcome: .completed, failureReason: nil, sendBlockers: [],
+                    subagentRunning: 0, subagentFinished: 1, subagentCountsKnown: true,
+                    children: [.init(sessionID: child, name: "Child", running: false, lastActivityAt: activity)]
+                ),
+                idleForSend: true, pendingInteractionKind: nil, latestVisibleAssistantPreview: nil,
+                visibleRowCount: 0, lastActivityAt: .distantPast
+            )
+        }
+        publish(activity: .distantPast)
+        guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
+        await fixture.bridge.test_settleProjections()
+        let initial = await pollState(fixture)
+        let activity = Date(timeIntervalSince1970: 500)
+        publish(activity: activity)
+        fixture.host.fireObservation(for: fixture.target.sessionID)
+        await fixture.bridge.test_settleTargetPublications()
+        let refreshed = await pollState(fixture)
+        XCTAssertEqual(refreshed?.snapshot.board.children.first?.lastActivityAt, activity)
+        XCTAssertEqual(refreshed?.changeSequence, initial?.changeSequence)
+        let passive = try XCTUnwrap(fixture.host.publishedPassiveNoticesByEndpoint[fixture.observer.domainEndpoint])
+        XCTAssertTrue(passive.entries.isEmpty)
+    }
+
     func testFactsOnlyPublicationPairsWithoutPublicSequenceOrReadinessActivityAndDeduplicates() async throws {
         let fixture = makeFixture()
         fixture.host.runFacts[fixture.target.sessionID] = .init(settledThrough: 8, ordinaryThrough: 8)

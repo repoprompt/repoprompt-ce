@@ -315,15 +315,19 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     func registered(at document: URL) -> Self {
         var copy = self
         copy.registeredDocumentURL = document.standardizedFileURL
-        copy.registeredStorageRoot = nil
+        copy.registeredStorageRoot = Self.registeredStorageRoot(for: document, customStoragePath: customStoragePath)
+        return copy
+    }
+
+    static func registeredStorageRoot(for document: URL, customStoragePath: URL?) -> URL? {
         let root = document.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL
         if customStoragePath == nil, root.path != AppProfileLocations.current.workspaceRoot.standardizedFileURL.path,
            let selected = WorkspaceStoragePreference.customStoragePath(),
            root.path == AppProfileLocations.current.customWorkspaceDirectory(selectedDirectory: URL(fileURLWithPath: selected)).standardizedFileURL.path
         {
-            copy.registeredStorageRoot = root
+            return root
         }
-        return copy
+        return nil
     }
 
     static func sessionWorkspace(from document: DomainWorkspaceDocument) throws -> Self {

@@ -371,13 +371,15 @@ extension AgentModeViewModel {
         guard let session = sessions[candidate.tabID] else {
             return AgentSessionLinkObservationProjection.unavailableSnapshot(for: candidate)
         }
-        let counts = agentSessionLinkCensusWorkspaceID == candidate.workspaceID
+        let current = workspaceManager?.activeWorkspace.map { AgentSessionWorkspaceDescriptor($0) }
+        let counts = current?.id == candidate.workspaceID && current == agentSessionLinkCensusWorkspace
             ? agentSessionLinkSubagentCensus.counts(for: candidate.sessionID)
             : nil
         return AgentSessionLinkObservationProjection.observationSnapshot(
             for: session,
             candidate: candidate,
-            subagentCounts: counts.map { (running: $0.running, finished: $0.finished) }
+            subagentCounts: counts.map { (running: $0.running, finished: $0.finished) },
+            children: counts == nil ? [] : agentSessionLinkSubagentCensus.childrenByParent[candidate.sessionID] ?? []
         )
     }
 
@@ -389,77 +391,68 @@ extension AgentModeViewModel {
     func agentSessionLinkRefreshSubagentCensus(for workspace: WorkspaceModel) async {
         agentSessionLinkSubagentRefreshGeneration &+= 1
         let generation = agentSessionLinkSubagentRefreshGeneration
+        let source = AgentSessionWorkspaceDescriptor(workspace)
         let persisted = await agentSessionLinkPersistedSubagentMetaLoader(workspace)
         guard !Task.isCancelled,
               generation == agentSessionLinkSubagentRefreshGeneration,
-              workspaceManager?.activeWorkspace?.id == workspace.id
+              let current = workspaceManager?.activeWorkspace, source == AgentSessionWorkspaceDescriptor(current)
         else { return }
-        // An unavailable index keeps the last good list instead of flapping `finished` counts (and
-        // the change cursor) on a transient read failure. A list from another workspace is already
-        // excluded by the rebuild's workspace gate, and committed deletions are filtered on rebuild.
-        guard let persisted else { return }
-        agentSessionLinkPersistedSubagentWorkspaceID = workspace.id
-        agentSessionLinkPersistedSubagentMeta = persisted
+        guard persisted != nil || source != agentSessionLinkCensusMetadata.workspace else { return }
+        agentSessionLinkCensusMetadata.select(source)
+        agentSessionLinkCensusMetadata.accept(persisted, for: source)
         rebuildAgentSessionLinkSubagentCensus()
     }
 
     /// A durable tombstone is definitive even before all windows finish closing their tabs or
     /// metadata/index cleanup. Forget it process-wide so parked parent observers see removal.
     func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID) {
-        agentSessionLinkPersistedSubagentMeta.removeAll { $0.id == sessionID }
+        agentSessionLinkCensusMetadata.forget(sessionID)
         rebuildAgentSessionLinkSubagentCensus()
     }
 
-    func rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: Bool = false) {
-        if reconcileLiveObservers {
-            agentSessionLinkChildRunSubscriptions.removeAll()
-            for session in sessions.values {
-                agentSessionLinkChildRunSubscriptions[session.tabID] = session.$runState
-                    .dropFirst()
-                    .receive(on: DispatchQueue.main)
-                    .sink { [weak self] _ in
-                        MainActor.assumeIsolated {
-                            self?.rebuildAgentSessionLinkSubagentCensus()
-                        }
-                    }
-            }
-        }
+    private func isLocalCensusSession(_ session: AgentTabSession) -> Bool {
+        sessions[session.tabID] === session && workspaceManager?.sessionCarriers(sessionIDs: [], tabIDs: [session.tabID]).isEmpty == true
+    }
 
-        let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
-        let persisted: [AgentSessionLinkSubagentCensus.Record] =
-            agentSessionLinkPersistedSubagentWorkspaceID == activeWorkspaceID
-                ? agentSessionLinkPersistedSubagentMeta.compactMap {
-                    guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0.id) else { return nil }
-                    return .init(sessionID: $0.id, parentSessionID: $0.parentSessionID, isLiveInFlight: false)
-                }
-                : []
-        let index = ownerValidatedSessionIndex.values.compactMap { entry -> AgentSessionLinkSubagentCensus.Record? in
-            guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: entry.id) else { return nil }
-            return .init(sessionID: entry.id, parentSessionID: entry.parentSessionID, isLiveInFlight: false)
+    func refreshAgentSessionLinkSubagentWriters(_ ids: Set<UUID>) {
+        guard let source = agentSessionLinkCensusWorkspace, runtimeHost.route.identity.kind != .independent else { return }
+        let runtime = runtimeSessionStore.store
+        guard let changedParents = agentSessionLinkSubagentCensus.updateWriters(ids, current: {
+            runtime.censusWriter(workspaceID: source.id, sessionID: $0, includingUnscoped: isLocalCensusSession)
+        }) else {
+            rebuildAgentSessionLinkSubagentCensus()
+            return
         }
-        var knownParentBySessionID: [UUID: UUID] = [:]
-        for record in persisted {
-            if let parentID = record.parentSessionID { knownParentBySessionID[record.sessionID] = parentID }
+        if !changedParents.isEmpty { agentSessionLinkSubagentCensusChanged.send(changedParents) }
+    }
+
+    func rebuildAgentSessionLinkSubagentCensus() {
+        // Independent production hosts share the workspace partition installed by WindowStatesManager.
+        guard runtimeHost.route.identity.kind != .independent else { return }
+        guard let workspaceManager, let workspace = workspaceManager.activeWorkspace, !workspace.composeTabsDecodeWasLossy else {
+            agentSessionLinkCensusWorkspace = nil
+            agentSessionLinkCensusMetadata.select(nil)
+            return
         }
-        for record in index {
-            if let parentID = record.parentSessionID { knownParentBySessionID[record.sessionID] = parentID }
-        }
-        let live = sessions.values.compactMap { session -> AgentSessionLinkSubagentCensus.Record? in
-            guard let sessionID = session.activeAgentSessionID,
-                  !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
-            else { return nil }
-            let isInFlight = session.runState.isActive
-            return .init(
-                sessionID: sessionID,
-                parentSessionID: session.parentSessionID
-                    ?? (session.hasLoadedPersistedState ? nil : knownParentBySessionID[sessionID]),
-                isLiveInFlight: isInFlight
-            )
-        }
-        let updated = AgentSessionLinkSubagentCensus(persisted: persisted, index: index, live: live)
+        let activeWorkspaceID = workspace.id
+        let source = AgentSessionWorkspaceDescriptor(workspace)
+        agentSessionLinkCensusMetadata.select(source)
+        let runtime = runtimeSessionStore.store
+        let live = runtime.censusSessions(workspaceID: activeWorkspaceID, includingUnscoped: isLocalCensusSession)
+        let updated = AgentSessionLinkSubagentCensus(
+            metadata: agentSessionLinkCensusMetadata.records ?? [],
+            entries: sessionIndexStore.censusIndex(for: source).entries,
+            sessions: live,
+            tabs: .init(workspace.composeTabs.map {
+                .init(tabID: $0.id, location: .composed, activeAgentSessionID: $0.activeAgentSessionID, isPinned: $0.isPinned)
+            } + workspace.stashedTabs.map {
+                .init(tabID: $0.tab.id, location: .stashed, activeAgentSessionID: $0.tab.activeAgentSessionID, isPinned: $0.tab.isPinned)
+            }),
+            isDeleted: { runtime.deletionStatus($0) == .deleted }
+        )
         let changedParents = updated.changedParents(comparedTo: agentSessionLinkSubagentCensus)
         agentSessionLinkSubagentCensus = updated
-        agentSessionLinkCensusWorkspaceID = activeWorkspaceID
+        agentSessionLinkCensusWorkspace = source
         if !changedParents.isEmpty {
             agentSessionLinkSubagentCensusChanged.send(changedParents)
         }

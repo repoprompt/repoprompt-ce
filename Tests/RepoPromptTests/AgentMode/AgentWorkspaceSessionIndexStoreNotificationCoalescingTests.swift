@@ -4,6 +4,34 @@ import XCTest
 
 @MainActor
 final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCase {
+    func testStorageMoveDoesNotReuseIndexOrReadyFlagForSameWorkspaceID() {
+        let fixture = makeInstalledStore()
+        defer { withExtendedLifetime(fixture.delegate) {} }
+        let store = fixture.store
+        let child = entry(id(111), tabID: id(11))
+        store.setSessionIndex([child.id: child])
+        store.setSessionListCacheReady(true, for: fixture.owner)
+        let initial = store.censusIndex(for: AgentSessionWorkspaceDescriptor(fixture.workspace))
+        XCTAssertEqual(initial.entries[child.id], child)
+        XCTAssertTrue(initial.ready)
+
+        var moved = fixture.workspace
+        moved.customStoragePath = URL(fileURLWithPath: "/fixture/other", isDirectory: true)
+        let replacement = AgentSessionWorkspaceDescriptor(moved)
+        let stale = store.censusIndex(for: replacement)
+        XCTAssertTrue(stale.entries.isEmpty)
+        XCTAssertFalse(stale.ready)
+        XCTAssertEqual(store.ownerValidatedSessionIndex[child.id], child)
+
+        let next = store.receiveWorkspaceSwitchNotification(moved)
+        store.installOwner(next, workspace: moved, now: day, calendar: calendar)
+        store.setSessionListCacheReady(true, for: next)
+        let current = store.censusIndex(for: replacement)
+        XCTAssertTrue(current.entries.isEmpty)
+        XCTAssertTrue(current.ready)
+        XCTAssertFalse(store.censusIndex(for: AgentSessionWorkspaceDescriptor(fixture.workspace)).ready)
+    }
+
     func testCombinedIndexAndSortDateReplacementNotifiesOnceAfterBothValuesSettle() {
         let workspaceID = id(1)
         let tabID = id(2)

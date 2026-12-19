@@ -2418,6 +2418,58 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    private func verifyDetachedChildCensus(
+        _ candidate: AgentSessionLinkEndpointCandidate, store: AgentSessionRuntimeStore, fixture: VisibleHostPreparationFixture
+    ) async throws {
+        let manager = WindowStatesManager.shared
+        let scope = store.makeScope()
+        defer { scope.removeAllSessions() }
+        var observed: DomainAgentSessionLaneBoard?
+        let token = try XCTUnwrap(manager.sessionLinkHost.agentSessionLinkInstallObservation(for: candidate) {
+            observed = manager.sessionLinkHost.agentSessionLinkObservationSnapshot(for: candidate).board
+        })
+        defer { token.invalidate() }
+        await manager.sessionLinkHost.agentSessionLinkRefreshSubagentCensus(for: [candidate])
+        XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkObservationSnapshot(for: candidate).board.directRunningHelperCount, 0)
+        let child = AgentTabSession(tabID: UUID())
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: UUID(), workspaceID: candidate.workspaceID))
+        child.parentSessionID = candidate.sessionID
+        child.runState = .running
+        scope.installSession(child)
+        await manager.sessionLinkHost.agentSessionLinkRefreshSubagentCensus(for: [candidate])
+        XCTAssertEqual(manager.sessionLinkHost.agentSessionLinkObservationSnapshot(for: candidate).board.directRunningHelperCount, 1)
+        child.runState = .completed
+        try await AsyncTestWait.waitUntil("detached parent observed child completion") { observed?.subagentFinished == 1 }
+
+        var tab = ComposeTabState()
+        tab.activeAgentSessionID = child.activeAgentSessionID
+        func publish(stashed: Bool, revision: UInt64) throws {
+            var workspace = fixture.workspace
+            if stashed { workspace.stashedTabs.append(StashedTab(tab: tab)) }
+            else { workspace.composeTabs.append(tab) }
+            let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: fixture.workspaceURL)
+            manager.sessionLinkHost.publishCanonicalOversightMetadata([.init(
+                document: document, revisions: .init(workingRevision: revision, savedRevision: revision, dirtyRevision: nil),
+                health: .writable, contexts: []
+            )])
+        }
+        try publish(stashed: false, revision: 100)
+        try publish(stashed: true, revision: 101)
+        try await AsyncTestWait.waitUntil("stash removes the idle child without polling") {
+            observed?.subagentFinished == 0 && observed?.directRunningHelperCount == 0 && observed?.children.isEmpty == true
+        }
+        child.runState = .running
+        try await AsyncTestWait.waitUntil("running writer overrides the stash") { observed?.directRunningHelperCount == 1 }
+        XCTAssertEqual(observed?.children.first?.sessionID, child.activeAgentSessionID)
+        child.runState = .completed
+        try await AsyncTestWait.waitUntil("completed writer returns to the stash") {
+            observed?.directRunningHelperCount == 0 && observed?.subagentFinished == 0
+        }
+        try publish(stashed: false, revision: 102)
+        try await AsyncTestWait.waitUntil("restore returns the idle child without polling") { observed?.subagentFinished == 1 }
+    }
+
+    @MainActor
     func testDetachedCanonicalHostVisibleInCommandCenterCensusAndConversationHost() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
@@ -2451,6 +2503,10 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let sample = try XCTUnwrap(samples.first(where: { $0.candidate.sessionID == sessionID }))
         XCTAssertEqual(sample.candidate.workspaceID, fixture.workspace.id)
         XCTAssertNotNil(sample.status)
+        let cold = AgentSessionLinkCensusObservation(workspaceID: fixture.workspace.id, runtime: host.scope.store)
+        try await cold.refresh(from: XCTUnwrap(host.workspaceActivation))
+        XCTAssertNil(cold.snapshot(for: host.workspaceActivation?.censusWorkspace), "Metadata alone cannot establish active tab membership")
+        try await verifyDetachedChildCensus(sample.candidate, store: host.scope.store, fixture: fixture)
 
         let row = CommandCenterSessionRow(
             sessionID: sessionID,

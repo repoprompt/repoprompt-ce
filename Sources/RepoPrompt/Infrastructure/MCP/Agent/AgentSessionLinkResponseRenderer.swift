@@ -146,14 +146,14 @@ enum AgentSessionLinkResponseRenderer {
         return .object(payload)
     }
 
-    static func snapshotValue(_ state: DomainAgentSessionLinkTargetState) -> Value {
+    static func snapshotValue(_ state: DomainAgentSessionLinkTargetState, includeChildren: Bool = false) -> Value {
         let snapshot = state.snapshot
         return .object([
             "session_id": .string(snapshot.sessionID.uuidString),
             "name": AgentMCPToolHelpers.stringOrNull(snapshot.displayName),
             "provider": AgentMCPToolHelpers.stringOrNull(snapshot.providerDisplayName),
             "status": .string(snapshot.status.rawValue),
-            "board": laneBoardValue(snapshot.board),
+            "board": laneBoardValue(snapshot.board, includeChildren: includeChildren),
             "idle_for_send": .bool(snapshot.idleForSend),
             "idle_since": snapshot.idleSince.map { .string(AgentMCPToolHelpers.timestamp($0)) } ?? .null,
             "waiting_on": snapshot.waitingOn.map { waitingOn in
@@ -176,7 +176,7 @@ enum AgentSessionLinkResponseRenderer {
         ])
     }
 
-    static func laneBoardValue(_ board: DomainAgentSessionLaneBoard) -> Value {
+    static func laneBoardValue(_ board: DomainAgentSessionLaneBoard, includeChildren: Bool = false) -> Value {
         var payload: [String: Value] = ["run_outcome": .string(board.runOutcome.rawValue)]
         if let failureReason = board.failureReason {
             payload["failure_reason"] = .string(failureReason.rawValue)
@@ -185,10 +185,26 @@ enum AgentSessionLinkResponseRenderer {
             payload["send_blockers"] = .array(board.sendBlockers.map(Value.string))
         }
         if board.subagentRunning > 0 || board.subagentFinished > 0 {
-            payload["subagents"] = .object([
+            let total = board.subagentRunning + board.subagentFinished
+            var counts: [String: Value] = [
                 "running": .int(board.subagentRunning),
-                "finished": .int(board.subagentFinished)
-            ])
+                "finished": .int(board.subagentFinished),
+                "total": .int(total)
+            ]
+            if includeChildren {
+                counts["children"] = .array(board.children.map { child in
+                    .object([
+                        "session_id": .string(child.sessionID.uuidString),
+                        "name": AgentMCPToolHelpers.stringOrNull(child.name),
+                        "running": .bool(child.running),
+                        "last_activity_at": .string(AgentMCPToolHelpers.timestamp(child.lastActivityAt))
+                    ])
+                })
+                if total > board.children.count {
+                    counts["children_omitted"] = .int(total - board.children.count)
+                }
+            }
+            payload["subagents"] = .object(counts)
         }
         return .object(payload)
     }
@@ -223,11 +239,12 @@ enum AgentSessionLinkResponseRenderer {
 
     static func targetEntryValue(
         _ state: DomainAgentSessionLinkTargetState,
-        pendingSend projection: AgentSessionLinkPendingSendProjection = .empty
+        pendingSend projection: AgentSessionLinkPendingSendProjection = .empty,
+        includeChildren: Bool = false
     ) -> Value {
         var payload: [String: Value] = [
             "session_id": .string(state.sessionID.uuidString),
-            "snapshot": snapshotValue(state),
+            "snapshot": snapshotValue(state, includeChildren: includeChildren),
             "wait_cursor": .string(state.waitCursor)
         ]
         if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
@@ -287,7 +304,7 @@ enum AgentSessionLinkResponseRenderer {
         managed: Bool = false,
         statusWake: Bool = false
     ) -> Value {
-        guard case var .object(payload) = targetEntryValue(state, pendingSend: projection) else {
+        guard case var .object(payload) = targetEntryValue(state, pendingSend: projection, includeChildren: managed) else {
             return targetEntryValue(state, pendingSend: projection)
         }
         payload["auto_wake_snooze"] = autoWakeSnoozeValue(autoWakeSnooze)

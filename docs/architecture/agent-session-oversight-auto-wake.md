@@ -194,12 +194,17 @@ context-exhaustion hold: future eligible wakes still use their ordinary policy.
 The lane board is derived data in the existing passive observation pipeline, not a fifth owner. The target view model combines its own run outcome, stamped failure reason, send-readiness blockers, and a current child-session census into the observation snapshot; the runtime bridge publishes that snapshot through link authority, and `poll`/`wait` render it. A board change can advance the existing `wait(until: "change")` cursor, but it creates no new status or attention edge for the passive reducer, changes no Auto-wake admission rule, and persists no board state.
 
 Existing managed-link status and attention rows also carry cached `context_used_percent`,
-`context_count_confidence`, `run_outcome`, `has_pending_interaction`, and
-`direct_running_helpers`. Missing context figures/confidence and unavailable child censuses are
+`context_count_confidence`, `run_outcome`, `has_pending_interaction`,
+`direct_helpers` (total direct children) and `direct_running_helpers` (in flight). Missing context figures/confidence and unavailable child censuses are
 rendered as `unknown`, not zero; a known empty census renders zero direct running helpers. A
 workspace-mismatched or unbuilt census is unavailable. These are the accepted observation's cached
 facts, not fresh telemetry, interaction details, a context-change wake, or a compaction/liveness
-notification guarantee. Poll JSON remains unchanged. A census-availability-only publication refreshes
+notification guarantee. For nonempty censuses, the board reports running, finished and total counts.
+Managed polls include up to 50 direct children, idle first by ascending last activity, then running,
+with a count of omitted rows when truncated. Counts and rows exclude idle stashed children before
+truncation. A composed session or a running writer stays visible. Until committed tab membership is
+available, the census is unknown. Independent hosts share a workspace census across presenter changes. Child names, IDs and activity timestamps are cached detail and never advance
+the change cursor. A census-availability-only publication refreshes
 private cached state and its source high-water mark, but does not advance public change sequences,
 notify change waiters, or signal send readiness. Full internal value equality still distinguishes it.
 
