@@ -226,12 +226,12 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             skipSymlinks: true,
             showEmptyFolders: false
         )
-        let loaded = try await store.loadRoot(
+        let loaded = try await loadSettledRoot(
+            store,
             path: path.path,
             kind: .primaryWorkspace,
             fileSystemSettings: nonDefault
         )
-        addTeardownBlock { await store.unloadRoot(id: loaded.id) }
 
         do {
             _ = try await store.loadRoot(path: path.path, kind: .primaryWorkspace, fileSystemSettings: defaults)
@@ -297,11 +297,8 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             skipSymlinks: true,
             showEmptyFolders: false
         )
-        let worktreeRoot = try await store.loadRoot(path: worktreePath.path, kind: .sessionWorktree)
-        let gitDataRoot = try await store.loadRoot(path: gitDataPath.path, kind: .workspaceGitData)
-        addTeardownBlock {
-            await store.unloadRoots(ids: [worktreeRoot.id, gitDataRoot.id])
-        }
+        let worktreeRoot = try await loadSettledRoot(store, path: worktreePath.path, kind: .sessionWorktree, fileSystemSettings: settings)
+        let gitDataRoot = try await loadSettledRoot(store, path: gitDataPath.path, kind: .workspaceGitData, fileSystemSettings: settings)
 
         for existing in [worktreeRoot, gitDataRoot] {
             do {
@@ -346,12 +343,12 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         )
 
         // 1. Loaded root with different kind (and different settings): kind mismatch wins over config mismatch.
-        let loadedWorktree = try await store.loadRoot(
+        let loadedWorktree = try await loadSettledRoot(
+            store,
             path: loadedPath.path,
             kind: .sessionWorktree,
             fileSystemSettings: nonDefault
         )
-        addTeardownBlock { await store.unloadRoot(id: loadedWorktree.id) }
 
         do {
             _ = try await store.loadRoot(
@@ -1415,6 +1412,34 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
         let remaining = await store.rootRefs()
         XCTAssertTrue(remaining.isEmpty)
+    }
+
+    /// Loading delivers the root before the store necessarily retires the flight.
+    /// Only test the already-loaded error once that exact cleanup task has finished.
+    private func loadSettledRoot(
+        _ store: WorkspaceFileContextStore,
+        path: String,
+        kind: WorkspaceRootKind,
+        fileSystemSettings: FileSystemSettingsSnapshot
+    ) async throws -> WorkspaceRootRecord {
+        let cleanups = CodemapLockedValues<Task<Void, Never>>()
+        await store.setRootLoadCleanupTaskDidLaunchHandlerForTesting { cleanups.append($0) }
+        let result: Result<WorkspaceRootRecord, Error>
+        do {
+            let root = try await store.loadRoot(path: path, kind: kind, fileSystemSettings: fileSystemSettings)
+            result = .success(root)
+        } catch {
+            result = .failure(error)
+        }
+        await store.setRootLoadCleanupTaskDidLaunchHandlerForTesting(nil)
+        let tasks = cleanups.values
+        for task in tasks {
+            await task.value
+        }
+        let root = try result.get()
+        addTeardownBlock { await store.unloadRoot(id: root.id) }
+        XCTAssertEqual(tasks.count, 1, "Each fresh root must launch its own cleanup")
+        return root
     }
 
     private func holdRootFlight(
