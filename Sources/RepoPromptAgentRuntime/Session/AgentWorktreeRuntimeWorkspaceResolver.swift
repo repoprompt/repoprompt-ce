@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptVCS
 

@@ -39,7 +39,8 @@ final class CodexComputerUseCompanionToolNameTests: XCTestCase {
         )
         // Bounded wait: a regression in event emission must fail, not hang the suite.
         let stream = controller.events
-        let event = await withTaskGroup(of: CodexNativeSessionController.Event?.self) { group in
+        typealias ControllerEvent = CodexNativeSessionController.Event
+        let event = await withTaskGroup(of: ControllerEvent?.self) { group in
             group.addTask {
                 var iterator = stream.makeAsyncIterator()
                 return await iterator.next()

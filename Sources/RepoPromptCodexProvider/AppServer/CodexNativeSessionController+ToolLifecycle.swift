@@ -1,15 +1,12 @@
 import Foundation
 import OSLog
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-extension CodexNativeSessionController {
+package extension CodexNativeSessionController {
     func emit(_ event: Event) async {
-        Self.logCodexDebug("[CodexNativeController] emit \(Self.debugEventSummary(event))")
+        logCodexDebug("[CodexNativeController] emit \(Self.debugEventSummary(event))")
         #if DEBUG
             writeRawEventLogRecord(
                 kind: "event.emit",
@@ -87,12 +84,12 @@ extension CodexNativeSessionController {
         switch toolEvent {
         case let .call(name, invocationID, argsJSON, dedupKey):
             let emitted = markToolEventEmitted(key: "call:\(dedupKey)")
-            Self.logCodexDebug("[CodexNativeController] toolCall method=\(method) tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) args=\(Self.debugPreview(argsJSON))")
+            logCodexDebug("[CodexNativeController] toolCall method=\(method) tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) args=\(Self.debugPreview(argsJSON))")
             guard emitted else { return }
             await emit(.toolCall(name: name, invocationID: invocationID, argsJSON: argsJSON, mcpIdentity: mcpIdentity))
         case let .result(name, invocationID, argsJSON, resultJSON, isError, dedupKey):
             let emitted = markToolEventEmitted(key: "result:\(dedupKey)")
-            Self.logCodexDebug("[CodexNativeController] toolResult method=\(method) tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) isError=\(isError.map(String.init(describing:)) ?? "nil") result=\(Self.debugPreview(resultJSON))")
+            logCodexDebug("[CodexNativeController] toolResult method=\(method) tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) isError=\(isError.map(String.init(describing:)) ?? "nil") result=\(Self.debugPreview(resultJSON))")
             guard emitted else { return }
             await emit(.toolResult(
                 name: name,
@@ -110,7 +107,7 @@ extension CodexNativeSessionController {
                    isError: isError
                )
             {
-                Self.logCodexDebug("[CodexNativeController] derivedRunningUpdate source=toolResult tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") processID=\(runningUpdate.processID ?? "nil") outputChars=\(runningUpdate.appendedOutput?.count ?? 0)")
+                logCodexDebug("[CodexNativeController] derivedRunningUpdate source=toolResult tool=\(name) invocationID=\(invocationID?.uuidString ?? "nil") processID=\(runningUpdate.processID ?? "nil") outputChars=\(runningUpdate.appendedOutput?.count ?? 0)")
                 await emit(.commandExecutionRunning(runningUpdate))
             }
         }

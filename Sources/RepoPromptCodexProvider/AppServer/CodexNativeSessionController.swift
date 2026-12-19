@@ -1,24 +1,20 @@
 import Foundation
 import OSLog
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-final class CodexNativeSessionController {
+package final class CodexNativeSessionController {
     struct InboundStreamTaskRecord {
         let token: UUID
         let transportGeneration: UInt64
         let task: Task<Void, Never>
     }
 
-    let perfRecorder: any AgentModePerfRecording
+    package let perfRecorder: any CodexSessionPerfRecording
 
     #if DEBUG
-        func debugRecordLifecyclePhaseForTesting() async {
+        package func debugRecordLifecyclePhaseForTesting() async {
             await recordLifecyclePhase(
                 .runtimeResolution,
                 outcome: .succeeded,
@@ -33,21 +29,25 @@ final class CodexNativeSessionController {
         category: "CodexNativeSessionController"
     )
 
-    static func logCodexDebug(_ message: @autoclosure () -> String) {
+    static func logCodexDebug(if enabled: Bool, _ message: @autoclosure () -> String) {
         #if DEBUG
-            guard UserDefaults.standard.bool(forKey: "enableCodexDebugLogging") else { return }
+            guard enabled else { return }
             print(message())
         #endif
     }
 
+    func logCodexDebug(_ message: @autoclosure () -> String) {
+        Self.logCodexDebug(if: options.host.isDebugLoggingEnabled, message())
+    }
+
     #if DEBUG
-        static func lifecycleOutcome(for error: Error) -> AgentPerfCodexLifecycleOutcome {
+        static func lifecycleOutcome(for error: Error) -> CodexSessionPerfLifecycleOutcome {
             error is CancellationError ? .cancelled : .failed
         }
 
         func recordLifecyclePhase(
-            _ phase: AgentPerfCodexLifecyclePhase,
-            outcome: AgentPerfCodexLifecycleOutcome,
+            _ phase: CodexSessionPerfLifecyclePhase,
+            outcome: CodexSessionPerfLifecycleOutcome,
             startMS: Double?,
             includeTransportGeneration: Bool
         ) async {
@@ -72,7 +72,7 @@ final class CodexNativeSessionController {
     static let maxPendingTurnFailures = 64
     static let hookTrustWriteMutex = AsyncMutex()
     static let maxHookTrustWriteSettlementDeadline: TimeInterval = 30
-    static let computerUseMCPServerName = MCPIntegrationHelper.computerUseMCPServerName
+    package static let computerUseMCPServerName = RepoPromptToolNameResolver.computerUseMCPServerName
     // Controller-scoped: never follows a live settings toggle while requests are outstanding.
     var computerUseRequiresUserReview = false
     var computerUseAutoApprovalRevoked = false
@@ -110,24 +110,24 @@ final class CodexNativeSessionController {
         "deprecation_notice",
         "server_request/resolved"
     ]
-    static let rawEventLogFilePathKey = "codexRawEventLogFilePath"
-    static let lastRawEventLogFilePathKey = "codexLastRawEventLogFilePath"
+    package static let rawEventLogFilePathKey = "codexRawEventLogFilePath"
+    package static let lastRawEventLogFilePathKey = "codexLastRawEventLogFilePath"
     static let rawEventTimestampFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
 
-    let client: CodexAppServerClient
-    let runID: UUID
-    let tabID: UUID
-    let windowID: Int
+    package let client: CodexAppServerClient
+    package let runID: UUID
+    package let tabID: UUID
+    package let windowID: Int
     /// Launch/execution directory pair; kept whole so the two roles cannot
     /// drift apart through partial initialization or copying.
-    let workspacePaths: CodexRuntimeWorkspacePaths
-    let options: Options
-    let clientShutdownBehavior: ClientShutdownBehavior
-    let expectedMCPClientName: String?
+    package let workspacePaths: CodexRuntimeWorkspacePaths
+    package let options: Options
+    package let clientShutdownBehavior: ClientShutdownBehavior
+    package let expectedMCPClientName: String?
     let requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])?
     let serverRequestResponseExecutor: (@Sendable (CodexServerRequestReceipt, [String: Any]) async throws -> Void)?
     let hookTrustFaultInjection: HookTrustFaultInjection
@@ -142,39 +142,52 @@ final class CodexNativeSessionController {
     var threadBindingContext: ThreadBindingContext?
     // Captured from the client's authoritative launch resolution, never independently resolved.
     var usesBoundedThreadSnapshots = false
-    static let snapshotTurnLimit = 32
+    package static let snapshotTurnLimit = 32
 
-    static func supportsBoundedThreadSnapshots(_ version: CodexRuntimeAuthority.Version) -> Bool {
-        version >= CodexRuntimeAuthority.Version(major: 0, minor: 164, patch: 0)
+    package static func supportsBoundedThreadSnapshots(_ version: CodexProviderRuntime.Version) -> Bool {
+        version >= CodexProviderRuntime.Version(major: 0, minor: 164, patch: 0)
     }
 
     /// Oldest runtime validated to start threads on Codex's own model instructions. This is a
     /// behavioral floor, not a wire requirement: `developerInstructions` and `baseInstructions`
     /// predate it and are enforced by the app-server schema gate. Newer runtimes stay eligible so a
     /// routine Codex bump cannot silently revert new threads to RepoPrompt's replacement base.
-    static let nativeModelInstructionsMinimumVersion = CodexRuntimeAuthority.Version(major: 0, minor: 170, patch: 0)
+    package static let nativeModelInstructionsMinimumVersion = CodexProviderRuntime.Version(major: 0, minor: 170, patch: 0)
 
-    static func supportsNativeModelInstructions(_ version: CodexRuntimeAuthority.Version) -> Bool {
+    package static func supportsNativeModelInstructions(_ version: CodexProviderRuntime.Version) -> Bool {
         version >= nativeModelInstructionsMinimumVersion
     }
 
     /// Codex uses a provided `developerInstructions` value instead of the configured
     /// `developer_instructions`, so RepoPrompt appends the configured value to its note.
-    static func composeDeveloperInstructions(note: String, configured: String?) -> String {
+    package static func composeDeveloperInstructions(note: String, configured: String?) -> String {
         guard let configured = configured?.trimmingCharacters(in: .whitespacesAndNewlines),
               !configured.isEmpty
         else { return note }
         return note + "\n\n" + configured
     }
 
-    static func configuredDeveloperInstructions(fromConfigRead result: [String: Any]) -> String? {
+    package static func configuredDeveloperInstructions(fromConfigRead result: [String: Any]) -> String? {
         (result["config"] as? [String: Any])?["developer_instructions"] as? String
     }
 
-    struct ThreadInstructionResolution: Equatable {
-        let mode: CodexThreadInstructionMode?
+    /// Coalesces whitespace and falls back to "Agent Session" when empty.
+    package static func validatedThreadName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let collapsed = trimmed
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return collapsed.isEmpty ? "Agent Session" : collapsed
+    }
+
+    package struct ThreadInstructionResolution: Equatable {
+        package let mode: CodexThreadInstructionMode?
         /// RepoPrompt's note for this bind, before configured developer instructions are appended.
-        let developerInstructions: String?
+        package let developerInstructions: String?
+
+        package init(mode: CodexThreadInstructionMode?, developerInstructions: String?) {
+            self.mode = mode
+            self.developerInstructions = developerInstructions
+        }
     }
 
     /// Decides one bind's instruction mode and developer note.
@@ -184,11 +197,11 @@ final class CodexNativeSessionController {
     /// app-server never rebases a resumed thread; the coordinator offers the note from that mode.
     /// Conversations saved before modes were recorded keep #1833's bundled-runtime condition, with
     /// the floor instead of its exact pin, so external legacy threads do not gain a duplicate note.
-    static func resolveThreadInstructions(
+    package static func resolveThreadInstructions(
         existing: SessionRef?,
         offeredDeveloperInstructions: String?,
         isBundledRuntime: Bool,
-        runtimeVersion: CodexRuntimeAuthority.Version
+        runtimeVersion: CodexProviderRuntime.Version
     ) -> ThreadInstructionResolution {
         guard let existing else {
             let usesNativeBase = offeredDeveloperInstructions != nil && supportsNativeModelInstructions(runtimeVersion)
@@ -211,7 +224,7 @@ final class CodexNativeSessionController {
         return ThreadInstructionResolution(mode: mode, developerInstructions: offeredDeveloperInstructions)
     }
 
-    static var snapshotTurnPageParams: [String: Any] {
+    package static var snapshotTurnPageParams: [String: Any] {
         ["limit": snapshotTurnLimit, "sortDirection": "desc", "itemsView": "notLoaded"]
     }
 
@@ -238,17 +251,17 @@ final class CodexNativeSessionController {
     /// Used to suppress late output deltas that arrive after completion.
     var terminalFileChangeItemIDs: Set<String> = []
     var commandExecutionMirrorStateByItemID: [String: CommandExecutionMirrorState] = [:]
-    var appServerRequestValueStyle: CodexAgentToolPreferences.AppServerRequestValueStyle = .configStyle
+    var appServerRequestValueStyle: CodexAppServerRequestValueStyle = .configStyle
 
-    var hasActiveThread: Bool {
+    package var hasActiveThread: Bool {
         threadID?.isEmpty == false
     }
 
-    func routingProcessID() async -> pid_t? {
+    package func routingProcessID() async -> pid_t? {
         await client.activeExpectedAgentPID(for: runID)
     }
 
-    var currentSessionReference: SessionRef? {
+    package var currentSessionReference: SessionRef? {
         guard var reference = activeSessionReference else { return nil }
         reference.instructionMode = threadBindingContext?.instructionMode
         return reference
@@ -277,12 +290,14 @@ final class CodexNativeSessionController {
     var lifecycleState: LifecycleState = .fresh
     /// Protected by `eventsContinuationLock`. All retirement callers join this one teardown.
     var shutdownTask: Task<Void, Never>?
-    /// Protected by the same lock. Replacement cleanup is exact-origin and joined by shutdown.
-    var routingCleanupReceipt: MCPRunRoutingCleanupReceipt?
-    var routingCleanupTail: Task<Void, Never>?
+
+    /// Must be called inside `withEventsStateLock`.
+    package var isAcceptingRoutingCleanupUnsafe: Bool {
+        shutdownTask == nil && lifecycleState != .shuttingDown && lifecycleState != .terminated
+    }
 
     #if DEBUG
-        enum ShutdownPhase: Equatable {
+        package enum ShutdownPhase: Equatable {
             case joined(isOwner: Bool)
             case waitingForEventDrain
             case eventStateCleared
@@ -290,7 +305,7 @@ final class CodexNativeSessionController {
         }
 
         /// Configure before starting controller work; observations never run under the state lock.
-        var test_shutdownObserver: (@Sendable (ShutdownPhase) -> Void)?
+        package var test_shutdownObserver: (@Sendable (ShutdownPhase) -> Void)?
     #endif
     /// One-shot flag preventing double-emission of transport-closed events when both
     /// notification and serverRequest streams end. Protected by `eventsContinuationLock`.
@@ -301,16 +316,16 @@ final class CodexNativeSessionController {
     var bufferedInbound: [BufferedInbound] = []
     let maxBufferedInbound = 128
 
-    var events: AsyncStream<Event> {
+    package var events: AsyncStream<Event> {
         eventsStream
     }
 
-    func ensureEventsStreamReady() {
+    package func ensureEventsStreamReady() {
         guard currentEventsContinuation() == nil else { return }
         _ = events
     }
 
-    func pendingTurnFailure(turnID: String?) async -> TurnFailure? {
+    package func pendingTurnFailure(turnID: String?) async -> TurnFailure? {
         try? await eventHandlingMutex.withLock {
             guard let scope = pendingTurnFailureScope(preferredTurnID: turnID) else {
                 return nil
@@ -319,7 +334,7 @@ final class CodexNativeSessionController {
         }
     }
 
-    func acknowledgePendingTurnFailure(
+    package func acknowledgePendingTurnFailure(
         turnID: String?,
         failure: TurnFailure
     ) async {
@@ -334,8 +349,8 @@ final class CodexNativeSessionController {
     }
 
     static func alternateAppServerRequestValueStyle(
-        for style: CodexAgentToolPreferences.AppServerRequestValueStyle
-    ) -> CodexAgentToolPreferences.AppServerRequestValueStyle {
+        for style: CodexAppServerRequestValueStyle
+    ) -> CodexAppServerRequestValueStyle {
         switch style {
         case .configStyle:
             .camelCase
@@ -370,7 +385,7 @@ final class CodexNativeSessionController {
         useDefaultTimeout: Bool = true,
         isolation _: isolated (any Actor)? = #isolation,
         prepareRetry: (inout [String: Any]) throws -> Void = { _ in },
-        paramsBuilder: (CodexAgentToolPreferences.AppServerRequestValueStyle) -> [String: Any]
+        paramsBuilder: (CodexAppServerRequestValueStyle) -> [String: Any]
     ) async throws -> [String: Any] {
         let attemptedStyle = appServerRequestValueStyle
         do {
@@ -387,7 +402,7 @@ final class CodexNativeSessionController {
                 throw error
             }
             let fallbackStyle = Self.alternateAppServerRequestValueStyle(for: attemptedStyle)
-            Self.logCodexDebug(
+            logCodexDebug(
                 "[CodexNativeController] retrying \(method) with alternate request value style=\(String(describing: fallbackStyle)) after error=\(error.localizedDescription)"
             )
             var params = paramsBuilder(fallbackStyle)
@@ -611,7 +626,7 @@ final class CodexNativeSessionController {
             throw CodexAppServerClient.ClientError.invalidResponse
         }
 
-        let skillExtraRoots = options.skillExtraRootsProvider().map(\.standardizedFileURL.path)
+        let skillExtraRoots = options.host.skillExtraRoots().map(\.standardizedFileURL.path)
         if !skillExtraRoots.isEmpty {
             _ = try await performRequest(
                 method: "skills/extraRoots/set",
@@ -621,10 +636,8 @@ final class CodexNativeSessionController {
         }
 
         if binding.existing != nil {
-            let desiredMemoryMode: ThreadMemoryMode? = await MainActor.run {
-                guard let memoriesEnabledProvider = options.memoriesEnabledProvider else { return nil }
-                return memoriesEnabledProvider() ? .enabled : .disabled
-            }
+            let policy = await options.host.resolveFeaturePolicy()
+            let desiredMemoryMode: ThreadMemoryMode? = policy.memoriesEnabled.map { $0 ? .enabled : .disabled }
             if let desiredMemoryMode {
                 try await setThreadMemoryMode(
                     desiredMemoryMode,
@@ -763,7 +776,7 @@ final class CodexNativeSessionController {
         succeeded = true
     }
 
-    func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
+    package func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
         let service = hookTrustService()
         #if DEBUG
             let lockWaitStartMS = perfRecorder.timestampMSIfEnabled()
@@ -788,7 +801,7 @@ final class CodexNativeSessionController {
         }
     }
 
-    func trustHooksForCurrentWorkspace(
+    package func trustHooksForCurrentWorkspace(
         expectedCandidates: [CodexHookTrustCandidate],
         expectedInventoryFingerprint: String
     ) async throws -> CodexHookInventory {
@@ -829,7 +842,7 @@ final class CodexNativeSessionController {
         }
     }
 
-    func cleanupConversation(
+    package func cleanupConversation(
         _ handle: ProviderConversationCleanupHandle,
         action: ProviderConversationCleanupAction
     ) async -> ProviderConversationCleanupOutcome {
@@ -843,32 +856,32 @@ final class CodexNativeSessionController {
         return await cleanup.cleanup(handle, action: action)
     }
 
-    init(
+    package init(
         client: CodexAppServerClient,
         runID: UUID,
         tabID: UUID,
         windowID: Int,
         workspacePaths: CodexRuntimeWorkspacePaths,
-        options: Options? = nil,
+        options: Options,
         clientShutdownBehavior: ClientShutdownBehavior = .none,
         expectedMCPClientName: String? = nil,
         requestExecutor: (@Sendable (String, [String: Any]?, TimeInterval?) async throws -> [String: Any])? = nil,
         serverRequestResponseExecutor: (@Sendable (CodexServerRequestReceipt, [String: Any]) async throws -> Void)? = nil,
         hookTrustFaultInjection: HookTrustFaultInjection = .init(),
-        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+        codexPerfRecorder: any CodexSessionPerfRecording = NoopCodexSessionPerfRecorder()
     ) {
         self.client = client
         self.runID = runID
         self.tabID = tabID
         self.windowID = windowID
         self.workspacePaths = workspacePaths
-        self.options = options ?? Self.Options.agentModeDefault()
+        self.options = options
         self.clientShutdownBehavior = clientShutdownBehavior
         self.expectedMCPClientName = expectedMCPClientName
         self.requestExecutor = requestExecutor
         self.serverRequestResponseExecutor = serverRequestResponseExecutor
         self.hookTrustFaultInjection = hookTrustFaultInjection
-        self.perfRecorder = perfRecorder
+        perfRecorder = codexPerfRecorder
         rawEventFileLoggingEnabled = Self.isRawEventFileLoggingEnabled()
         rawEventLogFileURL = nil
         rawEventLogFileThreadID = nil
@@ -906,7 +919,7 @@ final class CodexNativeSessionController {
         }
     }
 
-    func withEventsStateLock<T>(_ body: () -> T) -> T {
+    package func withEventsStateLock<T>(_ body: () -> T) -> T {
         eventsContinuationLock.lock()
         defer { eventsContinuationLock.unlock() }
         return body()
@@ -1021,14 +1034,14 @@ final class CodexNativeSessionController {
 
     static func makeRawEventLogFileURL(
         executionDirectory: String?,
-        threadID: String
+        threadID: String,
+        overridePath: String?,
+        temporaryRootURL: URL
     ) -> URL? {
-        let defaults = UserDefaults.standard
-        let overridePath = defaults.string(forKey: rawEventLogFilePathKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedOverridePath = overridePath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseDirectory: URL = {
-            if let overridePath, !overridePath.isEmpty {
-                let expanded = NSString(string: overridePath).expandingTildeInPath
+            if let trimmedOverridePath, !trimmedOverridePath.isEmpty {
+                let expanded = NSString(string: trimmedOverridePath).expandingTildeInPath
                 return URL(fileURLWithPath: expanded, isDirectory: true)
             }
             if let executionDirectory = executionDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1037,7 +1050,7 @@ final class CodexNativeSessionController {
                 return URL(fileURLWithPath: executionDirectory, isDirectory: true)
                     .appendingPathComponent(".codexlogs", isDirectory: true)
             }
-            return MCPFilesystemConstants.identity.temporaryRootURL()
+            return temporaryRootURL
                 .appendingPathComponent(".codexlogs", isDirectory: true)
         }()
         do {
@@ -1062,15 +1075,17 @@ final class CodexNativeSessionController {
         }
         guard let fileURL = Self.makeRawEventLogFileURL(
             executionDirectory: workspacePaths.executionDirectory,
-            threadID: threadIdentifier
+            threadID: threadIdentifier,
+            overridePath: options.host.rawEventLogFilePathOverride,
+            temporaryRootURL: options.host.temporaryRootURL()
         ) else {
             return
         }
         rawEventLogFileURL = fileURL
         rawEventLogFileThreadID = threadIdentifier
         hasWrittenRawEventLogHeader = false
-        UserDefaults.standard.set(fileURL.path, forKey: Self.lastRawEventLogFilePathKey)
-        Self.logCodexDebug("[CodexNativeController] raw-event-log path=\(fileURL.path)")
+        options.host.recordLastRawEventLogPath(fileURL.path)
+        logCodexDebug("[CodexNativeController] raw-event-log path=\(fileURL.path)")
     }
 
     func appendRawEventLogRecord(_ record: [String: Any]) {

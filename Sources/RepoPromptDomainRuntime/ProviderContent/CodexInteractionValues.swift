@@ -196,6 +196,15 @@ package struct AgentPermissionsRequest: Identifiable, Hashable {
         self.details = details
     }
 
+    package var permissionsObject: [String: Any] {
+        guard let data = permissionsJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return [:]
+        }
+        return object
+    }
+
     package static func stableID(
         receipt: CodexServerRequestReceipt,
         method: String,

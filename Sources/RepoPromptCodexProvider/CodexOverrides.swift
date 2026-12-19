@@ -1,6 +1,8 @@
 import Foundation
 
 package enum CodexOverrides {
+    package static let desiredToolOutputTokenLimit = 25000
+
     private static let forcedDisabledConfig: [String: Bool] = [
         "features.apps": false,
         "features.memories": false,

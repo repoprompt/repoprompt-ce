@@ -1,13 +1,10 @@
 import Foundation
 import OSLog
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-extension CodexNativeSessionController {
+package extension CodexNativeSessionController {
     func ensureInboundStreamsStarted() async {
         try? await ensureInboundStreamsStartedForRecovery()
     }
@@ -112,7 +109,7 @@ extension CodexNativeSessionController {
         await startGate.open()
     }
 
-    func currentInboundStreamTask(kind: InboundStreamKind) -> InboundStreamTaskRecord? {
+    internal func currentInboundStreamTask(kind: InboundStreamKind) -> InboundStreamTaskRecord? {
         inboundStreamTaskLock.lock()
         defer { inboundStreamTaskLock.unlock() }
         switch kind {
@@ -155,7 +152,7 @@ extension CodexNativeSessionController {
         retired?.task.cancel()
     }
 
-    func installInboundStreamTask(
+    internal func installInboundStreamTask(
         _ record: InboundStreamTaskRecord,
         kind: InboundStreamKind
     ) {
@@ -243,7 +240,7 @@ extension CodexNativeSessionController {
     func appendBufferedInbound(_ inbound: BufferedInbound) {
         if bufferedInbound.count >= maxBufferedInbound {
             bufferedInbound.removeFirst()
-            Self.logCodexDebug("[CodexNativeController] dropping oldest pre-bind inbound event due to buffer cap")
+            logCodexDebug("[CodexNativeController] dropping oldest pre-bind inbound event due to buffer cap")
         }
         bufferedInbound.append(inbound)
     }
@@ -268,14 +265,14 @@ extension CodexNativeSessionController {
         }
         if shouldSuppressHookTrustStreamEnd(transportGeneration: transportGeneration) {
             let generationDescription = transportGeneration.map(String.init) ?? "unknown"
-            Self.logCodexDebug(
+            logCodexDebug(
                 "[CodexNativeController] suppressing planned hook-trust transport retirement "
                     + "source=\(source) generation=\(generationDescription)"
             )
             return
         }
         guard stillOwnsSlot else {
-            Self.logCodexDebug(
+            logCodexDebug(
                 "[CodexNativeController] ignoring superseded inbound stream ending "
                     + "source=\(source)"
             )
@@ -376,7 +373,7 @@ extension CodexNativeSessionController {
         }
         guard shouldHandle else { return }
 
-        Self.logCodexDebug("[CodexNativeController] transport stream ended source=\(source), emitting error + finishing events")
+        logCodexDebug("[CodexNativeController] transport stream ended source=\(source), emitting error + finishing events")
         if let scope = pendingTurnFailureScope(),
            let failure = takePendingTurnFailure(for: scope)
         {
@@ -504,7 +501,7 @@ extension CodexNativeSessionController {
             let notifiedThreadID = Self.notificationThreadID(from: params)
             let threadMatches = notifiedThreadID == nil || notifiedThreadID == threadID
             if notifiedThreadID == nil {
-                Self.logCodexDebug(
+                logCodexDebug(
                     "[CodexNativeController] turn/item notification missing thread identifier method=\(notification.method)"
                 )
             }
@@ -518,7 +515,8 @@ extension CodexNativeSessionController {
             params: params,
             activeThreadID: threadID,
             currentTurnID: routingCurrentTurnID,
-            activeTurnIDs: activeTurnIDs
+            activeTurnIDs: activeTurnIDs,
+            debugLoggingEnabled: options.host.isDebugLoggingEnabled
         ) {
             #if DEBUG
                 writeRawEventLogRecord(kind: "notification.dropped", method: notification.method, payload: params)
@@ -637,7 +635,7 @@ extension CodexNativeSessionController {
                 nil
             }
             if acceptedCompletion, status != .failed, cachedFailure != nil {
-                Self.logCodexDebug(
+                logCodexDebug(
                     "[CodexNativeController] discarding contradictory cached error turnID=\(resolvedTurnID ?? "nil") status=\(status)"
                 )
             }
@@ -664,7 +662,7 @@ extension CodexNativeSessionController {
                     failure: selectedFailure
                 ))
             } else {
-                Self.logCodexDebug(
+                logCodexDebug(
                     "[CodexNativeController] ignoring turnCompleted for non-active turnID=\(turnID ?? "nil") currentTurnID=\(routingCurrentTurnID ?? "nil") activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ","))"
                 )
             }
@@ -875,7 +873,7 @@ extension CodexNativeSessionController {
                case let .result(name, invocationID, argsJSON, resultJSON, isError, dedupKey) = patchUpdate
             {
                 let emitted = markToolEventEmitted(key: "result:\(dedupKey)")
-                Self.logCodexDebug("[CodexNativeController] fileChangeOutputDelta invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) result=\(Self.debugPreview(resultJSON))")
+                logCodexDebug("[CodexNativeController] fileChangeOutputDelta invocationID=\(invocationID?.uuidString ?? "nil") emitted=\(emitted) result=\(Self.debugPreview(resultJSON))")
                 guard emitted else {
                     await emitUnrepresentedActivity(method: notification.method, params: params)
                     break
@@ -899,7 +897,7 @@ extension CodexNativeSessionController {
                     break
                 }
                 let emitted = markToolEventEmitted(key: "call:\(beginEvent.dedupKey)")
-                Self.logCodexDebug("[CodexNativeController] execCommandBegin callID=\(beginEvent.dedupKey) invocationID=\(beginEvent.invocationID?.uuidString ?? "nil") processID=\(beginEvent.processID ?? "nil") emitted=\(emitted)")
+                logCodexDebug("[CodexNativeController] execCommandBegin callID=\(beginEvent.dedupKey) invocationID=\(beginEvent.invocationID?.uuidString ?? "nil") processID=\(beginEvent.processID ?? "nil") emitted=\(emitted)")
                 if emitted {
                     await emit(.toolCall(name: "bash", invocationID: beginEvent.invocationID, argsJSON: beginEvent.argsJSON))
                 }
@@ -917,7 +915,7 @@ extension CodexNativeSessionController {
                 break
             }
             if let update = parseExecCommandOutputDeltaUpdate(params: params) {
-                Self.logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
+                logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
                 await emit(.commandExecutionRunning(update))
             }
         case "codex/event/exec_command_end":
@@ -929,7 +927,7 @@ extension CodexNativeSessionController {
                     break
                 }
                 let emitted = markToolEventEmitted(key: "result:\(completion.dedupKey)")
-                Self.logCodexDebug("[CodexNativeController] execCommandEnd callID=\(completion.dedupKey) invocationID=\(completion.invocationID?.uuidString ?? "nil") processID=\(completion.processID ?? "nil") emitted=\(emitted)")
+                logCodexDebug("[CodexNativeController] execCommandEnd callID=\(completion.dedupKey) invocationID=\(completion.invocationID?.uuidString ?? "nil") processID=\(completion.processID ?? "nil") emitted=\(emitted)")
                 guard emitted else { break }
                 await emit(.toolResult(
                     name: "bash",
@@ -949,7 +947,7 @@ extension CodexNativeSessionController {
                 params: params,
                 outputKeys: ["delta"]
             ) {
-                Self.logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
+                logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
                 await emit(.commandExecutionRunning(update))
             } else {
                 await emitUnrepresentedActivity(method: notification.method, params: params)
@@ -968,7 +966,7 @@ extension CodexNativeSessionController {
                 params: params,
                 outputKeys: []
             ) {
-                Self.logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
+                logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
                 await emit(.commandExecutionRunning(update))
             }
         case "codex/event/terminal_interaction":
@@ -980,7 +978,7 @@ extension CodexNativeSessionController {
                 params: params,
                 outputKeys: ["output", "delta", "text", "message", "content", "stdout", "stderr"]
             ) {
-                Self.logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
+                logCodexDebug("[CodexNativeController] runningUpdate method=\(notification.method) invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
                 await emit(.commandExecutionRunning(update))
             }
         case "codex/event/mcp_tool_call_begin", "codex/event/mcp_tool_call_end":
@@ -1045,7 +1043,7 @@ extension CodexNativeSessionController {
                     turnID: errorNotification.turnID
                 ) {
                     guard isActiveTurnScope(scope) else {
-                        Self.logCodexDebug(
+                        logCodexDebug(
                             "[CodexNativeController] ignoring stale scoped error threadID=\(scope.threadID) turnID=\(scope.turnID)"
                         )
                         break
@@ -1443,7 +1441,8 @@ extension CodexNativeSessionController {
         params: [String: Any],
         activeThreadID: String,
         currentTurnID: String?,
-        activeTurnIDs: Set<String>
+        activeTurnIDs: Set<String>,
+        debugLoggingEnabled: Bool = false
     ) -> Bool {
         let isTurnOrItemScoped = isTurnOrItemScopedNotificationMethod(method)
         let isTurnLifecycleMethod = isTurnLifecycleNotificationMethod(method)
@@ -1452,7 +1451,7 @@ extension CodexNativeSessionController {
             && hasStrongStreamingItemCorrelation(method: method, params: params)
         let notifiedThreadID = notificationThreadID(from: params)
         if let notifiedThreadID, notifiedThreadID != activeThreadID {
-            logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=thread-mismatch activeThreadID=\(activeThreadID) notifiedThreadID=\(notifiedThreadID)")
+            Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=thread-mismatch activeThreadID=\(activeThreadID) notifiedThreadID=\(notifiedThreadID)")
             return true
         }
         if isTurnOrItemScoped, isTurnLifecycleMethod {
@@ -1467,12 +1466,12 @@ extension CodexNativeSessionController {
             if !activeTurnIDs.isEmpty {
                 if !activeTurnIDs.contains(notifiedTurnID) {
                     if hasStrongStreamingCorrelation {
-                        logCodexDebug("[CodexNativeController] allowNotification method=\(method) reason=turn-not-active-streaming-item activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ",")) notifiedTurnID=\(notifiedTurnID)")
+                        Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] allowNotification method=\(method) reason=turn-not-active-streaming-item activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ",")) notifiedTurnID=\(notifiedTurnID)")
                     } else if isStreamingItemRelated {
-                        logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=turn-not-active-streaming-item-weak-correlation activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ",")) notifiedTurnID=\(notifiedTurnID)")
+                        Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=turn-not-active-streaming-item-weak-correlation activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ",")) notifiedTurnID=\(notifiedTurnID)")
                         return true
                     } else {
-                        logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=turn-not-active activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ",")) notifiedTurnID=\(notifiedTurnID)")
+                        Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=turn-not-active activeTurnIDs=\(Array(activeTurnIDs).joined(separator: ",")) notifiedTurnID=\(notifiedTurnID)")
                         return true
                     }
                 }
@@ -1480,12 +1479,12 @@ extension CodexNativeSessionController {
                       notifiedTurnID != currentTurnID
             {
                 if hasStrongStreamingCorrelation {
-                    logCodexDebug("[CodexNativeController] allowNotification method=\(method) reason=turn-mismatch-streaming-item activeTurnID=\(currentTurnID) notifiedTurnID=\(notifiedTurnID)")
+                    Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] allowNotification method=\(method) reason=turn-mismatch-streaming-item activeTurnID=\(currentTurnID) notifiedTurnID=\(notifiedTurnID)")
                 } else if isStreamingItemRelated {
-                    logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=turn-mismatch-streaming-item-weak-correlation activeTurnID=\(currentTurnID) notifiedTurnID=\(notifiedTurnID)")
+                    Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=turn-mismatch-streaming-item-weak-correlation activeTurnID=\(currentTurnID) notifiedTurnID=\(notifiedTurnID)")
                     return true
                 } else {
-                    logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=turn-mismatch activeTurnID=\(currentTurnID) notifiedTurnID=\(notifiedTurnID)")
+                    Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=turn-mismatch activeTurnID=\(currentTurnID) notifiedTurnID=\(notifiedTurnID)")
                     return true
                 }
             }
@@ -1498,12 +1497,12 @@ extension CodexNativeSessionController {
            isTurnOrItemScoped
         {
             if hasStrongStreamingCorrelation {
-                logCodexDebug("[CodexNativeController] allowNotification method=\(method) reason=unscoped-streaming-item-without-active-turn activeThreadID=\(activeThreadID)")
+                Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] allowNotification method=\(method) reason=unscoped-streaming-item-without-active-turn activeThreadID=\(activeThreadID)")
             } else if isStreamingItemRelated {
-                logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=unscoped-streaming-item-weak-correlation activeThreadID=\(activeThreadID)")
+                Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=unscoped-streaming-item-weak-correlation activeThreadID=\(activeThreadID)")
                 return true
             } else {
-                logCodexDebug("[CodexNativeController] dropNotification method=\(method) reason=unscoped-without-active-turn activeThreadID=\(activeThreadID)")
+                Self.logCodexDebug(if: debugLoggingEnabled, "[CodexNativeController] dropNotification method=\(method) reason=unscoped-without-active-turn activeThreadID=\(activeThreadID)")
                 return true
             }
         }

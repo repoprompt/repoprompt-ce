@@ -1,14 +1,10 @@
 import Foundation
 import OSLog
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptInstrumentation
-import RepoPromptWorkspaceContext
 
-extension CodexNativeSessionController {
+package extension CodexNativeSessionController {
     static func usesRawCanonicalLiveEventFamily(typeRaw: String) -> Bool {
         typeRaw.contains("mcptoolcall")
             || typeRaw.contains("mcp_tool_call")
@@ -27,9 +23,9 @@ extension CodexNativeSessionController {
     }
 
     func isRepoPromptToolCandidate(_ candidate: [String: Any], toolName: String) -> Bool {
-        let repoPromptServer = MCPIntegrationHelper.repoPromptMCPServerName.lowercased()
+        let repoPromptServer = RepoPromptToolNameResolver.repoPromptMCPServerName.lowercased()
         let mcpPrefix = "mcp__\(repoPromptServer)__"
-        if MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(toolName) {
+        if RepoPromptToolNameResolver.isRepoPromptToolNameWithServerPrefix(toolName) {
             return true
         }
 
@@ -49,7 +45,7 @@ extension CodexNativeSessionController {
                 || key == "mcpServer" || key == "mcp_server" || key == "mcpServerName" || key == "mcp_server_name"
                 || key == "toolNamespace" || key == "tool_namespace" || key == "provider" || key == "namespace" || key == "origin"
             {
-                if MCPIntegrationHelper.isRepoPromptServerIdentifier(lowered) {
+                if RepoPromptToolNameResolver.isRepoPromptServerIdentifier(lowered) {
                     return true
                 }
             }
@@ -87,12 +83,12 @@ extension CodexNativeSessionController {
         if !raw.isEmpty, attestedServers == [Self.computerUseMCPServerName] {
             // Already-qualified names carry their own provenance.
             if lowered.hasPrefix("mcp__") { return raw }
-            return "mcp__\(MCPIntegrationHelper.computerUseMCPServerName)__\(raw)"
+            return "mcp__\(RepoPromptToolNameResolver.computerUseMCPServerName)__\(raw)"
         }
         // Anything short of an exact companion attestation — foreign, conflicting, or
         // absent — carrying a companion-looking name must never group: strip the
         // claimed prefix and fail closed.
-        if let stripped = MCPIntegrationHelper.computerUseCompanionToolName(raw) {
+        if let stripped = RepoPromptToolNameResolver.computerUseCompanionToolName(raw) {
             return stripped
         }
 
@@ -109,8 +105,8 @@ extension CodexNativeSessionController {
         }
         if !raw.isEmpty {
             if isRepoPromptToolCandidate(candidate, toolName: raw) {
-                let normalized = MCPIntegrationHelper.normalizedRepoPromptToolName(raw)
-                return "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__\(normalized)"
+                let normalized = RepoPromptToolNameResolver.normalizedRepoPromptToolName(raw)
+                return "mcp__\(RepoPromptToolNameResolver.repoPromptMCPServerName)__\(normalized)"
             }
             return raw
         }
@@ -484,40 +480,40 @@ extension CodexNativeSessionController {
 
         // Command wrappers can report -1 even when output is usable. Treat this as unknown.
         if let exitCode, exitCode < 0, typeRaw.contains("command") {
-            Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=nil reason=negative-exit-code-command-wrapper exitCode=\(exitCode) status=\(debugStatus)")
+            logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=nil reason=negative-exit-code-command-wrapper exitCode=\(exitCode) status=\(debugStatus)")
             return nil
         }
         if let exitCode {
             if exitCode == 0 {
-                Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=false reason=exitCode-zero status=\(debugStatus)")
+                logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=false reason=exitCode-zero status=\(debugStatus)")
                 return false
             }
             if exitCode > 0 {
-                Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=true reason=positive-exit-code exitCode=\(exitCode) status=\(debugStatus)")
+                logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=true reason=positive-exit-code exitCode=\(exitCode) status=\(debugStatus)")
                 return true
             }
         }
 
         if let isError = boolValue(from: candidate, keys: ["isError", "is_error"]) {
-            Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=\(isError) reason=explicit-isError status=\(debugStatus)")
+            logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=\(isError) reason=explicit-isError status=\(debugStatus)")
             return isError
         }
         if let status = stringValue(from: candidate, keys: ["status"])?.lowercased() {
             if status == "error" || status == "failed" || status == "failure" {
-                Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=true reason=status-failed status=\(status)")
+                logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=true reason=status-failed status=\(status)")
                 return true
             }
             if status == "ok" || status == "success" || status == "completed" {
-                Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=false reason=status-success status=\(status)")
+                logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=false reason=status-success status=\(status)")
                 return false
             }
         }
         if hasNonEmptyErrorSignal(in: candidate) {
-            Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=true reason=error-payload status=\(debugStatus)")
+            logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=true reason=error-payload status=\(debugStatus)")
             return true
         }
         if typeRaw.contains("command") || debugToolName == "bash" || debugToolName == "exec_command" {
-            Self.logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=nil reason=insufficient-signals status=\(debugStatus)")
+            logCodexDebug("[CodexNativeController] toolIsError tool=\(debugToolName) decision=nil reason=insufficient-signals status=\(debugStatus)")
         }
         return nil
     }
@@ -677,7 +673,7 @@ extension CodexNativeSessionController {
     }
 
     static func appServerTurnSandboxPolicyPayload(
-        mode: CodexAgentToolPreferences.SandboxMode,
+        mode: CodexSandboxMode,
         executionDirectory: String?
     ) -> [String: Any] {
         switch mode {
@@ -705,7 +701,7 @@ extension CodexNativeSessionController {
         modelReasoningSummary: CodexOverrides.ReasoningSummary? = .auto
     ) -> CodexOverrides.ToolPolicy {
         CodexOverrides.ToolPolicy(
-            toolOutputTokenLimit: MCPIntegrationHelper.desiredCodexToolOutputTokenLimit,
+            toolOutputTokenLimit: CodexOverrides.desiredToolOutputTokenLimit,
             shellToolEnabled: shellToolEnabled,
             webSearchRequestEnabled: webSearchRequestEnabled,
             multiAgentEnabled: false,
@@ -724,7 +720,7 @@ extension CodexNativeSessionController {
 
     static func validateComputerUseConfiguration(_ response: [String: Any]) throws {
         guard try reservedComputerUseServerNames(response).isEmpty else {
-            throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+            throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUsePolicy.collisionMessage)
         }
     }
 
@@ -750,24 +746,24 @@ extension CodexNativeSessionController {
         overrides["features.computer_use"] = computerUseEnabled
         if computerUseEnabled {
             guard effectiveServerNames.isEmpty else {
-                throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.collisionMessage)
+                throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUsePolicy.collisionMessage)
             }
             guard let acceptedClientPath else {
-                throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUseWorkflow.unavailableMessage)
+                throw CodexAppServerClient.ClientError.executableUnavailable(CodexComputerUsePolicy.unavailableMessage)
             }
             overrides["mcp_servers.computer-use"] = ["command": acceptedClientPath, "args": ["mcp"], "enabled": true] as [String: Any]
             overrides["approval_policy"] = "on-request"
             overrides["approvals_reviewer"] = "user"
         } else {
             for name in effectiveServerNames {
-                let component = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: name)
+                let component = CodexExecServerEntry.cliPathComponent(forNormalizedServerName: name)
                 overrides["mcp_servers.\(component).enabled"] = false
             }
         }
         return overrides
     }
 
-    static func hasReservedComputerUseEntry(_ entries: [MCPIntegrationHelper.CodexServerEntry]) -> Bool {
+    static func hasReservedComputerUseEntry(_ entries: [CodexExecServerEntry]) -> Bool {
         entries.contains { $0.normalizedName.caseInsensitiveCompare(computerUseMCPServerName) == .orderedSame }
     }
 
@@ -797,12 +793,12 @@ extension CodexNativeSessionController {
         memoriesEnabled: Bool = false,
         computerUseEnabled: Bool = false,
         computerUseClientPath: String? = computerUseClientPath(),
-        serverEntries: [MCPIntegrationHelper.CodexServerEntry] = MCPIntegrationHelper.codexMCPServerEntries(),
+        serverEntries: [CodexExecServerEntry],
         contextWindowSelection: CodexContextWindowPreferences.Selection = .codexDefault,
-        permissionSnapshot: CodexAgentToolPreferences.Snapshot? = nil
+        permissionSnapshot: CodexAgentPermissionSnapshot
     ) -> [String: Any] {
         let readyComputerUse = computerUseEnabled && computerUseClientPath != nil && !hasReservedComputerUseEntry(serverEntries)
-        let permissions = permissionSnapshot ?? CodexAgentToolPreferences.snapshot(for: serverEntries)
+        let permissions = permissionSnapshot
         let modelReasoningSummary = reasoningSummariesEnabled.map {
             $0 ? CodexOverrides.ReasoningSummary.auto : .none
         }
@@ -842,14 +838,14 @@ extension CodexNativeSessionController {
     }
 
     static func appServerMCPServerOverrides(
-        serverEntries: [MCPIntegrationHelper.CodexServerEntry],
+        serverEntries: [CodexExecServerEntry],
         enabledMCPServerNames: Set<String>,
         suppressThirdPartyMCPServers: Bool,
         computerUseEnabled: Bool,
         computerUseClientPath: String? = computerUseClientPath()
     ) -> [String: Any] {
         var effectiveEnabledNames = suppressThirdPartyMCPServers
-            ? Set([MCPIntegrationHelper.repoPromptMCPServerName])
+            ? Set([RepoPromptToolNameResolver.repoPromptMCPServerName])
             : enabledMCPServerNames
         // A saved enabled entry never grants computer use to an ordinary turn.
         effectiveEnabledNames = effectiveEnabledNames.filter {
@@ -859,15 +855,15 @@ extension CodexNativeSessionController {
             entries: serverEntries,
             policy: .enableSelected(
                 enabledNormalizedNames: effectiveEnabledNames,
-                repoPromptNormalizedName: MCPIntegrationHelper.repoPromptMCPServerName,
+                repoPromptNormalizedName: RepoPromptToolNameResolver.repoPromptMCPServerName,
                 exceptBroken: []
             )
         )
         // Optional servers can be omitted from the first turn while discovery is pending.
         // Require only RepoPrompt for these app-owned threads; leave global/third-party policy alone.
-        let repoPromptKey = MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: MCPIntegrationHelper.repoPromptMCPServerName)
+        let repoPromptKey = CodexExecServerEntry.cliPathComponent(forNormalizedServerName: RepoPromptToolNameResolver.repoPromptMCPServerName)
         overrides["mcp_servers.\(repoPromptKey).required"] = true
-        let companionKey = "mcp_servers.\(MCPIntegrationHelper.codexCLIPathComponent(forNormalizedServerName: computerUseMCPServerName))"
+        let companionKey = "mcp_servers.\(CodexExecServerEntry.cliPathComponent(forNormalizedServerName: computerUseMCPServerName))"
         if computerUseEnabled, let computerUseClientPath, !hasReservedComputerUseEntry(serverEntries) {
             // Codex recursively merges config layers. Only introduce a full definition when
             // the reserved name is absent; never overlay a saved transport or approval policy.
