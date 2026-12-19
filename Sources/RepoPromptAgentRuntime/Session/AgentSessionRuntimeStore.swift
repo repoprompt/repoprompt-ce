@@ -360,12 +360,56 @@ package final class AgentSessionRuntimeStore {
     let indexCommits = IndexCommits()
 
     private func indexedWriter(workspaceID: UUID, sessionID: UUID) -> Writer? {
-        guard let ids = scopeIDsBySessionID[sessionID],
+        guard deletionStatus(sessionID) == .live, let ids = scopeIDsBySessionID[sessionID],
               case let .unique(writer) = resolveWriter(
                   sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: ids.compactMap { scopes[$0] }
-              ),
-              deletionStatus(sessionID) == .live else { return nil }
+              ) else { return nil }
         return writer
+    }
+
+    /// Snapshot only the fields needed by the census. No session, scope or
+    /// writer capability escapes into the counts or the presentation cache.
+    private func censusInput(
+        _ session: AgentTabSession, sessionID: UUID, writer: WriterIdentity?
+    ) -> AgentSessionLinkSubagentCensus.LiveInput {
+        .init(
+            sessionID: sessionID, tabID: session.tabID, writer: writer, parent: session.parentSessionID,
+            loaded: session.hasLoadedPersistedState, running: session.runState.isActive, activity: session.lastActivityAt
+        )
+    }
+
+    /// An attempted deletion can still roll back. Commands and presentation
+    /// admission continue to require a live writer.
+    package func censusWriter(
+        workspaceID: UUID, sessionID: UUID, includingUnscoped: (AgentTabSession) -> Bool = { _ in false }
+    ) -> AgentSessionLinkSubagentCensus.LiveInput? {
+        guard let ids = scopeIDsBySessionID[sessionID], deletionStatus(sessionID) != .deleted else { return nil }
+        let candidates = ids.compactMap { scopes[$0] }
+        switch resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspaceID, candidates: candidates) {
+        case let .unique(writer):
+            return censusInput(writer.session, sessionID: sessionID, writer: writer.identity)
+        case .unavailable(.unscopedBinding):
+            for scope in candidates.compactMap(\.value) {
+                for tabID in scope.liveSessionTabIDs(for: sessionID) {
+                    guard let session = scope.sessions[tabID], session.activeAgentSessionID == sessionID,
+                          !session.bindingTransitionInProgress, includingUnscoped(session) else { continue }
+                    return censusInput(session, sessionID: sessionID, writer: nil)
+                }
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    /// Full snapshots and individual invalidations must agree when a conflicting
+    /// claim disappears and a local child becomes the only remaining writer.
+    package func censusSessions(
+        workspaceID: UUID, includingUnscoped: (AgentTabSession) -> Bool = { _ in false }
+    ) -> [AgentSessionLinkSubagentCensus.LiveInput] {
+        scopeIDsBySessionID.keys.compactMap {
+            censusWriter(workspaceID: workspaceID, sessionID: $0, includingUnscoped: includingUnscoped)
+        }
     }
 
     private func retainedParent(of writer: Writer) -> UUID? {

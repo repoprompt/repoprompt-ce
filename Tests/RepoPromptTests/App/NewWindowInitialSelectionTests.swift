@@ -1427,10 +1427,14 @@ import XCTest
             try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
                 try await fixture.withScopedRuntime {
                     let window = fixture.makeWindow()
+                    let peer = fixture.makeWindow()
                     let manager = window.workspaceManager
                     let vm = window.agentModeViewModel
+                    // Establish both catalog subscriptions before either window changes the workspace.
                     await manager.awaitInitialized()
+                    await peer.workspaceManager.awaitInitialized()
                     try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                    try await fixture.awaitCaughtUpWithCatalogBaseline(peer)
                     let registered = try XCTUnwrap(manager.workspace(withID: workspace.id))
                     _ = try await AgentSessionDataService.shared.saveAgentSession(
                         AgentSession(id: parentID, workspaceID: workspace.id, composeTabID: parent.id, name: parent.name), for: registered
@@ -1451,10 +1455,6 @@ import XCTest
                     let runID = UUID()
                     source.installRunID(runID)
                     defer { _ = source.clearRunID(ifCurrent: runID) }
-                    // Pause only the second window's carrier feed. It must receive the save first.
-                    let peer = fixture.makeWindow()
-                    await peer.workspaceManager.awaitInitialized()
-                    try await fixture.awaitCaughtUpWithCatalogBaseline(peer)
                     let switched = await peer.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
                     XCTAssertTrue(switched.didSwitch)
                     let peerVM = peer.agentModeViewModel
@@ -1471,6 +1471,11 @@ import XCTest
                         peerVM.sessionListCacheReady && peerVM.sessionIndexStore.sidebarRestoreBaseline == nil
                     }
                     XCTAssertEqual(peerVM.ownerValidatedSessionIndex[parentID]?.tabID, parent.id)
+                    // Finish the peer's foreground change before pausing its replica.
+                    try await fixture.acknowledgeWindowObservers(peer)
+                    await peer.workspaceManager.debugDrainScheduledSaves()
+                    await peer.workspaceManager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
+                    // Pause only the peer's carrier feed. It must receive the save first.
                     let bridge = try XCTUnwrap(peer.domainWorkspacePresentationBridgeForTesting)
                     await bridge.stopAndJoinForTesting()
                     let admission = try await childAdmission(host: host, source: source, tab: parent, workspaceID: workspace.id, runID: runID)
@@ -1478,8 +1483,16 @@ import XCTest
                     let id = child.command.identity.sessionID
                     let session = child.command.writer.session
                     fixture.ownSavedHostForCleanup(child.host, sessionID: id)
+                    let owners = WindowStatesManager.shared.sessionLinkHost
                     do {
-                        try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                        // Production retains control across configuration. Keep this idle
+                        // fixture's writer until the peer has observed both saves.
+                        owners.beginPreparedOversightPreparation(id)
+                        defer { owners.endPreparedOversightPreparation(id) }
+                        try await AsyncTestWait.waitUntil("source window projects the published child carrier", timeout: 15) {
+                            guard let active = manager.activeWorkspace, active.id == workspace.id else { return false }
+                            return active.composeTabs.contains { $0.id == session.tabID && $0.activeAgentSessionID == id }
+                        }
                         let tabs = try XCTUnwrap(manager.activeWorkspace?.composeTabs)
                         XCTAssertNil(vm.ownerValidatedSessionIndex[id])
                         let row = try XCTUnwrap(vm.agentChatsSidebarSessions(for: tabs).first { $0.sessionID == id })
@@ -1489,7 +1502,8 @@ import XCTest
                         let reader = try XCTUnwrap(vm.ui.sharedSession.current?.transcript)
                         XCTAssertTrue(reader.isLoading)
                         XCTAssertNil(reader.snapshot)
-                        _ = try await child.commitConfiguredCreation()
+                        let configured = try await child.commitConfiguredCreation()
+                        XCTAssertEqual(configured.writer.identity, child.command.writer.identity)
                         let committedRow = try XCTUnwrap(vm.agentChatsSidebarSessions(for: tabs).first { $0.sessionID == id })
                         XCTAssertEqual(committedRow.parentSessionID, parentID)
                         XCTAssertEqual(committedRow.depth, 1)
@@ -1504,7 +1518,7 @@ import XCTest
                         peer.workspaceManager.workspaces[peerIndex].composeTabs.append(empty)
                         session.runState = .completed
                         session.isDirty = true
-                        try await child.host.scope.persistence.flushSaveRequired(writer: child.command.writer).get()
+                        try await child.host.scope.persistence.flushSaveRequired(writer: configured.writer).get()
                         XCTAssertNotNil(peerVM.ui.peerSessionIndex.pendingPeerBindings[session.tabID])
                         XCTAssertNotEqual(peerVM.ownerValidatedSessionIndex[id]?.lastRunStateRaw, AgentSessionRunState.completed.rawValue)
                         bridge.start()
@@ -1518,7 +1532,7 @@ import XCTest
                         await child.discardIfProvisional()
                         throw error
                     }
-                    let drain = WindowStatesManager.shared.sessionLinkHost.startSavedHostRetirement(child.host, sessionID: id, destructive: false)
+                    let drain = owners.startSavedHostRetirement(child.host, sessionID: id, destructive: false)
                     let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
                     XCTAssertEqual(outcome, .released)
                     let rows = vm.agentChatsSidebarSessions(for: window.promptManager.currentComposeTabs)
@@ -1529,6 +1543,8 @@ import XCTest
                     try await AsyncTestWait.waitUntil("released child hydrates without reselecting the tab") {
                         vm.sessions[session.tabID]?.qualifiedRestorationReadiness.isAuthoritative == true
                     }
+                    XCTAssertFalse(child.command.writer.isCurrent)
+                    XCTAssertEqual(vm.sessions[session.tabID]?.activeAgentSessionID, id)
                     XCTAssertEqual(vm.sessions[session.tabID]?.parentSessionID, parentID)
                     XCTAssertNil(vm.ui.sharedSession.current)
                 }

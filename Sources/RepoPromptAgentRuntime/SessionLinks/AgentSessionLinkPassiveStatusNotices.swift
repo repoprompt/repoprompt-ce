@@ -66,6 +66,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
         package let contextCountConfidence: DomainAgentSessionContextLoad.Confidence?
         package let runOutcome: DomainAgentSessionLaneBoard.RunOutcome
         package let hasPendingInteraction: Bool
+        package let directHelperCount: Int?
         package let directRunningHelperCount: Int?
 
         package init(_ observation: DomainAgentSessionObservationSnapshot) {
@@ -74,6 +75,7 @@ package struct AgentSessionLinkPassiveStatusNotices {
             runOutcome = observation.board.runOutcome
             hasPendingInteraction = observation.hasPendingInteraction
             directRunningHelperCount = observation.board.directRunningHelperCount
+            directHelperCount = observation.board.directRunningHelperCount.map { $0 + observation.board.subagentFinished }
         }
     }
 

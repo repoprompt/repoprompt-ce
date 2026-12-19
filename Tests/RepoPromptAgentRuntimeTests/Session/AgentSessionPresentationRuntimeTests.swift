@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -63,6 +64,30 @@ final class TestAgentSessionPresenter: AgentSessionPresenter {
 
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
+    func testDroppingPopulatedScopeInvalidatesWriterCensus() async {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()
+        let child = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let workspaceID = UUID()
+        let sessionID = UUID()
+        child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: sessionID, workspaceID: workspaceID))
+        let installed = expectation(description: "initial writer delivered")
+        let changes = store.writerRunStateChanges.filter { $0.contains(sessionID) }
+        let initial = changes.prefix(1).sink { _ in installed.fulfill() }
+        defer { initial.cancel() }
+        scope?.installSession(child)
+        await fulfillment(of: [installed], timeout: 5)
+        XCTAssertEqual(store.censusSessions(workspaceID: workspaceID).count, 1)
+
+        // Only a separate invalidation after release can satisfy the second expectation.
+        let released = expectation(description: "writer no longer present")
+        let observer = changes.prefix(1).sink { _ in released.fulfill() }
+        defer { observer.cancel() }
+        scope = nil
+        await fulfillment(of: [released], timeout: 5)
+        XCTAssertTrue(store.censusSessions(workspaceID: workspaceID).isEmpty)
+    }
+
     func testDetachLeavesWriterAndActivityOwnedWithoutPresentation() throws {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()

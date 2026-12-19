@@ -50,6 +50,7 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
     var preparedOversightRunObservations: [UUID: AgentSessionLinkObservationToken] = [:]
     var preparedOversightPendingVisits: [UUID: @MainActor () async -> Void] = [:]
     var canonicalDeferredVisitTickets: [UUID: UUID] = [:]
+    private let linkCensuses = NSMapTable<NSUUID, AgentSessionLinkCensusObservation>.strongToWeakObjects()
     #if DEBUG
         var test_scheduleCanonicalVisitResume: ((@escaping @MainActor () async -> Void) -> Void)?
         var test_savedHostProviderEnvironments: [UUID: AppSavedAgentSessionExecution.ProviderEnvironment] = [:]
@@ -708,7 +709,14 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
            let command = runtime.admit(candidate)
         {
-            return AgentSessionLinkObservationProjection.observationSnapshot(for: command.writer.session, candidate: candidate, subagentCounts: nil)
+            let activation = command.writer.scope.executableHost?.workspaceActivation
+            let census = activation?.linkCensus?.snapshot(for: activation?.censusWorkspace)
+            let counts = census?.counts(for: candidate.sessionID)
+            return AgentSessionLinkObservationProjection.observationSnapshot(
+                for: command.writer.session, candidate: candidate,
+                subagentCounts: counts.map { ($0.running, $0.finished) },
+                children: census?.childrenByParent[candidate.sessionID] ?? []
+            )
         }
         #if DEBUG
             if let window = window(withID: candidate.windowID) {
@@ -716,6 +724,16 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
             }
         #endif
         return AgentSessionLinkObservationProjection.unavailableSnapshot(for: candidate)
+    }
+
+    private func linkCensus(for activation: AgentSessionHostWorkspaceActivation, workspaceID: UUID) -> AgentSessionLinkCensusObservation {
+        if let existing = activation.linkCensus { return existing }
+        let key = workspaceID as NSUUID
+        let store = linkCensuses.object(forKey: key) ?? AgentSessionLinkCensusObservation(workspaceID: workspaceID, runtime: agentRuntimeStore)
+        activation.linkCensus = store
+        linkCensuses.setObject(store, forKey: key)
+        store.prime(from: activation)
+        return store
     }
 
     func agentSessionLinkRefreshSubagentCensus(
@@ -728,7 +746,18 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         // One metadata load per workspace/window in a multi-target poll or wait. Never activate a
         // workspace or switch focus just to observe it.
         var refreshed: Set<String> = []
+        var independent = Set<UUID>()
         for candidate in candidates {
+            if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
+               let activation = runtime.admit(candidate)?.writer.scope.executableHost?.workspaceActivation,
+               activation.isCurrent
+            {
+                let store = linkCensus(for: activation, workspaceID: candidate.workspaceID)
+                if independent.insert(candidate.workspaceID).inserted {
+                    await store.refresh(from: activation)
+                }
+                continue
+            }
             guard let window = window(withID: candidate.windowID),
                   !window.isClosing,
                   let workspace = window.workspaceManager.activeWorkspace,
@@ -743,6 +772,9 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
     func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID) {
         guard !isTerminating else { return }
         schedulePreparedOversightCleanup()
+        for store in linkCensuses.dictionaryRepresentation().values {
+            store.rebuild()
+        }
         for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkForgetDeletedSubagent(sessionID)
         }
@@ -899,7 +931,11 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
            let command = runtime.admit(candidate)
         {
-            return Self.makeSessionObservationToken(for: command.writer.session, onChange: onChange)
+            let changes = command.writer.scope.executableHost?.workspaceActivation.map {
+                linkCensus(for: $0, workspaceID: candidate.workspaceID).changed
+                    .filter { $0.isEmpty || $0.contains(candidate.sessionID) }.map { _ in () }.eraseToAnyPublisher()
+            }
+            return Self.makeSessionObservationToken(for: command.writer.session, census: changes, onChange: onChange)
         }
         if let window = window(withID: candidate.windowID), !window.isClosing {
             let vm = window.agentModeViewModel
@@ -926,13 +962,14 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
 
     private static func makeSessionObservationToken(
         for session: AgentTabSession,
+        census: AnyPublisher<Void, Never>? = nil,
         onChange: @escaping @MainActor () -> Void
     ) -> AgentSessionLinkObservationToken {
         let publishers = [
             session.$runState.map { _ in () }.eraseToAnyPublisher(),
             session.$items.map { _ in () }.eraseToAnyPublisher(),
             session.monitorObservationSignal.eraseToAnyPublisher()
-        ] + session.interactionStatePublishers(includeHookGate: false)
+        ] + session.interactionStatePublishers(includeHookGate: false) + (census.map { [$0] } ?? [])
         let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
             MainActor.assumeIsolated { onChange() }
         }

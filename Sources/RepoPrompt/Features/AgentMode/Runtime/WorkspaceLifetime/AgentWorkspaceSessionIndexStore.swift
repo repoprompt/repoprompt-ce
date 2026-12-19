@@ -328,6 +328,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
     private(set) var latestSessionIndexOwner: SessionIndexOwner?
     private(set) var sessionIndexOwner: SessionIndexOwner?
+    private var indexWorkspace: AgentSessionWorkspaceDescriptor?
     private(set) var sessionListSortDatesOwner: SessionIndexOwner?
     private(set) var sessionListCacheReadyOwner: SessionIndexOwner?
 
@@ -419,6 +420,13 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
 
     // MARK: - Owner-validated projections
 
+    /// A storage move can keep the same UUID and activation epoch. The old location
+    /// cannot supply either children or proof that the new history has been loaded.
+    func censusIndex(for workspace: AgentSessionWorkspaceDescriptor) -> (entries: [UUID: AgentSessionIndexEntry], ready: Bool) {
+        guard indexWorkspace == workspace else { return ([:], false) }
+        return (ownerValidatedSessionIndex, ownerValidatedSessionListCacheReady)
+    }
+
     var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] {
         guard let owner = sessionIndexOwner,
               isOwnerCurrent(owner)
@@ -501,6 +509,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
             delegate?.sessionIndexStore(self, didChangeStateWithReason: .sessionIndex)
         }
         sessionIndexOwner = owner
+        indexWorkspace = workspace.map { AgentSessionWorkspaceDescriptor($0) }
         sessionListSortDatesOwner = owner
         sessionListCacheReadyOwner = owner
         sessionIndexLocalUpserts.removeAll()
