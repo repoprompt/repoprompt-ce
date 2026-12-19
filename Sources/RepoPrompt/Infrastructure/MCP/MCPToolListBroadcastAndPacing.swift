@@ -9,12 +9,6 @@ enum MCPRunCatalogObservationOrigin: Equatable {
     case completeList, invalidation, syntheticDebug, retirement
 }
 
-struct MCPRunCatalogSocketIncarnation: Hashable {
-    let connectionID: UUID
-    let connectionIdentity: ObjectIdentifier
-    let lifecycleGeneration: UInt64
-}
-
 struct MCPRunCatalogListReceipt: Equatable {
     let socket: MCPRunCatalogSocketIncarnation
     let runID: UUID
@@ -76,226 +70,149 @@ struct MCPRunCatalogWaiter {
     var timeoutTask: Task<Void, Never>?
 }
 
-struct MCPToolSchemaCacheKey: Hashable {
-    let name: String
-    let purpose: MCPRunPurpose
-    let agentSessionLinkSurface: AgentSessionLinkToolSurface
-    let routeProjection: MCPRouteToolSupport.ToolProjection?
-    let offersOwnedSubagentCleanup: Bool
-}
-
+/// Pacing belongs to the currently admitted run and helper. The client label alone
+/// cannot distinguish a managed helper from an external client.
 struct MCPAntigravityListAdmissionToken: Equatable {
     let socket: MCPRunCatalogSocketIncarnation
     let runID: UUID
     let routingGeneration: UInt64
     let admissionRevision: UUID
-}
 
-struct MCPToolListChangedDeliveryState {
-    var isSending = false
-    var hasPendingOrdinary = false
-    var pendingForcedCount = 0
-    var drainTask: Task<Void, Never>?
-}
-
-struct MCPToolListChangedDeliveryQueue {
-    enum NextStep {
-        case sendForced
-        case sendOrdinary
-        case idle
-    }
-
-    private var statesByIncarnation: [MCPRunCatalogSocketIncarnation: MCPToolListChangedDeliveryState] = [:]
-
-    mutating func enqueue(
-        for incarnation: MCPRunCatalogSocketIncarnation,
-        force: Bool,
-        startDrain: () -> Task<Void, Never>
-    ) -> Task<Void, Never> {
-        var state = statesByIncarnation[incarnation] ?? MCPToolListChangedDeliveryState()
-        if force {
-            state.pendingForcedCount += 1
-        } else {
-            state.hasPendingOrdinary = true
-        }
-        if let existingTask = state.drainTask {
-            statesByIncarnation[incarnation] = state
-            return existingTask
-        }
-        let task = startDrain()
-        state.drainTask = task
-        statesByIncarnation[incarnation] = state
-        return task
-    }
-
-    mutating func takeNextStep(for incarnation: MCPRunCatalogSocketIncarnation) -> NextStep {
-        guard var state = statesByIncarnation[incarnation] else { return .idle }
-        let shouldSendForced = state.pendingForcedCount > 0
-        let shouldSendOrdinary = !shouldSendForced && state.hasPendingOrdinary
-        guard shouldSendForced || shouldSendOrdinary else {
-            statesByIncarnation.removeValue(forKey: incarnation)
-            return .idle
-        }
-        // Clear pending state BEFORE awaiting send so invalidations arriving during
-        // delivery schedule one follow-up rather than being lost.
-        if shouldSendForced {
-            state.pendingForcedCount -= 1
-        } else {
-            state.hasPendingOrdinary = false
-        }
-        state.isSending = true
-        statesByIncarnation[incarnation] = state
-        return shouldSendForced ? .sendForced : .sendOrdinary
-    }
-
-    mutating func finishSend(for incarnation: MCPRunCatalogSocketIncarnation, isCurrent: Bool) -> Bool {
-        guard var postState = statesByIncarnation[incarnation] else { return false }
-        postState.isSending = false
-        guard isCurrent else {
-            statesByIncarnation.removeValue(forKey: incarnation)
-            return false
-        }
-        if postState.pendingForcedCount > 0 || postState.hasPendingOrdinary {
-            statesByIncarnation[incarnation] = postState
-            return true
-        }
-        statesByIncarnation.removeValue(forKey: incarnation)
-        return false
-    }
-
-    mutating func remove(for incarnation: MCPRunCatalogSocketIncarnation) {
-        statesByIncarnation.removeValue(forKey: incarnation)
-    }
-
-    mutating func cancel(connectionID: UUID) {
-        let matching = statesByIncarnation.keys.filter { $0.connectionID == connectionID }
-        for incarnation in matching {
-            if let removed = statesByIncarnation.removeValue(forKey: incarnation) {
-                removed.drainTask?.cancel()
-            }
-        }
-    }
-
-    mutating func cancelAll() {
-        let deliveries = statesByIncarnation
-        statesByIncarnation.removeAll()
-        for state in deliveries.values {
-            state.drainTask?.cancel()
-        }
-    }
-
-    func pendingForcedCount(for connectionID: UUID) -> Int {
-        statesByIncarnation.reduce(0) { partial, entry in
-            entry.key.connectionID == connectionID ? partial + entry.value.pendingForcedCount : partial
-        }
-    }
-
-    func drainTasks(for connectionID: UUID?) -> [Task<Void, Never>] {
-        statesByIncarnation.compactMap { incarnation, state in
-            if let connectionID, incarnation.connectionID != connectionID {
-                return nil
-            }
-            return state.drainTask
-        }
-    }
-}
-
-enum MCPToolListBroadcastScoping {
-    static func normalizedScopedWindows(_ affectedWindowIDs: Set<Int>?) -> Set<Int>? {
-        guard let affectedWindowIDs, !affectedWindowIDs.isEmpty else { return nil }
-        return affectedWindowIDs
-    }
-
-    static func connectionWindowID(explicit: Int?, resolved: Int?) -> Int? {
-        if let explicit, let resolved, explicit != resolved {
-            return nil
-        }
-        return explicit ?? resolved
-    }
-
-    static func runTargetWindowID(
-        policyWindow: Int?,
-        runWindow: Int?,
-        observedWindow: Int?,
-        connectionWindows: () -> Set<Int>
-    ) -> Int? {
-        if let policyWindow, let runWindow, policyWindow != runWindow {
-            return nil
-        }
-        if let resolved = policyWindow ?? runWindow {
-            return resolved
-        }
-        if let observedWindow {
-            return observedWindow
-        }
-        let windows = connectionWindows()
-        return windows.count == 1 ? windows.first : nil
-    }
-}
-
-enum MCPAntigravityListAdmissionPolicy {
-    static func admittedClientName(
-        clientID: String?,
-        identityContext: ServerNetworkManager.ConnectionIdentityContext?
-    ) -> String? {
-        if let clientID {
-            return clientID
-        }
-        if let identityContext, identityContext.hasHandshake {
-            return identityContext.clientName
-        }
-        return nil
-    }
-
-    static func verify(
-        incarnation: MCPRunCatalogSocketIncarnation,
-        isCurrentSocket: Bool,
-        admittedClientName: String?,
-        runID: UUID?,
-        isAdmittedPolicyRun: Bool,
-        routingGeneration: UInt64?,
-        revocationFenceGeneration: UInt64?,
-        admissionRevision: UUID?,
-        observedPeerPID: Int?,
-        ownsRouteRegistration: Bool,
-        hasVerifiedPIDAncestry: (String, UUID, Int) -> Bool,
-        hasVerifiedTicketOwnership: (String, UUID, Int) -> Bool
-    ) -> MCPAntigravityListAdmissionToken? {
-        guard isCurrentSocket,
-              let antigravityFamily = AgentProviderKind.antigravity.mcpClientNameHint,
-              let admittedClientName,
-              MCPClientIdentity.sameFamily(admittedClientName, antigravityFamily),
-              let runID,
-              isAdmittedPolicyRun,
-              let routingGeneration,
-              revocationFenceGeneration != routingGeneration,
-              let admissionRevision,
-              let observedPeerPID,
-              observedPeerPID > 1,
-              ownsRouteRegistration
+    static func resolve(
+        _ socket: MCPRunCatalogSocketIncarnation,
+        on manager: isolated ServerNetworkManager,
+        notReady: String
+    ) throws -> Self? {
+        let id = socket.connectionID
+        let identity = manager.identityContextByConnection[id]
+        guard manager.runCatalogSocketIsCurrent(socket),
+              let family = AgentProviderKind.antigravity.mcpClientNameHint,
+              let client = manager.clientIDByConnection[id] ?? (identity?.hasHandshake == true ? identity?.clientName : nil),
+              MCPClientIdentity.sameFamily(client, family),
+              let run = manager.runIDByConnectionID[id],
+              let policy = manager.runPolicyStateByRunID[run],
+              let pid = manager.bootstrapObservedPeerPIDByConnectionID[id], pid > 1
         else { return nil }
-        guard hasVerifiedPIDAncestry(antigravityFamily, runID, observedPeerPID)
-            || hasVerifiedTicketOwnership(antigravityFamily, runID, observedPeerPID)
-        else { return nil }
-        return MCPAntigravityListAdmissionToken(
-            socket: incarnation,
-            runID: runID,
-            routingGeneration: routingGeneration,
-            admissionRevision: admissionRevision
-        )
+
+        let expected = manager.expectedAgentPIDs(for: family)
+            .intersection(manager.expectedAgentPIDs(for: family, runID: run))
+        let verifiedPID = !expected.isEmpty && manager.isAncestor(expectedPIDs: expected, ofPid: pid_t(pid))
+        if !verifiedPID {
+            guard let ticket = manager.bootstrapRunBindingTicketByConnectionID[id],
+                  let owner = policy.cleanupReceipt,
+                  manager.isCurrentTicket(ticket, receipt: owner),
+                  let key = manager.connections[id]?.capabilityToken ?? manager.capabilityTokenByConnection[id],
+                  manager.connectionIDBySessionToken[key] == id,
+                  let affinity = manager.preferredLiveRunAffinity(for: family, sessionKey: key),
+                  affinity.runID == run, let helper = affinity.ticketOwner,
+                  helper.policyID == owner.policyID, helper.helperPID == pid
+            else { return nil }
+        }
+
+        // Installation stages the run mapping before it commits. Reuse the same
+        // authority as dispatch both before reserving and after suspension.
+        guard let route = manager.authoritativeRunRouteActorSnapshot(
+            runID: run, connectionID: id, windowID: policy.windowID, tabID: policy.tabID
+        ), route.connectionLifecycleGeneration == socket.lifecycleGeneration,
+        route.connectionIdentity == socket.connectionIdentity,
+        let generation = manager.runRoutingAuthorityGenerationByRunID[run],
+        policy.cleanupReceipt.map({ $0.routeOwner == nil || manager.ownsRunRegistration($0) }) ?? true
+        else { throw MCPError.internalError(notReady) }
+        return Self(socket: socket, runID: run, routingGeneration: generation, admissionRevision: policy.admissionRevision)
     }
 
-    static func validateOutcome(
-        _ outcome: MCPToolListAdmissionPacer.Outcome,
-        notReadyDetail: String
-    ) throws {
+    func admit(on manager: isolated ServerNetworkManager, notReady: String) async throws {
+        let pacer = manager.antigravityToolListPacer
+        let outcome: MCPToolListAdmissionPacer.Outcome
+        switch pacer.reserve(connectionID: socket.connectionID, runID: runID) {
+        case let .resolved(resolved):
+            outcome = resolved
+        case let .pending(ticket):
+            #if DEBUG
+                if let beforeWait = manager.toolListDebugHooks.beforeAntigravityPacerWait {
+                    await beforeWait(socket.connectionID, runID)
+                }
+            #endif
+            outcome = await pacer.wait(for: ticket)
+        }
+        try Task.checkCancellation()
         switch outcome {
         case .immediate, .paced, .overflowBypass, .maxWaitBypass:
-            return
+            guard try Self.resolve(socket, on: manager, notReady: notReady) == self else {
+                throw MCPError.internalError(notReady)
+            }
         case .cancelled:
             throw CancellationError()
         case .dropped:
-            throw MCPError.internalError(notReadyDetail)
+            throw MCPError.internalError(notReady)
+        }
+    }
+}
+
+/// Read the actor's current routing state in one turn. Keep unknown or
+/// contradictory bindings in scope and resolve fallback connections once.
+enum MCPToolListNotifications {
+    static func broadcast(on manager: isolated ServerNetworkManager, affectedWindowIDs: Set<Int>?) {
+        var scope = MCPToolListBroadcastScope(affectedWindowIDs: affectedWindowIDs)
+        if let affectedWindowIDs, !affectedWindowIDs.isEmpty {
+            for (id, runID) in manager.runIDByConnectionID where manager.connections[id] != nil {
+                scope.recordConnection(
+                    runID: runID,
+                    explicit: manager.presentationWindowByConnection[id],
+                    resolved: manager.resolvedPresentationWindowByConnection[id]
+                )
+            }
+        }
+
+        manager.invalidateToolSchemaCache()
+        for runID in Array(manager.runCatalogCausalWatermarkByRunID.keys) where affected(runID, on: manager, scope: scope) {
+            manager.advanceRunCatalogCausalWatermark(for: runID)
+        }
+        for id in manager.connections.keys {
+            if let runID = manager.runIDByConnectionID[id] {
+                guard affected(runID, on: manager, scope: scope) else { continue }
+            } else {
+                guard scope.includesConnection(
+                    explicit: manager.presentationWindowByConnection[id],
+                    resolved: manager.resolvedPresentationWindowByConnection[id]
+                ) else { continue }
+            }
+            guard let socket = manager.runCatalogSocketIncarnation(for: id) else { continue }
+            manager.enqueueToolListChangedNotification(for: socket, force: false)
+        }
+    }
+
+    private static func affected(
+        _ runID: UUID,
+        on manager: isolated ServerNetworkManager,
+        scope: MCPToolListBroadcastScope
+    ) -> Bool {
+        scope.includesRun(
+            runID, policy: manager.runPolicyStateByRunID[runID]?.windowID,
+            routed: manager.presentationWindowByRun[runID],
+            observed: manager.runCatalogObservationByRunID[runID]?.observerEndpoint?.windowID
+        )
+    }
+
+    static func drain(_ socket: MCPRunCatalogSocketIncarnation, on manager: isolated ServerNetworkManager) async {
+        while manager.toolListChangedDeliveries.beginSend(for: socket) {
+            #if DEBUG
+                if let beforeSend = manager.toolListDebugHooks.beforeToolListChangedSend {
+                    await beforeSend(socket.connectionID)
+                }
+            #endif
+            guard !Task.isCancelled else { return }
+            guard manager.runCatalogSocketIsCurrent(socket), let connection = manager.connections[socket.connectionID] else {
+                manager.toolListChangedDeliveries.remove(for: socket)
+                return
+            }
+            await connection.notifyToolListChanged()
+            guard !Task.isCancelled else { return }
+            guard manager.runCatalogSocketIsCurrent(socket) else {
+                manager.toolListChangedDeliveries.remove(for: socket)
+                return
+            }
+            guard manager.toolListChangedDeliveries.finishSend(for: socket) else { return }
         }
     }
 }

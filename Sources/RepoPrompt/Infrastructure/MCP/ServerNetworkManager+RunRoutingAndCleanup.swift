@@ -538,6 +538,9 @@ extension ServerNetworkManager {
         if let current = runPolicyStateByRunID[runID], current.hasSameAdmissionPolicy(as: state) {
             next.admissionRevision = current.admissionRevision
         } else {
+            if runPolicyStateByRunID[runID] != nil {
+                antigravityToolListPacer.dropWaiters(runID: runID)
+            }
             next.admissionRevision = UUID()
             advanceRunCatalogCausalWatermark(for: runID)
         }

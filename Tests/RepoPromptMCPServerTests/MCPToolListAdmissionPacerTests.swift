@@ -17,7 +17,6 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             var sleepers: [Sleeper] = []
             var registering = Set<UUID>()
             var cancelledBeforeRegister = Set<UUID>()
-            var sleepWaiters: [(targetCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
         }
 
         private let state = OSAllocatedUnfairLock(initialState: State())
@@ -33,22 +32,15 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             state.withLock { $0.now }
         }
 
-        func sleeperCount() -> Int {
-            state.withLock { $0.sleepers.count }
-        }
-
-        func waitUntilSleeperCount(atLeast target: Int) async {
-            await withCheckedContinuation { continuation in
-                let ready = state.withLock { state -> Bool in
-                    if state.sleepers.count >= target {
-                        return true
-                    }
-                    state.sleepWaiters.append((target, continuation))
-                    return false
+        func waitUntilSleeperCount(atLeast target: Int) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while state.withLock({ $0.sleepers.count }) < target {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else {
+                    let count = state.withLock { $0.sleepers.count }
+                    throw PacerWaitTimeout(expected: target, actual: count)
                 }
-                if ready {
-                    continuation.resume()
-                }
+                await Task.yield()
             }
         }
 
@@ -58,10 +50,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             _ = state.withLock { $0.registering.insert(id) }
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    let (cancelled, readyWaiters) = state.withLock { state -> (Bool, [CheckedContinuation<Void, Never>]) in
+                    let cancelled = state.withLock { state -> Bool in
                         state.registering.remove(id)
                         if state.cancelledBeforeRegister.remove(id) != nil {
-                            return (true, [])
+                            return true
                         }
                         state.sleepers.append(
                             Sleeper(
@@ -71,21 +63,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
                                 continuation: continuation
                             )
                         )
-                        let count = state.sleepers.count
-                        var ready: [CheckedContinuation<Void, Never>] = []
-                        var remaining: [(Int, CheckedContinuation<Void, Never>)] = []
-                        for waiter in state.sleepWaiters {
-                            if count >= waiter.targetCount {
-                                ready.append(waiter.continuation)
-                            } else {
-                                remaining.append(waiter)
-                            }
-                        }
-                        state.sleepWaiters = remaining
-                        return (false, ready)
-                    }
-                    for waiter in readyWaiters {
-                        waiter.resume()
+                        return false
                     }
                     if cancelled {
                         continuation.resume(throwing: CancellationError())
@@ -128,18 +106,29 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         }
     }
 
+    private struct PacerWaitTimeout: Error {
+        let expected: Int
+        let actual: Int
+    }
+
     private func waitUntilQueued(
         _ pacer: MCPToolListAdmissionPacer,
         equals expectedCount: Int
-    ) async {
+    ) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while pacer.diagnostics().queuedWaiterCount != expectedCount {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else {
+                throw PacerWaitTimeout(expected: expectedCount, actual: pacer.diagnostics().queuedWaiterCount)
+            }
             await Task.yield()
         }
     }
 
-    func testThreeSimultaneousStartsAdmitImmediateThenHundredMillisecondSpacing() async {
+    func testThreeSimultaneousStartsAdmitImmediateThenHundredMillisecondSpacing() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -152,14 +141,14 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             let outcome = await pacer.acquire(connectionID: UUID(), runID: UUID())
             secondResult.withLock { $0 = (outcome, clock.currentTime()) }
         }
-        await waitUntilQueued(pacer, equals: 1)
+        try await waitUntilQueued(pacer, equals: 1)
 
         let task3 = Task {
             let outcome = await pacer.acquire(connectionID: UUID(), runID: UUID())
             thirdResult.withLock { $0 = (outcome, clock.currentTime()) }
         }
-        await waitUntilQueued(pacer, equals: 2)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 2)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         clock.advance(by: .milliseconds(100))
         await task2.value
@@ -167,7 +156,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(r2.0, .paced)
         XCTAssertEqual(r2.1, .milliseconds(100))
 
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
         clock.advance(by: .milliseconds(100))
         await task3.value
         let r3 = thirdResult.withLock { $0 }
@@ -182,9 +171,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testFifteenSimultaneousStartsAdmitFirstImmediateAndLastAtOnePointFourSeconds() async {
+    func testFifteenSimultaneousStartsAdmitFirstImmediateAndLastAtOnePointFourSeconds() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let recorded = OSAllocatedUnfairLock(
             initialState: [(index: Int, outcome: MCPToolListAdmissionPacer.Outcome, at: Duration)]()
@@ -200,11 +190,11 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
                 recorded.withLock { $0.append((idx, outcome, clock.currentTime())) }
             }
             tasks.append(task)
-            await waitUntilQueued(pacer, equals: idx)
+            try await waitUntilQueued(pacer, equals: idx)
         }
 
         for step in 1 ..< 15 {
-            await clock.waitUntilSleeperCount(atLeast: 1)
+            try await clock.waitUntilSleeperCount(atLeast: 1)
             clock.advance(by: .milliseconds(100))
             await tasks[step - 1].value
         }
@@ -229,9 +219,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testCancelMiddleWaiterDropsCleanlyWithoutConsumingSpacingSlot() async {
+    func testCancelMiddleWaiterDropsCleanlyWithoutConsumingSpacingSlot() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -239,7 +230,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         let task2 = Task {
             await pacer.acquire(connectionID: UUID(), runID: UUID())
         }
-        await waitUntilQueued(pacer, equals: 1)
+        try await waitUntilQueued(pacer, equals: 1)
 
         let thirdAt = OSAllocatedUnfairLock<Duration?>(initialState: nil)
         let task3 = Task { () -> MCPToolListAdmissionPacer.Outcome in
@@ -247,8 +238,8 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             thirdAt.withLock { $0 = clock.currentTime() }
             return outcome
         }
-        await waitUntilQueued(pacer, equals: 2)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 2)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         task2.cancel()
         let outcome2 = await task2.value
@@ -266,9 +257,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testDisconnectAndTurnCancelDropWaitersWithoutConsumingSpacingSlot() async {
+    func testDisconnectAndTurnCancelDropWaitersWithoutConsumingSpacingSlot() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         _ = await pacer.acquire(connectionID: UUID(), runID: UUID())
 
@@ -280,12 +272,12 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         let taskDisconnected = Task {
             await pacer.acquire(connectionID: disconnectedConn, runID: UUID())
         }
-        await waitUntilQueued(pacer, equals: 1)
+        try await waitUntilQueued(pacer, equals: 1)
 
         let taskTurnCancelled = Task {
             await pacer.acquire(connectionID: UUID(), runID: cancelledRun)
         }
-        await waitUntilQueued(pacer, equals: 2)
+        try await waitUntilQueued(pacer, equals: 2)
 
         let survivorAt = OSAllocatedUnfairLock<Duration?>(initialState: nil)
         let taskSurvivor = Task { () -> MCPToolListAdmissionPacer.Outcome in
@@ -293,8 +285,8 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             survivorAt.withLock { $0 = clock.currentTime() }
             return outcome
         }
-        await waitUntilQueued(pacer, equals: 3)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 3)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         pacer.dropWaiters(connectionID: disconnectedConn)
         pacer.dropWaiters(runID: cancelledRun)
@@ -316,9 +308,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testOverflowAboveFifteenQueuedProceedsImmediatelyAndIncrementsDiagnostics() async {
+    func testOverflowAboveFifteenQueuedProceedsImmediatelyAndIncrementsDiagnostics() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -329,7 +322,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
                 await pacer.acquire(connectionID: UUID(), runID: UUID())
             }
             queuedTasks.append(task)
-            await waitUntilQueued(pacer, equals: idx)
+            try await waitUntilQueued(pacer, equals: idx)
         }
 
         // 17th concurrent arrival exceeds the 15-waiter queue bound and bypasses without failing.
@@ -340,7 +333,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 15)
 
         for idx in 0 ..< 15 {
-            await clock.waitUntilSleeperCount(atLeast: 1)
+            try await clock.waitUntilSleeperCount(atLeast: 1)
             clock.advance(by: .milliseconds(100))
             let outcome = await queuedTasks[idx].value
             XCTAssertEqual(outcome, .paced)
@@ -354,9 +347,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testMaxWaitExpiryProceedsNormallyAndIncrementsDiagnostics() async {
+    func testMaxWaitExpiryProceedsNormallyAndIncrementsDiagnostics() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -367,18 +361,18 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
                 await pacer.acquire(connectionID: UUID(), runID: UUID())
             }
             queuedTasks.append(task)
-            await waitUntilQueued(pacer, equals: idx)
+            try await waitUntilQueued(pacer, equals: idx)
         }
 
         // Introduce 50 ms scheduling drift on the first paced wakeup so slot #15 falls at 1550 ms,
         // past waiter #15's 1500 ms max-wait bound.
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
         clock.advance(by: .milliseconds(150))
         let firstQueuedOutcome = await queuedTasks[0].value
         XCTAssertEqual(firstQueuedOutcome, .paced)
 
         for idx in 1 ..< 14 {
-            await clock.waitUntilSleeperCount(atLeast: 1)
+            try await clock.waitUntilSleeperCount(atLeast: 1)
             clock.advance(by: .milliseconds(100))
             let outcome = await queuedTasks[idx].value
             XCTAssertEqual(outcome, .paced)
@@ -386,7 +380,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
 
         // Clock is now at 1450 ms; nextEligibleAt is 1550 ms, while waiter #15's deadline is 1500 ms.
         XCTAssertEqual(clock.currentTime(), .milliseconds(1450))
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
         clock.advance(by: .milliseconds(50))
         let expiredOutcome = await queuedTasks[14].value
         XCTAssertEqual(expiredOutcome, .maxWaitBypass)
@@ -400,21 +394,22 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testSimultaneousReleaseAndCancellationLeavesConsistentDiagnostics() async {
+    func testSimultaneousReleaseAndCancellationLeavesConsistentDiagnostics() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         _ = await pacer.acquire(connectionID: UUID(), runID: UUID())
 
         let task2 = Task {
             await pacer.acquire(connectionID: UUID(), runID: UUID())
         }
-        await waitUntilQueued(pacer, equals: 1)
+        try await waitUntilQueued(pacer, equals: 1)
         let task3 = Task {
             await pacer.acquire(connectionID: UUID(), runID: UUID())
         }
-        await waitUntilQueued(pacer, equals: 2)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 2)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         // Race cancellation of task2 with the 100 ms slot advance.
         task2.cancel()
@@ -423,7 +418,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertTrue(outcome2 == .cancelled || outcome2 == .paced)
 
         if outcome2 == .paced {
-            await clock.waitUntilSleeperCount(atLeast: 1)
+            try await clock.waitUntilSleeperCount(atLeast: 1)
             clock.advance(by: .milliseconds(100))
         }
         let outcome3 = await task3.value
@@ -434,9 +429,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.immediateAdmissions + diag.pacedAdmissions + diag.cancelledWaiters, 3)
     }
 
-    func testPreSuspensionReserveIsDroppedSynchronouslyBeforeWaitWithoutConsumingSlot() async {
+    func testPreSuspensionReserveIsDroppedSynchronouslyBeforeWaitWithoutConsumingSlot() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -454,8 +450,8 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             survivorAt.withLock { $0 = clock.currentTime() }
             return outcome
         }
-        await waitUntilQueued(pacer, equals: 1)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         // Drop synchronously BEFORE wait(for: ticket) is ever entered.
         pacer.dropWaiters(connectionID: droppedConn)
@@ -477,9 +473,33 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(diag.queuedWaiterCount, 0)
     }
 
-    func testReverseContinuationAttachmentPreservesStrictReserveFIFOOrder() async {
+    func testClaimedTicketCannotReplaceTheFirstWaiter() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
+        let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
+        XCTAssertEqual(first, .immediate)
+        guard case let .pending(ticket) = pacer.reserve(connectionID: UUID(), runID: UUID()) else {
+            return XCTFail("Expected a paced reservation")
+        }
+
+        let original = Task { await pacer.wait(for: ticket) }
+        defer { original.cancel() }
+        try await waitUntilQueued(pacer, equals: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
+        let duplicate = await pacer.wait(for: ticket)
+        XCTAssertEqual(duplicate, .dropped)
+        XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+        clock.advance(by: .milliseconds(100))
+        let result = await original.value
+        XCTAssertEqual(result, .paced)
+        XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 1)
+    }
+
+    func testReverseContinuationAttachmentPreservesStrictReserveFIFOOrder() async throws {
+        let clock = VirtualPacerClock()
+        let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -502,14 +522,14 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             let outcome = await pacer.wait(for: ticketB)
             resultB.withLock { $0 = (outcome, clock.currentTime()) }
         }
-        await waitUntilQueued(pacer, equals: 1)
+        try await waitUntilQueued(pacer, equals: 1)
 
         let taskA = Task {
             let outcome = await pacer.wait(for: ticketA)
             resultA.withLock { $0 = (outcome, clock.currentTime()) }
         }
-        await waitUntilQueued(pacer, equals: 2)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 2)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         clock.advance(by: .milliseconds(100))
         await taskA.value
@@ -519,7 +539,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertNil(resultB.withLock { $0.0 })
         XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
 
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
         clock.advance(by: .milliseconds(100))
         await taskB.value
         let outcomeB = resultB.withLock { $0 }
@@ -537,6 +557,7 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
     func testExpiredReservationReturnsMaxWaitBypassWithoutConsumingNextSlot() async {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         let first = await pacer.acquire(connectionID: UUID(), runID: UUID())
         XCTAssertEqual(first, .immediate)
@@ -570,9 +591,10 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
         XCTAssertEqual(finalDiag.queuedWaiterCount, 0)
     }
 
-    func testExpiredUnattachedHeadWakesPumpAtHeadDeadlineToReleaseAttachedFollower() async {
+    func testExpiredUnattachedHeadWakesPumpAtHeadDeadlineToReleaseAttachedFollower() async throws {
         let clock = VirtualPacerClock()
         let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
+        defer { pacer.dropAllWaiters() }
 
         // Anchor consumes immediate slot at t=0.
         let anchor = await pacer.acquire(connectionID: UUID(), runID: UUID())
@@ -592,8 +614,8 @@ final class MCPToolListAdmissionPacerTests: XCTestCase {
             let outcome = await pacer.acquire(connectionID: UUID(), runID: UUID())
             resultB.withLock { $0 = (outcome, clock.currentTime()) }
         }
-        await waitUntilQueued(pacer, equals: 1)
-        await clock.waitUntilSleeperCount(atLeast: 1)
+        try await waitUntilQueued(pacer, equals: 1)
+        try await clock.waitUntilSleeperCount(atLeast: 1)
 
         // Advancing to A's t=1500 ms deadline must prune expired unattached A and immediately
         // release attached follower B as .paced at t=1500 ms (not delayed to t=1900/2000 ms).

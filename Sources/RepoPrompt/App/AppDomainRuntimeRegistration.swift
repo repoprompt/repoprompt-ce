@@ -131,28 +131,8 @@ extension AppDomainRuntimeComposition {
         }
     }
 
-    nonisolated static func scopedWindowIDs(for impact: MCPDomainToolRegistryMutationImpact) -> Set<Int>? {
-        guard !impact.sharedDefinitionsChanged, !impact.affectedScopes.isEmpty else {
-            return nil
-        }
-        var windowIDs = Set<Int>()
-        for scope in impact.affectedScopes {
-            switch scope {
-            case let .window(id):
-                windowIDs.insert(id)
-            case .application, .standalone:
-                return nil
-            }
-        }
-        return windowIDs.isEmpty ? nil : windowIDs
-    }
-
     private func notifyToolListChanged(for impact: MCPDomainToolRegistryMutationImpact) async {
-        if let affectedWindowIDs = Self.scopedWindowIDs(for: impact) {
-            await ServerNetworkManager.shared.broadcastToolListChanged(affectedWindowIDs: affectedWindowIDs)
-        } else {
-            await ServerNetworkManager.shared.broadcastToolListChanged()
-        }
+        await ServerNetworkManager.shared.broadcastToolListChanged(affectedWindowIDs: impact.scopedWindowIDs)
     }
 
     @MainActor

@@ -453,7 +453,7 @@ extension ServerNetworkManager {
     /// Captured before a committed handover removes the old socket's live run mapping.
     /// This receipt is only read by teardown and carries no routing admission.
     struct DisplacedRunTeardownReceipt {
-        let socket: RunCatalogSocketIncarnation
+        let socket: MCPRunCatalogSocketIncarnation
         let runID: UUID
         let purpose: MCPRunPurpose
         let windowID: Int

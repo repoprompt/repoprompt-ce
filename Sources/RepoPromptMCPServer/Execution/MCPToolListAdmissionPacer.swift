@@ -51,10 +51,32 @@ package final class MCPToolListAdmissionPacer: Sendable {
         package let queuedWaiterCount: Int
     }
 
-    package struct WaiterTicket: Hashable, Sendable {
-        package let id: UUID
-        package let connectionID: UUID
-        package let runID: UUID
+    package final class WaiterTicket: Equatable, Sendable {
+        fileprivate let id = UUID()
+        private let state = OSAllocatedUnfairLock(initialState: (claimed: false, early: Outcome?.none))
+
+        fileprivate init() {}
+
+        package static func == (lhs: WaiterTicket, rhs: WaiterTicket) -> Bool {
+            lhs === rhs
+        }
+
+        /// Only the task that claims the ticket can attach or cancel its continuation.
+        fileprivate func claim() -> Bool {
+            state.withLock { current in
+                guard !current.claimed else { return false }
+                current.claimed = true
+                return true
+            }
+        }
+
+        fileprivate func recordBeforeAttachment(_ outcome: Outcome) {
+            state.withLock { $0.early = outcome }
+        }
+
+        fileprivate var earlyOutcome: Outcome? {
+            state.withLock { $0.early }
+        }
     }
 
     package enum Reservation: Equatable, Sendable {
@@ -63,7 +85,11 @@ package final class MCPToolListAdmissionPacer: Sendable {
     }
 
     private struct Waiter: Sendable {
-        let id: UUID
+        let ticket: WaiterTicket
+        var id: UUID {
+            ticket.id
+        }
+
         let connectionID: UUID
         let runID: UUID
         let deadline: Duration
@@ -73,7 +99,6 @@ package final class MCPToolListAdmissionPacer: Sendable {
     private struct State: Sendable {
         var nextEligibleAt: Duration?
         var waiters: [Waiter] = []
-        var preResolvedOutcomes: [UUID: Outcome] = [:]
         var activePumpGeneration: UInt64 = 0
         var hasActivePump = false
         var activePumpTask: Task<Void, Never>?
@@ -127,7 +152,6 @@ package final class MCPToolListAdmissionPacer: Sendable {
             state.activePumpGeneration &+= 1
             let waiters = state.waiters
             state.waiters.removeAll()
-            state.preResolvedOutcomes.removeAll()
             return (pump, waiters)
         }
         pump?.cancel()
@@ -145,7 +169,6 @@ package final class MCPToolListAdmissionPacer: Sendable {
             return .resolved(.cancelled)
         }
 
-        let waiterID = UUID()
         let (reservation, pumpTransition) = state.withLock { state -> (Reservation, PumpTransition) in
             let now = clock.now()
             let pruned = pruneExpiredUnattachedWaitersLocked(&state, now: now)
@@ -162,9 +185,10 @@ package final class MCPToolListAdmissionPacer: Sendable {
                 let transition = pruned ? reconcilePumpLocked(&state, now: now) : PumpTransition()
                 return (.resolved(.overflowBypass), transition)
             }
+            let ticket = WaiterTicket()
             state.waiters.append(
                 Waiter(
-                    id: waiterID,
+                    ticket: ticket,
                     connectionID: connectionID,
                     runID: runID,
                     deadline: now + maxWait,
@@ -172,19 +196,17 @@ package final class MCPToolListAdmissionPacer: Sendable {
                 )
             )
             let transition = pruned ? reconcilePumpLocked(&state, now: now) : PumpTransition()
-            return (
-                .pending(WaiterTicket(id: waiterID, connectionID: connectionID, runID: runID)),
-                transition
-            )
+            return (.pending(ticket), transition)
         }
         applyPumpTransition(pumpTransition)
         return reservation
     }
 
     package func wait(for ticket: WaiterTicket) async -> Outcome {
+        guard ticket.claim() else { return .dropped }
         if Task.isCancelled {
             let (outcome, pumpTransition) = state.withLock { state -> (Outcome, PumpTransition) in
-                if let preResolved = state.preResolvedOutcomes.removeValue(forKey: ticket.id) {
+                if let preResolved = ticket.earlyOutcome {
                     return (preResolved, PumpTransition())
                 }
                 if let index = state.waiters.firstIndex(where: { $0.id == ticket.id }) {
@@ -262,7 +284,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
         for waiter in state.waiters {
             if waiter.continuation == nil, now >= waiter.deadline {
                 state.maxWaitBypasses += 1
-                state.preResolvedOutcomes[waiter.id] = .maxWaitBypass
+                waiter.ticket.recordBeforeAttachment(.maxWaitBypass)
             } else {
                 remaining.append(waiter)
             }
@@ -276,7 +298,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
         continuation: CheckedContinuation<Outcome, Never>
     ) -> (Outcome?, PumpTransition) {
         state.withLock { state in
-            if let preResolved = state.preResolvedOutcomes.removeValue(forKey: ticket.id) {
+            if let preResolved = ticket.earlyOutcome {
                 return (preResolved, PumpTransition())
             }
             guard let index = state.waiters.firstIndex(where: { $0.id == ticket.id }) else {
@@ -312,7 +334,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
             let waiter = state.waiters.remove(at: index)
             state.cancelledWaiters += 1
             if waiter.continuation == nil {
-                state.preResolvedOutcomes[waiterID] = .cancelled
+                waiter.ticket.recordBeforeAttachment(.cancelled)
             }
             let transition = reconcilePumpLocked(&state, now: clock.now())
             return (waiter.continuation, transition)
@@ -334,7 +356,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
                     if let continuation = waiter.continuation {
                         droppedContinuations.append(continuation)
                     } else {
-                        state.preResolvedOutcomes[waiter.id] = .dropped
+                        waiter.ticket.recordBeforeAttachment(.dropped)
                     }
                 } else {
                     remaining.append(waiter)
@@ -391,7 +413,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
             await runPump(generation: start.generation, initialWakeAt: start.wakeAt)
         }
         let shouldCancelTask = state.withLock { state -> Bool in
-            guard state.activePumpGeneration == start.generation else {
+            guard state.hasActivePump, state.activePumpGeneration == start.generation else {
                 return true
             }
             state.activePumpTask = task
@@ -448,7 +470,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
                     if let continuation = waiter.continuation {
                         action.resumptions.append((continuation, .maxWaitBypass))
                     } else {
-                        state.preResolvedOutcomes[waiter.id] = .maxWaitBypass
+                        waiter.ticket.recordBeforeAttachment(.maxWaitBypass)
                     }
                 } else {
                     afterStrictExpiry.append(waiter)
@@ -459,7 +481,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
             while let head = state.waiters.first, head.continuation == nil, now >= head.deadline {
                 state.waiters.removeFirst()
                 state.maxWaitBypasses += 1
-                state.preResolvedOutcomes[head.id] = .maxWaitBypass
+                head.ticket.recordBeforeAttachment(.maxWaitBypass)
             }
 
             if let head = state.waiters.first,
@@ -481,7 +503,7 @@ package final class MCPToolListAdmissionPacer: Sendable {
                         if let continuation = waiter.continuation {
                             action.resumptions.append((continuation, .maxWaitBypass))
                         } else {
-                            state.preResolvedOutcomes[waiter.id] = .maxWaitBypass
+                            waiter.ticket.recordBeforeAttachment(.maxWaitBypass)
                         }
                     } else {
                         remaining.append(waiter)

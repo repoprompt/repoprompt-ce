@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-package enum MCPDomainToolRegistryError: Error, Equatable, Sendable {
+package enum MCPDomainToolRegistryError: Error, Equatable {
     case emptyRegistration
     case invalidWindowID(Int)
     case duplicateToolName(String)
@@ -11,7 +11,7 @@ package enum MCPDomainToolRegistryError: Error, Equatable, Sendable {
     case conflictingDefinition(toolName: String)
 }
 
-package struct MCPDomainToolScopePresence: Equatable, Sendable {
+package struct MCPDomainToolScopePresence: Equatable {
     package let revision: UInt64
     package let isComplete: Bool
 
@@ -21,17 +21,19 @@ package struct MCPDomainToolScopePresence: Equatable, Sendable {
     }
 }
 
-package struct MCPDomainToolCatalogSnapshot: Sendable {
+package struct MCPDomainToolCatalogSnapshot {
     package let revision: UInt64
     package let definitions: [MCPDomainToolDefinition]
     package let fingerprintsByToolName: [String: MCPDomainToolFingerprint]
     package let activeScopesByToolName: [String: Set<MCPDomainToolRegistrationScope>]
     package let catalogFingerprint: String
 
-    package var toolNames: [String] { definitions.map(\.name) }
+    package var toolNames: [String] {
+        definitions.map(\.name)
+    }
 }
 
-package struct MCPDomainToolRegistryMutationImpact: Equatable, Sendable {
+package struct MCPDomainToolRegistryMutationImpact: Equatable {
     package let affectedScopes: Set<MCPDomainToolRegistrationScope>
     package let sharedDefinitionsChanged: Bool
 
@@ -44,14 +46,25 @@ package struct MCPDomainToolRegistryMutationImpact: Equatable, Sendable {
     }
 
     package static let none = Self(affectedScopes: [], sharedDefinitionsChanged: false)
+
+    /// A shared definition or an unknown scope can affect every client's catalog.
+    package var scopedWindowIDs: Set<Int>? {
+        guard !sharedDefinitionsChanged, !affectedScopes.isEmpty else { return nil }
+        var ids = Set<Int>()
+        for scope in affectedScopes {
+            guard case let .window(id) = scope else { return nil }
+            ids.insert(id)
+        }
+        return ids
+    }
 }
 
-package enum MCPDomainRegistryRemoval: Equatable, Sendable {
+package enum MCPDomainRegistryRemoval: Equatable {
     case removed
     case unchanged
 }
 
-package struct MCPDomainToolUnregistrationResult: Equatable, Sendable {
+package struct MCPDomainToolUnregistrationResult: Equatable {
     package let removal: MCPDomainRegistryRemoval
     package let impact: MCPDomainToolRegistryMutationImpact
 
@@ -64,13 +77,13 @@ package struct MCPDomainToolUnregistrationResult: Equatable, Sendable {
     }
 }
 
-package enum MCPDomainToolRegistrationDisposition: Equatable, Sendable {
+package enum MCPDomainToolRegistrationDisposition: Equatable {
     case inserted
     case replaced
     case unchanged
 }
 
-package struct MCPDomainToolRegistrationResult: Equatable, Sendable {
+package struct MCPDomainToolRegistrationResult: Equatable {
     package let handle: MCPDomainToolRegistrationHandle
     package let disposition: MCPDomainToolRegistrationDisposition
     package let impact: MCPDomainToolRegistryMutationImpact
@@ -86,7 +99,7 @@ package struct MCPDomainToolRegistrationResult: Equatable, Sendable {
     }
 }
 
-package struct MCPDomainToolRegistryDiagnostics: Equatable, Sendable {
+package struct MCPDomainToolRegistryDiagnostics: Equatable {
     package let registrationCount: Int
     package let exactScopedToolCount: Int
     package let canonicalToolCount: Int
@@ -96,7 +109,7 @@ package struct MCPDomainToolRegistryDiagnostics: Equatable, Sendable {
     package let scopePresenceCount: Int
 }
 
-package struct MCPDomainToolRegistrationRequest: Sendable {
+package struct MCPDomainToolRegistrationRequest {
     package let registrationID: MCPDomainToolRegistrationID
     package let scope: MCPDomainToolRegistrationScope
     package let routeToolSupport: MCPRouteToolSupport
@@ -116,17 +129,17 @@ package struct MCPDomainToolRegistrationRequest: Sendable {
 }
 
 package actor MCPDomainToolRegistry {
-    private struct ScopedToolKey: Hashable, Sendable {
+    private struct ScopedToolKey: Hashable {
         let scope: MCPDomainToolRegistrationScope
         let toolName: String
     }
 
-    private struct CanonicalDefinitionIndex: Sendable {
+    private struct CanonicalDefinitionIndex {
         let fingerprint: MCPDomainToolFingerprint
         var registrationIDs: Set<MCPDomainToolRegistrationID>
     }
 
-    private struct Registration: Sendable {
+    private struct Registration {
         let handle: MCPDomainToolRegistrationHandle
         let scope: MCPDomainToolRegistrationScope
         let routeToolSupport: MCPRouteToolSupport
@@ -265,11 +278,7 @@ package actor MCPDomainToolRegistry {
             candidateToolNames.formUnion(existing.fingerprintsByName.keys)
             affectedScopes.insert(existing.scope)
         }
-        let priorCanonicalFingerprints = Dictionary(
-            uniqueKeysWithValues: candidateToolNames.compactMap { toolName in
-                canonicalDefinitionsByToolName[toolName].map { (toolName, $0.fingerprint) }
-            }
-        )
+        let priorCanonicalFingerprints = canonicalFingerprints(for: candidateToolNames)
 
         nextGeneration &+= 1
         let handle = MCPDomainToolRegistrationHandle(
@@ -293,17 +302,20 @@ package actor MCPDomainToolRegistry {
         registrations[registrationID] = registration
         addIndexEntries(registrationID: registrationID, registration: registration)
         revision &+= 1
-        let sharedDefinitionsChanged = candidateToolNames.contains { toolName in
-            canonicalDefinitionsByToolName[toolName]?.fingerprint != priorCanonicalFingerprints[toolName]
-        }
         return MCPDomainToolRegistrationResult(
             handle: handle,
             disposition: disposition,
             impact: MCPDomainToolRegistryMutationImpact(
                 affectedScopes: affectedScopes,
-                sharedDefinitionsChanged: sharedDefinitionsChanged
+                sharedDefinitionsChanged: canonicalFingerprints(for: candidateToolNames) != priorCanonicalFingerprints
             )
         )
+    }
+
+    private func canonicalFingerprints(for names: some Sequence<String>) -> [String: MCPDomainToolFingerprint] {
+        Dictionary(uniqueKeysWithValues: names.compactMap { name in
+            canonicalDefinitionsByToolName[name].map { (name, $0.fingerprint) }
+        })
     }
 
     package func unregister(
@@ -330,23 +342,16 @@ package actor MCPDomainToolRegistry {
         if let expectedGeneration, registration.handle.generation != expectedGeneration {
             return MCPDomainToolUnregistrationResult(removal: .unchanged, impact: .none)
         }
-        let candidateToolNames = Array(registration.fingerprintsByName.keys)
-        let priorCanonicalFingerprints = Dictionary(
-            uniqueKeysWithValues: candidateToolNames.compactMap { toolName in
-                canonicalDefinitionsByToolName[toolName].map { (toolName, $0.fingerprint) }
-            }
-        )
+        let candidateToolNames = registration.fingerprintsByName.keys
+        let priorCanonicalFingerprints = canonicalFingerprints(for: candidateToolNames)
         registrations.removeValue(forKey: registrationID)
         removeIndexEntries(registrationID: registrationID, registration: registration)
         revision &+= 1
-        let sharedDefinitionsChanged = candidateToolNames.contains { toolName in
-            canonicalDefinitionsByToolName[toolName]?.fingerprint != priorCanonicalFingerprints[toolName]
-        }
         return MCPDomainToolUnregistrationResult(
             removal: .removed,
             impact: MCPDomainToolRegistryMutationImpact(
                 affectedScopes: [registration.scope],
-                sharedDefinitionsChanged: sharedDefinitionsChanged
+                sharedDefinitionsChanged: canonicalFingerprints(for: candidateToolNames) != priorCanonicalFingerprints
             )
         )
     }

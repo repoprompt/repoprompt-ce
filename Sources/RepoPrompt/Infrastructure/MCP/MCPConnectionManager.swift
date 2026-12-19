@@ -1132,15 +1132,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { revocationFenceGenerationByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
-    typealias RunCatalogObservationOrigin = MCPRunCatalogObservationOrigin
-
     var deferredTransports: [UUID: DeferredTransport] = [:]
     /// Only the original cleanup can resume its successor. Run IDs can be reused.
     var deferredCleanupWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
-
-    typealias RunCatalogSocketIncarnation = MCPRunCatalogSocketIncarnation
-    typealias RunCatalogListReceipt = MCPRunCatalogListReceipt
-    typealias RunCatalogObservation = MCPRunCatalogObservation
 
     private nonisolated static let catalogAdvertisementClock = MCPCatalogAdvertisementClock()
 
@@ -1154,16 +1148,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         catalogAdvertisementClock.read()
     }
 
-    typealias RunCatalogWaiter = MCPRunCatalogWaiter
-
-    var runCatalogObservationByRunID: [UUID: RunCatalogObservation] = [:]
+    var runCatalogObservationByRunID: [UUID: MCPRunCatalogObservation] = [:]
     /// A run observation may be an invalidation, and a socket can move to a new run.
-    var runCatalogListSuccessByConnectionID: [UUID: RunCatalogListReceipt] = [:]
+    var runCatalogListSuccessByConnectionID: [UUID: MCPRunCatalogListReceipt] = [:]
     // Projection revisions order delivery; causal watermarks qualify work within one run.
     var runCatalogProjectionRevision: UInt64 = 0
     var nextRunCatalogCausalWatermark: UInt64 = 0
     var runCatalogCausalWatermarkByRunID: [UUID: UInt64] = [:]
-    var runCatalogWaitersByRunID: [UUID: [UUID: RunCatalogWaiter]] = [:]
+    var runCatalogWaitersByRunID: [UUID: [UUID: MCPRunCatalogWaiter]] = [:]
 
     var toolListChangedDeliveries = MCPToolListChangedDeliveryQueue()
     var antigravityToolListPacer = MCPToolListAdmissionPacer()
@@ -1377,7 +1369,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     // MARK: - Identity Context & Failure Escalation
 
     /// Tracks how identity was derived for each connection
-    typealias ConnectionIdentityContext = MCPConnectionIdentityContext
+    struct ConnectionIdentityContext {
+        enum Source {
+            case unknown // nothing yet
+            case filesystemMeta // from meta.json
+            case handshake // from MCP initialize
+        }
+
+        var clientName: String?
+        var capabilityToken: String?
+        var source: Source
+        var hasHandshake: Bool
+        var lastUpdated: Date
+        var verifiedAgentHelper: MCPApprovalProcessIdentity?
+    }
 
     /// Identity context per connection
     var identityContextByConnection: [UUID: ConnectionIdentityContext] = [:]
@@ -1403,12 +1408,28 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     /// 🆕 Connection waiter continuations (replaces polling in waitForNewConnection)
-    typealias ConnectionWaiter = MCPConnectionWaiter
+    struct ConnectionWaiter {
+        let lifecycleGeneration: UInt64
+        let clientName: String?
+        let excludeExisting: Set<UUID>
+        let continuation: CheckedContinuation<UUID?, Never>
+        var timeoutTask: Task<Void, Never>?
+    }
 
     var connectionWaiters: [UUID: ConnectionWaiter] = [:]
 
-    typealias ActiveToolScopeRecord = MCPActiveToolScopeRecord
-    typealias ActiveToolScopeHandle = MCPActiveToolScopeHandle
+    /// Exact active-tool scopes per window. Every scope has an identity so overlapping
+    /// connections, cancellation cleanup, and deferred completions cannot clear each other.
+    struct ActiveToolScopeRecord {
+        let connectionID: UUID
+        let toolName: String
+        let sequence: UInt64
+    }
+
+    struct ActiveToolScopeHandle {
+        let windowID: Int
+        let scopeID: UUID
+    }
 
     typealias WindowToolDispatchIdentity = MCPWindowToolDispatchIdentity
     typealias ToolDispatchAuthorization = MCPToolDispatchAuthorization
@@ -1420,22 +1441,75 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     var dashboardDidChangeHook: (@Sendable () -> Void)?
 
     /// ─────────────  Connection value/stats (for admission fairness)  ─────────────
-    typealias ConnectionStats = MCPConnectionStats
+    struct ConnectionStats {
+        let createdAt: Date
+        var totalToolCalls: Int
+        var lastToolCallAt: Date?
+    }
 
     var connectionStats: [UUID: ConnectionStats] = [:]
 
     /// ─────────────  Tool call history (for dashboard display)  ─────────────
-    typealias ToolCallHistoryEntry = MCPToolCallHistoryEntry
+    struct ToolCallHistoryEntry {
+        let timestamp: Date
+        let toolName: String
+        let clientName: String
+        let connectionID: UUID
+    }
 
     var recentToolCallHistory: [ToolCallHistoryEntry] = []
     let maxToolCallHistoryCount = 5
-    typealias ToolSchemaCacheKey = MCPToolSchemaCacheKey
+    struct ToolSchemaCacheKey: Hashable {
+        let name: String
+        let purpose: MCPRunPurpose
+        let agentSessionLinkSurface: AgentSessionLinkToolSurface
+        let routeProjection: MCPRouteToolSupport.ToolProjection?
+        let offersOwnedSubagentCleanup: Bool
+    }
 
     var toolSchemaCache: [ToolSchemaCacheKey: Value] = [:]
-    typealias BootstrapAdmissionClaim = MCPBootstrapAdmissionClaim
-    typealias BootstrapReplacementCredit = MCPBootstrapReplacementCredit
-    typealias BootstrapReservation = MCPBootstrapReservation
-    typealias GlobalAdmissionLoadSnapshot = MCPGlobalAdmissionLoadSnapshot
+    /// Tracks bootstrap connections that have been accepted but not yet committed (registered).
+    /// This prevents burst scenarios where multiple concurrent accepts could exceed maxGlobalConnections.
+    struct BootstrapAdmissionClaim {
+        let connectionID: UUID
+        let lifecycleGeneration: UInt64
+        var replacementCredit: BootstrapReplacementCredit?
+    }
+
+    struct BootstrapReplacementCredit {
+        let sessionToken: String
+        let predecessorConnectionID: UUID
+        let predecessorConnectionIdentity: ObjectIdentifier
+        let predecessorLifecycleGeneration: UInt64
+        let tokenBindingGeneration: UInt64
+    }
+
+    struct BootstrapReservation {
+        let connectionID: UUID
+        let lifecycleGeneration: UInt64
+        let sessionToken: String
+        var createdAt: Date
+        var replacementCredit: BootstrapReplacementCredit?
+        var committingConnection: BootstrapSocketConnectionManager?
+
+        var isCommitting: Bool {
+            committingConnection != nil
+        }
+    }
+
+    struct GlobalAdmissionLoadSnapshot {
+        let registeredConnectionCount: Int
+        let reservationCount: Int
+        let creditedPredecessorConnectionIDs: Set<UUID>
+
+        var replacementCreditCount: Int {
+            creditedPredecessorConnectionIDs.count
+        }
+
+        var effectiveLoad: Int {
+            registeredConnectionCount + reservationCount - replacementCreditCount
+        }
+    }
 
     var bootstrapAdmissionClaimsBySessionToken: [String: BootstrapAdmissionClaim] = [:]
     var bootstrapReservations: [UUID: BootstrapReservation] = [:]

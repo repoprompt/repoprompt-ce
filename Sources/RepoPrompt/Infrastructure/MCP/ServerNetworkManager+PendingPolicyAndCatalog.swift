@@ -143,8 +143,9 @@ extension ServerNetworkManager {
 
     func notifyToolListChanged(connectionID: UUID, force: Bool = false) async {
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return }
-        let drainTask = enqueueToolListChangedNotification(for: incarnation, force: force)
-        await drainTask?.value
+        await withCheckedContinuation { completion in
+            enqueueToolListChangedNotification(for: incarnation, force: force, completion: completion)
+        }
     }
 
     /// Sends a progress notification to a specific connection.

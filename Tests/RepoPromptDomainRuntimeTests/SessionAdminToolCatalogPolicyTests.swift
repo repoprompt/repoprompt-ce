@@ -8,6 +8,16 @@ import XCTest
 final class SessionAdminToolCatalogPolicyTests: XCTestCase {
     private let toolName = MCPWindowToolName.sessionAdmin
 
+    func testMutationScopeIsLocalOnlyForExclusivelyWindowBoundChanges() {
+        typealias Impact = MCPDomainToolRegistryMutationImpact
+        XCTAssertNil(Impact.none.scopedWindowIDs)
+        XCTAssertNil(Impact(affectedScopes: [.window(id: 2)], sharedDefinitionsChanged: true).scopedWindowIDs)
+        XCTAssertNil(Impact(affectedScopes: [.application], sharedDefinitionsChanged: false).scopedWindowIDs)
+        XCTAssertNil(Impact(affectedScopes: [.application, .window(id: 2)], sharedDefinitionsChanged: false).scopedWindowIDs)
+        XCTAssertEqual(Impact(affectedScopes: [.window(id: 2)], sharedDefinitionsChanged: false).scopedWindowIDs, [2])
+        XCTAssertEqual(Impact(affectedScopes: [.window(id: 1), .window(id: 2)], sharedDefinitionsChanged: false).scopedWindowIDs, [1, 2])
+    }
+
     func testCleanupSubagentsHasDistinctNormalizedOperationIdentity() throws {
         let toolName = MCPWindowToolName.agentManage
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
@@ -294,9 +304,11 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
     }
 
     func testRouteProjectionRetainsOnlySurvivingFieldTagsAndCapabilityDetails() throws {
-        let support = MCPRouteToolSupport.restricted(supportedToolNames: ["context_builder", "agent_manage"],
+        let support = MCPRouteToolSupport.restricted(
+            supportedToolNames: ["context_builder", "agent_manage"],
             projections: ["agent_manage": .init(operations: ["create_session"])],
-            contextBuilderCapabilities: .init(responseTypes: [.review, .plan], supportsExport: false))
+            contextBuilderCapabilities: .init(responseTypes: [.review, .plan], supportsExport: false)
+        )
         XCTAssertTrue(support.supports(.contextBuilder([.review, .plan])))
         XCTAssertFalse(support.supports(.contextBuilder([.plan], export: true)))
         XCTAssertFalse(support.supports(.contextBuilder([.question])))
@@ -327,16 +339,20 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
     func testProjectionReflectsOmittedOperationAndParameterOnlyRestrictions() throws {
         let prompt = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "prompt"))
         for operation in ["get", "export"] {
-            let support = MCPRouteToolSupport.restricted(supportedToolNames: ["prompt"],
-                projections: ["prompt": .init(operations: [operation], allowedParameters: ["op", "path"])])
+            let support = MCPRouteToolSupport.restricted(
+                supportedToolNames: ["prompt"],
+                projections: ["prompt": .init(operations: [operation], allowedParameters: ["op", "path"])]
+            )
             let schema = support.project(prompt).inputSchema
             let required = schema.objectValue?["required"]?.arrayValue ?? []
             XCTAssertEqual(required.contains(.string("op")), operation != "get")
             XCTAssertEqual(support.supports(toolName: "prompt", operation: nil), operation == "get")
         }
         let read = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "read_file"))
-        let support = MCPRouteToolSupport.restricted(supportedToolNames: ["read_file"],
-            projections: ["read_file": .init(allowedParameters: ["path"])])
+        let support = MCPRouteToolSupport.restricted(
+            supportedToolNames: ["read_file"],
+            projections: ["read_file": .init(allowedParameters: ["path"])]
+        )
         let projected = support.project(read)
         XCTAssertEqual(projected.inputSchema.objectValue?["properties"]?.objectValue?.count, 1)
         XCTAssertEqual(projected.inputSchema.objectValue?["required"], .array([.string("path")]))
@@ -350,8 +366,10 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         let bindings = try MCPDomainToolCatalog.windowToolNames.map(binding)
         let original = try await registry.register(registrationID: id, scope: .window(id: 1), bindings: bindings)
         let before = await registry.snapshot()
-        let restricted = MCPRouteToolSupport.restricted(supportedToolNames: ["agent_manage"],
-            projections: ["agent_manage": .init(operations: ["list_agents", "list_workflows"])])
+        let restricted = MCPRouteToolSupport.restricted(
+            supportedToolNames: ["agent_manage"],
+            projections: ["agent_manage": .init(operations: ["list_agents", "list_workflows"])]
+        )
         let replacement = try await registry.registerWithResult(registrationID: id, scope: .window(id: 1), bindings: bindings, routeToolSupport: restricted)
         let after = await registry.snapshot()
         XCTAssertEqual(replacement.disposition, .replaced)
@@ -361,10 +379,19 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         let support = await registry.routeToolSupport(for: .window(id: 1))
         XCTAssertEqual(support, restricted)
         try await registry.register(registrationID: .init(), scope: .application, bindings: MCPDomainToolCatalog.globalToolNames.map(binding))
-        let policy = MCPDomainClientPolicySnapshot(restrictedToolNames: ["read_file"], additionalToolNames: [], role: .direct,
-            allowsAgentExternalControlTools: true, hasExactAgentSessionLinkGrant: true)
-        let result = await runtime.domainHost.advertisedCatalog(.init(isGloballyEnabled: true, disabledToolNames: ["git"],
-            policy: policy, routeToolSupport: restricted))
+        let policy = MCPDomainClientPolicySnapshot(
+            restrictedToolNames: ["read_file"],
+            additionalToolNames: [],
+            role: .direct,
+            allowsAgentExternalControlTools: true,
+            hasExactAgentSessionLinkGrant: true
+        )
+        let result = await runtime.domainHost.advertisedCatalog(.init(
+            isGloballyEnabled: true,
+            disabledToolNames: ["git"],
+            policy: policy,
+            routeToolSupport: restricted
+        ))
         XCTAssertEqual(result.hiddenReasonsByToolName["read_file"], .restricted)
         XCTAssertEqual(result.hiddenReasonsByToolName["git"], .disabled)
         for name in ["ask_oracle", "agent_explore", "agent_session_link"] {

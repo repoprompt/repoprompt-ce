@@ -2309,7 +2309,6 @@ import XCTest
                 var sleepers: [Sleeper] = []
                 var registering = Set<UUID>()
                 var cancelledBeforeRegister = Set<UUID>()
-                var sleepWaiters: [(targetCount: Int, continuation: CheckedContinuation<Void, Never>)] = []
             }
 
             private let state = OSAllocatedUnfairLock(initialState: State())
@@ -2325,18 +2324,15 @@ import XCTest
                 state.withLock { $0.now }
             }
 
-            func waitUntilSleeperCount(atLeast target: Int) async {
-                await withCheckedContinuation { continuation in
-                    let ready = state.withLock { state -> Bool in
-                        if state.sleepers.count >= target {
-                            return true
-                        }
-                        state.sleepWaiters.append((target, continuation))
-                        return false
+            func waitUntilSleeperCount(atLeast target: Int) async throws {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                while state.withLock({ $0.sleepers.count }) < target {
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else {
+                        let count = state.withLock { $0.sleepers.count }
+                        throw PacerWaitTimeout(expected: target, actual: count)
                     }
-                    if ready {
-                        continuation.resume()
-                    }
+                    await Task.yield()
                 }
             }
 
@@ -2346,29 +2342,15 @@ import XCTest
                 _ = state.withLock { $0.registering.insert(id) }
                 try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { continuation in
-                        let (cancelled, readyWaiters) = state.withLock { state -> (Bool, [CheckedContinuation<Void, Never>]) in
+                        let cancelled = state.withLock { state -> Bool in
                             state.registering.remove(id)
                             if state.cancelledBeforeRegister.remove(id) != nil {
-                                return (true, [])
+                                return true
                             }
                             state.sleepers.append(
                                 Sleeper(id: id, wakeAt: state.now + duration, continuation: continuation)
                             )
-                            let count = state.sleepers.count
-                            var ready: [CheckedContinuation<Void, Never>] = []
-                            var remaining: [(Int, CheckedContinuation<Void, Never>)] = []
-                            for waiter in state.sleepWaiters {
-                                if count >= waiter.targetCount {
-                                    ready.append(waiter.continuation)
-                                } else {
-                                    remaining.append(waiter)
-                                }
-                            }
-                            state.sleepWaiters = remaining
-                            return (false, ready)
-                        }
-                        for waiter in readyWaiters {
-                            waiter.resume()
+                            return false
                         }
                         if cancelled {
                             continuation.resume(throwing: CancellationError())
@@ -2411,38 +2393,32 @@ import XCTest
             }
         }
 
+        private struct PacerWaitTimeout: Error {
+            let expected: Int
+            let actual: Int
+        }
+
         private func waitUntilPacerQueued(
             _ pacer: MCPToolListAdmissionPacer,
             equals expectedCount: Int
-        ) async {
+        ) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             while pacer.diagnostics().queuedWaiterCount != expectedCount {
+                try Task.checkCancellation()
+                guard ContinuousClock.now < deadline else {
+                    throw PacerWaitTimeout(expected: expectedCount, actual: pacer.diagnostics().queuedWaiterCount)
+                }
                 await Task.yield()
             }
         }
 
-        func testScopedBroadcastLeavesUnrelatedWindowWatermarkAndNotificationsUntouchedWhileNotifyingUnboundClients() async throws {
-            XCTAssertNil(AppDomainRuntimeComposition.scopedWindowIDs(
-                for: MCPDomainToolRegistryMutationImpact(affectedScopes: [.window(id: 2)], sharedDefinitionsChanged: true)
-            ))
-            XCTAssertNil(AppDomainRuntimeComposition.scopedWindowIDs(
-                for: MCPDomainToolRegistryMutationImpact(affectedScopes: [.application], sharedDefinitionsChanged: false)
-            ))
-            XCTAssertNil(AppDomainRuntimeComposition.scopedWindowIDs(
-                for: MCPDomainToolRegistryMutationImpact(affectedScopes: [], sharedDefinitionsChanged: false)
-            ))
-            XCTAssertEqual(
-                AppDomainRuntimeComposition.scopedWindowIDs(
-                    for: MCPDomainToolRegistryMutationImpact(affectedScopes: [.window(id: 2)], sharedDefinitionsChanged: false)
-                ),
-                [2]
-            )
-            XCTAssertEqual(
-                AppDomainRuntimeComposition.scopedWindowIDs(
-                    for: MCPDomainToolRegistryMutationImpact(affectedScopes: [.window(id: 1), .window(id: 2)], sharedDefinitionsChanged: false)
-                ),
-                [1, 2]
-            )
+        private func waitForDeliveries(_ manager: ServerNetworkManager, connectionID: UUID? = nil) async throws {
+            try await AsyncTestWait.waitUntil("Tool list notifications delivered", timeout: 5) {
+                await !(manager.debugHasToolListChangedDeliveriesForTesting(connectionID: connectionID))
+            }
+        }
 
+        func testScopedBroadcastLeavesUnrelatedWindowWatermarkAndNotificationsUntouchedWhileNotifyingUnboundClients() async throws {
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
             let connAID = UUID()
             let connBID = UUID()
@@ -2486,7 +2462,7 @@ import XCTest
             let initialWatermarkOverride = await manager.debugInitializeRunCatalogCausalWatermark(for: runOverride)
 
             await manager.broadcastToolListChanged(affectedWindowIDs: [102])
-            await manager.debugFlushToolListChangedDeliveriesForTesting()
+            try await waitForDeliveries(manager)
 
             let watermarkAAfterScoped = await manager.debugRunCatalogCausalWatermark(for: runA)
             let watermarkBAfterScoped = await manager.debugRunCatalogCausalWatermark(for: runB)
@@ -2506,7 +2482,7 @@ import XCTest
 
             // Global broadcast advances all watermarks and notifies every live client.
             await manager.broadcastToolListChanged()
-            await manager.debugFlushToolListChangedDeliveriesForTesting()
+            try await waitForDeliveries(manager)
 
             let watermarkAAfterGlobal = await manager.debugRunCatalogCausalWatermark(for: runA)
             let countAAfterGlobal = await connA.notificationCount()
@@ -2520,7 +2496,7 @@ import XCTest
             await manager.stop()
         }
 
-        func testToolListChangedCoalescesUnsentOrdinaryNotificationsSchedulesOneDuringSendFollowUpAndPreservesForcedRelists() async {
+        func testToolListChangedCoalescesUnsentOrdinaryNotificationsSchedulesOneDuringSendFollowUpAndPreservesForcedRelists() async throws {
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
             let connID = UUID()
             let connection = TestMCPServerConnection()
@@ -2532,12 +2508,13 @@ import XCTest
 
             // 1. Pre-send merge: multiple ordinary notifications before delivery coalesce into one send.
             await manager.debugBatchBroadcastToolListChangedForTesting(count: 4)
-            await manager.debugFlushToolListChangedDeliveriesForTesting(connectionID: connID)
+            try await waitForDeliveries(manager, connectionID: connID)
             let countAfterPreSendBatch = await connection.notificationCount()
             XCTAssertEqual(countAfterPreSendBatch, 1)
 
             // 2. During-send invalidations schedule exactly one follow-up after the in-flight send finishes.
             let sendGate = TestReleaseFence(name: "In-flight tool list changed send")
+            defer { sendGate.release() }
             await manager.debugSetBeforeToolListChangedSendForTesting { _ in
                 await sendGate.enterAndWait()
             }
@@ -2550,31 +2527,45 @@ import XCTest
             await manager.debugSetBeforeToolListChangedSendForTesting(nil)
             await manager.debugBatchBroadcastToolListChangedForTesting(count: 3)
             sendGate.release()
-            await manager.debugFlushToolListChangedDeliveriesForTesting(connectionID: connID)
+            try await waitForDeliveries(manager, connectionID: connID)
             let countAfterDuringSendFollowUp = await connection.notificationCount()
             XCTAssertEqual(countAfterDuringSendFollowUp, 3)
 
             // 3. Forced relists are preserved and never coalesced away with ordinary notifications.
-            let forcedGate = TestReleaseFence(name: "Forced relist delivery")
+            let forcedGate = TestReleaseFence(name: "Initial delivery")
+            let followUpGate = TestReleaseFence(name: "Forced relist delivery")
+            defer {
+                forcedGate.release()
+                followUpGate.release()
+            }
             await manager.debugSetBeforeToolListChangedSendForTesting { _ in
                 await forcedGate.enterAndWait()
             }
-            await manager.broadcastToolListChanged()
-            guard await forcedGate.waitUntilEntered() else {
-                XCTFail("Expected ordinary send to enter gate")
-                await manager.stop()
-                return
+            let initialComplete = OSAllocatedUnfairLock(initialState: false)
+            let initial = Task {
+                await manager.notifyToolListChanged(connectionID: connID)
+                initialComplete.withLock { $0 = true }
             }
-            await manager.debugSetBeforeToolListChangedSendForTesting(nil)
+            guard await forcedGate.waitUntilEntered() else { throw CancellationError() }
+            await manager.debugSetBeforeToolListChangedSendForTesting { _ in
+                await followUpGate.enterAndWait()
+            }
             let forcedTask1 = Task { await manager.notifyToolListChanged(connectionID: connID, force: true) }
             let forcedTask2 = Task { await manager.notifyToolListChanged(connectionID: connID, force: true) }
-            while await manager.debugToolListChangedPendingForcedCount(for: connID) < 2 {
-                await Task.yield()
+            try await AsyncTestWait.waitUntil("Both forced notifications pending", timeout: 5) {
+                await manager.debugToolListChangedPendingForcedCount(for: connID) == 2
             }
             forcedGate.release()
+            guard await followUpGate.waitUntilEntered() else { throw CancellationError() }
+            try await AsyncTestWait.waitUntil("First caller completes before later sends", timeout: 5) {
+                initialComplete.withLock { $0 }
+            }
+            await manager.debugSetBeforeToolListChangedSendForTesting(nil)
+            followUpGate.release()
+            try await waitForDeliveries(manager, connectionID: connID)
+            await initial.value
             await forcedTask1.value
             await forcedTask2.value
-            await manager.debugFlushToolListChangedDeliveriesForTesting(connectionID: connID)
             let countAfterForced = await connection.notificationCount()
             XCTAssertEqual(countAfterForced, 6)
 
@@ -2709,33 +2700,35 @@ import XCTest
                     XCTAssertTrue(pidVerified, "Auto-approve Antigravity with PID ancestry proof must be verified")
                     XCTAssertTrue(ticketVerified, "Auto-approve Antigravity with validated ticket ownership must be verified")
 
+                    do {
+                        try await manager.debugResolveDuringPolicyApplication(connectionID: pidAntigravity.connectionID, runID: pidRunID)
+                        XCTFail("A verified but uncommitted route must refuse admission")
+                    } catch let MCPError.internalError(detail) {
+                        XCTAssertEqual(detail, "Policy pending")
+                    }
+
                     // Install virtual-clock pacer and prove external clients bypass it while both Antigravity runs are paced.
                     let clock = IntegrationVirtualPacerClock()
                     let pacer = MCPToolListAdmissionPacer(clock: clock.pacerClock)
                     await manager.debugInstallAntigravityToolListPacerForTesting(pacer)
 
                     // External clients still receive global notifications and bypass pacing completely.
-                    var externalNotifications: [UUID: AsyncStream<Void>] = [:]
-                    var externalContinuations: [UUID: AsyncStream<Void>.Continuation] = [:]
+                    let expectedIDs = Set(externalEndpoints.map(\.connectionID))
+                    let notifiedIDs = OSAllocatedUnfairLock(initialState: Set<UUID>())
                     for external in externalEndpoints {
-                        let pair = AsyncStream<Void>.makeStream()
-                        externalNotifications[external.connectionID] = pair.stream
-                        externalContinuations[external.connectionID] = pair.continuation
+                        let id = external.connectionID
                         external.client.observeNotifications { data in
                             if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                                object["method"] as? String == "notifications/tools/list_changed"
                             {
-                                pair.continuation.yield(())
+                                _ = notifiedIDs.withLock { $0.insert(id) }
                             }
                         }
                     }
                     await manager.broadcastToolListChanged()
-                    await manager.debugFlushToolListChangedDeliveriesForTesting()
-                    for external in externalEndpoints {
-                        var iterator = try XCTUnwrap(externalNotifications[external.connectionID]).makeAsyncIterator()
-                        let received: Void? = await iterator.next()
-                        XCTAssertNotNil(received, "External client \(external.clientName) must still receive notifications")
-                        externalContinuations[external.connectionID]?.finish()
+                    try await waitForDeliveries(manager)
+                    try await AsyncTestWait.waitUntil("Each external client received a list change", timeout: 5) {
+                        notifiedIDs.withLock { $0 == expectedIDs }
                     }
 
                     for external in externalEndpoints {
@@ -2753,8 +2746,8 @@ import XCTest
                     let queuedTicketList = Task {
                         try await ticketAntigravity.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     // External client still bypasses pacing immediately while Antigravity is queued!
                     let bypassList = try await externalEndpoints[0].client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
@@ -2863,8 +2856,8 @@ import XCTest
                     let queuedAgent2 = Task {
                         try await agent2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     let sameSocketPing = try await agent2.client.request(method: "ping", params: [:], timeoutSeconds: 5)
                     _ = try XCTUnwrap(Self.responseObject(from: sameSocketPing)["result"] as? [String: Any], sameSocketPing.rawJSON)
@@ -2886,12 +2879,12 @@ import XCTest
                     let turnCancelledList = Task {
                         try await agent2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
                     let survivorList = Task {
                         try await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 2)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     await manager.cleanupRunRoutingState(for: runID2, windowID: window.windowID)
                     let cancelledResp = try await turnCancelledList.value
@@ -2916,18 +2909,18 @@ import XCTest
                     let singleCancelledList = Task {
                         try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
                     let singleCancelSurvivor = Task {
                         try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 2)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     try agent3.client.sendNotification(
                         method: "notifications/cancelled",
                         params: ["requestId": cancelledRequestID, "reason": "test single request cancel"]
                     )
-                    await waitUntilPacerQueued(pacer, equals: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
                     singleCancelledList.cancel()
                     _ = await singleCancelledList.value
                     XCTAssertEqual(pacer.diagnostics().cancelledWaiters, 1)
@@ -2951,12 +2944,12 @@ import XCTest
                     let sameSocketCancelledList = Task {
                         try? await agent3.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
                     let postCancelSurvivor = Task {
                         try await agent1.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 2)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     await agent3.connectionManager.stop()
                     _ = await sameSocketCancelledList.value
@@ -3046,7 +3039,7 @@ import XCTest
                         return (endpoint, runID)
                     }
 
-                    let (anchor, _) = try await makeAntigravityAgent(label: "sync-anchor")
+                    let (anchor, anchorRunID) = try await makeAntigravityAgent(label: "sync-anchor")
                     let (disconnectTarget, _) = try await makeAntigravityAgent(label: "sync-disconnect")
                     let (displacedTarget, displacedRunID) = try await makeAntigravityAgent(label: "sync-displaced")
                     let (genReplacedTarget, genReplacedRunID) = try await makeAntigravityAgent(label: "sync-genreplaced")
@@ -3078,8 +3071,8 @@ import XCTest
                     let survivorAfterDisconnect = Task {
                         try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     let droppedBeforeTransportAwait = OSAllocatedUnfairLock<Int?>(initialState: nil)
                     await manager.debugSetBeforeConnectionTerminateForTesting { connID in
@@ -3118,12 +3111,12 @@ import XCTest
                     let displacedList = Task {
                         try await displacedTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
                     let survivorAfterDisplaced = Task {
                         try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 2)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     let displacementToken = MCPRunRouteBindings.PendingPolicyToken(
                         id: UUID(),
@@ -3156,12 +3149,12 @@ import XCTest
                     let genReplacedList = Task {
                         try await genReplacedTarget.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
                     let survivorAfterGenReplace = Task {
                         try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 2)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     _ = await manager.installClientConnectionPolicy(
                         for: "antigravity-client",
@@ -3189,6 +3182,30 @@ import XCTest
                     _ = try XCTUnwrap(Self.responseObject(from: survivorResp3)["result"] as? [String: Any], survivorResp3.rawJSON)
                     XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 3)
                     XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 0)
+
+                    // Retiring a catalog observation for a previous socket must not consume
+                    // a successor's reservation. An actual admission change must drop it.
+                    let successor = Task {
+                        await pacer.acquire(connectionID: UUID(), runID: anchorRunID)
+                    }
+                    defer { successor.cancel() }
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    await manager.terminateRunCatalogObservation(runID: anchorRunID)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    let nextList = Task {
+                        try await survivor.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                    }
+                    try await waitUntilPacerQueued(pacer, equals: 2)
+                    await manager.debugChangeAdmissionWorkspace(for: anchorRunID)
+                    XCTAssertEqual(pacer.diagnostics().queuedWaiterCount, 1)
+                    XCTAssertEqual(pacer.diagnostics().droppedWaiters, 4)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
+                    clock.advance(by: .milliseconds(100))
+                    let response = try await nextList.value
+                    _ = try XCTUnwrap(Self.responseObject(from: response)["result"] as? [String: Any], response.rawJSON)
+                    XCTAssertEqual(pacer.diagnostics().pacedAdmissions, 4)
+                    let retired = await successor.value
+                    XCTAssertEqual(retired, .dropped)
                 } catch {
                     preWaitGate.release()
                     beforeTerminateGate.release()
@@ -3366,8 +3383,8 @@ import XCTest
                     let queuedAuto2 = Task {
                         try await autoApproveEndpoint2.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
                     }
-                    await waitUntilPacerQueued(pacer, equals: 1)
-                    await clock.waitUntilSleeperCount(atLeast: 1)
+                    try await waitUntilPacerQueued(pacer, equals: 1)
+                    try await clock.waitUntilSleeperCount(atLeast: 1)
 
                     // Mapped wrong-PID ticket bypasses pacing completely even while the gate is occupied.
                     let wrongPIDResp = try await wrongPIDTicketEndpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
@@ -8700,7 +8717,31 @@ import XCTest
 
         func debugIsVerifiedAntigravityListConnection(_ connectionID: UUID) -> Bool {
             guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return false }
-            return verifiedAntigravityListAdmissionToken(for: incarnation) != nil
+            return (try? MCPAntigravityListAdmissionToken.resolve(incarnation, on: self, notReady: "Not ready")) != nil
+        }
+
+        func debugResolveDuringPolicyApplication(connectionID: UUID, runID: UUID) throws {
+            guard let socket = runCatalogSocketIncarnation(for: connectionID) else { return }
+            let prior = pendingPolicyApplicationIDByRunID.updateValue(UUID(), forKey: runID)
+            defer { pendingPolicyApplicationIDByRunID[runID] = prior }
+            _ = try MCPAntigravityListAdmissionToken.resolve(socket, on: self, notReady: "Policy pending")
+        }
+
+        func debugChangeAdmissionWorkspace(for runID: UUID) {
+            guard let state = runPolicyStateByRunID[runID] else { return }
+            seedRunPolicyState(
+                runID: runID,
+                windowID: state.windowID,
+                workspaceID: UUID(),
+                tabID: state.tabID,
+                restrictedTools: state.restrictedTools,
+                additionalTools: state.additionalTools,
+                purpose: state.purpose,
+                taskLabelKind: state.taskLabelKind,
+                allowsAgentExternalControlTools: state.allowsAgentExternalControlTools,
+                updatedAt: state.updatedAt.addingTimeInterval(1),
+                cleanupReceipt: state.cleanupReceipt
+            )
         }
 
         func debugRunCatalogCausalWatermark(for runID: UUID) -> UInt64? {
@@ -8737,14 +8778,8 @@ import XCTest
             toolListChangedDeliveries.pendingForcedCount(for: connectionID)
         }
 
-        func debugFlushToolListChangedDeliveriesForTesting(connectionID: UUID? = nil) async {
-            while true {
-                let tasks = toolListChangedDeliveries.drainTasks(for: connectionID)
-                guard !tasks.isEmpty else { return }
-                for task in tasks {
-                    await task.value
-                }
-            }
+        func debugHasToolListChangedDeliveriesForTesting(connectionID: UUID?) -> Bool {
+            toolListChangedDeliveries.hasDeliveries(for: connectionID)
         }
     }
 
