@@ -1,49 +1,48 @@
 import Foundation
 import RepoPromptDomainRuntime
 
+/// Host contract for `AgentSelfCompactTerminalScheduler`, replacing closure-bag injection
+/// with typed protocol dispatch.
+@MainActor
+package protocol AgentSelfCompactTerminalSchedulerHost: AnyObject {
+    func loadSelfCompactState() -> AgentSelfCompactState
+    func storeSelfCompactState(_ state: AgentSelfCompactState)
+    func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool
+    func hasActiveTools(runID: UUID) -> Bool
+    func resolveCompactSupport() async -> AgentSessionLinkCompactSupport
+    func dispatchNativeCompact(
+        requestID: UUID,
+        support: AgentSessionLinkCompactSupport,
+        stillAdmissible: @escaping AgentDispatchCondition,
+        physicalStartIsSafe: @escaping AgentDispatchCondition
+    ) async -> Bool
+    func now() -> ContinuousClock.Instant
+    func sleep(for duration: Duration) async
+}
+
+package extension AgentSelfCompactTerminalSchedulerHost {
+    func now() -> ContinuousClock.Instant {
+        .now
+    }
+
+    func sleep(for duration: Duration) async {
+        try? await Task.sleep(for: duration)
+    }
+}
+
 /// Owns only the origin turn's terminal boundary and native-command start. Completion and note
 /// delivery are deliberately separate stages. A restored attempt never constructs this worker.
 @MainActor
 package final class AgentSelfCompactTerminalScheduler {
-    package typealias Dispatch = @MainActor (
-        _ requestID: UUID,
-        _ support: AgentSessionLinkCompactSupport,
-        _ stillAdmissible: @escaping @MainActor () -> Bool,
-        _ physicalStartIsSafe: @escaping @MainActor () -> Bool
-    ) async -> Bool
-
-    private let load: @MainActor () -> AgentSelfCompactState
-    private let store: @MainActor (AgentSelfCompactState) -> Void
-    private let isCurrentOwner: @MainActor (AgentSelfCompactOwner) -> Bool
-    private let hasActiveTools: @MainActor (UUID) -> Bool
-    private let support: @MainActor () async -> AgentSessionLinkCompactSupport
-    private let dispatch: Dispatch
-    private let sleep: @MainActor (Duration) async -> Void
+    private let host: any AgentSelfCompactTerminalSchedulerHost
     private let maximumDrainPolls: Int
-    private let now: @MainActor () -> ContinuousClock.Instant
 
     package init(
-        load: @escaping @MainActor () -> AgentSelfCompactState,
-        store: @escaping @MainActor (AgentSelfCompactState) -> Void,
-        isCurrentOwner: @escaping @MainActor (AgentSelfCompactOwner) -> Bool,
-        hasActiveTools: @escaping @MainActor (UUID) -> Bool,
-        support: @escaping @MainActor () async -> AgentSessionLinkCompactSupport,
-        dispatch: @escaping Dispatch,
-        maximumDrainPolls: Int = 600,
-        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
-        sleep: @escaping @MainActor (Duration) async -> Void = { duration in
-            try? await Task.sleep(for: duration)
-        }
+        host: any AgentSelfCompactTerminalSchedulerHost,
+        maximumDrainPolls: Int = 600
     ) {
-        self.load = load
-        self.store = store
-        self.isCurrentOwner = isCurrentOwner
-        self.hasActiveTools = hasActiveTools
-        self.support = support
-        self.dispatch = dispatch
+        self.host = host
         self.maximumDrainPolls = maximumDrainPolls
-        self.now = now
-        self.sleep = sleep
     }
 
     /// Called only after publication and successor arbitration. It never contacts a provider inline.
@@ -58,7 +57,7 @@ package final class AgentSelfCompactTerminalScheduler {
         verifiedOverflowOrigin: Bool = false,
         teardownSettled: @escaping @MainActor () -> Bool
     ) -> Task<Void, Never>? {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard let attempt = state.active,
               attempt.phase == .scheduled,
               let owner = attempt.owner,
@@ -70,45 +69,45 @@ package final class AgentSelfCompactTerminalScheduler {
         case .rejected:
             // A duplicate commit may retry this exact revision, but an unretired rejection must
             // not block readiness forever if no retry comes.
-            return Task { @MainActor [self] in
+            return Task { [self] in
                 await settleRejectedIfUnresolved(requestID: attempt.id, owner: owner)
             }
         case .stale:
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return nil
         case .accepted(successorEpoch: nil):
             break
         case .accepted:
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return nil
         }
         // Only the host's typed, exact-conversation overflow request may use a failed origin.
         let admissibleTerminal = terminalState == .completed
             || (terminalState == .failed && verifiedOverflowOrigin && attempt.claudeOverflowHoldID != nil)
-        guard !successorClaimed, admissibleTerminal, isCurrentOwner(owner) else {
+        guard !successorClaimed, admissibleTerminal, host.isCurrentSelfCompactOwner(owner) else {
             state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-            store(state)
+            host.storeSelfCompactState(state)
             return nil
         }
         state.active?.phase = .compactDispatchPending
-        store(state)
+        host.storeSelfCompactState(state)
         // The barrier has finished publication but may still be inside its own stack. A new task is
         // the earliest place provider preparation may begin, and this task owns the bounded drain.
-        return Task { @MainActor [self] in
+        return Task { [self] in
             await run(requestID: attempt.id, owner: owner, teardownSettled: teardownSettled)
         }
     }
 
     /// Local input wins only once accepted, not when a draft changes or admission is refused.
     package func cancelForAcceptedLocalInput() {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard let phase = state.active?.phase,
               phase == .scheduled || phase == .compactDispatchPending
         else { return }
         state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-        store(state)
+        host.storeSelfCompactState(state)
     }
 
     private func run(
@@ -116,70 +115,74 @@ package final class AgentSelfCompactTerminalScheduler {
         owner: AgentSelfCompactOwner,
         teardownSettled: @escaping @MainActor () -> Bool
     ) async {
-        let deadline = now().advanced(by: .milliseconds(100 * maximumDrainPolls))
+        let deadline = host.now().advanced(by: .milliseconds(100 * maximumDrainPolls))
         var polls = 0
         func drain() async -> Bool {
             while true {
                 guard isPending(requestID, owner: owner) else { return false }
-                guard isCurrentOwner(owner) else {
+                guard host.isCurrentSelfCompactOwner(owner) else {
                     settleCancellation(requestID)
                     return false
                 }
-                guard now() < deadline else {
+                guard host.now() < deadline else {
                     settleFailure(requestID)
                     return false
                 }
-                if teardownSettled(), !hasActiveTools(owner.runID) { return true }
+                if teardownSettled(), !host.hasActiveTools(runID: owner.runID) { return true }
                 guard polls < maximumDrainPolls else {
                     settleFailure(requestID)
                     return false
                 }
                 polls += 1
-                await sleep(.milliseconds(100))
+                await host.sleep(for: .milliseconds(100))
                 await Task.yield()
             }
         }
         guard await drain() else { return }
         guard isPending(requestID, owner: owner) else { return }
-        guard isCurrentOwner(owner) else {
+        guard host.isCurrentSelfCompactOwner(owner) else {
             settleCancellation(requestID)
             return
         }
-        let admittedSupport = await support()
+        let admittedSupport = await host.resolveCompactSupport()
         // A new tool can arrive while support suspends. Continue the same bounded drain,
         // rather than granting a second budget or dispatching over it.
         guard await drain() else { return }
         guard isPending(requestID, owner: owner) else { return }
-        guard isCurrentOwner(owner) else {
+        guard host.isCurrentSelfCompactOwner(owner) else {
             settleCancellation(requestID)
             return
         }
-        guard load().active?.admittedSupport == admittedSupport,
+        guard host.loadSelfCompactState().active?.admittedSupport == admittedSupport,
               admittedSupport == .codex || admittedSupport == .claudeCode
               || admittedSupport == .acpAdvertisedCommand
         else {
             settleFailure(requestID)
             return
         }
-        var state = load()
+        var state = host.loadSelfCompactState()
         state.active?.phase = .dispatchingCompact
         state.active?.compactDispatchStarted = true
-        store(state)
+        host.storeSelfCompactState(state)
         // This separate closure survives the asynchronous runner start without capturing the
         // scheduler (and thus the session) through the session's own provider fence.
-        let toolsAreActive = hasActiveTools
-        let clockNow = now
+        let probeHost = host
         let physicalStartIsSafe: @MainActor () -> Bool = {
-            clockNow() < deadline && teardownSettled() && !toolsAreActive(owner.runID)
+            probeHost.now() < deadline && teardownSettled() && !probeHost.hasActiveTools(runID: owner.runID)
         }
-        let didStart = await dispatch(requestID, admittedSupport, { [self] in
-            isDispatching(requestID, owner: owner)
-                && isCurrentOwner(owner)
-                && load().active?.admittedSupport == admittedSupport
-                && physicalStartIsSafe()
-        }, physicalStartIsSafe)
+        let didStart = await host.dispatchNativeCompact(
+            requestID: requestID,
+            support: admittedSupport,
+            stillAdmissible: { [self] in
+                isDispatching(requestID, owner: owner)
+                    && host.isCurrentSelfCompactOwner(owner)
+                    && host.loadSelfCompactState().active?.admittedSupport == admittedSupport
+                    && physicalStartIsSafe()
+            },
+            physicalStartIsSafe: physicalStartIsSafe
+        )
         guard isDispatching(requestID, owner: owner) else { return }
-        guard isCurrentOwner(owner) else {
+        guard host.isCurrentSelfCompactOwner(owner) else {
             if didStart {
                 settleCompletionUnverified(requestID)
             } else {
@@ -187,10 +190,10 @@ package final class AgentSelfCompactTerminalScheduler {
             }
             return
         }
-        state = load()
+        state = host.loadSelfCompactState()
         if didStart {
             state.active?.phase = .awaitingCompactTurn
-            store(state)
+            host.storeSelfCompactState(state)
         } else {
             settleFailure(requestID)
         }
@@ -200,48 +203,48 @@ package final class AgentSelfCompactTerminalScheduler {
         // A rejected publication gets only a short duplicate-commit retry window, not the full
         // teardown/tool-drain budget.
         for _ in 0 ..< min(maximumDrainPolls, 50) {
-            guard let attempt = load().active,
+            guard let attempt = host.loadSelfCompactState().active,
                   attempt.id == requestID, attempt.owner == owner, attempt.phase == .scheduled
             else { return }
-            await sleep(.milliseconds(100))
+            await host.sleep(for: .milliseconds(100))
             await Task.yield()
         }
-        guard let attempt = load().active,
+        guard let attempt = host.loadSelfCompactState().active,
               attempt.id == requestID, attempt.owner == owner, attempt.phase == .scheduled
         else { return }
         settleFailure(requestID)
     }
 
     private func isPending(_ requestID: UUID, owner: AgentSelfCompactOwner) -> Bool {
-        guard let attempt = load().active else { return false }
+        guard let attempt = host.loadSelfCompactState().active else { return false }
         return attempt.id == requestID && attempt.phase == .compactDispatchPending
             && attempt.owner == owner
     }
 
     private func isDispatching(_ requestID: UUID, owner: AgentSelfCompactOwner) -> Bool {
-        guard let attempt = load().active else { return false }
+        guard let attempt = host.loadSelfCompactState().active else { return false }
         return attempt.id == requestID && attempt.phase == .dispatchingCompact
             && attempt.owner == owner
     }
 
     private func settleCancellation(_ requestID: UUID) {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard state.active?.id == requestID else { return }
         state.settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
-        store(state)
+        host.storeSelfCompactState(state)
     }
 
     private func settleCompletionUnverified(_ requestID: UUID) {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard state.active?.id == requestID else { return }
         state.settle(.completionUnverified, noteDelivery: .notSent, completionVerified: false)
-        store(state)
+        host.storeSelfCompactState(state)
     }
 
     private func settleFailure(_ requestID: UUID) {
-        var state = load()
+        var state = host.loadSelfCompactState()
         guard state.active?.id == requestID else { return }
         state.settle(.failed, noteDelivery: .notSent, completionVerified: false)
-        store(state)
+        host.storeSelfCompactState(state)
     }
 }

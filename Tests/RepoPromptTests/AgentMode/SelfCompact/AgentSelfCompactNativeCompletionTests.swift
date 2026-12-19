@@ -4,9 +4,83 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import XCTest
 
+/// Manual deadlines for the native and ACP coordinator tests. Cancellation wakes an
+/// outstanding wait just as it does for the production clock, without advancing time.
+@MainActor
+final class SelfCompactTestSleeper {
+    private var pending: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private(set) var durations: [Duration] = []
+
+    var isWaiting: Bool {
+        !pending.isEmpty
+    }
+
+    func sleep(for duration: Duration) async {
+        durations.append(duration)
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        pending[id] = continuation
+        defer { pending[id] = nil }
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func resumeAll() {
+        for continuation in pending.values {
+            continuation.finish()
+        }
+    }
+}
+
+@MainActor
+final class SessionSelfCompactNativeCompletionTestHost: AgentSelfCompactNativeCompletionHost {
+    private weak var session: AgentTabSession?
+    private let isCurrentOwnerHandler: @MainActor (AgentSelfCompactOwner) -> Bool
+    private let dispatchNoteHandler: @MainActor (UUID, @escaping AgentDispatchCondition) async -> Bool
+    private let producerStartedHandler: @MainActor (UUID, Task<Void, Never>) -> Void
+
+    init(
+        session: AgentTabSession,
+        isCurrentOwner: @escaping @MainActor (AgentSelfCompactOwner) -> Bool = { _ in true },
+        dispatchNote: @escaping @MainActor (UUID, @escaping AgentDispatchCondition) async -> Bool = { _, _ in false },
+        producerStarted: @escaping @MainActor (UUID, Task<Void, Never>) -> Void = { _, _ in }
+    ) {
+        self.session = session
+        isCurrentOwnerHandler = isCurrentOwner
+        dispatchNoteHandler = dispatchNote
+        producerStartedHandler = producerStarted
+    }
+
+    func loadSelfCompactState() -> AgentSelfCompactState {
+        session?.selfCompactState ?? .init()
+    }
+
+    func storeSelfCompactState(_ state: AgentSelfCompactState) {
+        session?.selfCompactState = state
+    }
+
+    func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool {
+        session != nil && isCurrentOwnerHandler(owner)
+    }
+
+    func dispatchSelfCompactNote(
+        requestID: UUID,
+        stillAdmissible: @escaping AgentDispatchCondition
+    ) async -> Bool {
+        guard session != nil else { return false }
+        return await dispatchNoteHandler(requestID, stillAdmissible)
+    }
+
+    func selfCompactProducerStarted(requestID: UUID, task: Task<Void, Never>) {
+        guard session != nil else { return }
+        producerStartedHandler(requestID, task)
+    }
+}
+
 @MainActor
 final class AgentSelfCompactNativeCompletionTests: XCTestCase {
-    @MainActor private final class Fake {
+    @MainActor private final class Fake: AgentSelfCompactNativeCompletionHost {
         var state = AgentSelfCompactState()
         var dispatchCount = 0
         var providerBoundTexts: [String] = []
@@ -16,8 +90,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         var ownerIsCurrent = true
         var overflowVerificationCount = 0
         var teardownDrained = false
-        var pendingSleeps: [CheckedContinuation<Void, Never>] = []
-        var slept: [Duration] = []
+        let sleeper = SelfCompactTestSleeper()
         var instant = ContinuousClock.now
         let owner = AgentSelfCompactOwner(
             windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
@@ -35,42 +108,56 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             return state.active!.id
         }
 
+        func loadSelfCompactState() -> AgentSelfCompactState {
+            state
+        }
+
+        func storeSelfCompactState(_ state: AgentSelfCompactState) {
+            self.state = state
+        }
+
+        func isCurrentSelfCompactOwner(_: AgentSelfCompactOwner) -> Bool {
+            ownerIsCurrent
+        }
+
+        func dispatchSelfCompactNote(
+            requestID: UUID,
+            stillAdmissible admissible: @escaping AgentDispatchCondition
+        ) async -> Bool {
+            guard admissible(), let note = state.active?.note else { return false }
+            dispatchCount += 1
+            providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
+            guard shouldStartNote else { return false }
+            state.active?.phase = .dispatchingNote
+            let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
+            if let failureGate = noteTransportFailureGate {
+                XCTAssertTrue(state.noteWillAttempt(dispatchID))
+                await failureGate.enterAndWait()
+                XCTAssertTrue(state.noteTransportFailed(dispatchID))
+                return false
+            }
+            if shouldAcceptNote {
+                XCTAssertTrue(state.noteWillAttempt(dispatchID))
+                XCTAssertTrue(state.noteAccepted(dispatchID))
+            }
+            return true
+        }
+
+        func verifyOverflowCompletion(_ attempt: AgentSelfCompactAttempt) -> Bool {
+            overflowVerificationCount += 1
+            return attempt.claudePostCompactTokens == 12329
+        }
+
+        func now() -> ContinuousClock.Instant {
+            instant
+        }
+
+        func sleep(for duration: Duration) async {
+            await sleeper.sleep(for: duration)
+        }
+
         func coordinator() -> AgentSelfCompactNativeCompletionCoordinator {
-            AgentSelfCompactNativeCompletionCoordinator(
-                load: { self.state },
-                store: { self.state = $0 },
-                isCurrentOwner: { _ in self.ownerIsCurrent },
-                dispatchNote: { requestID, admissible in
-                    guard admissible(), let note = self.state.active?.note else { return false }
-                    self.dispatchCount += 1
-                    self.providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
-                    guard self.shouldStartNote else { return false }
-                    self.state.active?.phase = .dispatchingNote
-                    let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
-                    if let failureGate = self.noteTransportFailureGate {
-                        XCTAssertTrue(self.state.noteWillAttempt(dispatchID))
-                        await failureGate.enterAndWait()
-                        XCTAssertTrue(self.state.noteTransportFailed(dispatchID))
-                        return false
-                    }
-                    if self.shouldAcceptNote {
-                        XCTAssertTrue(self.state.noteWillAttempt(dispatchID))
-                        XCTAssertTrue(self.state.noteAccepted(dispatchID))
-                    }
-                    return true
-                },
-                sleep: { duration in
-                    self.slept.append(duration)
-                    await withCheckedContinuation { continuation in
-                        self.pendingSleeps.append(continuation)
-                    }
-                },
-                now: { self.instant },
-                verifyOverflow: { attempt in
-                    self.overflowVerificationCount += 1
-                    return attempt.claudePostCompactTokens == 12329
-                }
-            )
+            AgentSelfCompactNativeCompletionCoordinator(host: self)
         }
 
         func completeRevision(
@@ -98,9 +185,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
 
         func advanceDeadline() {
             instant = instant.advanced(by: .seconds(300))
-            let sleepers = pendingSleeps
-            pendingSleeps.removeAll()
-            sleepers.forEach { $0.resume() }
+            sleeper.resumeAll()
         }
     }
 
@@ -176,9 +261,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         await drain()
         XCTAssertEqual(fake.overflowVerificationCount, 0)
         fake.teardownDrained = true
-        let sleepers = fake.pendingSleeps
-        fake.pendingSleeps.removeAll()
-        sleepers.forEach { $0.resume() }
+        fake.sleeper.resumeAll()
         await drain()
         coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true })
         XCTAssertEqual(fake.overflowVerificationCount, 1)
@@ -242,7 +325,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         XCTAssertEqual(fake.state.latest?.outcome, .noteAccepted)
     }
 
-    func testWrongAttemptAndStalePublicationDoNotSendNote() async {
+    func testWrongAttemptAndStalePublicationDoNotSendNote() async throws {
         let fake = Fake()
         let id = fake.arm()
         let coordinator = fake.coordinator()
@@ -254,14 +337,18 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             revision: fake.completeRevision(status: .completed, runAttemptID: UUID()),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
-        await drain()
+        try await AsyncTestWait.waitUntil("wrong attempt leaves the compact deadline active") {
+            fake.sleeper.isWaiting
+        }
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertNotNil(fake.state.active)
         coordinator.compactTurnSettled(
             revision: fake.completeRevision(status: .completed),
             publication: .stale, teardownSettled: { true }
         )
-        await drain()
+        try await AsyncTestWait.waitUntil("stale publication cancels the compact deadline") {
+            !fake.sleeper.isWaiting
+        }
         XCTAssertEqual(fake.dispatchCount, 0)
         XCTAssertEqual(fake.state.latest?.outcome, .completionUnverified)
     }
@@ -707,7 +794,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             runID: fake.compactRunID, runAttemptID: fake.compactAttemptID
         ))
         await drain()
-        XCTAssertEqual(fake.slept, [.seconds(300)])
+        XCTAssertEqual(fake.sleeper.durations, [.seconds(300)])
         fake.advanceDeadline()
         await drain()
         XCTAssertNil(fake.state.latest)
@@ -748,7 +835,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             runAttemptID: fake.compactAttemptID
         ))
         await drain()
-        XCTAssertEqual(fake.slept, [.seconds(300)])
+        XCTAssertEqual(fake.sleeper.durations, [.seconds(300)])
         coordinator.cancelRuntimeWork()
         fake.advanceDeadline()
         await drain()

@@ -595,24 +595,26 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
             var births = 0
             session.selfCompactState.active?.phase = .dispatchingCompact
             let coordinator = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in !scope.isRetiring },
-                dispatchNote: { id, admissible in
-                    XCTAssertTrue(admissible())
-                    session.selfCompactState.active?.phase = .dispatchingNote
-                    let dispatch = AgentSelfCompactionDispatchID(requestID: id, stage: .note)
-                    XCTAssertTrue(session.selfCompactState.noteWillAttempt(dispatch))
-                    await noteGate.pause() // Physical producer deliberately ignores task cancellation.
-                    producerReturns += 1
-                    if session.selfCompactState.active?.id == id {
-                        XCTAssertTrue(session.selfCompactState.noteTransportFailed(dispatch))
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    isCurrentOwner: { _ in !scope.isRetiring },
+                    dispatchNote: { id, admissible in
+                        XCTAssertTrue(admissible())
+                        session.selfCompactState.active?.phase = .dispatchingNote
+                        let dispatch = AgentSelfCompactionDispatchID(requestID: id, stage: .note)
+                        XCTAssertTrue(session.selfCompactState.noteWillAttempt(dispatch))
+                        await noteGate.pause() // Physical producer deliberately ignores task cancellation.
+                        producerReturns += 1
+                        if session.selfCompactState.active?.id == id {
+                            XCTAssertTrue(session.selfCompactState.noteTransportFailed(dispatch))
+                        }
+                        return false
+                    },
+                    producerStarted: { id, task in
+                        births += 1
+                        links.trackSelfCompactProducer(task, for: session, requestID: id)
                     }
-                    return false
-                },
-                producerStarted: { id, task in
-                    births += 1
-                    links.trackSelfCompactProducer(task, for: session, requestID: id)
-                }
+                )
             )
             XCTAssertTrue(coordinator.bindCompact(.init(requestID: requestID, stage: .compact), runID: revision.expectedRunID, runAttemptID: revision.ownership.attemptID))
             coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true })
@@ -2092,13 +2094,16 @@ final class AgentSessionLinkCompactClaudeDispatchTests: XCTestCase {
         let dispatchID = try armSelfNote(session: session, note: "private continuation")
         session.selfCompactDispatchIsCurrent = { false } // Another tab bound after note pipeline admission.
         session.selfCompactNativeCompletion = AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState },
-            store: { session.selfCompactState = $0 },
-            isCurrentOwner: { _ in false },
-            dispatchNote: { _, _ in XCTFail("No second note dispatch")
-                return false
-            }
+            host: SessionSelfCompactNativeCompletionTestHost(
+                session: session,
+                isCurrentOwner: { _ in false },
+                dispatchNote: { _, _ in
+                    XCTFail("No second note dispatch")
+                    return false
+                }
+            )
         )
+        defer { session.selfCompactNativeCompletion = nil }
 
         let outcome = await viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
             session: session, text: AgentSelfCompactNoteEnvelope.frame("private continuation"),

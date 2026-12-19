@@ -42,7 +42,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         XCTAssertNil(fake.state.status?.completionVerified)
         XCTAssertTrue(fake.state.blocksOverseerDelivery)
         XCTAssertTrue(fake.state.blocksAutomaticWake)
-        XCTAssertTrue(fake.slept.contains(.seconds(90)))
+        XCTAssertTrue(fake.sleeper.durations.contains(.seconds(90)))
         XCTAssertEqual(fake.dispatchCount, 0)
 
         await fake.finish()
@@ -91,7 +91,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         await drain()
         XCTAssertEqual(fake.dispatchCount, 1)
         XCTAssertEqual(fake.providerBoundTexts, [AgentSelfCompactNoteEnvelope.frame(note)])
-        XCTAssertFalse(fake.slept.contains(.seconds(90)))
+        XCTAssertFalse(fake.sleeper.durations.contains(.seconds(90)))
         XCTAssertEqual(fake.state.latest?.completionVerified, true)
         await fake.finish()
     }
@@ -129,7 +129,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             await drain()
             XCTAssertEqual(fake.state.active?.phase, .parked, "elapsed \(elapsed) rows \(String(describing: rows))")
             XCTAssertEqual(fake.state.active?.acpCompletionUnverified, true)
-            XCTAssertFalse(fake.slept.contains(.seconds(90)))
+            XCTAssertFalse(fake.sleeper.durations.contains(.seconds(90)))
             XCTAssertEqual(fake.dispatchCount, 0)
             XCTAssertNotEqual(fake.state.status?.completionVerified, true)
             XCTAssertEqual(fake.state.status?.outcome, .completionUnverified)
@@ -286,14 +286,19 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         await successor.finish()
     }
 
-    func testCancelDuringHoldDoesNotParkOrDispatchWhenTheSleeperResumes() async {
+    func testCancelDuringHoldDoesNotParkOrDispatchWhenTheSleeperResumes() async throws {
         let fake = Fake()
         let coordinator = fake.coordinator()
         fake.bind(coordinator)
         fake.advance(.milliseconds(5))
         fake.settle(coordinator, rows: 0, vouch: nil)
+        try await AsyncTestWait.waitUntil("ACP settle hold started") {
+            fake.sleeper.isWaiting && fake.sleeper.durations.contains(.seconds(90))
+        }
         coordinator.cancelRuntimeWork()
-        await fake.finish()
+        try await AsyncTestWait.waitUntil("cancellation released the ACP hold") {
+            !fake.sleeper.isWaiting
+        }
         XCTAssertEqual(fake.state.active?.phase, .acpSettling)
         XCTAssertNil(fake.state.active?.acpCompletionUnverified)
         XCTAssertEqual(fake.dispatchCount, 0)
@@ -565,7 +570,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             fake.settle(coordinator, rows: 0, vouch: nil)
             await drain()
             XCTAssertEqual(fake.state.active?.phase, .acpSettling)
-            XCTAssertTrue(fake.slept.contains(.seconds(90)))
+            XCTAssertTrue(fake.sleeper.durations.contains(.seconds(90)))
             await fake.finish()
             XCTAssertEqual(fake.state.parkedNote?.frame, frame)
             XCTAssertEqual(fake.dispatchCount, 0)
@@ -590,12 +595,11 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         }
     }
 
-    @MainActor private final class Fake {
+    @MainActor private final class Fake: AgentSelfCompactNativeCompletionHost {
         var state = AgentSelfCompactState()
         var dispatchCount = 0
         var providerBoundTexts: [String] = []
-        var pendingSleeps: [CheckedContinuation<Void, Never>] = []
-        var slept: [Duration] = []
+        let sleeper = SelfCompactTestSleeper()
         var instant = ContinuousClock.now
         let owner = AgentSelfCompactOwner(
             windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
@@ -613,29 +617,42 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             return state.active!.id
         }
 
+        func loadSelfCompactState() -> AgentSelfCompactState {
+            state
+        }
+
+        func storeSelfCompactState(_ state: AgentSelfCompactState) {
+            self.state = state
+        }
+
+        func isCurrentSelfCompactOwner(_: AgentSelfCompactOwner) -> Bool {
+            true
+        }
+
+        func dispatchSelfCompactNote(
+            requestID: UUID,
+            stillAdmissible admissible: @escaping AgentDispatchCondition
+        ) async -> Bool {
+            guard admissible(), let note = state.active?.note else { return false }
+            dispatchCount += 1
+            providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
+            state.active?.phase = .dispatchingNote
+            let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
+            XCTAssertTrue(state.noteWillAttempt(dispatchID))
+            XCTAssertTrue(state.noteAccepted(dispatchID))
+            return true
+        }
+
+        func now() -> ContinuousClock.Instant {
+            instant
+        }
+
+        func sleep(for duration: Duration) async {
+            await sleeper.sleep(for: duration)
+        }
+
         func coordinator() -> AgentSelfCompactNativeCompletionCoordinator {
-            AgentSelfCompactNativeCompletionCoordinator(
-                load: { self.state },
-                store: { self.state = $0 },
-                isCurrentOwner: { _ in true },
-                dispatchNote: { requestID, admissible in
-                    guard admissible(), let note = self.state.active?.note else { return false }
-                    self.dispatchCount += 1
-                    self.providerBoundTexts.append(AgentSelfCompactNoteEnvelope.frame(note))
-                    self.state.active?.phase = .dispatchingNote
-                    let dispatchID = AgentSelfCompactionDispatchID(requestID: requestID, stage: .note)
-                    XCTAssertTrue(self.state.noteWillAttempt(dispatchID))
-                    XCTAssertTrue(self.state.noteAccepted(dispatchID))
-                    return true
-                },
-                sleep: { duration in
-                    self.slept.append(duration)
-                    await withCheckedContinuation { continuation in
-                        self.pendingSleeps.append(continuation)
-                    }
-                },
-                now: { self.instant }
-            )
+            AgentSelfCompactNativeCompletionCoordinator(host: self)
         }
 
         func bind(
@@ -699,9 +716,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
             for _ in 0 ..< 30 {
                 await Task.yield()
             }
-            let sleepers = pendingSleeps
-            pendingSleeps.removeAll()
-            sleepers.forEach { $0.resume() }
+            sleeper.resumeAll()
             for _ in 0 ..< 30 {
                 await Task.yield()
             }

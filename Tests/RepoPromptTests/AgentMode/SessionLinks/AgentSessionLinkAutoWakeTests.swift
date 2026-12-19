@@ -5916,8 +5916,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let runID = try XCTUnwrap(session.runID)
         let attemptID = UUID()
         let completion = AgentSelfCompactNativeCompletionCoordinator(
-            load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-            isCurrentOwner: { _ in true }, dispatchNote: { _, _ in false }
+            host: SessionSelfCompactNativeCompletionTestHost(session: session)
         )
         defer { completion.cancelRuntimeWork() }
         XCTAssertTrue(completion.bindCompact(.init(requestID: noteID.requestID, stage: .compact), runID: runID, runAttemptID: attemptID))
@@ -6367,33 +6366,34 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             let leaseGate = TestReleaseFence(name: "dedicated Claude note bootstrap")
             defer { leaseGate.release() }
             let completion = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in true },
-                dispatchNote: { requestID, admissible in
-                    guard admissible() else { return false }
-                    session.selfCompactState.active?.phase = .dispatchingNote
-                    let fence = AgentRunStartStopFence(session: session)
-                    if exit == "entryStop" { session.stopState.invalidateScheduledStarts() }
-                    await runner.startRun(
-                        tabID: fixture.tabID, session: session, origin: origin,
-                        initialUserMessage: "", initialMessageForRun: AgentSelfCompactNoteEnvelope.frame("continue safely"),
-                        attachments: [], makeLease: { runID in
-                            MCPBootstrapLease(
-                                spec: .agentMode(tabID: fixture.tabID, runID: runID, gateID: UUID(), windowID: 1, agent: .claudeCode),
-                                mcpServerEnabler: { await leaseGate.enterAndWait()
-                                    return exit == "leaseCancellation"
-                                },
-                                policyInstaller: { spec in await MCPRoutingWaiter.notifyRouted(runID: spec.runID) },
-                                policyClearer: { _ in }
-                            )
-                        },
-                        selfCompactDispatchID: .init(requestID: requestID, stage: .note), stopFence: fence
-                    )
-                    return true
-                }
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    dispatchNote: { requestID, admissible in
+                        guard admissible() else { return false }
+                        session.selfCompactState.active?.phase = .dispatchingNote
+                        let fence = AgentRunStartStopFence(session: session)
+                        if exit == "entryStop" { session.stopState.invalidateScheduledStarts() }
+                        await runner.startRun(
+                            tabID: fixture.tabID, session: session, origin: origin,
+                            initialUserMessage: "", initialMessageForRun: AgentSelfCompactNoteEnvelope.frame("continue safely"),
+                            attachments: [], makeLease: { runID in
+                                MCPBootstrapLease(
+                                    spec: .agentMode(tabID: fixture.tabID, runID: runID, gateID: UUID(), windowID: 1, agent: .claudeCode),
+                                    mcpServerEnabler: { await leaseGate.enterAndWait()
+                                        return exit == "leaseCancellation"
+                                    },
+                                    policyInstaller: { spec in await MCPRoutingWaiter.notifyRouted(runID: spec.runID) },
+                                    policyClearer: { _ in }
+                                )
+                            },
+                            selfCompactDispatchID: .init(requestID: requestID, stage: .note), stopFence: fence
+                        )
+                        return true
+                    }
+                )
             )
             session.selfCompactNativeCompletion = completion
-            defer { completion.cancelRuntimeWork() }
+            defer { session.selfCompactNativeCompletion = nil }
             XCTAssertTrue(completion.bindCompact(
                 .init(requestID: noteID.requestID, stage: .compact), runID: compactRunID, runAttemptID: compactAttemptID
             ))
@@ -6475,13 +6475,16 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             session.selfCompactState.active?.admittedSupport = .claudeCode
             session.selfCompactDispatchIsCurrent = { refusal != "staleDispatch" }
             let completion = AgentSelfCompactNativeCompletionCoordinator(
-                load: { session.selfCompactState }, store: { session.selfCompactState = $0 },
-                isCurrentOwner: { _ in true }, dispatchNote: { _, _ in XCTFail("No note may dispatch")
-                    return false
-                }
+                host: SessionSelfCompactNativeCompletionTestHost(
+                    session: session,
+                    dispatchNote: { _, _ in
+                        XCTFail("No note may dispatch")
+                        return false
+                    }
+                )
             )
-            defer { completion.cancelRuntimeWork() }
             session.selfCompactNativeCompletion = refusal == "missingCoordinator" ? nil : completion
+            defer { session.selfCompactNativeCompletion = nil }
             let dispatchID = AgentSelfCompactionDispatchID(requestID: refusal == "bindRejected" ? UUID() : noteID.requestID, stage: .compact)
             try await runner.startRun(
                 tabID: fixture.tabID, session: session,
