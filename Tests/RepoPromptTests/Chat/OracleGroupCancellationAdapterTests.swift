@@ -1669,22 +1669,25 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let registered = expectation(description: "exact primary query registered")
         let cleaning = expectation(description: "retained exact cleanups entered")
         cleaning.expectedFulfillmentCount = 2
-        var cleanupCalls = 0
-        var cancelled: [UUID] = []
-        var currentPrimary: UUID?
+        @MainActor final class Queries {
+            var cleanupCalls = 0
+            var cancelled: [UUID] = []
+            var currentPrimary: UUID?
+        }
+        let queries = Queries()
         var retainedJob: Registry.Job?
         let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
             retainedJob = job
             let document = try self.registryPrepared(job)
             try await job.prepared(document)
             let primary = Registry.QueryIdentity(sessionID: document.members[0].memberID.rawValue, queryID: UUID())
-            currentPrimary = primary.queryID
-            let cancel: @MainActor (Registry.QueryIdentity) async -> Void = { identity in
-                cleanupCalls += 1
+            queries.currentPrimary = primary.queryID
+            let cancel: @MainActor @Sendable (Registry.QueryIdentity) async -> Void = { identity in
+                queries.cleanupCalls += 1
                 cleaning.fulfill()
                 await cleanup.wait()
                 // Same exact-query fence used by the adapter's cleanupOwnerIsCurrent callback.
-                if identity.sessionID != primary.sessionID || currentPrimary == identity.queryID { cancelled.append(identity.queryID) }
+                if identity.sessionID != primary.sessionID || queries.currentPrimary == identity.queryID { queries.cancelled.append(identity.queryID) }
             }
             try job.registerQuery(laneIndex: 0, identity: primary, isCurrent: { $0 == primary }, cancel: cancel)
             job.recordLaneOutcome(.completed, laneIndex: 0, sequence: 1)
@@ -1713,13 +1716,13 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertThrowsError(try registry.reopen(owner, admissionIsCurrent: { true }))
         provider.release()
         await fulfillment(of: [cleaning], timeout: 2)
-        XCTAssertEqual(cleanupCalls, 2, "Repeated Stop/cancel and repeated query registration must share cleanup")
+        XCTAssertEqual(queries.cleanupCalls, 2, "Repeated Stop/cancel and repeated query registration must share cleanup")
         XCTAssertEqual(registry.snapshot(for: owner).invocations.first?.phase, .cancelling)
         XCTAssertEqual(registry.liveInvocations(for: owner).first?.phase, .cancelling)
         let timedOut = await Registry.awaitDrain(drain, timeout: 0)
         XCTAssertFalse(timedOut, "A deadline releases the waiter, not retained cleanup ownership")
         XCTAssertTrue(registry.hasLiveOwner(owner))
-        currentPrimary = successor
+        queries.currentPrimary = successor
         let foreign = registryOwner()
         let sameSessionRebound = Registry.Owner(workspaceID: owner.workspaceID, binding: .init(tabID: owner.binding.tabID, sessionID: owner.binding.sessionID))
         XCTAssertTrue(registry.snapshot(for: sameSessionRebound).invocations.isEmpty, "A new binding cannot take live execution rights")
@@ -1734,8 +1737,8 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         } catch { XCTAssertEqual(error as? Registry.RegistryError, .busy) }
         cleanup.release()
         await drain.value
-        XCTAssertEqual(cancelled.count, 1, "Late cleanup must not touch the successor primary")
-        XCTAssertFalse(cancelled.contains(successor))
+        XCTAssertEqual(queries.cancelled.count, 1, "Late cleanup must not touch the successor primary")
+        XCTAssertFalse(queries.cancelled.contains(successor))
         let terminal = try XCTUnwrap(registry.snapshot(for: owner).invocations.first)
         XCTAssertEqual(terminal.phase, .settled)
         XCTAssertTrue(registry.liveInvocations(for: owner).isEmpty)

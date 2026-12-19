@@ -204,7 +204,7 @@ extension AgentModeRunService {
 
                 let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak ledger] in
                     Task { @MainActor in
-                        steeringBatch.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
+                        batchProvenance.forEach { $0.managed?.sink.resolve(.delivered(.providerPromptWritten)) }
                         ledger?.recordConfirmedWrite(batchID: batchID, messages: batchProvenance)
                     }
                 }

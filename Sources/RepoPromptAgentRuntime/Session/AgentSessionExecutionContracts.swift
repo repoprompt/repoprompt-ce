@@ -50,7 +50,7 @@ package enum AgentSessionRemovalReason: Equatable {
 package typealias AgentDispatchCondition = @MainActor () -> Bool
 
 /// Ephemeral proof over existing command and resource authorities, not another admission store.
-package final class AgentProviderInputAdmission: Equatable {
+package final class AgentProviderInputAdmission: Equatable, Sendable {
     package let isCurrent: AgentDispatchCondition
     package let ownsCleanup: AgentDispatchCondition
     package let externalInputFence: AgentDispatchFence?

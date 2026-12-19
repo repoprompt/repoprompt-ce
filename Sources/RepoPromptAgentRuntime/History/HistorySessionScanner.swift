@@ -614,7 +614,7 @@ package actor HistorySessionScanner: HistorySessionScanning {
         results.reserveCapacity(min(256, inventoryBudget.maxWorkspaces))
         var completedDiscovery = true
 
-        func visit(_ workspaceDir: URL) async throws -> Bool {
+        func visit(_ workspaceDir: URL, isolation _: isolated (any Actor)? = #isolation) async throws -> Bool {
             try Task.checkCancellation()
             if let diagnostic = requestBudget.elapsedDiagnostic(phase: "workspace_discovery") {
                 diagnostics.append(diagnostic)
@@ -856,7 +856,7 @@ package actor HistorySessionScanner: HistorySessionScanning {
         let filename = "AgentSession-\(sessionID.uuidString).json"
         var inspected = 0
 
-        func inspect(_ workspaceDir: URL) async throws -> HistoryDirectSessionLocation? {
+        func inspect(_ workspaceDir: URL, isolation _: isolated (any Actor)? = #isolation) async throws -> HistoryDirectSessionLocation? {
             try Task.checkCancellation()
             if requestBudget.elapsedDiagnostic(phase: "direct_session_lookup") != nil {
                 return nil

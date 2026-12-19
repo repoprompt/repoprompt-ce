@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 package protocol JevHTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
@@ -14,8 +15,10 @@ package struct JevURLSessionTransport: JevHTTPTransport {
     package init() {}
 }
 
-package struct JevModelList: Decodable, Equatable {
-    package struct Model: Decodable, Equatable {
+// swiftformat:disable:next redundantSendable
+package struct JevModelList: Decodable, Equatable, Sendable {
+    // swiftformat:disable:next redundantSendable
+    package struct Model: Decodable, Equatable, Sendable {
         package let name: String
 
         package init(name: String) {
@@ -222,11 +225,14 @@ private struct JevTransportResult {
 
 /// Settles the awaiting caller on the first result without structurally waiting for a
 /// cancellation-ignoring loser. Losers remain owned, receive cancellation, and cannot publish late.
-package final class JevOwnedFirstResult<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Value, Error>?
-    private var settledResult: Result<Value, Error>?
-    private var tasks: [Task<Void, Never>] = []
+package final class JevOwnedFirstResult<Value: Sendable>: Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<Value, Error>?
+        var settledResult: Result<Value, Error>?
+        var tasks: [Task<Void, Never>] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     package init() {}
 
@@ -250,40 +256,44 @@ package final class JevOwnedFirstResult<Value>: @unchecked Sendable {
     }
 
     private func install(_ newContinuation: CheckedContinuation<Value, Error>) -> Bool {
-        lock.lock()
-        if let settledResult {
-            lock.unlock()
-            newContinuation.resume(with: settledResult)
+        let settled = state.withLock { state -> Result<Value, Error>? in
+            if let settledResult = state.settledResult {
+                return settledResult
+            }
+            state.continuation = newContinuation
+            return nil
+        }
+        if let settled {
+            newContinuation.resume(with: settled)
             return false
         }
-        continuation = newContinuation
-        lock.unlock()
         return true
     }
 
     private func install(_ newTasks: [Task<Void, Never>]) {
-        lock.lock()
-        if settledResult != nil {
-            lock.unlock()
-            newTasks.forEach { $0.cancel() }
-            return
+        let shouldCancel = state.withLock { state -> Bool in
+            if state.settledResult != nil {
+                return true
+            }
+            state.tasks = newTasks
+            return false
         }
-        tasks = newTasks
-        lock.unlock()
+        if shouldCancel {
+            newTasks.forEach { $0.cancel() }
+        }
     }
 
     private func settle(_ result: Result<Value, Error>) {
-        lock.lock()
-        guard settledResult == nil else {
-            lock.unlock()
-            return
+        let action = state.withLock { state -> (CheckedContinuation<Value, Error>?, [Task<Void, Never>])? in
+            guard state.settledResult == nil else { return nil }
+            state.settledResult = result
+            let continuation = state.continuation
+            state.continuation = nil
+            let tasks = state.tasks
+            state.tasks.removeAll()
+            return (continuation, tasks)
         }
-        settledResult = result
-        let continuation = continuation
-        self.continuation = nil
-        let tasks = tasks
-        self.tasks.removeAll()
-        lock.unlock()
+        guard let (continuation, tasks) = action else { return }
         tasks.forEach { $0.cancel() }
         continuation?.resume(with: result)
     }

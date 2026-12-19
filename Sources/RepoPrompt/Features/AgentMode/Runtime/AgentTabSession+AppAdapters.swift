@@ -8,7 +8,7 @@ import RepoPromptInstrumentation
 @MainActor
 extension AgentTabSession {
     convenience init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
-        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: AgentTabSession.reconcileAppContextWindow)
+        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: { AgentTabSession.reconcileAppContextWindow($0) })
     }
 
     static func reconcileAppContextWindow(_ session: AgentTabSession) {

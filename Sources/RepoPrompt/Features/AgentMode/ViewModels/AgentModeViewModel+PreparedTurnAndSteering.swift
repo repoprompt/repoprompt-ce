@@ -201,7 +201,7 @@ extension AgentModeViewModel {
         route: AgentSessionLinkManagedSteerRoute,
         workflow: AgentWorkflowDefinition? = nil,
         originatingCommand: AgentSessionRuntimeStore.Command? = nil,
-        routeIsCurrent: (@MainActor () -> Bool)? = nil
+        routeIsCurrent: AgentDispatchCondition? = nil
     ) -> Bool {
         linkExecutionRuntime.submitNoncomposerSteer(
             tabID: tabID, session: session, displayText: displayText,

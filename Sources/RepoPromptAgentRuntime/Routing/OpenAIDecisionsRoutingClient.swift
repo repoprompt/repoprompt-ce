@@ -47,10 +47,11 @@ package struct OpenAIDecisionsRoutingClient {
         do { request.httpBody = try JSONEncoder().encode(wireRequest) }
         catch { throw OpenAIDecisionsRoutingClientError.invalidRequest }
 
+        let finalizedRequest = request
         let result: (Data, HTTPURLResponse)
         do {
             result = try await OpenAIDecisionsOwnedFirstResult<(Data, HTTPURLResponse)>().run([
-                { try await transport.send(request, maximumBodyBytes: Self.maximumResponseBytes) },
+                { try await transport.send(finalizedRequest, maximumBodyBytes: Self.maximumResponseBytes) },
                 {
                     try await sleep(timeout)
                     throw OpenAIDecisionsRoutingClientError.timeout

@@ -130,8 +130,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
 
         // The active attempt has no authoritative steer target, so startup must enqueue.
-        var routeIsCurrent = true
-        let fence = AgentDispatchFence { routeIsCurrent }
+        @MainActor final class Route { var isCurrent = true }
+        let route = Route()
+        let fence = AgentDispatchFence { route.isCurrent }
         let context = AgentTabSession.CodexFallbackSubmissionContext(
             queueID: UUID(), providerText: "external follow-up", attachments: [], taggedFileAttachments: [],
             draftText: "", optimisticUserItemID: nil, origin: .manual, dispatchTicket: nil,
@@ -150,7 +151,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(controller.startedTurnCount, 0)
         XCTAssertTrue(controller.steeredTexts.isEmpty)
 
-        routeIsCurrent = false
+        route.isCurrent = false
         let claimed = await fixture.coordinator.test_dispatchCodexFallbackHead(
             session: session, expectedQueueID: queueID, beginsSuccessorAttempt: false
         )

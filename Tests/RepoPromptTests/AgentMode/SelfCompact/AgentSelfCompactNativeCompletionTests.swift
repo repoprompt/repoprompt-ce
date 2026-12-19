@@ -89,6 +89,7 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
         var noteTransportFailureGate: TestReleaseFence?
         var ownerIsCurrent = true
         var overflowVerificationCount = 0
+        var teardownDrained = false
         let sleeper = SelfCompactTestSleeper()
         var instant = ContinuousClock.now
         let owner = AgentSelfCompactOwner(
@@ -255,12 +256,11 @@ final class AgentSelfCompactNativeCompletionTests: XCTestCase {
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
         XCTAssertEqual(fake.overflowVerificationCount, 0)
-        var drained = false
         let revision = fake.completeRevision(status: .completed)
-        coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { drained })
+        coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { fake.teardownDrained })
         await drain()
         XCTAssertEqual(fake.overflowVerificationCount, 0)
-        drained = true
+        fake.teardownDrained = true
         fake.sleeper.resumeAll()
         await drain()
         coordinator.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true })

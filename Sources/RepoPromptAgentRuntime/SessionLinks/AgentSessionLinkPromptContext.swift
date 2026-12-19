@@ -948,7 +948,7 @@ package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's
     /// claim is always the one worth keeping.
-    package static let pendingClaimsPerObserverLimit = 16
+    package nonisolated static let pendingClaimsPerObserverLimit = 16
 
     private struct ObserverState {
         var pending: [AgentSessionLinkPromptDispatchID: AgentSessionLinkOutboundPromptClaim] = [:]

@@ -672,7 +672,7 @@ extension CodexAgentModeCoordinator {
         _ session: AgentTabSession,
         expectedRunID: UUID?,
         capturedTarget: CodexCancellationTarget?
-    ) -> (@MainActor () async -> Void)? {
+    ) -> (@MainActor @Sendable () async -> Void)? {
         guard session.selectedAgent == .codexExec else { return nil }
         let controller = capturedTarget?.controller ?? session.codexController
         let includesComputerUse = session.codexControllerFeatureState?.computerUseEnabled == true

@@ -974,7 +974,7 @@ final class AgentSessionLinkACPRunnerPromptAdapterTests: XCTestCase {
             requestID: XCTUnwrap(state.active?.id), stage: .note
         )
         let host = fixture.harness.host
-        let isCurrent: @MainActor () -> Bool = {
+        let isCurrent: AgentDispatchCondition = {
             owner.matchesLocalBinding(session)
                 && !host.sessions.values.contains {
                     $0 !== session && $0.activeAgentSessionID == owner.sessionID
