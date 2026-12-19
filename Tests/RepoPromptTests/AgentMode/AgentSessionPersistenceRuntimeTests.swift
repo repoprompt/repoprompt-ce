@@ -733,6 +733,28 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         }
     }
 
+    func testSessionLinkHostUsesInjectedStoreAndRejectsVisitsAfterManagerRelease() throws {
+        let fixture = try Fixture(canonicalOnly: true)
+        defer { fixture.cleanUp() }
+        let id = UUID()
+        func makeHost() -> AppAgentSessionLinkHost {
+            let manager = WindowStatesManager.makeForTesting(
+                windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"), agentRuntimeStore: fixture.store
+            )
+            let host = manager.sessionLinkHost
+            XCTAssertTrue(host === manager.sessionLinkHost)
+            XCTAssertTrue(host.agentRuntimeStore === fixture.store)
+            XCTAssertTrue(host.workspaceActivityCoordinator === manager.workspaceActivityCoordinator)
+            withExtendedLifetime(manager) {
+                XCTAssertNotNil(host.beginRuntimeVisitIntent(id))
+            }
+            return host
+        }
+        let retained = makeHost()
+        XCTAssertTrue(retained.isTerminating)
+        XCTAssertNil(retained.beginRuntimeVisitIntent(id))
+    }
+
     func testHostDrainRetainsRealFailedSaveUntilExplicitRecovery() async throws {
         let f = try Fixture()
         let membership = try XCTUnwrap(f.scope.membership(of: f.session)).identity
@@ -801,6 +823,7 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
         let windowManager = WindowStatesManager.makeForTesting(
             windowSessionFileURL: f.root.appendingPathComponent("windows.json"), agentRuntimeStore: f.store
         )
+        defer { withExtendedLifetime(windowManager) {} }
         let sessionLinkHost = windowManager.sessionLinkHost
         let visitID = try XCTUnwrap(f.session.activeAgentSessionID)
         var productionVisitCount = 0

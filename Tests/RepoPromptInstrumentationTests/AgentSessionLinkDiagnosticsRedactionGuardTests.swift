@@ -52,7 +52,8 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSessionLinkMCPToolService.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSessionTargetOperationGuard.swift",
         "Sources/RepoPrompt/Infrastructure/AI/Prompts/SystemPromptService+SessionLinks.swift",
-        "Sources/RepoPrompt/App/WindowStatesManager+AgentSessionLinks.swift",
+        "Sources/RepoPrompt/App/AppAgentSessionLinkHost.swift",
+        "Sources/RepoPrompt/App/AppAgentSessionLinkHost+Lanes.swift",
         "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentMonitorPillModels.swift",
         "Sources/RepoPrompt/Features/AgentMode/Views/Components/AgentMonitorPill.swift"
     ]

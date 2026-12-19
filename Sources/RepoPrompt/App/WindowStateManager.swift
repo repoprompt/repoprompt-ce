@@ -481,15 +481,11 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// Owns cross-window session-link routing, observation, lane management, and prepared saved hosts.
-    lazy var sessionLinkHost = AppAgentSessionLinkHost(
+    private(set) lazy var sessionLinkHost = AppAgentSessionLinkHost(
         windowManager: self,
         agentRuntimeStore: agentRuntimeStore,
         workspaceActivityCoordinator: workspaceActivityCoordinator
     )
-
-    var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? {
-        sessionLinkHost
-    }
 
     private var modelRoutingWindowIndexes: [Int: Int] = [:]
 
