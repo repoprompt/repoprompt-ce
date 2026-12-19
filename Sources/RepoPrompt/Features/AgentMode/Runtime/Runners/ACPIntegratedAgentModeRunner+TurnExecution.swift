@@ -213,9 +213,10 @@ extension ACPIntegratedAgentModeRunner {
                 []
             }
             let writeReceipt = ACPAgentSessionController.PromptWriteReceipt { [weak session, weak activeLedger, weak delivery = startOutcome?.acpInitialDelivery] in
+                // The transport calls this synchronously after writing the entire frame.
+                // Settle the receipt before a fast RPC error can finish the observation.
+                dispatchObservation?.confirmDispatch()
                 Task { @MainActor in
-                    // Confirm dispatch once the complete prompt frame is written, not at turn completion.
-                    dispatchObservation?.confirmDispatch()
                     delivery?.finish()
                     guard let session, let activeLedger, session.acpSteeringAttemptLedger === activeLedger else { return }
                     activeLedger.noteInitialPromptWritten(provenance: initialProvenance)
@@ -242,17 +243,11 @@ extension ACPIntegratedAgentModeRunner {
                     dispatchObservation?.confirmNotAttempted()
                     recordUnwrittenPrompt(session: session, carry: carry, oversightDispatch: oversightDispatch)
                 } else {
-                    // A fast failure can reach the main actor before the write callback above.
-                    if writeReceipt.wasWritten {
-                        dispatchObservation?.confirmDispatch()
-                    } else {
-                        dispatchObservation?.finish()
-                    }
+                    dispatchObservation?.finish()
                     await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
                 }
                 throw error
             }
-            dispatchObservation?.confirmDispatch()
             // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)

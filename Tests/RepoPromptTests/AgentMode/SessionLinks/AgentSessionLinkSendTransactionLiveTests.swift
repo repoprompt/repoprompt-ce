@@ -546,9 +546,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 )
             },
             acpProviderFactory: { _, _ in acpProvider },
-            acpControllerFactory: { provider, request in
+            acpControllerFactory: { [weak self] provider, request in
                 events.record(.providerControllerCreated)
-                return try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                let controller = try ACPAgentSessionController(provider: provider, runRequest: request, allowsProviderProcessLaunchForTesting: true)
+                // A completed turn keeps its process alive for reuse. Register before any assertion can exit.
+                self?.addTeardownBlock { await controller.shutdown() }
+                return controller
             },
             // No real MCP policy work: the transaction only needs the runner to reach its provider
             // handoff, and a real installer would do network/process work in the background.
@@ -799,8 +802,6 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 && fixture.session.activeRunOwnership == nil
                 && fixture.session.agentTask == nil
         }
-        await model.runService.cancelRun(tabID: fixture.tabID, session: fixture.session, completion: .terminalTeardownCompleted)
-        await reusedController.shutdown()
     }
 
     private func awaitHeldACPDirectSend(
@@ -810,23 +811,18 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     ) async throws -> AgentsMapDirectSend.Response {
         var settledReply: AgentsMapDirectSend.Response?
         let submission = Task { @MainActor in
-            let reply = await submit()
-            settledReply = reply
-            return reply
+            settledReply = await submit()
         }
-        do {
-            try await gate.waitUntilEntered()
-            try await AsyncTestWait.waitUntil("ACP direct send settled while session/prompt was held", timeout: 4) {
-                settledReply != nil
-            }
-            XCTAssertTrue(session.runState.isActive, "ACP direct send must settle while session/prompt is still held open")
+        defer {
             gate.release()
-            return await submission.value
-        } catch {
-            gate.release()
-            _ = await submission.value
-            throw error
+            submission.cancel()
         }
+        try await gate.waitUntilEntered()
+        try await AsyncTestWait.waitUntil("ACP direct send settled while session/prompt was held", timeout: 4) {
+            settledReply != nil
+        }
+        XCTAssertTrue(session.runState.isActive, "ACP direct send must settle while session/prompt is still held open")
+        return try XCTUnwrap(settledReply)
     }
 
     func testExternalClientIdleVisualDispatchAcrossProviders() async throws {
@@ -993,7 +989,10 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         if scenario == .closeAfterPromptProof || scenario == .changeRootAfterAugmentation { XCTAssertTrue(driftReached) }
         XCTAssertTrue(fixture.events.saveHappenedBeforeProviderStart())
         if scenario.expectedWrite, gate == nil, rpcLog != nil {
-            await fixture.session.agentTask?.value
+            try await AsyncTestWait.waitUntil("Scripted ACP prompt reached its terminal state", timeout: 4) {
+                fixture.session.agentTask == nil && !fixture.session.runState.isActive
+            }
+            XCTAssertEqual(fixture.session.runState, scenario == .acpFastPostWriteFailure ? .failed : .completed)
         }
         let sends: Int
         if let rpcLog {
