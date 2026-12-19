@@ -47,6 +47,8 @@ final class AgentWindowSessionProjection: Identifiable {
     private let activation: AgentModeViewModel.SessionIndexOwner
     private let readerScopeID: UUID
     private var handoffTask: Task<Void, Never>?
+    private var carrierObservation: AnyCancellable?
+    private var routeObservation: AnyCancellable?
 
     init?(_ destination: AgentModeViewModel, tabID: UUID, sessionID: UUID) {
         guard let activation = destination.sessionIndexOwner,
@@ -56,7 +58,7 @@ final class AgentWindowSessionProjection: Identifiable {
               case let .unique(writer) = destination.runtimeSessionStore.resolveWriter(
                   sessionID: sessionID, expectedWorkspaceID: workspaceID
               ), writer.scope !== destination.runtimeSessionStore, writer.binding.tabID == tabID,
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
+              destination.runtimeSessionStore.store.deletionStatus(sessionID) == .live,
               let host = writer.currentCanonicalHost
         else { return nil }
         let retainedID = host.workspaceActivation?.retainedCarrierSessionID
@@ -76,6 +78,25 @@ final class AgentWindowSessionProjection: Identifiable {
             writer: writer,
             title: destination.workspaceManager?.composeTab(with: tabID)?.name ?? "Agent Session"
         )
+        // Workspace publication precedes the carrier index update.
+        carrierObservation = manager.$workspaces.dropFirst().map { _ in () }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak manager] in
+                guard let self else { return }
+                guard let manager else {
+                    transcript.setCarrierAvailable(false, writer: nil)
+                    return
+                }
+                let available = Self.hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID)
+                transcript.setCarrierAvailable(available, writer: available ? currentWriter : nil)
+            }
+        if isRetainedSession, let changes = destination.ui.sharedSession.carrierChanges {
+            // A different window can gain or release a conflicting claim without changing any rows.
+            // Resolve again for every action. This observation only invalidates presentation.
+            routeObservation = changes.map { [weak self] in self?.hasInteractiveRoute == true }
+                .removeDuplicates()
+                .sink { [weak self] _ in self?.transcript.objectWillChange.send() }
+        }
         transcript.onSnapshotUpdated = { [weak self] snapshot in
             self?.handleSnapshotUpdated(snapshot)
         }
@@ -108,7 +129,7 @@ final class AgentWindowSessionProjection: Identifiable {
               let manager = destination.workspaceManager, !manager.isSwitchingWorkspace,
               manager.activeWorkspaceID == identity.workspaceID,
               Self.hasExactCarrier(manager, workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID),
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID)
+              destination.runtimeSessionStore.store.deletionStatus(sessionID) == .live
         else { return nil }
         return destination
     }
@@ -438,7 +459,7 @@ final class AgentWindowSessionProjection: Identifiable {
               ),
               writer.scope !== destination.runtimeSessionStore,
               writer.binding.tabID == tabID,
-              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID),
+              destination.runtimeSessionStore.store.deletionStatus(sessionID) == .live,
               let host = writer.currentCanonicalHost
         else { return false }
         let retainedID = host.workspaceActivation?.retainedCarrierSessionID
@@ -454,6 +475,7 @@ final class AgentWindowSessionDraft: ObservableObject {
 @MainActor
 final class AgentWindowSessionStore: ObservableObject {
     var resolveActions: AgentWindowSessionActions.Resolver?
+    var carrierChanges: AnyPublisher<Void, Never>?
     /// The window owns the text across host changes. It never carries an action or a writer identity.
     private struct DraftKey: Hashable {
         let workspaceID: UUID
@@ -494,14 +516,51 @@ final class AgentWindowSessionStore: ObservableObject {
     }
 
     @Published private(set) var current: AgentWindowSessionProjection?
+    @Published private(set) var unavailableTabID: UUID?
+    private var claimObservation: AnyCancellable?
 
     func detach() {
+        claimObservation = nil
+        if unavailableTabID != nil { unavailableTabID = nil }
         current?.cancelPendingHandoff()
         if current != nil { current = nil }
         drafts = drafts.filter { !$0.value.text.isEmpty }
     }
 
+    /// A blocked or retiring writer must release its claim before the selected tab can hydrate.
+    func waitForClaim(in model: AgentModeViewModel, tabID: UUID, sessionID: UUID) -> Bool {
+        let scope = model.runtimeSessionStore
+        if case .unavailable(.absent) = scope.resolveWriter(sessionID: sessionID),
+           scope.store.deletionStatus(sessionID) == .live { return false }
+        detach()
+        unavailableTabID = tabID
+        guard let owner = model.sessionIndexOwner, let workspaceID = owner.workspaceID,
+              let manager = model.workspaceManager else { return true }
+        let generation = model.sessionActivationGeneration
+        let scopeID = scope.id
+        let writers = scope.store.writerRunStateChanges.filter { $0.contains(sessionID) }.map { _ in () }
+        // A duplicate carrier can disappear without changing the live writer.
+        let carriers = manager.$workspaces.dropFirst().map { _ in () }.receive(on: DispatchQueue.main)
+        claimObservation = writers.merge(with: carriers).sink { [weak self, weak model, weak manager] in
+            guard let self, unavailableTabID == tabID, let model, model.currentTabID == tabID,
+                  !model.hasPreparedForWindowClose, !model.hasDetachedClosingPresentation,
+                  model.sessionActivationGeneration == generation, model.runtimeSessionStore.id == scopeID,
+                  model.sessionIndexStore.isOwnerCurrent(owner), let manager, model.workspaceManager === manager,
+                  manager.activeWorkspaceID == workspaceID,
+                  AgentWindowSessionProjection.hasExactCarrier(manager, workspaceID: workspaceID, tabID: tabID, sessionID: sessionID),
+                  model.runtimeSessionStore.store.deletionStatus(sessionID) == .live else { return }
+            if case .unavailable(.absent) = model.runtimeSessionStore.resolveWriter(sessionID: sessionID) {
+                model.onTabChanged(tabID)
+            } else if AgentWindowSessionProjection.canPresent(model, tabID: tabID, expectedSessionID: sessionID) {
+                _ = model.presentSharedSessionIfNeeded(tabID: tabID)
+            }
+        }
+        return true
+    }
+
     func attach(_ projection: AgentWindowSessionProjection) {
+        claimObservation = nil
+        if unavailableTabID != nil { unavailableTabID = nil }
         current?.cancelPendingHandoff()
         current = projection
         if projection.isRetainedSession,
@@ -517,9 +576,10 @@ final class AgentWindowSessionStore: ObservableObject {
 extension AgentModeViewModel {
     func presentSharedSessionIfNeeded(tabID: UUID) -> Bool {
         guard canonicalWorkspaceHostPreparation != nil, sessions[tabID] == nil,
-              let sessionID = explicitActiveSessionID(for: tabID),
-              let projection = AgentWindowSessionProjection(self, tabID: tabID, sessionID: sessionID)
-        else { return false }
+              let sessionID = explicitActiveSessionID(for: tabID) else { return false }
+        guard let projection = AgentWindowSessionProjection(self, tabID: tabID, sessionID: sessionID) else {
+            return ui.sharedSession.waitForClaim(in: self, tabID: tabID, sessionID: sessionID)
+        }
         ui.sharedSession.attach(projection)
         return true
     }

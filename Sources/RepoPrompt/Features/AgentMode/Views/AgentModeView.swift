@@ -135,7 +135,9 @@ struct AgentModeView: View {
                 max: sidebarMaxWidth
             )
         } detail: {
-            if let projection = sharedSession.current, projection.tabID == currentTabID {
+            if let blocked = sharedSession.unavailableTabID, blocked == currentTabID {
+                ContentUnavailableView("Session unavailable", systemImage: "text.bubble")
+            } else if let projection = sharedSession.current, projection.tabID == currentTabID {
                 AgentSharedSessionView(
                     projection: projection, transcript: projection.transcript, windowID: windowState.windowID, draft: projection.draft
                 )

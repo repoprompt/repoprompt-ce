@@ -319,15 +319,16 @@ struct AgentModeSidebarSessionBuilder {
         )
         let savedAt = sidebarSavedAt(for: tab, liveSession: metadataLiveSession, indexEntry: entry)
         let activityDate = Self.sidebarActivityDate(lastUserMessageAt: lastUserMessageAt, savedAt: savedAt)
-        let resolvedParentSessionID = metadataLiveSession?.parentSessionID ?? entry?.parentSessionID
+        let foreign = foreignWriters[tab.id].flatMap { $0.identity.sessionID == resolvedSessionID ? $0 : nil }
+        let resolvedParentSessionID = metadataLiveSession?.parentSessionID ?? foreign?.parentSessionID
+            ?? (entry?.id == resolvedSessionID ? entry?.parentSessionID : nil)
         let isMCPControlled = mcpControlledTabIDs.contains(tab.id)
         let worktree = sidebarRowWorktree(liveSession: metadataLiveSession, entry: entry)
         let mergeAttention = sidebarRowWorktreeMergeAttention(liveSession: metadataLiveSession, entry: entry)
         let canStash = boundLiveSession?.items.isEmpty == false
             || boundLiveSession?.transcript.turns.isEmpty == false
             || entry.map(Self.sessionIndexEntryHasConversationContent) == true
-        let foreign = foreignWriters[tab.id]
-        let liveState = metadataLiveSession?.runState ?? (foreign?.identity.sessionID == resolvedSessionID ? foreign?.state : nil)
+        let liveState = metadataLiveSession?.runState ?? foreign?.state
         let savedState = entry.flatMap { AgentSessionRunState(rawValue: $0.lastRunStateRaw ?? "") }
         var searchFieldSource = Self.searchFieldSource(
             title: title,

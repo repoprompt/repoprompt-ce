@@ -516,7 +516,9 @@ enum WindowStateCompositionFactory {
         }
         agentModeViewModel.ui.sharedSession.resolveActions = AgentWindowSessionActions.live
         agentModeViewModel.repromptService = .live(keyManager: keyManager)
-        agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared.sessionLinkHost
+        let sessionRegistry = WindowStatesManager.shared
+        agentModeViewModel.preparedSessionRuntimes = sessionRegistry.sessionLinkHost
+        agentModeViewModel.ui.sharedSession.carrierChanges = sessionRegistry.sessionCarrierChanges
         agentModeViewModel.providerSwitchExactOwnerProbe = { session in
             guard let id = session.activeAgentSessionID else { return false }
             if let binding = session.persistentSessionBindingIdentity,

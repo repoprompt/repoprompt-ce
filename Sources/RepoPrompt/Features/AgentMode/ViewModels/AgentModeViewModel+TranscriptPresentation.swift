@@ -1564,6 +1564,7 @@ extension AgentModeViewModel {
     ) {
         guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         cancelSessionIndexRefresh()
+        ui.peerSessionIndex.observe(owner: owner, in: self)
         sessionIndexStore.installOwner(owner, workspace: workspace)
         lastSidebarContentFingerprint = nil
         #if DEBUG

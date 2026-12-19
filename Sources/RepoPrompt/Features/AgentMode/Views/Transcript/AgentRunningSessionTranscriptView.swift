@@ -317,6 +317,7 @@ struct AgentSharedSessionView: View {
 
     var body: some View {
         let snapshot = transcript.snapshot
+        let readOnly = projection.isRetainedSession && !projection.hasInteractiveRoute
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -362,7 +363,11 @@ struct AgentSharedSessionView: View {
                         runningStatusText: nil
                     )
                 }
-                if projection.isRetainedSession {
+                if readOnly {
+                    Text("Read-only")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if projection.isRetainedSession {
                     if snapshot?.canHandOffToLocalTab == true {
                         Button("Continue Here") {
                             Task { await projection.resumeHere() }
@@ -381,7 +386,7 @@ struct AgentSharedSessionView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             Divider()
-            AgentSessionTranscriptRows(transcript: transcript, windowID: windowID, projection: projection)
+            AgentSessionTranscriptRows(transcript: transcript, windowID: windowID, projection: readOnly ? nil : projection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             // Preserve the pending send and its result across a writer detach or reload.
@@ -389,8 +394,8 @@ struct AgentSharedSessionView: View {
                 projection: projection,
                 draft: draft,
                 turn: snapshot?.turn,
-                canSend: projection.canSend,
-                isActive: snapshot?.runState.isActive == true || snapshot?.turn.cancellation.expectedPendingComposerAttemptID != nil,
+                canSend: !readOnly && projection.canSend,
+                isActive: !readOnly && (snapshot?.runState.isActive == true || snapshot?.turn.cancellation.expectedPendingComposerAttemptID != nil),
                 isStopping: snapshot?.isStopping == true
             )
         }
