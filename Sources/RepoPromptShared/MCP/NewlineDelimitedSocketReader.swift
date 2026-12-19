@@ -64,16 +64,17 @@ public enum ReadSourceFDPreflight {
     }
 }
 
-public enum NewlineDelimitedSocketReaderTerminal: @unchecked Sendable {
+public enum NewlineDelimitedSocketReaderTerminal: Sendable {
     case eof(hasResidualData: Bool)
     case error(Swift.Error)
 }
 
 /// Event-driven reader for newline-delimited socket frames.
-/// Not actor-isolated; all mutable state is serialized onto `queue`.
+/// The serial read queue owns all mutable state, including source cancellation.
+/// The queue-specific key lets a callback stop the reader without a synchronous redispatch.
 /// Each instance is single-use; create a new reader after stop or terminal delivery.
 public final class NewlineDelimitedSocketReader: @unchecked Sendable {
-    package typealias ReadOperation = (Int32, UnsafeMutableRawPointer?, Int) -> Int
+    package typealias ReadOperation = @Sendable (Int32, UnsafeMutableRawPointer?, Int) -> Int
 
     private enum Lifecycle: Equatable {
         case idle
@@ -87,8 +88,8 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
     private static let defaultMaxFramesPerEvent = 128
 
     private let fd: Int32
-    private let queue: DispatchQueue
-    private let onReadError: ((Int32) -> Void)?
+    private let queue: DispatchSerialQueue
+    private let onReadError: (@Sendable (Int32) -> Void)?
     private let chunkSize: Int
     private let bufferReservation: Int
     private let maxReadCallsPerEvent: Int
@@ -96,11 +97,11 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
     private let maxFramesPerEvent: Int
     private let readOperation: ReadOperation
     private let queueKey = DispatchSpecificKey<UInt8>()
-    private let onFrame: (Data) -> Void
-    private let onEOF: (_ hasResidualData: Bool) -> Void
-    private let onError: (Swift.Error) -> Void
-    private let onBytesRead: (() -> Void)?
-    private let onCancel: (() -> Void)?
+    private let onFrame: @Sendable (Data) -> Void
+    private let onEOF: @Sendable (_ hasResidualData: Bool) -> Void
+    private let onError: @Sendable (Swift.Error) -> Void
+    private let onBytesRead: (@Sendable () -> Void)?
+    private let onCancel: (@Sendable () -> Void)?
 
     private var source: DispatchSourceRead?
     private var pendingCancelledSources: [ObjectIdentifier: DispatchSourceRead] = [:]
@@ -113,15 +114,15 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
 
     public convenience init(
         fd: Int32,
-        queue: DispatchQueue,
-        onReadError: ((Int32) -> Void)? = nil,
+        queue: DispatchSerialQueue,
+        onReadError: (@Sendable (Int32) -> Void)? = nil,
         delimiter: UInt8 = UInt8(ascii: "\n"),
         chunkSize: Int = 16384,
         bufferReservation: Int = 64 * 1024,
-        onFrame: @escaping (Data) -> Void,
-        onTerminal: @escaping (NewlineDelimitedSocketReaderTerminal) -> Void,
-        onBytesRead: (() -> Void)? = nil,
-        onCancel: (() -> Void)? = nil
+        onFrame: @escaping @Sendable (Data) -> Void,
+        onTerminal: @escaping @Sendable (NewlineDelimitedSocketReaderTerminal) -> Void,
+        onBytesRead: (@Sendable () -> Void)? = nil,
+        onCancel: (@Sendable () -> Void)? = nil
     ) {
         self.init(
             fd: fd,
@@ -140,16 +141,16 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
 
     public convenience init(
         fd: Int32,
-        queue: DispatchQueue,
-        onReadError: ((Int32) -> Void)? = nil,
+        queue: DispatchSerialQueue,
+        onReadError: (@Sendable (Int32) -> Void)? = nil,
         delimiter: UInt8 = UInt8(ascii: "\n"),
         chunkSize: Int = 16384,
         bufferReservation: Int = 64 * 1024,
-        onFrame: @escaping (Data) -> Void,
-        onEOF: @escaping (_ hasResidualData: Bool) -> Void,
-        onError: @escaping (Swift.Error) -> Void,
-        onBytesRead: (() -> Void)? = nil,
-        onCancel: (() -> Void)? = nil
+        onFrame: @escaping @Sendable (Data) -> Void,
+        onEOF: @escaping @Sendable (_ hasResidualData: Bool) -> Void,
+        onError: @escaping @Sendable (Swift.Error) -> Void,
+        onBytesRead: (@Sendable () -> Void)? = nil,
+        onCancel: (@Sendable () -> Void)? = nil
     ) {
         self.init(
             fd: fd,
@@ -172,8 +173,8 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
 
     package init(
         fd: Int32,
-        queue: DispatchQueue,
-        onReadError: ((Int32) -> Void)? = nil,
+        queue: DispatchSerialQueue,
+        onReadError: (@Sendable (Int32) -> Void)? = nil,
         delimiter: UInt8 = UInt8(ascii: "\n"),
         chunkSize: Int = 16384,
         bufferReservation: Int = 64 * 1024,
@@ -181,11 +182,11 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
         maxBytesPerEvent: Int = NewlineDelimitedSocketReader.defaultMaxBytesPerEvent,
         maxFramesPerEvent: Int = NewlineDelimitedSocketReader.defaultMaxFramesPerEvent,
         readOperation: @escaping ReadOperation,
-        onFrame: @escaping (Data) -> Void,
-        onEOF: @escaping (_ hasResidualData: Bool) -> Void,
-        onError: @escaping (Swift.Error) -> Void,
-        onBytesRead: (() -> Void)? = nil,
-        onCancel: (() -> Void)? = nil
+        onFrame: @escaping @Sendable (Data) -> Void,
+        onEOF: @escaping @Sendable (_ hasResidualData: Bool) -> Void,
+        onError: @escaping @Sendable (Swift.Error) -> Void,
+        onBytesRead: (@Sendable () -> Void)? = nil,
+        onCancel: (@Sendable () -> Void)? = nil
     ) {
         self.fd = fd
         self.queue = queue
@@ -297,15 +298,13 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
                 } else if err == EAGAIN || err == EWOULDBLOCK {
                     break
                 } else {
-                    let posixError = POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-                    onReadError?(err)
-                    finishTerminalOnQueue(.failure(posixError), generation: pumpGeneration)
+                    finishTerminalOnQueue(generation: pumpGeneration, readError: err)
                     return false
                 }
             }
 
             if bytesRead == 0 {
-                finishTerminalOnQueue(.success(!buffer.isEmpty), generation: pumpGeneration)
+                finishTerminalOnQueue(generation: pumpGeneration)
                 return false
             }
 
@@ -378,21 +377,19 @@ public final class NewlineDelimitedSocketReader: @unchecked Sendable {
         cancelCurrentSourceOnQueue()
     }
 
-    private func finishTerminalOnQueue(
-        _ result: Result<Bool, Swift.Error>,
-        generation terminalGeneration: UInt64
-    ) {
+    private func finishTerminalOnQueue(generation terminalGeneration: UInt64, readError: Int32? = nil) {
         guard terminalGeneration == generation, lifecycle == .running else { return }
         lifecycle = .terminal
         readableEventPending = false
         pumpScheduled = false
         cancelCurrentSourceOnQueue()
 
-        switch result {
-        case let .success(hasResidualData):
-            onEOF(hasResidualData)
-        case let .failure(error):
-            onError(error)
+        // A diagnostic callback may call stop(). Commit the terminal transition first.
+        if let readError {
+            onReadError?(readError)
+            onError(POSIXError(POSIXErrorCode(rawValue: readError) ?? .EIO))
+        } else {
+            onEOF(!buffer.isEmpty)
         }
     }
 

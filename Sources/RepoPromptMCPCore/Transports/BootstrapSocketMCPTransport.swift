@@ -13,8 +13,6 @@ import MCP
 import RepoPromptShared
 import SystemPackage
 
-public typealias ReadSourceFDPreflight = RepoPromptShared.ReadSourceFDPreflight
-
 #if canImport(Darwin)
     import Darwin
 #elseif canImport(Glibc)
@@ -151,7 +149,7 @@ public actor BootstrapSocketMCPTransport: Transport {
     private var messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
     private nonisolated let ingressGate: BootstrapSocketMCPIngressGate
 
-    private let readQueue = DispatchQueue(label: "com.repoprompt.ce.mcp.cli.socket.read", qos: .userInitiated)
+    private let readQueue = DispatchSerialQueue(label: "com.repoprompt.ce.mcp.cli.socket.read", qos: .userInitiated)
     private var nextReadSourceToken: UInt64 = 0
 
     private struct ReaderIdentity: Hashable {

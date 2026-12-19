@@ -4,8 +4,8 @@ import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptMCPCore
 import RepoPromptProcess
+import RepoPromptShared
 
 extension ACPAgentSessionController {
     // MARK: - Transport

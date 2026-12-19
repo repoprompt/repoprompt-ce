@@ -4,7 +4,6 @@ import os
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
-import RepoPromptMCPCore
 import RepoPromptProcess
 
 extension ACPAgentSessionController {

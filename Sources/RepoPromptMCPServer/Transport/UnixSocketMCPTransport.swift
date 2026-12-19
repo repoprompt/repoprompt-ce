@@ -507,7 +507,7 @@ public actor UnixSocketMCPTransport: Transport {
     private var firstCloseSnapshot: MCPTransportCloseSnapshot?
 
     /// Event-driven read source (replaces poll loop)
-    private let readQueue = DispatchQueue(label: "com.repoprompt.mcp.unix.read", qos: .userInitiated)
+    private let readQueue = DispatchSerialQueue(label: "com.repoprompt.mcp.unix.read", qos: .userInitiated)
 
     private var nextReadSourceToken: UInt64 = 0
 
