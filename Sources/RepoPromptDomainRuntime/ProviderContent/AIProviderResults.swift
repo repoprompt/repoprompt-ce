@@ -161,6 +161,7 @@ package struct AIStreamResult {
 
     package enum AntigravityQuietEvidence {
         case idleStartEndTurn, sessionInfo
+        case rejectedUsage, rejectedMessage, rejectedThought, rejectedTitle, rejectedCommands, rejectedConfig, rejectedMode
     }
 
     /// Raw ACP evidence; never synthesized from a projected or repaired tool row.

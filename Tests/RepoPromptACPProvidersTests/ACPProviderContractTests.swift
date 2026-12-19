@@ -1,3 +1,4 @@
+import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -31,6 +32,36 @@ final class ACPProviderContractTests: XCTestCase {
         )
         XCTAssertEqual(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "alias (trusted)"], toolNames: names), "mcp__RepoPromptCE__read_file")
         XCTAssertNil(ACPRuntimeEventParsing.repoPromptToolName(from: ["title": "alias (foreign)"], toolNames: names))
+    }
+
+    func testUsageIgnoresUnrepresentableCountsAndPreservesValidSize() {
+        let names = ACPToolNameResolution(
+            isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil },
+            isRepoPromptToolNameWithServerPrefix: { _ in false }
+        )
+        let malformed: [Any] = [
+            1e100, -1e100, Double.infinity, Double.nan, Double(Int.max), UInt64.max, 1.5, true, -1, "-1",
+            NSDecimalNumber(string: "9007199254740993.125")
+        ]
+        for used in malformed {
+            let events = ACPDefaultSessionUpdateNormalizer.normalize([
+                "sessionUpdate": "usage_update", "used": used, "size": 1024
+            ], providerID: .antigravity, toolNames: names)
+            guard case let .stream(result) = events.first else { return XCTFail("Missing usage") }
+            XCTAssertNil(result.contextUsedTokens, String(describing: used))
+            XCTAssertEqual(result.modelContextWindow, 1024)
+        }
+        let valid: [(Any, Int)] = [
+            (Int.max, Int.max), (Double(8), 8), (String(Int.max), Int.max),
+            (NSDecimalNumber(string: "9007199254740993"), 9_007_199_254_740_993)
+        ]
+        for (used, expected) in valid {
+            let events = ACPDefaultSessionUpdateNormalizer.normalize([
+                "sessionUpdate": "usage_update", "used": used
+            ], providerID: .antigravity, toolNames: names)
+            guard case let .stream(result) = events.first else { return XCTFail("Missing exact usage") }
+            XCTAssertEqual(result.contextUsedTokens, expected)
+        }
     }
 
     func testEmptyTerminalOutputKeepsLifecycleCompletion() {

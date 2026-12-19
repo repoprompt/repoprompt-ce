@@ -45,6 +45,12 @@ package struct AgentRunQuietLedger {
         }
     }
 
+    package enum Veto: String {
+        case dispatch, repeatedInput, declaration, provider, proof, tracker, hostBusy, handoff, hostRequest, hostTool
+        case other, progress, taskInput, correlation, interaction, discardedDelta, stream, event, status, tool
+        case rejectedUsage, rejectedMessage, rejectedThought, rejectedTitle, rejectedCommands, rejectedConfig, rejectedMode
+    }
+
     private struct Attempt {
         let owner: AgentRunOwnership
         let serial: UInt64?
@@ -54,7 +60,11 @@ package struct AgentRunQuietLedger {
         var baseline: Baseline?
         var routineWakeID: UUID?
         var markerProducerFinished = false
-        var hasOccurrence = false
+        var firstVeto: Veto?
+        var hasOccurrence: Bool {
+            firstVeto != nil
+        }
+
         var rangeIsComplete = true
         var seal: Seal?
         var codexAssociation: CodexAssociation?
@@ -127,7 +137,13 @@ package struct AgentRunQuietLedger {
             false
         }
         if !neutral {
-            noteOccurrence(owner: owner)
+            let veto: Veto = switch result.type {
+            case "event": .event
+            case "status": .status
+            case "tool_call", "tool_result": .tool
+            default: .stream
+            }
+            noteOccurrence(owner: owner, reason: veto)
         }
     }
 
@@ -139,8 +155,14 @@ package struct AgentRunQuietLedger {
             break
         case .idleStartEndTurn where result.type == "message_stop":
             attempt?.idleStartEndTurn = true
-        default:
-            noteOccurrence(owner: owner)
+        case .rejectedUsage: noteOccurrence(owner: owner, reason: .rejectedUsage)
+        case .rejectedMessage: noteOccurrence(owner: owner, reason: .rejectedMessage)
+        case .rejectedThought: noteOccurrence(owner: owner, reason: .rejectedThought)
+        case .rejectedTitle: noteOccurrence(owner: owner, reason: .rejectedTitle)
+        case .rejectedCommands: noteOccurrence(owner: owner, reason: .rejectedCommands)
+        case .rejectedConfig: noteOccurrence(owner: owner, reason: .rejectedConfig)
+        case .rejectedMode: noteOccurrence(owner: owner, reason: .rejectedMode)
+        case .sessionInfo, .idleStartEndTurn: noteOccurrence(owner: owner, reason: .stream)
         }
     }
 
@@ -185,7 +207,7 @@ package struct AgentRunQuietLedger {
     package mutating func markRoutineWake(owner: AgentRunOwnership, wakeID: UUID) {
         guard isOpen(owner: owner) else { return }
         if let marked = attempt?.routineWakeID, marked != wakeID {
-            attempt?.hasOccurrence = true
+            noteOccurrence(owner: owner, reason: .dispatch)
         } else {
             attempt?.routineWakeID = wakeID
         }
@@ -206,7 +228,7 @@ package struct AgentRunQuietLedger {
             // Same-owner/same-wake reentry is idempotent. An acquired replay onto any other owner
             // cannot borrow the prior owner's origin, even when its frozen claim still qualifies.
             if current.routineWakeID != wakeID || (routineQuietMode != nil && routineQuietMode != current.provider.quietMode) {
-                noteOccurrence(owner: owner)
+                noteOccurrence(owner: owner, reason: .dispatch)
             }
         } else if routineQuietMode != nil, routineQuietMode == current.provider.quietMode, current.routineWakeID == nil,
                   !current.hasOccurrence, current.rangeIsComplete, facts != nil
@@ -214,12 +236,12 @@ package struct AgentRunQuietLedger {
             if current.baseline?.sourceRevision != sourceRevision {
                 attempt?.baseline = nil
                 if routineQuietMode == .exactZeroToolToken {
-                    noteOccurrence(owner: owner)
+                    noteOccurrence(owner: owner, reason: .dispatch)
                 }
             }
             markRoutineWake(owner: owner, wakeID: wakeID)
         } else {
-            noteOccurrence(owner: owner)
+            noteOccurrence(owner: owner, reason: .dispatch)
         }
     }
 
@@ -227,14 +249,14 @@ package struct AgentRunQuietLedger {
     package mutating func noteTokenProviderInputHandoff(owner: AgentRunOwnership) {
         guard isOpen(owner: owner), quietMode(owner: owner) == .exactZeroToolToken else { return }
         if attempt?.tokenInputHandedOff == true {
-            noteOccurrence(owner: owner)
+            noteOccurrence(owner: owner, reason: .repeatedInput)
         }
         attempt?.tokenInputHandedOff = true
     }
 
-    package mutating func noteOccurrence(owner: AgentRunOwnership) {
-        guard isOpen(owner: owner) else { return }
-        attempt?.hasOccurrence = true
+    package mutating func noteOccurrence(owner: AgentRunOwnership, reason: Veto = .other) {
+        guard isOpen(owner: owner), attempt?.firstVeto == nil else { return }
+        attempt?.firstVeto = reason
     }
 
     /// Body entry, before quiet eligibility checks. Registration and canonical deduplication do not count.
@@ -245,7 +267,7 @@ package struct AgentRunQuietLedger {
         let entries = min(2, (attempt?.declarationBodyEntries ?? 0) + 1)
         attempt?.declarationBodyEntries = entries
         guard entries == 1, quietMode(owner: owner) == .selfNoopTool else {
-            noteOccurrence(owner: owner)
+            noteOccurrence(owner: owner, reason: .declaration)
             return false
         }
         attempt?.declarationHostInvocationID = hostInvocationID
@@ -270,7 +292,7 @@ package struct AgentRunQuietLedger {
               currentEndpoint.tabID == owner.binding.tabID, currentEndpoint.sessionID == owner.binding.persistentSessionID,
               currentEndpoint.persistentBindingGeneration == owner.binding.persistentBindingGeneration,
               currentEndpoint.bindingTransitionGeneration == owner.binding.bindingTransitionGeneration
-        else { noteOccurrence(owner: owner)
+        else { noteOccurrence(owner: owner, reason: .declaration)
             return false
         }
         attempt?.acceptedDeclarationInvocationID = hostInvocationID
@@ -296,7 +318,7 @@ package struct AgentRunQuietLedger {
     package mutating func noteDeclarationAssistantText(owner: AgentRunOwnership, text: String) {
         guard isOpen(owner: owner), quietMode(owner: owner) == .selfNoopTool, !text.isEmpty else { return }
         if attempt?.acceptedDeclarationInvocationID == nil {
-            noteOccurrence(owner: owner)
+            noteOccurrence(owner: owner, reason: .declaration)
         }
     }
 
@@ -441,6 +463,14 @@ package struct AgentRunQuietLedger {
     ) -> Bool {
         codexAssociationHasNativeResult(owner: owner, hostID: hostID, runID: runID, threadID: threadID)
             && attempt?.codexAssociation?.hostResultSeen == true
+    }
+
+    /// These attempt facts disappear at teardown. Keep diagnostics independent of transcript content and IDs.
+    package func tokenEvidenceSummary(owner: AgentRunOwnership) -> String? {
+        guard let current = attempt, current.owner == owner, current.provider == .antigravity,
+              current.seal == nil else { return nil }
+        return "routine=\(current.routineWakeID != nil) baseline=\(current.baseline != nil) range=\(current.rangeIsComplete)"
+            + " occurrence=\(current.hasOccurrence) idleEnd=\(current.idleStartEndTurn) veto=\(current.firstVeto?.rawValue ?? "none")"
     }
 
     package mutating func invalidateRange(owner: AgentRunOwnership) {
