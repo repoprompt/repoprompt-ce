@@ -13,8 +13,8 @@ package protocol AgentSelfCompactTerminalSchedulerHost: AnyObject {
     func dispatchNativeCompact(
         requestID: UUID,
         support: AgentSessionLinkCompactSupport,
-        stillAdmissible: @escaping @MainActor () -> Bool,
-        physicalStartIsSafe: @escaping @MainActor () -> Bool
+        stillAdmissible: @escaping AgentDispatchCondition,
+        physicalStartIsSafe: @escaping AgentDispatchCondition
     ) async -> Bool
     func now() -> ContinuousClock.Instant
     func sleep(for duration: Duration) async

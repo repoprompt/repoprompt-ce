@@ -9,7 +9,7 @@ package protocol AgentSelfCompactNativeCompletionHost: AnyObject {
     func isCurrentSelfCompactOwner(_ owner: AgentSelfCompactOwner) -> Bool
     func dispatchSelfCompactNote(
         requestID: UUID,
-        stillAdmissible: @escaping @MainActor () -> Bool
+        stillAdmissible: @escaping AgentDispatchCondition
     ) async -> Bool
     func verifyOverflowCompletion(_ attempt: AgentSelfCompactAttempt) -> Bool
     func selfCompactProducerStarted(requestID: UUID, task: Task<Void, Never>)

@@ -5,23 +5,23 @@ import XCTest
 @MainActor
 final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
     @MainActor private final class BindGate {
-        private var entered = false
-        private var enteredWaiter: CheckedContinuation<Void, Never>?
+        private let entered = XCTestExpectation(description: "Self-compact worker reached the gate")
+        private var released = false
         private var releaseWaiter: CheckedContinuation<Void, Never>?
 
         func wait() async {
-            entered = true
-            enteredWaiter?.resume()
-            enteredWaiter = nil
+            entered.fulfill()
+            guard !released else { return }
             await withCheckedContinuation { releaseWaiter = $0 }
         }
 
         func waitUntilEntered() async {
-            if entered { return }
-            await withCheckedContinuation { enteredWaiter = $0 }
+            let result = await XCTWaiter.fulfillment(of: [entered], timeout: 10)
+            XCTAssertEqual(result, .completed)
         }
 
         func release() {
+            released = true
             releaseWaiter?.resume()
             releaseWaiter = nil
         }
@@ -36,9 +36,10 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         var dispatched = 0
         var polls = 0
         var instant: ContinuousClock.Instant?
-        var onPoll: (() -> Void)?
-        var onSupport: (() -> Void)?
-        var onDispatch: (@MainActor (UUID, AgentSessionLinkCompactSupport, @escaping @MainActor () -> Bool, @escaping @MainActor () -> Bool) async -> Bool)?
+        let completionDeadline = BindGate()
+        var onPoll: ((Fake) -> Void)?
+        var onSupport: ((Fake) -> Void)?
+        var onDispatch: (@MainActor (UUID, AgentSessionLinkCompactSupport, @escaping AgentDispatchCondition, @escaping AgentDispatchCondition) async -> Bool)?
         let runID = UUID()
         let attemptID = UUID()
         let endpoint = AgentSelfCompactOwner(
@@ -69,15 +70,15 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         }
 
         func resolveCompactSupport() async -> AgentSessionLinkCompactSupport {
-            onSupport?()
+            onSupport?(self)
             return support
         }
 
         func dispatchNativeCompact(
             requestID: UUID,
             support: AgentSessionLinkCompactSupport,
-            stillAdmissible: @escaping @MainActor () -> Bool,
-            physicalStartIsSafe: @escaping @MainActor () -> Bool
+            stillAdmissible: @escaping AgentDispatchCondition,
+            physicalStartIsSafe: @escaping AgentDispatchCondition
         ) async -> Bool {
             if let onDispatch {
                 return await onDispatch(requestID, support, stillAdmissible, physicalStartIsSafe)
@@ -89,7 +90,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
 
         func dispatchSelfCompactNote(
             requestID _: UUID,
-            stillAdmissible _: @escaping @MainActor () -> Bool
+            stillAdmissible _: @escaping AgentDispatchCondition
         ) async -> Bool {
             false
         }
@@ -98,9 +99,16 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
             instant ?? .now
         }
 
-        func sleep(for _: Duration) async {
+        func sleep(for duration: Duration) async {
+            // The same host also drives the native completion deadline. Only drain polls
+            // should advance immediately, or a successful bind can park before we observe it.
+            if duration == .seconds(300) {
+                await completionDeadline.wait()
+                return
+            }
+            XCTAssertEqual(duration, .milliseconds(100))
             polls += 1
-            onPoll?()
+            onPoll?(self)
         }
 
         func scheduler(maximumDrainPolls: Int = 50) -> AgentSelfCompactTerminalScheduler {
@@ -127,8 +135,8 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
     func testToolStartingDuringSupportUsesRemainingDrainBudget() async {
         let fake = Fake()
         fake.arm()
-        fake.onSupport = { fake.toolsAreDrained = false }
-        fake.onPoll = { if fake.polls == 3 { fake.toolsAreDrained = true } }
+        fake.onSupport = { fake in fake.toolsAreDrained = false }
+        fake.onPoll = { fake in if fake.polls == 3 { fake.toolsAreDrained = true } }
         let worker = fake.scheduler().terminalSettled(
             runID: fake.runID, runAttemptID: fake.attemptID,
             terminalState: .completed, publication: .accepted(successorEpoch: nil),
@@ -142,7 +150,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
     func testToolStartingDuringSupportTimesOutWithoutDispatch() async {
         let fake = Fake()
         fake.arm()
-        fake.onSupport = { fake.toolsAreDrained = false }
+        fake.onSupport = { fake in fake.toolsAreDrained = false }
         let worker = fake.scheduler().terminalSettled(
             runID: fake.runID, runAttemptID: fake.attemptID,
             terminalState: .completed, publication: .accepted(successorEpoch: nil),
@@ -158,8 +166,8 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         let fake = Fake()
         fake.arm()
         fake.toolsAreDrained = false
-        fake.onPoll = { if fake.polls == 48 { fake.toolsAreDrained = true } }
-        fake.onSupport = { fake.toolsAreDrained = false }
+        fake.onPoll = { fake in if fake.polls == 48 { fake.toolsAreDrained = true } }
+        fake.onSupport = { fake in fake.toolsAreDrained = false }
         let worker = fake.scheduler().terminalSettled(
             runID: fake.runID, runAttemptID: fake.attemptID,
             terminalState: .completed, publication: .accepted(successorEpoch: nil),
@@ -174,6 +182,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
     func testToolAppearingDuringDispatchPreparationRefusesNativeStart() async {
         let fake = Fake()
         fake.arm()
+        defer { fake.onDispatch = nil }
         fake.onDispatch = { _, _, stillAdmissible, _ in
             XCTAssertTrue(stillAdmissible())
             fake.toolsAreDrained = false // e.g. while required save is suspended
@@ -195,7 +204,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         let fake = Fake()
         fake.arm()
         fake.instant = ContinuousClock.now
-        fake.onSupport = { fake.instant = fake.instant?.advanced(by: .seconds(6)) }
+        fake.onSupport = { fake in fake.instant = fake.instant?.advanced(by: .seconds(6)) }
         fake.onDispatch = { _, _, _, _ in
             XCTFail("expired drain must not dispatch")
             return true
@@ -215,6 +224,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         fake.arm()
         fake.instant = ContinuousClock.now
         var captured: (@MainActor () -> Bool)?
+        defer { fake.onDispatch = nil }
         fake.onDispatch = { _, _, _, physicalStartIsSafe in
             captured = physicalStartIsSafe
             return true
@@ -336,7 +346,7 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
             let fake = Fake()
             fake.arm()
             fake.teardownIsSettled = false
-            fake.onPoll = {
+            fake.onPoll = { fake in
                 fake.teardownIsSettled = true
                 if invalidateEndpoint {
                     fake.endpointIsCurrent = false
@@ -397,6 +407,10 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         let runAttemptID = UUID()
         let gate = BindGate()
         let completion = AgentSelfCompactNativeCompletionCoordinator(host: fake)
+        defer {
+            completion.cancelRuntimeWork()
+            fake.completionDeadline.release()
+        }
         let bindAfterPreparation = Task { @MainActor in
             await gate.wait()
             return completion.bindCompact(
@@ -415,10 +429,12 @@ final class AgentSelfCompactTerminalSchedulerTests: XCTestCase {
         XCTAssertEqual(fake.state.active?.phase, .awaitingCompactTurn)
         gate.release()
         let bound = await bindAfterPreparation.value
-        XCTAssertTrue(bound, "ACP physical command must still bind after pipeline-start receipt")
+        guard bound else { return XCTFail("ACP physical command must still bind after pipeline-start receipt") }
+        await fake.completionDeadline.waitUntilEntered()
+        XCTAssertEqual(fake.state.active?.phase, .awaitingCompactTurn)
+        XCTAssertEqual(fake.polls, 0)
         XCTAssertEqual(fake.state.active?.compactRunID, runID)
         XCTAssertEqual(fake.state.active?.compactRunAttemptID, runAttemptID)
-        completion.cancelRuntimeWork()
     }
 
     func testACPAdvertisedCommandDispatchesTheCompactTurn() async {

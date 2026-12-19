@@ -478,8 +478,8 @@ private final class SessionLinkSelfCompactSchedulerHost: AgentSelfCompactTermina
     func dispatchNativeCompact(
         requestID: UUID,
         support: AgentSessionLinkCompactSupport,
-        stillAdmissible: @escaping @MainActor () -> Bool,
-        physicalStartIsSafe: @escaping @MainActor () -> Bool
+        stillAdmissible: @escaping AgentDispatchCondition,
+        physicalStartIsSafe: @escaping AgentDispatchCondition
     ) async -> Bool {
         guard let runtime, let session else { return false }
         return await runtime.agentSelfCompactDispatchNative(
@@ -534,7 +534,7 @@ private final class SessionLinkSelfCompactNativeCompletionHost: AgentSelfCompact
 
     func dispatchSelfCompactNote(
         requestID: UUID,
-        stillAdmissible: @escaping @MainActor () -> Bool
+        stillAdmissible: @escaping AgentDispatchCondition
     ) async -> Bool {
         guard let runtime, let session else { return false }
         return await runtime.agentSelfCompactDispatchNote(

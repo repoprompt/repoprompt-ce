@@ -554,6 +554,7 @@ final class AgentSessionLinkACPCompactRunnerTests: XCTestCase {
             )
         )
         fixture.session.selfCompactNativeCompletion = coordinator
+        defer { fixture.session.selfCompactNativeCompletion = nil }
         await controller.test_rejectNextTurnPreparation()
         let command = AgentProviderControlCommand.compact(
             expectedBinding: fixture.binding,

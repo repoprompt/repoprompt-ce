@@ -6393,7 +6393,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 )
             )
             session.selfCompactNativeCompletion = completion
-            defer { completion.cancelRuntimeWork() }
+            defer { session.selfCompactNativeCompletion = nil }
             XCTAssertTrue(completion.bindCompact(
                 .init(requestID: noteID.requestID, stage: .compact), runID: compactRunID, runAttemptID: compactAttemptID
             ))
@@ -6483,8 +6483,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                     }
                 )
             )
-            defer { completion.cancelRuntimeWork() }
             session.selfCompactNativeCompletion = refusal == "missingCoordinator" ? nil : completion
+            defer { session.selfCompactNativeCompletion = nil }
             let dispatchID = AgentSelfCompactionDispatchID(requestID: refusal == "bindRejected" ? UUID() : noteID.requestID, stage: .compact)
             try await runner.startRun(
                 tabID: fixture.tabID, session: session,

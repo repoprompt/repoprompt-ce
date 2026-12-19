@@ -2103,6 +2103,7 @@ final class AgentSessionLinkCompactClaudeDispatchTests: XCTestCase {
                 }
             )
         )
+        defer { session.selfCompactNativeCompletion = nil }
 
         let outcome = await viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(
             session: session, text: AgentSelfCompactNoteEnvelope.frame("private continuation"),
