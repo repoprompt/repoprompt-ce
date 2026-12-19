@@ -6,6 +6,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptMCPServer
 import RepoPromptProcess
+import RepoPromptShared
 
 extension MCPConfigLease: ClaudeNativeConfigLease {}
 
