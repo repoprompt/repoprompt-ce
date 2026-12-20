@@ -239,19 +239,56 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertFalse(staleTrace.contains { $0.transition == .saveStarted })
         // Force an actual document-write failure, without a timer or error-description fixture.
         let document = try fixture.document("working-secret")
-        try FileManager.default.removeItem(at: document.fileURL)
-        try FileManager.default.createDirectory(at: document.fileURL, withIntermediateDirectories: false)
-        let failed = await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID)))
-        XCTAssertEqual(failed.errorCode, .persistenceFailure)
+        let original = try Data(contentsOf: document.fileURL)
+        let failedSave = fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))
+        try await fixture.failAfterSaveIntent(authority, failedSave, at: document.fileURL)
         let failureTrace = await authority.transitionDiagnostics(fixture.workspaceID)
         XCTAssertEqual(failureTrace.last?.transition, .saveFailed)
         XCTAssertEqual(failureTrace.last?.pendingSaveCount, 0)
         XCTAssertEqual(failureTrace.last?.revisions, dirty)
         XCTAssertFalse(failureTrace.contains { $0.transition == .dirtyCleared })
-        try FileManager.default.removeItem(at: document.fileURL)
-        let recovered = await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID)))
+
+        let unchanged = DomainWorkspaceCommandEnvelope(
+            operationID: failedSave.operationID, origin: .appPresentation(windowID: 1),
+            command: .replaceWorkingDocument(document)
+        )
+        let recorded = await authority.execute(unchanged)
+        XCTAssertEqual(recorded.disposition, .unchanged)
+        let restarted = fixture.authority()
+        let replay = await restarted.execute(unchanged)
+        XCTAssertEqual(replay.disposition, .deduplicated)
+        let collision = await restarted.execute(failedSave)
+        XCTAssertEqual(collision.errorCode, .operationIDCollision)
+        XCTAssertEqual(try Data(contentsOf: document.fileURL), original)
+        let recovered = await restarted.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID)))
         XCTAssertEqual(recovered.disposition, .applied)
         XCTAssertNil(recovered.after?.dirtyRevision)
+    }
+
+    func testFailedSaveIntentDoesNotBecomeAReceiptAfterAnotherWorkingEdit() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let before = try await fixture.makeDirty(authority)
+        let save = DomainWorkspaceCommandEnvelope(
+            operationID: UUID(),
+            expectedWorkspaceRevision: before.workingRevision,
+            conflictRecoveryPolicy: .failClosed,
+            origin: .appPresentation(windowID: 1),
+            command: .saveWorkspaceDocument(workspaceID: fixture.workspaceID)
+        )
+        let next = try fixture.document("newer")
+        let url = next.fileURL
+        let original = try Data(contentsOf: url)
+        try await fixture.failAfterSaveIntent(authority, save, at: url)
+
+        let update = await authority.execute(fixture.command(.replaceWorkingDocument(next)))
+        XCTAssertEqual(update.disposition, .applied)
+        let retry = await fixture.authority().execute(save)
+        XCTAssertEqual(retry.disposition, .conflict)
+        XCTAssertEqual(retry.errorCode, .stateConflict)
+        XCTAssertEqual(retry.workspace?.document.contentDigest, next.contentDigest)
+        XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
     func testRestartReconstructsDirtyEvidenceAndRetentionIsGloballyBounded() async throws {
@@ -285,68 +322,278 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         XCTAssertEqual(missing.diagnostic.admissionState, .unavailable)
     }
 
-    func testConcurrentWorkingCommitAfterSavedCommitNeverRegressesSavedRevision() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        let authority = fixture.authority()
-        let dirty = try await fixture.makeDirty(authority)
-        XCTAssertEqual(dirty.workingRevision, 2)
-        XCTAssertEqual(dirty.savedRevision, 1)
+    #if DEBUG
+        func testConcurrentWorkingCommitAfterSavedCommitNeverRegressesSavedRevision() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            let dirty = try await fixture.makeDirty(authority, contextName: "first edit")
+            XCTAssertEqual(dirty.workingRevision, 2)
+            XCTAssertEqual(dirty.savedRevision, 1)
 
-        // Pause `replaceWorkingDocument` after it reads `before` (working=2, saved=1) and right
-        // before it enters `persistWorking`, then complete a saved commit at working=2 so disk
-        // advances to savedRevision=2 before the working write acquires the workspace lock.
-        let enteredWorking = Gate()
-        let allowWorking = Gate()
-        await authority.testSetBeforeWorkingPersistence { workspaceID in
-            guard workspaceID == fixture.workspaceID else { return }
-            await enteredWorking.release()
-            await allowWorking.wait()
-        }
+            // Pause `replaceWorkingDocument` after it reads `before` (working=2, saved=1) and right
+            // before it enters `persistWorking`, then complete a saved commit at working=2 so disk
+            // advances to savedRevision=2 before the working write acquires the workspace lock.
+            let enteredWorking = expectation(description: "working commit captured dirty revisions")
+            let allowWorking = Gate()
+            await authority.testSetBeforeWorkingPersistence { workspaceID in
+                guard workspaceID == fixture.workspaceID else { return }
+                enteredWorking.fulfill()
+                await allowWorking.wait()
+            }
 
-        let childSessionID = UUID()
-        let nextDocument = try fixture.document("working-after-save", addingAgentSession: childSessionID)
-        let workingTask = Task {
-            await authority.execute(DomainWorkspaceCommandEnvelope(
+            let childSessionID = UUID()
+            let nextDocument = try fixture.document("working-after-save", contextName: "first edit", addingAgentSession: childSessionID)
+            let edit = DomainWorkspaceCommandEnvelope(
                 operationID: UUID(),
                 expectedWorkspaceRevision: dirty.workingRevision,
                 conflictRecoveryPolicy: .failClosed,
                 origin: .appMCP(connectionID: nil),
                 command: .replaceWorkingDocument(nextDocument)
-            ))
+            )
+            let workingTask = Task { await authority.execute(edit) }
+            await fulfillment(of: [enteredWorking], timeout: 5)
+            await authority.testSetBeforeWorkingPersistence(nil)
+
+            let save = fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))
+            let saved = await authority.execute(save)
+            XCTAssertEqual(saved.disposition, .applied)
+            XCTAssertEqual(saved.after, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
+
+            await allowWorking.release()
+            let workingOutcome = await workingTask.value
+            XCTAssertEqual(workingOutcome.disposition, .applied)
+            XCTAssertEqual(
+                workingOutcome.after,
+                DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3),
+                "Concurrent working commit must preserve the savedRevision committed before it acquired the file lock"
+            )
+
+            let liveSnapshot = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            let live = try XCTUnwrap(liveSnapshot)
+            XCTAssertEqual(live.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
+            XCTAssertEqual(live.document.contentDigest, nextDocument.contentDigest)
+
+            let savedBytes = try Data(contentsOf: nextDocument.fileURL)
+            let restarted = fixture.authority()
+            let replayedSave = await restarted.execute(save)
+            XCTAssertEqual(replayedSave.disposition, .deduplicated)
+            XCTAssertEqual(replayedSave.after, saved.after)
+            XCTAssertEqual(replayedSave.resultingDigest, saved.resultingDigest)
+            XCTAssertEqual(try Data(contentsOf: nextDocument.fileURL), savedBytes)
+            let replayedEdit = await restarted.execute(edit)
+            XCTAssertEqual(replayedEdit.disposition, .deduplicated)
+            XCTAssertEqual(replayedEdit.after, workingOutcome.after)
+            let reloadedSnapshot = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            let reloaded = try XCTUnwrap(reloadedSnapshot)
+            XCTAssertEqual(reloaded.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
+            XCTAssertEqual(reloaded.document.contentDigest, nextDocument.contentDigest)
+            let unchanged = reloaded.contexts.first { $0.metadata.identity.contextID == fixture.contextID }
+            XCTAssertEqual(unchanged?.revisions, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
         }
-        await enteredWorking.wait()
-        await authority.testSetBeforeWorkingPersistence(nil)
 
-        let saved = await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID)))
-        XCTAssertEqual(saved.disposition, .applied)
-        XCTAssertEqual(saved.after, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
+        func testWorkingEditOvertakingSaveIsNeverReplacedByCapturedBytes() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let edit = try fixture.document("newer", contextName: "keep me")
+            let original = try Data(contentsOf: edit.fileURL)
+            let entered = expectation(description: "save captured original working document")
+            let gate = Gate()
+            await authority.testSetBeforeSavedPersistence { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let save = Task { await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))) }
+            await fulfillment(of: [entered], timeout: 5)
+            await authority.testSetBeforeSavedPersistence(nil)
+            let newer = await authority.execute(fixture.command(.replaceWorkingDocument(edit)))
+            await gate.release()
+            let result = await save.value
+            XCTAssertEqual(newer.disposition, .applied)
+            XCTAssertEqual(result.errorCode, .stateConflict)
+            XCTAssertEqual(result.workspace?.document.contentDigest, edit.contentDigest)
+            XCTAssertEqual(try Data(contentsOf: edit.fileURL), original)
+            let restarted = await fixture.authority().readySnapshot()
+            XCTAssertEqual(restarted.workspaces.first?.document.contentDigest, edit.contentDigest)
+            XCTAssertEqual(restarted.workspaces.first?.revisions, newer.after)
+        }
 
-        await allowWorking.release()
-        let workingOutcome = await workingTask.value
-        XCTAssertEqual(workingOutcome.disposition, .applied)
-        XCTAssertEqual(
-            workingOutcome.after,
-            DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3),
-            "Concurrent working commit must preserve the savedRevision committed before it acquired the file lock"
-        )
+        func testExternalSaveRecoveryDoesNotReplayOverAnInterveningLocalEdit() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let external = try fixture.document("external")
+            let newer = try fixture.document("local", contextName: "unsaved")
+            try external.documentBytes.write(to: external.fileURL, options: [.atomic])
+            let entered = expectation(description: "save about to reconcile the external change")
+            let gate = Gate()
+            await authority.testSetBeforeExternalReconciliation { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let save = Task { await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))) }
+            await fulfillment(of: [entered], timeout: 5)
+            let edit = await authority.execute(fixture.command(.replaceWorkingDocument(newer)))
+            await gate.release()
+            let result = await save.value
+            XCTAssertEqual(edit.disposition, .applied)
+            XCTAssertEqual(result.errorCode, .stateConflict)
+            XCTAssertEqual(result.workspace?.document.contentDigest, newer.contentDigest)
+            XCTAssertEqual(result.workspace?.revisions, edit.after)
+            XCTAssertEqual(try Data(contentsOf: external.fileURL), external.documentBytes)
+        }
 
-        let liveSnapshot = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
-        let live = try XCTUnwrap(liveSnapshot)
-        XCTAssertEqual(live.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
-        XCTAssertEqual(live.document.contentDigest, nextDocument.contentDigest)
+        func testLateSaveReceiptDescribesSavedBytesButPublishesCurrentDirtySnapshot() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority, contextName: "saved")
+            let edit = try fixture.document("newer", contextName: "dirty")
+            let captured = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            let entered = expectation(description: "save reached disk")
+            let gate = Gate()
+            await authority.testSetAfterSavedPersistence { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let save = fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))
+            let task = Task { await authority.execute(save) }
+            await fulfillment(of: [entered], timeout: 5)
+            let newer = await authority.execute(fixture.command(.replaceWorkingDocument(edit)))
+            await gate.release()
+            let result = await task.value
+            XCTAssertEqual(newer.disposition, .applied)
+            XCTAssertEqual(result.disposition, .applied)
+            XCTAssertEqual(result.resultingDigest, captured?.document.contentDigest)
+            XCTAssertEqual(result.after, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
+            let live = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            XCTAssertEqual(result.workspace, live)
+            XCTAssertEqual(live?.document.contentDigest, edit.contentDigest)
+            XCTAssertEqual(live?.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
+            XCTAssertEqual(live?.contexts.first?.revisions, live?.revisions)
+            let replay = await fixture.authority().execute(save)
+            XCTAssertEqual(replay.disposition, .deduplicated)
+            XCTAssertEqual(replay.after, result.after)
+            XCTAssertEqual(replay.resultingDigest, result.resultingDigest)
+        }
 
-        let restarted = DomainWorkspaceStore(authority: fixture.authority())
-        _ = await restarted.snapshot()
-        let reloadedSnapshot = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
-        let reloaded = try XCTUnwrap(reloadedSnapshot)
-        XCTAssertEqual(reloaded.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3))
-        XCTAssertEqual(reloaded.document.contentDigest, nextDocument.contentDigest)
-    }
+        func testUnpublishedSavedReceiptPreventsDuplicateWritesAndOperationIDReuse() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let next = try fixture.document("competing")
+            let entered = expectation(description: "receipt durable before actor publication")
+            let gate = Gate()
+            await authority.testSetAfterSavedPersistence { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let command = fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))
+            let save = Task { await authority.execute(command) }
+            await fulfillment(of: [entered], timeout: 5)
+            await authority.testSetAfterSavedPersistence(nil)
+            let duplicate = await authority.execute(command)
+            let different = await authority.execute(.init(
+                operationID: command.operationID,
+                origin: .appPresentation(windowID: 1),
+                command: .replaceWorkingDocument(next)
+            ))
+            await gate.release()
+            let completed = await save.value
+            XCTAssertEqual(completed.disposition, .applied)
+            XCTAssertEqual(duplicate.disposition, .deduplicated)
+            XCTAssertEqual(duplicate.after, completed.after)
+            XCTAssertEqual(different.errorCode, .operationIDCollision)
+            let after = await fixture.authority().readySnapshot()
+            XCTAssertEqual(after.workspaces.first?.document.contentDigest, completed.resultingDigest)
+            XCTAssertEqual(after.workspaces.first?.revisions, completed.after)
+        }
+
+        func testLateSaveCompletionDoesNotResurrectDeletedWorkspace() async throws {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let authority = fixture.authority()
+            _ = try await fixture.makeDirty(authority)
+            let entered = expectation(description: "saved document committed before deletion")
+            let gate = Gate()
+            await authority.testSetAfterSavedPersistence { _ in
+                entered.fulfill()
+                await gate.wait()
+            }
+            let save = Task { await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID))) }
+            await fulfillment(of: [entered], timeout: 5)
+            let deleted = await authority.execute(fixture.command(.deleteWorkspace(workspaceID: fixture.workspaceID)))
+            await gate.release()
+            let result = await save.value
+            XCTAssertEqual(deleted.disposition, .applied)
+            XCTAssertEqual(result.disposition, .applied)
+            XCTAssertNil(result.workspace)
+            let live = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            XCTAssertNil(live)
+            let restarted = await fixture.authority().readySnapshot()
+            XCTAssertTrue(restarted.workspaces.isEmpty)
+        }
+    #endif
 
     func testLoadJournalReconcilesLaggedSavedRevisionFromSavedSidecar() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
+        let (_, childDoc) = try await makeLaggedJournal(fixture)
+        let restarted = DomainWorkspaceStore(authority: fixture.authority())
+        _ = await restarted.snapshot()
+        let healedSnapshot = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        let healed = try XCTUnwrap(healedSnapshot)
+        XCTAssertEqual(
+            healed.revisions,
+            DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3),
+            "Loading a lagged journal must reconcile savedRevision from the matching saved-revision sidecar"
+        )
+        XCTAssertEqual(healed.document.contentDigest, childDoc.contentDigest)
+    }
+
+    func testLaggedJournalWithNewerSchemaStaysReadOnly() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let (url, childDoc) = try await makeLaggedJournal(fixture)
+        let newBytes = try rewriteJSON(at: url) {
+            $0["version"] = DomainWorkingJournal.schemaVersion + 1
+            $0["futureField"] = "must survive"
+        }
+
+        let restarted = fixture.authority()
+        let state = await restarted.readySnapshot()
+        XCTAssertEqual(state.workspaces.first?.health, .degradedReadOnly(reason: "future_working_journal"))
+        let result = await restarted.execute(fixture.command(.replaceWorkingDocument(childDoc)))
+        XCTAssertEqual(result.disposition, .readOnly)
+        XCTAssertEqual(try Data(contentsOf: url), newBytes)
+    }
+
+    func testLaggedJournalIgnoresSavedRevisionForAnotherWorkspace() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let (url, dirty) = try await makeLaggedJournal(fixture)
+        let sidecar = url.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("revisions").appendingPathComponent(url.lastPathComponent)
+        _ = try rewriteJSON(at: sidecar) { $0["workspaceID"] = UUID().uuidString }
+        let state = await fixture.authority().readySnapshot()
+        XCTAssertEqual(state.workspaces.first?.document.contentDigest, dirty.contentDigest)
+        XCTAssertEqual(state.workspaces.first?.revisions, DomainRevisionState(workingRevision: 3, savedRevision: 1, dirtyRevision: 3))
+    }
+
+    private func rewriteJSON(at url: URL, change: (inout [String: Any]) throws -> Void) throws -> Data {
+        let bytes = try Data(contentsOf: url)
+        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        try change(&json)
+        let updated = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+        try updated.write(to: url, options: [.atomic])
+        return updated
+    }
+
+    private func makeLaggedJournal(_ fixture: Fixture) async throws -> (URL, DomainWorkspaceDocument) {
         let authority = fixture.authority()
         let dirty = try await fixture.makeDirty(authority)
         let saved = await authority.execute(fixture.command(.saveWorkspaceDocument(workspaceID: fixture.workspaceID)))
@@ -365,23 +612,12 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             $0.lastPathComponent == "\(fixture.workspaceID.uuidString).json"
                 && $0.deletingLastPathComponent().lastPathComponent == "working-journals"
         })
-        let rawJournal = try Data(contentsOf: journalURL)
-        var json = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawJournal) as? [String: Any])
-        var revisions = try XCTUnwrap(json["revisions"] as? [String: Any])
-        revisions["savedRevision"] = 1
-        json["revisions"] = revisions
-        try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]).write(to: journalURL, options: [.atomic])
-
-        let restarted = DomainWorkspaceStore(authority: fixture.authority())
-        _ = await restarted.snapshot()
-        let healedSnapshot = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
-        let healed = try XCTUnwrap(healedSnapshot)
-        XCTAssertEqual(
-            healed.revisions,
-            DomainRevisionState(workingRevision: 3, savedRevision: 2, dirtyRevision: 3),
-            "Loading a lagged journal must reconcile savedRevision from the matching saved-revision sidecar"
-        )
-        XCTAssertEqual(healed.document.contentDigest, childDoc.contentDigest)
+        _ = try rewriteJSON(at: journalURL) { json in
+            var revisions = try XCTUnwrap(json["revisions"] as? [String: Any])
+            revisions["savedRevision"] = 1
+            json["revisions"] = revisions
+        }
+        return (journalURL, childDoc)
     }
 }
 
@@ -427,8 +663,8 @@ private struct Fixture {
         .init(operationID: UUID(), origin: .appPresentation(windowID: 1), command: command)
     }
 
-    func document(_ name: String, addingAgentSession sessionID: UUID? = nil) throws -> DomainWorkspaceDocument {
-        var tabs = [["id": contextID.uuidString, "name": "private-prompt"]]
+    func document(_ name: String, contextName: String = "private-prompt", addingAgentSession sessionID: UUID? = nil) throws -> DomainWorkspaceDocument {
+        var tabs = [["id": contextID.uuidString, "name": contextName]]
         if let sessionID {
             tabs.append(["id": UUID().uuidString, "name": "child-carrier", "activeAgentSessionID": sessionID.uuidString])
         }
@@ -447,10 +683,28 @@ private struct Fixture {
         )
     }
 
-    func makeDirty(_ authority: DomainWorkspaceContextAuthority) async throws -> DomainRevisionState {
+    func failAfterSaveIntent(
+        _ authority: DomainWorkspaceContextAuthority,
+        _ save: DomainWorkspaceCommandEnvelope,
+        at fileURL: URL
+    ) async throws {
+        // Keep the canonical bytes readable for conflict checks. Only the document
+        // directory is read-only, so the pending journal can land before the document write fails.
+        let directory = fileURL.deletingLastPathComponent().path
+        XCTAssertEqual(chmod(directory, 0o500), 0)
+        defer { XCTAssertEqual(chmod(directory, 0o700), 0) }
+        let failed = await authority.execute(save)
+        XCTAssertEqual(failed.errorCode, .persistenceFailure, failed.diagnostic ?? "")
+        let runtime = DomainPersistenceCoordinator.runtimeDirectoryName(profileIdentifier: "admission-diagnostics")
+        let url = root.appendingPathComponent(runtime).appendingPathComponent("working-journals/\(workspaceID.uuidString).json")
+        let journal = try JSONDecoder().decode(DomainWorkingJournal.self, from: Data(contentsOf: url))
+        XCTAssertEqual(journal.pendingSave?.operationID, save.operationID)
+    }
+
+    func makeDirty(_ authority: DomainWorkspaceContextAuthority, contextName: String = "private-prompt") async throws -> DomainRevisionState {
         let created = try await authority.execute(command(.createWorkspace(document("saved-secret"))))
         XCTAssertEqual(created.disposition, .applied)
-        let edited = try await authority.execute(command(.replaceWorkingDocument(document("working-secret"))))
+        let edited = try await authority.execute(command(.replaceWorkingDocument(document("working-secret", contextName: contextName))))
         XCTAssertEqual(edited.disposition, .applied)
         return try XCTUnwrap(edited.after)
     }

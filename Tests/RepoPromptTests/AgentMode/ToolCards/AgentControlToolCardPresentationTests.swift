@@ -384,6 +384,38 @@ final class AgentSessionLinkToolCardActivationTests: XCTestCase {
         try await assertNameActivation(item, target: target)
     }
 
+    private struct LinkProbe: PrimitiveButtonStyle {
+        let onRender: () -> Void
+
+        func makeBody(configuration: Configuration) -> some View {
+            onRender()
+            return PlainButtonStyle().makeBody(configuration: configuration)
+        }
+    }
+
+    func testReadOnlySessionLinksDoNotMountWindowNavigation() {
+        let target = UUID()
+        let args = #"{"op":"send","session_id":"\#(target)"}"#
+        let items: [AgentChatItem] = [
+            .toolCall(name: "agent_session_link", argsJSON: args),
+            .toolResult(name: "agent_session_link", argsJSON: args, resultJSON: #"{"status":"success"}"#, isError: false)
+        ]
+        for item in items {
+            func mountsLink(readOnly: Bool) -> Bool {
+                var mounted = false
+                let host = NSHostingView(
+                    rootView: AgentMessageBubble(item: item, windowID: 0, isReadOnly: readOnly)
+                        .environment(\.agentSessionLinkButtonStyle, LinkProbe { mounted = true })
+                        .frame(width: 640)
+                )
+                XCTAssertGreaterThan(host.fittingSize.height, 0)
+                return mounted
+            }
+            XCTAssertTrue(mountsLink(readOnly: false))
+            XCTAssertFalse(mountsLink(readOnly: true))
+        }
+    }
+
     private func assertNameActivation(_ item: AgentChatItem, target: UUID) async throws {
         let recorder = ActivationRecorder()
         let mounted = expectation(description: "Session name Button mounted in the routed card")

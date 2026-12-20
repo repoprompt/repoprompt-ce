@@ -116,6 +116,7 @@ struct AgentMessageBubble: View {
             } else {
                 ToolCardRouter.callView(
                     for: item,
+                    isReadOnly: isReadOnly,
                     oracleOpenContext: isReadOnly ? nil : .init(
                         windowID: windowID,
                         workspaceID: currentWorkspaceID,
@@ -137,6 +138,7 @@ struct AgentMessageBubble: View {
             } else {
                 ToolCardRouter.resultView(
                     for: renderItem,
+                    isReadOnly: isReadOnly,
                     isMostRecentEditBubble: isReadOnly ? false : isMostRecentEditBubble,
                     oracleOpenContext: isReadOnly ? nil : .init(
                         windowID: windowID,

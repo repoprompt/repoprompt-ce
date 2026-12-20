@@ -6,6 +6,7 @@ import SwiftUI
 struct PromptResultCard: View {
     let item: AgentChatItem
     let promptManager: PromptViewModel?
+    private let autoExpandExports: Bool
     @AgentTranscriptDisclosure private var isExpanded: Bool
 
     private func compactIdentifier(_ value: String?) -> String? {
@@ -14,10 +15,11 @@ struct PromptResultCard: View {
         return String(value.prefix(8)) + "…" + String(value.suffix(6))
     }
 
-    init(item: AgentChatItem, promptManager: PromptViewModel? = nil) {
+    init(item: AgentChatItem, promptManager: PromptViewModel? = nil, autoExpandExports: Bool = true) {
+        self.autoExpandExports = autoExpandExports
         self.item = item
         self.promptManager = promptManager
-        _isExpanded = AgentTranscriptDisclosure(wrappedValue: Self.shouldAutoExpandInitially(item: item), "PromptResultCard")
+        _isExpanded = AgentTranscriptDisclosure(wrappedValue: autoExpandExports && Self.shouldAutoExpandInitially(item: item), "PromptResultCard")
     }
 
     private static func shouldAutoExpandInitially(item: AgentChatItem) -> Bool {
@@ -125,7 +127,7 @@ struct PromptResultCard: View {
     }
 
     private func reconcileExpansion() {
-        guard isExportResult else { return }
+        guard autoExpandExports, isExportResult else { return }
         let shouldExpand = toolResultHasPayload(item) && item.toolIsError != true
         guard isExpanded != shouldExpand else { return }
         performAgentToolCardExpansionStateUpdateWithoutAnimation {

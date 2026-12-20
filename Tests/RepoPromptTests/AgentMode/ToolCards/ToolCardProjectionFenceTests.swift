@@ -158,6 +158,16 @@ final class ToolCardProjectionFenceTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testReadOnlyPromptExportStaysCollapsedUntilDisclosure() {
+        let payload = #"{"op":"export","export":{"path":"prompt.md","tokens":100,"bytes":300,"files":[]}}"#
+        let item = AgentChatItem.toolResult(name: "prompt", argsJSON: #"{"op":"export"}"#, resultJSON: payload, isError: false)
+        let readOnly = NSHostingView(rootView: AgentMessageBubble(item: item, windowID: 0, isReadOnly: true).frame(width: 620))
+        let normal = NSHostingView(rootView: AgentMessageBubble(item: item, windowID: 0).frame(width: 620))
+        XCTAssertGreaterThan(readOnly.fittingSize.height, 0)
+        XCTAssertLessThan(readOnly.fittingSize.height, normal.fittingSize.height)
+    }
+
     // MARK: - Cache core semantics
 
     func testProjectionComputesOncePerUniqueInput() {

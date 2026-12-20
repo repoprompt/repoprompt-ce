@@ -327,7 +327,7 @@ struct DomainRecordedOperation: Codable, Equatable, Sendable {
     let recordedAt: Date
     let disposition: DomainCommandDisposition
     let before: DomainRevisionState?
-    let after: DomainRevisionState?
+    private(set) var after: DomainRevisionState?
     let catalogRevision: UInt64
     let resultingDigest: String?
     let resultingWorkspaceID: UUID?
@@ -353,6 +353,12 @@ struct DomainRecordedOperation: Codable, Equatable, Sendable {
         errorCode = outcome.errorCode
         diagnostic = outcome.diagnostic
         exactRootResolution = outcome.exactRootResolution
+    }
+
+    func recordingAfter(_ revisions: DomainRevisionState) -> Self {
+        var receipt = self
+        receipt.after = revisions
+        return receipt
     }
 
     func outcome(workspace: DomainWorkspaceSnapshot?) -> DomainCommandOutcome {
