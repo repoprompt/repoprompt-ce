@@ -27,30 +27,40 @@ protocol SettingsProviderClaudeUsageRuntimeHost: AnyObject {
     func completeClaudeUsageSetup() async throws
 }
 
-/// Remote gateway and managed provider auth actions consumed by `Features/Settings`.
 @MainActor
-protocol SettingsProviderGatewayAndAuthRuntimeHost: AnyObject {
+protocol SettingsRemoteGatewayHost: AnyObject {
     var remoteGatewayController: RemoteGatewayController { get }
-
-    func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult
     func configureRemoteGateway()
 }
 
-/// Narrow app-runtime surface consumed by `Features/Settings` without depending on `App/WindowStateManager`.
 @MainActor
-protocol SettingsProviderRuntimeHost:
-    SettingsProviderQuotaRuntimeHost,
-    SettingsProviderClaudeUsageRuntimeHost,
-    SettingsProviderGatewayAndAuthRuntimeHost {}
+protocol SettingsManagedAuthHost: AnyObject {
+    func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult
+}
 
+/// App composition installs one host. Each Settings surface can access only its role.
 @MainActor
 enum SettingsProviderRuntimeAccess {
-    /// Installed by app composition (`WindowStatesManager`) so Settings views and view models
-    /// can access quota and sign-out runtime operations without importing `App/`.
-    static var currentProvider: (@MainActor () -> any SettingsProviderRuntimeHost)?
+    private static var host: (any SettingsProviderQuotaRuntimeHost & SettingsProviderClaudeUsageRuntimeHost & SettingsRemoteGatewayHost & SettingsManagedAuthHost)?
 
-    static var current: (any SettingsProviderRuntimeHost)? {
-        currentProvider?()
+    static func install(_ host: some SettingsProviderQuotaRuntimeHost & SettingsProviderClaudeUsageRuntimeHost & SettingsRemoteGatewayHost & SettingsManagedAuthHost) {
+        self.host = host
+    }
+
+    static var quota: (any SettingsProviderQuotaRuntimeHost)? {
+        host
+    }
+
+    static var claudeUsage: (any SettingsProviderClaudeUsageRuntimeHost)? {
+        host
+    }
+
+    static var gateway: (any SettingsRemoteGatewayHost)? {
+        host
+    }
+
+    static var managedAuth: (any SettingsManagedAuthHost)? {
+        host
     }
 }
 
@@ -59,14 +69,14 @@ enum SettingsProviderRuntimeAccess {
 @MainActor
 enum UsageLimitsDisplayRuntimeBridge {
     static var applyEnabled: (Bool) -> Void = { enabled in
-        SettingsProviderRuntimeAccess.current?.applyUsageDisplayEnabled(enabled)
+        SettingsProviderRuntimeAccess.quota?.applyUsageDisplayEnabled(enabled)
     }
 }
 
 @MainActor
 enum CodexUsageQuotaRuntimeBridge {
     static var applyEnabled: (Bool) -> Void = { enabled in
-        SettingsProviderRuntimeAccess.current?.applyCodexUsageEnabled(enabled)
+        SettingsProviderRuntimeAccess.quota?.applyCodexUsageEnabled(enabled)
     }
 }
 
@@ -76,6 +86,6 @@ enum ClaudeUsageQuotaRuntimeBridge {
     /// (diagnostics OR connected usage display), so turning diagnostics off never stops the
     /// display's own telemetry.
     static var applyEnabled: (Bool) -> Void = { _ in
-        SettingsProviderRuntimeAccess.current?.applyAcquisitionConsent()
+        SettingsProviderRuntimeAccess.quota?.applyAcquisitionConsent()
     }
 }

@@ -772,17 +772,7 @@ extension AgentModeViewModel {
         else {
             return .none
         }
-        return AgentSessionOversightRole.make(
-            inbound: props.inbound.map {
-                .init(
-                    observerSessionID: $0.observerSessionID,
-                    displayName: $0.displayName,
-                    linkID: $0.linkID,
-                    linkCreatedAt: $0.linkCreatedAt
-                )
-            },
-            outbound: props.outbound.map { .init(displayName: $0.displayName) }
-        )
+        return props.sidebarOversightRole
     }
 
     /// Current target-centric oversight choices for one exact active sidebar row.

@@ -969,7 +969,7 @@ final class AgentSidebarOversightMenuModelsTests: XCTestCase {
 
 /// Per-row oversight role derivation from published monitor projections.
 @MainActor
-final class AgentOversightColourAssignmentTests: XCTestCase {
+final class AgentSessionOversightRoleTests: XCTestCase {
     private func id(_ seed: UInt8) -> UUID {
         UUID(uuidString: String(format: "00000000-0000-0000-0000-%012X", seed))!
     }
@@ -979,30 +979,40 @@ final class AgentOversightColourAssignmentTests: XCTestCase {
         linkID: UUID = UUID(),
         linkCreatedAt: Date? = nil,
         displayName: String = "Overseer"
-    ) -> AgentSessionOversightRole.OverseerLink {
+    ) -> AgentMonitorPillProps.Inbound {
         .init(
-            observerSessionID: overseerSessionID,
-            displayName: displayName,
-            linkID: linkID,
-            linkCreatedAt: linkCreatedAt
+            linkID: linkID, generation: 1, observerSessionID: overseerSessionID,
+            observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: overseerSessionID),
+            linkCreatedAt: linkCreatedAt, displayName: displayName, providerDisplayName: nil
         )
     }
 
-    private func outbound(
-        displayName: String = "Lane"
-    ) -> AgentSessionOversightRole.OverseeingLink {
-        .init(displayName: displayName)
+    private func outbound(displayName: String = "Lane") -> AgentMonitorPillProps.Outbound {
+        let endpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: id(90))
+        return .init(
+            linkID: UUID(), generation: 1, targetSessionID: endpoint.sessionID, targetEndpoint: endpoint,
+            displayName: displayName, providerDisplayName: nil, locationLabel: nil, status: .idle
+        )
+    }
+
+    private func role(
+        inbound: [AgentMonitorPillProps.Inbound],
+        outbound: [AgentMonitorPillProps.Outbound]
+    ) -> AgentSessionOversightRole {
+        AgentMonitorPillProps(
+            sessionID: id(1), outbound: outbound, inbound: inbound, recentNotices: [], canAddReason: nil
+        ).sidebarOversightRole
     }
 
     // MARK: - Role derivation
 
     func testRoleIsNoneWithoutLinks() {
-        let role = AgentSessionOversightRole.make(inbound: [], outbound: [])
+        let role = role(inbound: [], outbound: [])
         XCTAssertFalse(role.hasMark)
     }
 
     func testRoleOverseerOnlyCapturesTargetNames() {
-        let role = AgentSessionOversightRole.make(
+        let role = role(
             inbound: [],
             outbound: [outbound(displayName: "Lane A")]
         )
@@ -1016,7 +1026,7 @@ final class AgentOversightColourAssignmentTests: XCTestCase {
         let second = id(11)
         let t0 = Date(timeIntervalSince1970: 10)
         let t1 = Date(timeIntervalSince1970: 20)
-        let role = AgentSessionOversightRole.make(
+        let role = role(
             inbound: [
                 // Listed in reverse creation order to prove the sort, not the input order.
                 inbound(overseerSessionID: second, linkCreatedAt: t1, displayName: "Late"),
@@ -1029,9 +1039,21 @@ final class AgentOversightColourAssignmentTests: XCTestCase {
         XCTAssertTrue(role.hasMark)
     }
 
+    func testRoleUsesFirstObserverNameAndOrdersUndatedLinksByID() {
+        let earlier = inbound(overseerSessionID: id(2), linkID: id(7), linkCreatedAt: .distantPast, displayName: "First")
+        let other = inbound(overseerSessionID: id(3), linkID: id(4), displayName: "Second")
+        let last = inbound(overseerSessionID: id(4), linkID: id(5), displayName: "Third")
+        let duplicate = inbound(overseerSessionID: id(2), linkID: id(9), displayName: "Duplicate")
+        let projected = role(inbound: [last, duplicate, other, earlier], outbound: [outbound()])
+        XCTAssertEqual(projected.overseers.map(\.displayName), ["First", "Second", "Third"])
+        XCTAssertEqual(projected, role(inbound: [other, last, earlier], outbound: [outbound()]))
+        XCTAssertTrue(projected.isOverseen)
+        XCTAssertTrue(projected.isOverseer)
+    }
+
     func testRoleBothRolesAndDuplicateIncarnationDedupes() {
         let overseer = id(10)
-        let role = AgentSessionOversightRole.make(
+        let role = role(
             inbound: [
                 // Same overseer session projected through two incarnations stays one entry.
                 inbound(overseerSessionID: overseer, linkCreatedAt: Date(timeIntervalSince1970: 5)),

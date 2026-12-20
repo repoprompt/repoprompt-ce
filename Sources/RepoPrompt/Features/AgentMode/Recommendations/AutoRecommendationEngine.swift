@@ -797,15 +797,7 @@ final class AutoRecommendationEngine {
     ) {
         var profile = profile(for: scope)
         mutation(&profile)
-        switch scope {
-        case .global:
-            profileSettingsManager.setGlobalAgentModelsProfile(
-                profile,
-                contextBuilderWriteIntent: contextBuilderWriteIntent
-            )
-        case let .workspace(workspaceID):
-            profileSettingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
-        }
+        profileSettingsManager.setAgentModelsProfile(profile, scope: scope, contextBuilderWriteIntent: contextBuilderWriteIntent)
     }
 
     // MARK: - Auto-Apply for New Workspaces

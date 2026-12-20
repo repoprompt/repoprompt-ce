@@ -5,13 +5,14 @@ import SwiftUI
 
 // MARK: - Settings Managing Protocols
 
-/// Per-window workspace overlay settings and commit/discard lifecycle.
+/// The store used for observation and global writes must belong to the injected manager.
 @MainActor
-protocol WorkspaceOverlaySettingsManaging {
-    /// The backing global store. Exposed so window view models can subscribe to its
-    /// `objectWillChange` and re-sync global-derived state when another window mutates it.
+protocol SettingsStoreProviding {
     var globalSettingsStore: GlobalSettingsStore { get }
+}
 
+@MainActor
+protocol WorkspaceOverlaySettingsManaging: SettingsStoreProviding {
     func copySettings(for workspaceID: UUID) -> CopyGlobalSettings
     func chatSettings(for workspaceID: UUID) -> ChatGlobalSettings
     func updateCopySettings(_ settings: CopyGlobalSettings, commit: Bool?)
@@ -21,15 +22,16 @@ protocol WorkspaceOverlaySettingsManaging {
     func commitAllVisitedWorkspaces()
 }
 
-/// Context builder behavior, agent selection, and recommendation provider filters.
+/// Discovery reads the active profile and provider filter without profile write access.
 @MainActor
-protocol ContextBuilderSettingsManaging {
-    func contextBuilderBehaviorSettings() -> ContextBuilderBehaviorSettings
-    func setContextBuilderBehaviorSettings(_ settings: ContextBuilderBehaviorSettings, commit: Bool)
-    func globalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?)
-    func persistedGlobalContextBuilderAgentSelection() -> (agentRaw: String?, modelRaw: String?)
-    func setGlobalContextBuilderAgentSelection(agentRaw: String, modelRaw: String, markUserDefined: Bool)
+protocol AgentModelSelectionProviding {
+    func effectiveAgentModelsProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile
     func globalRecommendationProviderFilter() -> Set<RecommendationProviderKind>
+}
+
+@MainActor
+protocol ContextBuilderSettingsProviding: AgentModelSelectionProviding {
+    func contextBuilderBehaviorSettings() -> ContextBuilderBehaviorSettings
 }
 
 /// Prompt assembly, formatting, and edit-strategy preferences.
@@ -69,7 +71,7 @@ protocol OracleAndPlanningSettingsManaging {
 
 /// Agent Models profile inheritance, overrides, and model-parameter settings.
 @MainActor
-protocol AgentModelsSettingsManaging {
+protocol AgentModelsSettingsManaging: AgentModelSelectionProviding {
     func globalAgentModelsProfile() -> AgentModelsSettingsProfile
     func setGlobalAgentModelsProfile(
         _ profile: AgentModelsSettingsProfile,
@@ -79,7 +81,6 @@ protocol AgentModelsSettingsManaging {
     func setWorkspaceAgentModelsInheritanceMode(workspaceID: UUID, mode: AgentModelsInheritanceMode)
     func workspaceAgentModelsProfile(for workspaceID: UUID) -> AgentModelsSettingsProfile?
     func setWorkspaceAgentModelsProfile(workspaceID: UUID, profile: AgentModelsSettingsProfile)
-    func effectiveAgentModelsProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile
     func setAgentModelsMCPAgentRoleOverrides(_ overrides: [String: String]?, scope: AgentModelsEditingScope)
     func setAgentModelsRoleModelParameter(
         _ selections: [ACPModelParameterSelection]?,
@@ -96,16 +97,22 @@ protocol AgentModelsSettingsManaging {
     func copyAgentModelsProfile(from source: AgentModelsEditingScope, to destination: AgentModelsEditingScope)
 }
 
-/// Composite protocol defining the full window/global settings interface for dependency injection and testing.
-@MainActor
-protocol SettingsManaging:
-    WorkspaceOverlaySettingsManaging,
-    ContextBuilderSettingsManaging,
-    PromptPackagingSettingsManaging,
-    OracleAndPlanningSettingsManaging,
-    AgentModelsSettingsManaging {}
+extension AgentModelsSettingsManaging {
+    func setAgentModelsProfile(
+        _ profile: AgentModelsSettingsProfile,
+        scope: AgentModelsEditingScope,
+        contextBuilderWriteIntent: ContextBuilderSettingsWriteIntent
+    ) {
+        switch scope {
+        case .global:
+            setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: contextBuilderWriteIntent)
+        case let .workspace(workspaceID):
+            setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
+        }
+    }
+}
 
-extension GlobalSettingsStore: SettingsManaging {
+extension GlobalSettingsStore: WorkspaceOverlaySettingsManaging, ContextBuilderSettingsProviding, PromptPackagingSettingsManaging, OracleAndPlanningSettingsManaging, AgentModelsSettingsManaging {
     var globalSettingsStore: GlobalSettingsStore {
         self
     }
@@ -165,7 +172,7 @@ extension GlobalSettingsStore: SettingsManaging {
 /// Changes are stored in the overlay by default and can be explicitly committed
 /// to the global store to become workspace defaults.
 @MainActor
-final class WindowSettingsManager: ObservableObject, SettingsManaging {
+final class WindowSettingsManager: ObservableObject, WorkspaceOverlaySettingsManaging, ContextBuilderSettingsProviding, PromptPackagingSettingsManaging, OracleAndPlanningSettingsManaging, AgentModelsSettingsManaging {
     let windowID: Int
     private let store: GlobalSettingsStore
 
