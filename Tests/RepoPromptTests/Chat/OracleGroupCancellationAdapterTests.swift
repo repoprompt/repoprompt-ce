@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import os
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -1600,12 +1601,12 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             var request: Task<Registry.Reference, Error>?
             request = Task { @MainActor in
                 try await OracleFoundationContext.$marker.withValue(1) {
-                    try await registry.start(owner: owner, runID: creatingRun, invocationID: UUID(), admissionIsCurrent: {
+                    try await registry.start(owner: owner, runID: creatingRun, invocationID: UUID(), admissionIsCurrent: { @MainActor in
                         checks += 1
                         if checks == 2, schedule == "requestAtCommit" { request?.cancel() }
                         if checks == 2, schedule == "stopAtCommit" { _ = registry.close(owner) }
                         return currentRun == creatingRun
-                    }) { job in
+                    }) { @MainActor job in
                         XCTAssertNil(OracleFoundationContext.marker, "Worker must not inherit request task-local authority")
                         let document = try self.registryPrepared(job)
                         entered.fulfill()
@@ -1676,7 +1677,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
         let queries = Queries()
         var retainedJob: Registry.Job?
-        let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+        let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor job in
             retainedJob = job
             let document = try self.registryPrepared(job)
             try await job.prepared(document)
@@ -1883,9 +1884,13 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
 
     func testRegistryActiveAndRetentionBounds() async throws {
         typealias Registry = OracleBackgroundInvocationRegistry
-        var clock = 0
-        let registry = Registry(now: { clock += 1
-            return Date(timeIntervalSince1970: Double(clock))
+        let clock = OSAllocatedUnfairLock(initialState: 0)
+        let registry = Registry(now: {
+            let value = clock.withLock { state -> Int in
+                state += 1
+                return state
+            }
+            return Date(timeIntervalSince1970: Double(value))
         })
         let owner = registryOwner()
         let hold = OracleFoundationGate(), preparing = OracleFoundationGate()
@@ -1977,9 +1982,13 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
 
         func fixture(ownerCount: Int) async throws -> Fixture {
-            var tick = 0
-            let registry = Registry(now: { tick += 1
-                return Date(timeIntervalSince1970: Double(tick))
+            let tick = OSAllocatedUnfairLock(initialState: 0)
+            let registry = Registry(now: {
+                let value = tick.withLock { state -> Int in
+                    state += 1
+                    return state
+                }
+                return Date(timeIntervalSince1970: Double(value))
             })
             let owners = (0 ..< ownerCount).map { _ in self.registryOwner() }
             let target = owners[ownerCount / 2]
@@ -2126,20 +2135,20 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         .init(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
     }
 
-    private func registryPrepared(_ job: OracleBackgroundInvocationRegistry.Job) throws -> OracleGroupDocument {
+    private nonisolated func registryPrepared(_ job: OracleBackgroundInvocationRegistry.Job) throws -> OracleGroupDocument {
         let models = try ["primary", "secondary"].map { try OracleModelReference(providerID: "fixture", modelID: $0) }
         let members = try models.enumerated().map { index, model in
             try OracleGroupMember(laneID: .init(index: index), publicChatID: "fixture-\(UUID().uuidString)", model: model)
         }
         return try OracleGroupDocument(
-            group: .init(size: 2), owner: OracleViewModel.oracleGroupOwner(workspaceID: job.owner.workspaceID, tabID: job.owner.binding.tabID),
+            group: .init(size: 2), owner: OracleConversationOwner.appTab(workspaceID: job.owner.workspaceID, tabID: job.owner.binding.tabID),
             name: "fixture", revision: 1, createdAt: Date(timeIntervalSince1970: 1000), updatedAt: Date(timeIntervalSince1970: 1000),
             roster: .init(primary: models[0], additional: [models[1]]), members: members,
             turns: [.init(input: OracleInput(mode: .chat, userMessage: "fixture"), state: .prepared, startedAt: Date(timeIntervalSince1970: 1000), backgroundExecution: job.provenance)]
         )
     }
 
-    private func registryTerminal(_ document: OracleGroupDocument, cancelSecondary: Bool = false) throws -> OracleGroupDocument {
+    private nonisolated func registryTerminal(_ document: OracleGroupDocument, cancelSecondary: Bool = false) throws -> OracleGroupDocument {
         let results = try document.members.map { member in
             try OracleLaneResult(
                 laneIndex: member.laneID.index, chatID: member.publicChatID, providerID: member.model.providerID, modelID: member.model.modelID,
@@ -2483,8 +2492,8 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
             let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
             var dispatched = false
             var drainedSaves = false
-            let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publicationHandoff: publication) { job in
-                try job.reserveSingle(handle, mode: "chat") { drainedSaves = true }
+            let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publicationHandoff: publication) { @MainActor job in
+                try job.reserveSingle(handle, mode: "chat") { @MainActor in drainedSaves = true }
                 try await job.preparedSingle()
                 dispatched = true
                 job.recordSingleOutcome(.completed("answer", saved: true))
@@ -2550,7 +2559,7 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
         var checks = 0
         do {
-            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: {
+            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { @MainActor in
                 checks += 1
                 return checks == 1
             }) { job in

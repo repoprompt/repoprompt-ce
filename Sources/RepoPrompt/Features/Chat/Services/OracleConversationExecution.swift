@@ -228,10 +228,10 @@ struct OracleConversationExecution {
                 do {
                     try job.registerSingleQuery(
                         identity: query,
-                        isCurrent: { identity in
+                        isCurrent: { @MainActor identity in
                             OracleHistoryAdmission.shared.activeTurn(for: identity.sessionID)?.queryID == identity.queryID
                         },
-                        cancel: { identity in
+                        cancel: { @MainActor identity in
                             await runtime.cancelStream(for: identity.queryID)
                         }
                     )

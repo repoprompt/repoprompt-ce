@@ -926,8 +926,8 @@ extension OracleViewModel {
                         try job.registerQuery(
                             laneIndex: member.laneID.index,
                             identity: identity,
-                            isCurrent: { [weak self] in self?.backgroundOracleQueryIsCurrent($0) == true },
-                            cancel: { [self] identity in
+                            isCurrent: { @MainActor [weak self] in self?.backgroundOracleQueryIsCurrent($0) == true },
+                            cancel: { @MainActor [self] identity in
                                 await cancelAIResponse(
                                     in: identity.sessionID,
                                     skipPartialParseAndSave: true,

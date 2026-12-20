@@ -1,14 +1,14 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 
 /// Provider-only, process-local reservation/acceptance. No transcript row, disk read or wake.
-@MainActor
-package final class OracleBackgroundAwareness {
-    private nonisolated static func text(open: Int, ready: Int, groupID: UUID, turnID: UUID) -> String {
+package final class OracleBackgroundAwareness: Sendable {
+    private static func text(open: Int, ready: Int, groupID: UUID, turnID: UUID) -> String {
         AgentSessionLinkPromptBudgets.oracleAwarenessText(open: open, ready: ready, groupID: groupID, turnID: turnID)
     }
 
-    package nonisolated static let maximumTextScalars = AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars
+    package static let maximumTextScalars = AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars
 
     package struct Context: Equatable {
         package let owner: OracleBackgroundInvocationRegistry.Owner
@@ -60,64 +60,103 @@ package final class OracleBackgroundAwareness {
         }
     }
 
-    private var contextGeneration = UUID()
-    private var currentContext: Context?
-    private var cachedEpoch: UUID?
-    private var cachedRevision: UInt64?
-    private var cachedText: String?
-    private var accepted: (UUID?, UInt64)?
-    private var inFlight: Reservation?
-
-    package func resetContext() {
-        contextGeneration = UUID()
-        currentContext = nil
-        accepted = nil
-        inFlight = nil
+    private struct State {
+        var contextGeneration = UUID()
+        var currentContext: Context?
+        var cachedEpoch: UUID?
+        var cachedRevision: UInt64?
+        var cachedText: String?
+        var accepted: (UUID?, UInt64)?
+        var inFlight: Reservation?
     }
 
-    package func reserve(owner: OracleBackgroundInvocationRegistry.Owner, runID: UUID, providerID: ObjectIdentifier?, registry: OracleBackgroundInvocationRegistry) -> Reservation? {
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    package func resetContext() {
+        state.withLock { state in
+            state.contextGeneration = UUID()
+            state.currentContext = nil
+            state.accepted = nil
+            state.inFlight = nil
+        }
+    }
+
+    package func reserve(
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        runID: UUID,
+        providerID: ObjectIdentifier?,
+        registry: OracleBackgroundInvocationRegistry
+    ) -> Reservation? {
         guard !registry.admissionIsClosed(for: owner) else { return nil }
-        let context = Context(owner: owner, runID: runID, providerID: providerID, generation: contextGeneration)
-        if currentContext != context {
-            currentContext = context
-            accepted = nil
-            inFlight = nil
-        }
         let version = registry.awarenessVersion(for: owner)
-        if cachedRevision != version.generation || cachedEpoch != version.epoch {
-            cachedEpoch = version.epoch
-            cachedRevision = version.generation
-            let open = registry.liveInvocations(for: owner)
-            if let first = open.last {
-                let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
-                if let groupID = first.reference.groupID {
-                    cachedText = Self.text(open: open.count, ready: ready, groupID: groupID.rawValue, turnID: first.reference.turnID.rawValue)
-                } else {
-                    cachedText = "Oracle: \(open.count) open, \(ready) answers ready. Collect without IDs."
-                }
-            } else { cachedText = nil }
+        let needsRefresh = state.withLock { state -> Bool in
+            let context = Context(owner: owner, runID: runID, providerID: providerID, generation: state.contextGeneration)
+            if state.currentContext != context {
+                state.currentContext = context
+                state.accepted = nil
+                state.inFlight = nil
+            }
+            return state.cachedRevision != version.generation || state.cachedEpoch != version.epoch
         }
-        guard let text = cachedText, inFlight == nil,
-              accepted?.0 != version.epoch || accepted?.1 != version.generation else { return nil }
-        let reservation = Reservation(id: UUID(), context: context, epoch: version.epoch, revision: version.generation, text: text)
-        inFlight = reservation
-        return reservation
+        let refreshedText: String? = if needsRefresh {
+            Self.renderAwarenessText(for: owner, registry: registry)
+        } else {
+            nil
+        }
+        return state.withLock { state in
+            let context = Context(owner: owner, runID: runID, providerID: providerID, generation: state.contextGeneration)
+            if state.currentContext != context {
+                state.currentContext = context
+                state.accepted = nil
+                state.inFlight = nil
+            }
+            if needsRefresh {
+                state.cachedEpoch = version.epoch
+                state.cachedRevision = version.generation
+                state.cachedText = refreshedText
+            }
+            guard let text = state.cachedText, state.inFlight == nil,
+                  state.accepted?.0 != version.epoch || state.accepted?.1 != version.generation else { return nil }
+            let reservation = Reservation(id: UUID(), context: context, epoch: version.epoch, revision: version.generation, text: text)
+            state.inFlight = reservation
+            return reservation
+        }
+    }
+
+    private static func renderAwarenessText(
+        for owner: OracleBackgroundInvocationRegistry.Owner,
+        registry: OracleBackgroundInvocationRegistry
+    ) -> String? {
+        let open = registry.liveInvocations(for: owner)
+        guard let first = open.last else { return nil }
+        let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
+        if let groupID = first.reference.groupID {
+            return text(open: open.count, ready: ready, groupID: groupID.rawValue, turnID: first.reference.turnID.rawValue)
+        }
+        return "Oracle: \(open.count) open, \(ready) answers ready. Collect without IDs."
     }
 
     package func release(_ reservation: Reservation?) {
-        guard let reservation, inFlight?.id == reservation.id else { return }
-        inFlight = nil
+        guard let reservation else { return }
+        state.withLock { state in
+            guard state.inFlight?.id == reservation.id else { return }
+            state.inFlight = nil
+        }
     }
 
     package func accept(_ reservation: Reservation?, registry: OracleBackgroundInvocationRegistry? = nil) {
-        guard let reservation, inFlight?.id == reservation.id, currentContext == reservation.context else { return }
+        guard let reservation else { return }
         let registry = registry ?? OracleBackgroundInvocationRegistry.shared
-        guard registry.awarenessVersion(for: reservation.context.owner).epoch == reservation.epoch else {
-            inFlight = nil
-            return
+        let currentEpoch = registry.awarenessVersion(for: reservation.context.owner).epoch
+        state.withLock { state in
+            guard state.inFlight?.id == reservation.id, state.currentContext == reservation.context else { return }
+            guard currentEpoch == reservation.epoch else {
+                state.inFlight = nil
+                return
+            }
+            state.accepted = (reservation.epoch, reservation.revision)
+            state.inFlight = nil
         }
-        accepted = (reservation.epoch, reservation.revision)
-        inFlight = nil
     }
 
     package init() {}
