@@ -1280,6 +1280,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterHandoffChatClone: (@MainActor (TabSession) async -> Void)?
         var test_updateBindingsCallCount: Int = 0
         var test_syncComposerCallCount: Int = 0
+        var test_stagedSlashCommandPropsCallCount: Int = 0
         var test_syncRuntimeMetricsCallCount: Int = 0
         var test_syncRunInteractionCallCount: Int = 0
         var test_statusPillsSnapshotBuildCount: Int = 0

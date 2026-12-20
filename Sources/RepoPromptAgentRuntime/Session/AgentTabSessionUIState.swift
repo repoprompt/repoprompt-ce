@@ -62,7 +62,16 @@ package struct AgentTabSessionUIState {
     package var codexReasoningSegmentsByKey: [String: AgentCodexReasoningSegmentState] = [:]
     package var activeReasoningItemID: UUID?
     package var reasoningItemIDsByGroupID: [String: UUID] = [:]
-    package var pendingAssistantDelta: String = ""
+
+    struct CodexAssistantCache {
+        let rowID: UUID?
+        var revision: Int
+        var committed = CodexAssistantNormalizationState()
+        var includingPending: CodexAssistantNormalizationState?
+    }
+
+    var codexAssistantCache: CodexAssistantCache?
+    package fileprivate(set) var pendingAssistantDelta: String = ""
     package var pendingCodexAssistantScope: CodexItemScope?
     package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
     package var assistantDeltaFlushTask: Task<Void, Never>?
@@ -84,6 +93,7 @@ package struct AgentTabSessionUIState {
         assistantDeltaFlushTask?.cancel()
         assistantDeltaFlushTask = nil
         pendingAssistantDelta = ""
+        codexAssistantCache = nil
     }
 }
 
@@ -258,10 +268,54 @@ package extension AgentTabSession {
         _modify { yield &uiState.reasoningItemIDsByGroupID }
     }
 
+    private func codexAssistantCache(at index: Int?) -> AgentTabSessionUIState.CodexAssistantCache {
+        let rowID = index.map { items[$0].id }
+        if let cache = uiState.codexAssistantCache, cache.rowID == rowID, cache.revision == sourceItemsRevision {
+            return cache
+        }
+        var cache = AgentTabSessionUIState.CodexAssistantCache(rowID: rowID, revision: sourceItemsRevision)
+        if let index { cache.committed.append(items[index].text) }
+        return cache
+    }
+
+    func enqueueCodexAssistantText(_ delta: String, at index: Int?) {
+        var cache = codexAssistantCache(at: index)
+        var state = cache.includingPending ?? cache.committed
+        if cache.includingPending == nil { state.append(pendingAssistantDelta) }
+        let normalized = state.normalizedDelta(delta, row: index.map { items[$0].text } ?? "", pending: pendingAssistantDelta)
+        state.append(normalized)
+        uiState.pendingAssistantDelta += normalized
+        cache.includingPending = state
+        uiState.codexAssistantCache = cache
+    }
+
+    func flushCodexAssistantText(_ delta: String, at index: Int) {
+        var cache = codexAssistantCache(at: index)
+        // A split first word may qualify only now. Never promote the enqueue result blindly.
+        let normalized = cache.committed.normalizedDelta(delta, row: items[index].text)
+        cache.committed.append(normalized)
+        // Both mutation paths advance once before notifying observers. An intervening edit
+        // invalidates this prediction; never stamp it with a revision read after callbacks.
+        cache.revision &+= 1
+        cache.includingPending = nil
+        uiState.codexAssistantCache = cache
+        if !appendAssistantText(normalized, at: index) {
+            // An explicitly scoped late delta may target a sealed row.
+            mutateItem(at: index) { $0.text += normalized }
+        }
+    }
+
     var pendingAssistantDelta: String {
         get { uiState.pendingAssistantDelta }
-        set { uiState.pendingAssistantDelta = newValue }
-        _modify { yield &uiState.pendingAssistantDelta }
+        // Invalidate on any outside write, even a same-length replacement. Keep += in place.
+        set {
+            uiState.codexAssistantCache?.includingPending = nil
+            uiState.pendingAssistantDelta = newValue
+        }
+        _modify {
+            uiState.codexAssistantCache?.includingPending = nil
+            yield &uiState.pendingAssistantDelta
+        }
     }
 
     var pendingCodexAssistantScope: CodexItemScope? {

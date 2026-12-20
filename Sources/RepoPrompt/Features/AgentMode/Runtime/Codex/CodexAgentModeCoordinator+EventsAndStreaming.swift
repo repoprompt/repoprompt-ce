@@ -283,23 +283,8 @@ extension CodexAgentModeCoordinator {
         if let effectiveScope {
             session.pendingCodexAssistantScope = effectiveScope
         }
-        let existingAssistantText: String = {
-            if let effectiveScope,
-               let rowID = session.codexAssistantRowIDByScope[effectiveScope],
-               let row = session.items.first(where: { $0.id == rowID })
-            {
-                return row.text
-            }
-            guard let lastItem = session.items.last, lastItem.kind == .assistant, lastItem.isStreaming else {
-                return ""
-            }
-            return lastItem.text
-        }()
-        let normalizedDelta = CodexProviderHelpers.normalizedAssistantDeltaForAppend(
-            existingText: existingAssistantText + session.pendingAssistantDelta,
-            delta: delta
-        )
-        session.pendingAssistantDelta += normalizedDelta
+        let index = Self.assistantRowIndex(scope: effectiveScope, session: session)
+        session.enqueueCodexAssistantText(delta, at: index)
         guard session.assistantDeltaFlushTask == nil else { return }
         session.assistantDeltaTaskGeneration &+= 1
         let taskGeneration = session.assistantDeltaTaskGeneration
@@ -345,8 +330,8 @@ extension CodexAgentModeCoordinator {
     }
 
     #if DEBUG
-        func test_enqueueAssistantDelta(_ delta: String, session: AgentTabSession) {
-            enqueueAssistantDelta(delta, session: session)
+        func test_enqueueAssistantDelta(_ delta: String, scope: CodexItemScope? = nil, session: AgentTabSession) {
+            enqueueAssistantDelta(delta, scope: scope, session: session)
         }
 
         func test_flushPendingAssistantDelta(_ session: AgentTabSession) {
@@ -390,33 +375,23 @@ extension CodexAgentModeCoordinator {
         )
     }
 
+    private static func assistantRowIndex(scope: CodexItemScope?, session: AgentTabSession) -> Int? {
+        let last = session.items.indices.last
+        if let scope, let rowID = session.codexAssistantRowIDByScope[scope] {
+            if let last, session.items[last].id == rowID { return last }
+            if let index = session.items.firstIndex(where: { $0.id == rowID }) { return index }
+        }
+        guard let last, session.items[last].kind == .assistant, session.items[last].isStreaming else { return nil }
+        return last
+    }
+
     private static func applyAssistantDelta(
         _ delta: String,
         scope: CodexNativeSessionController.ItemScope?,
         session: AgentTabSession
     ) {
-        let targetIndex: Int? = {
-            if let scope,
-               let rowID = session.codexAssistantRowIDByScope[scope],
-               let index = session.items.firstIndex(where: { $0.id == rowID })
-            {
-                return index
-            }
-            guard let index = session.items.indices.last,
-                  session.items[index].kind == .assistant,
-                  session.items[index].isStreaming
-            else {
-                return nil
-            }
-            return index
-        }()
-        if let targetIndex {
-            session.mutateItem(at: targetIndex) { item in
-                item.text += CodexProviderHelpers.normalizedAssistantDeltaForAppend(
-                    existingText: item.text,
-                    delta: delta
-                )
-            }
+        if let targetIndex = assistantRowIndex(scope: scope, session: session) {
+            session.flushCodexAssistantText(delta, at: targetIndex)
             if let scope {
                 session.codexAssistantRowIDByScope[scope] = session.items[targetIndex].id
             }
