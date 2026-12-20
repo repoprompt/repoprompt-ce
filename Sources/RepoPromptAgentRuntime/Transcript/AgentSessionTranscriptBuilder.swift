@@ -109,8 +109,7 @@ package enum AgentSessionTranscriptBuilder {
         isCompressedHistoryRevealed: Bool = false,
         isColdLoad: Bool = false,
         trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
-        trustedEqualPrefixTurnCount: Int? = nil,
-        quietDisplayCandidate: AgentRunQuietDisplayCandidate? = nil
+        trustedEqualPrefixTurnCount: Int? = nil
     ) -> AgentBuiltTranscriptPresentation {
         let processingContext = AgentToolResultProcessingContext()
         #if DEBUG || EDIT_FLOW_PERF
@@ -238,14 +237,12 @@ package enum AgentSessionTranscriptBuilder {
                 sanitizedActivityCount: sanitizeMetrics.sanitizedActivityCount
             )
         )
-        let localDisplayTranscript = AgentTranscriptIO.stagingQuietCandidate(quietDisplayCandidate, in: sanitizedTranscript)
         func rebuildProjection() -> AgentTranscriptProjectionBuildResult {
             AgentTranscriptProjectionBuilder.buildWithCaches(
-                from: localDisplayTranscript,
+                from: sanitizedTranscript,
                 protection: projectionProtection,
                 turnCaches: previousTurnProjectionCaches,
                 context: processingContext,
-                excludingQuiet: true,
                 replyPresentation: true
             )
         }
@@ -253,14 +250,13 @@ package enum AgentSessionTranscriptBuilder {
         let fastWorkingProjection: AgentTranscriptProjection?
         let updatedTurnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache]
         if !isColdLoad,
-           quietDisplayCandidate == nil,
            let previousSanitizedTranscript,
            let previousBaseProjection,
            let previousWorkingProjection,
            sanitizeMetrics.reusedTurnCount > 0,
            sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
            let fastUpdate = AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
-               from: localDisplayTranscript,
+               from: sanitizedTranscript,
                previousTranscript: previousSanitizedTranscript,
                previousBaseProjection: previousBaseProjection,
                previousWorkingProjection: previousWorkingProjection,
@@ -268,7 +264,6 @@ package enum AgentSessionTranscriptBuilder {
                protection: projectionProtection,
                turnCaches: previousTurnProjectionCaches,
                context: processingContext,
-               excludingQuiet: true,
                replyPresentation: true
            )
         {
@@ -282,7 +277,7 @@ package enum AgentSessionTranscriptBuilder {
             #endif
         } else {
             fastWorkingProjection = nil
-            let projectionReusableTurnCount = AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: localDisplayTranscript) ?? 0
+            let projectionReusableTurnCount = AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: sanitizedTranscript) ?? 0
             if projectionReusableTurnCount > 0,
                let previousSanitizedTranscript,
                !previousSanitizedTranscript.turns.isEmpty,
@@ -292,18 +287,16 @@ package enum AgentSessionTranscriptBuilder {
                     performanceSnapshot.projectionReuseAttemptCount += 1
                 #endif
                 if let reusedProjection = AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(
-                    from: localDisplayTranscript,
+                    from: sanitizedTranscript,
                     previousTranscript: previousSanitizedTranscript,
                     previousProjection: previousBaseProjection,
                     previousProtection: previousProjectionProtection,
-                    previousExcludingQuiet: true,
                     previousReplyPresentation: true,
                     protection: projectionProtection,
                     reusableFrozenPrefixTurnCount: projectionReusableTurnCount,
                     validatedEqualPrefixTurnCount: sanitizeMetrics.reusedTurnCount,
                     turnCaches: previousTurnProjectionCaches,
                     context: processingContext,
-                    excludingQuiet: true,
                     replyPresentation: true
                 ) {
                     baseProjection = reusedProjection.projection
@@ -366,7 +359,6 @@ package enum AgentSessionTranscriptBuilder {
         // Forward that existing proof; do not compare/scan the archive a second time here.
         let reusesPreviousArchive: Bool = {
             guard !isColdLoad,
-                  quietDisplayCandidate == nil,
                   previousBaseProjection != nil,
                   previousArchivedSnapshot != nil,
                   projectionProtection == previousProjectionProtection,

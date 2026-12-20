@@ -1564,7 +1564,7 @@ import RepoPromptAgentRuntime
                 let previousDraft = Self.findComposerTextView(in: harness.window.contentView)?.string
                 let targetDraft = vm.sessions[switchedTabID]?.draftText ?? ""
                 harness.promptManager.setActiveComposeTabID(switchedTabID)
-                vm.prepareQuietTranscriptDisplay()
+                vm.syncTranscriptUIState()
                 await harness.commitHostedLayout()
                 // Distinct drafts identify the target in the attached native composer.
                 guard let previousDraft, previousDraft != targetDraft,
@@ -1754,7 +1754,7 @@ import RepoPromptAgentRuntime
                     loopState.isShowingCompanionTab = false
                     harness.promptManager.setActiveComposeTabID(harness.tabIDs[0])
                 }
-                harness.viewModel.prepareQuietTranscriptDisplay()
+                harness.viewModel.syncTranscriptUIState()
                 let restoredRealizedView = await harness.awaitHostedTranscriptRealization()
                 let loadEnd = DispatchTime.now().uptimeNanoseconds
                 let loadMS = Double(loadEnd &- loadStart) / 1_000_000.0
@@ -1789,7 +1789,7 @@ import RepoPromptAgentRuntime
                     loopState.isShowingCompanionTab = false
                     reattached.promptManager.setActiveComposeTabID(reattached.tabIDs[0])
                 }
-                reattached.viewModel.prepareQuietTranscriptDisplay()
+                reattached.viewModel.syncTranscriptUIState()
                 let reattachedRealizedView = await reattached.awaitHostedTranscriptRealization()
                 let reattachedTurnCount = reattachedSession.transcript.turns.count
                 let reattachedHasWorkingBlocks = !reattachedSession.transcriptProjection.workingBlocks.isEmpty
@@ -1878,7 +1878,7 @@ import RepoPromptAgentRuntime
                     await harness.teardown()
                     return
                 }
-                harness.viewModel.prepareQuietTranscriptDisplay()
+                harness.viewModel.syncTranscriptUIState()
                 await harness.commitHostedLayout()
                 let companionTabID = Self.companionTabID
 
@@ -1989,7 +1989,7 @@ import RepoPromptAgentRuntime
                 harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
                 session.runState = .completed
                 AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
-                harness.viewModel.prepareQuietTranscriptDisplay()
+                harness.viewModel.syncTranscriptUIState()
                 session.saveDebounceTask?.cancel()
                 await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSession.id)
 
@@ -2136,7 +2136,7 @@ import RepoPromptAgentRuntime
                     sessions.append(s)
                 }
                 harness.promptManager.setActiveComposeTabID(harness.tabIDs[0])
-                harness.viewModel.prepareQuietTranscriptDisplay()
+                harness.viewModel.syncTranscriptUIState()
                 await harness.commitHostedLayout()
 
                 // Inject a deterministic 1.0s save suspension on session #1 during the terminal save phase.
@@ -2282,7 +2282,7 @@ import RepoPromptAgentRuntime
                         harness.viewModel.detachRunPresentation()
                         harness.viewModel.synchronizeRunPresentationAttachments(previous: [:])
                         harness.promptManager.setActiveComposeTabID(harness.tabIDs[loopState.visibleIndex])
-                        harness.viewModel.prepareQuietTranscriptDisplay()
+                        harness.viewModel.syncTranscriptUIState()
                         await harness.commitHostedLayout()
                         // Original ownership must remain intact across presentation detach/reattach.
                         for idx in 0 ..< sessionCount {
@@ -2314,7 +2314,7 @@ import RepoPromptAgentRuntime
                     session.saveDebounceTask?.cancel()
                     await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSeedIDs[idx])
                 }
-                harness.viewModel.prepareQuietTranscriptDisplay()
+                harness.viewModel.syncTranscriptUIState()
 
                 if exerciseLifetimeAndDelay {
                     saveDelay.armed = true

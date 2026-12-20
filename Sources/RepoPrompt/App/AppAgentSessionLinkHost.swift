@@ -691,16 +691,13 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         #endif
     }
 
-    func agentSessionLinkRunFacts(
-        for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
-    ) -> AgentRunQuietFacts? {
+    func agentSessionLinkSupplementalNeedsUser(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Bool? {
         guard let runtime = resolvedModelRoutingRuntime(for: candidate.domainEndpoint),
               case let .success(writer) = runtime.transcriptWriter(for: candidate)
         else { return nil }
-        return AgentSessionLinkObservationProjection.runFacts(
-            for: writer.session,
-            capturedStatus: capturedStatus
-        )
+        return AgentSessionLinkObservationProjection.supplementalNeedsUser(for: writer.session)
     }
 
     func agentSessionLinkObservationSnapshot(

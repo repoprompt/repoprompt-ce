@@ -68,7 +68,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             from: previousTranscript,
             protection: .none,
             turnCaches: [:],
-            excludingQuiet: true,
             replyPresentation: true
         )
         var previousBase = initialBuild.projection
@@ -92,7 +91,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                     previousProtection: .none,
                     protection: .none,
                     turnCaches: previousCaches,
-                    excludingQuiet: true,
                     replyPresentation: true
                 ),
                 "Expected buildUpdatingFinalFullTurn to succeed on streaming delta step \(step)"
@@ -101,7 +99,6 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                 from: updatedTranscript,
                 protection: .none,
                 turnCaches: previousCaches,
-                excludingQuiet: true,
                 replyPresentation: true
             )
             let fullWorking = AgentTranscriptProjectionBuilder.workingProjection(from: full.projection)
@@ -155,7 +152,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             AgentTranscriptProviderResponseSpan(startedAt: otherStart, activities: otherActivities)
         ]
         let previousBase = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: previousTranscript, protection: .none, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+            from: previousTranscript, protection: .none, turnCaches: [:], replyPresentation: true
         ).projection
         let oldToolBlock = try XCTUnwrap(previousBase.workingBlocks.first(where: { $0.kind == .standaloneTool }))
         XCTAssertEqual(oldToolBlock.rows.map(\.sequenceIndex), [3, 5], "The tool block spans the cross-span row at sequence 4")
@@ -172,54 +169,11 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             turnCaches: [:]
         ))
         let full = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: updatedTranscript, protection: .none, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+            from: updatedTranscript, protection: .none, turnCaches: [:], replyPresentation: true
         ).projection
         XCTAssertEqual(full.workingRows.map(\.sequenceIndex), Array(0 ... 6))
         XCTAssertEqual(fast.baseProjection, full)
         XCTAssertEqual(fast.workingProjection, AgentTranscriptProjectionBuilder.workingProjection(from: full))
-    }
-
-    func testFinalTurnFastProjectionKeepsQuietAliasesInTheBaseIndex() throws {
-        let items = [
-            AgentChatItem.user("Earlier request", sequenceIndex: 0),
-            AgentChatItem.assistant("Earlier reply", sequenceIndex: 1),
-            AgentChatItem.user("Current request", sequenceIndex: 2),
-            AgentChatItem.assistant("Visible reply", sequenceIndex: 3)
-        ]
-        var previous = AgentTranscriptIO.importLegacyItems(items, terminalState: .running)
-        let finalIndex = try XCTUnwrap(previous.turns.indices.last)
-        let spanIndex = try XCTUnwrap(previous.turns[finalIndex].responseSpans.indices.last)
-        previous.turns[finalIndex].quietLocal = .init(completedAt: items[3].timestamp)
-        let previousBase = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: previous, turnCaches: [:], excludingQuiet: true, replyPresentation: true
-        ).projection
-
-        var current = previous
-        let quietRow = AgentChatItem.assistant("Certified background output", sequenceIndex: 4)
-        var quietActivity = AgentTranscriptActivity(from: quietRow)
-        quietActivity.quietCheckInWakeID = UUID()
-        current.turns[finalIndex].responseSpans[spanIndex].activities.append(quietActivity)
-        current.nextSequenceIndex = 5
-
-        let fast = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
-            from: current,
-            previousTranscript: previous,
-            previousBaseProjection: previousBase,
-            previousWorkingProjection: AgentTranscriptProjectionBuilder.workingProjection(from: previousBase),
-            previousProtection: .none,
-            protection: .none,
-            turnCaches: [:]
-        ))
-        let full = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: current, turnCaches: [:], excludingQuiet: true, replyPresentation: true
-        ).projection
-        XCTAssertTrue(full.archivedRows.isEmpty)
-        XCTAssertNotNil(full.rowAnchorIndex[quietRow.id])
-        XCTAssertFalse(full.workingRows.contains { $0.id == quietRow.id })
-        let fullWorking = AgentTranscriptProjectionBuilder.workingProjection(from: full)
-        XCTAssertNil(fullWorking.rowAnchorIndex[quietRow.id])
-        XCTAssertEqual(fast.baseProjection, full)
-        XCTAssertEqual(fast.workingProjection, fullWorking)
     }
 
     func testIncrementalAnalyticsPreservesCharacterRemaindersOnShortAppends() throws {

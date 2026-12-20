@@ -161,7 +161,6 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         let session = writer.session
         let working = session.workingTranscriptProjection
         let archive = session.archivedTranscriptSnapshot
-        let hidden = session.quietLedger.hiddenSourceIDs
         let host = writer.currentCanonicalHost
         let activation = host?.workspaceActivation
         let availability = activation?.modelAvailability ?? .current
@@ -183,8 +182,8 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
         }
         let runningStatus = session.runningStatusText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return Snapshot(
-            archivedRows: displayRows(archive.rows, blocks: archive.blocks, anchors: archive.rowAnchorIndex, hidden: hidden),
-            workingRows: displayRows(working.workingRows, blocks: working.workingBlocks, anchors: working.rowAnchorIndex, hidden: hidden),
+            archivedRows: archive.rows,
+            workingRows: working.workingRows,
             runState: session.runState,
             runningStatusText: runningStatus?.isEmpty == false ? runningStatus : nil,
             selectedAgent: session.selectedAgent,
@@ -259,17 +258,6 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
             return .askUser(pendingAskUser)
         }
         return nil
-    }
-
-    private static func displayRows(
-        _ rows: [AgentChatItem], blocks: [AgentTranscriptRenderBlock],
-        anchors: [UUID: AgentTranscriptAnchor], hidden: Set<UUID>
-    ) -> [AgentChatItem] {
-        guard !hidden.isEmpty else { return rows }
-        let presentation = AgentTranscriptPresentationSnapshot(visibleBlocks: blocks, visibleRows: rows, rowAnchorIndex: anchors)
-        return AgentTranscriptProjectionBuilder.maskForLocalDisplay(
-            presentation, archivedBlocks: [], hiddenSourceIDs: hidden
-        ).presentation.visibleRows
     }
 }
 

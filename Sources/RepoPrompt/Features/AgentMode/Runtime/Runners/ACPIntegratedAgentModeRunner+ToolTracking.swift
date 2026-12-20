@@ -112,14 +112,6 @@ extension ACPIntegratedAgentModeRunner {
             await previousController.stopTracking()
             guard isTrackerCurrent() else { return }
         }
-        let ordinaryActivity: (@MainActor @Sendable () -> Void)? = if session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
-            { [weak session] in
-                guard let session, isTrackerCurrent() else { return }
-                session.quietLedger.noteOccurrence(owner: owner, reason: .hostRequest)
-            }
-        } else {
-            nil
-        }
         await controller.startTracking(
             runID: runID,
             attemptID: owner.attemptID,
@@ -131,8 +123,7 @@ extension ACPIntegratedAgentModeRunner {
             onCompleted: { [weak self, weak session] invocationID, toolName, args, resultJSON, isError in
                 guard let self, let session, isTrackerCurrent() else { return }
                 handleTrackerToolResult(invocationID: invocationID, toolName: toolName, args: args, resultJSON: resultJSON, isError: isError, session: session)
-            },
-            onOrdinaryActivity: ordinaryActivity
+            }
         )
         if !isTrackerCurrent() {
             await controller.stopTracking()
@@ -195,20 +186,12 @@ extension ACPIntegratedAgentModeRunner {
         return (argsJSON, storedToolName, resolvedInvocationID)
     }
 
-    private func noteAntigravityHostTool(_ session: AgentTabSession) {
-        guard let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
-              let runID = toolTrackingState.runIDByTabID[session.tabID],
-              session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID) else { return }
-        session.quietLedger.noteOccurrence(owner: owner, reason: .hostTool)
-    }
-
     private func handleTrackerToolCall(
         invocationID: UUID,
         toolName: String,
         args: [String: Value]?,
         session: AgentTabSession
     ) {
-        noteAntigravityHostTool(session)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         #if DEBUG
@@ -271,7 +254,6 @@ extension ACPIntegratedAgentModeRunner {
         isError: Bool,
         session: AgentTabSession
     ) {
-        noteAntigravityHostTool(session)
         guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return }
         guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return }
         #if DEBUG
@@ -403,19 +385,8 @@ extension ACPIntegratedAgentModeRunner {
                 return index
             }
         }
-        let isAntigravitySelfNoop = session.selectedAgent == .antigravity && storedToolName == MCPWindowToolName.selfNoop
-        let qualifiedSelfNoopIDs = toolTrackingState.correlation.qualifiedAntigravitySelfNoopIDs(for: session.tabID)
-        // Exact IDs can still update their own row. Cross-source guesses require
-        // the provider's original RepoPrompt scope, even for sparse results.
-        if isAntigravitySelfNoop, source == .provider, invocationID.map(qualifiedSelfNoopIDs.contains) != true {
-            MCPToolObserverAttributionContext.record(correlationPath: "none", scannedItemCount: inspectedItemCount)
-            return nil
-        }
         func canPair(_ item: AgentChatItem) -> Bool {
-            if isAntigravitySelfNoop, source == .tracker, item.toolInvocationID.map(qualifiedSelfNoopIDs.contains) != true {
-                return false
-            }
-            return canPairObservation(item, source: source, tabID: session.tabID)
+            canPairObservation(item, source: source, tabID: session.tabID)
         }
 
         let signature = toolInvocationSignature(toolName: storedToolName, argsJSON: argsJSON)
@@ -433,7 +404,6 @@ extension ACPIntegratedAgentModeRunner {
             )
             inspectedItemCount += candidates.inspectedItemCount
             if let index = candidates.indices.first {
-                session.noteUncertainToolCorrelation()
                 MCPToolObserverAttributionContext.record(
                     correlationPath: candidates.usedFallbackScan ? "signature_active_turn_scan" : "signature",
                     scannedItemCount: inspectedItemCount
@@ -441,13 +411,7 @@ extension ACPIntegratedAgentModeRunner {
                 return index
             }
         }
-        // Antigravity attaches a summary to the ACP self_noop update but omits
-        // it from the MCP call. Treat it as empty only for cross-source pairing.
-        let providerHasSummary = isAntigravitySelfNoop && source == .provider && isToolSummaryOnly(argsJSON)
-        let trackerHasEmptyArgs = isAntigravitySelfNoop && source == .tracker && isPlaceholderToolArgs(argsJSON)
-        if (source == .provider && isPlaceholderToolArgs(argsJSON))
-            || providerHasSummary || source == .tracker
-        {
+        if (source == .provider && isPlaceholderToolArgs(argsJSON)) || source == .tracker {
             // Either observation may arrive after the other source's terminal row.
             // Missing inputs cannot identify a signature; pair oldest unpaired
             // observation without erasing real inputs or terminal state.
@@ -456,15 +420,10 @@ extension ACPIntegratedAgentModeRunner {
                 ($0.kind == .toolCall || $0.kind == .toolResult)
                     && AgentTabSession.normalizedToolCorrelationName($0.toolName) == normalizedToolName
                     && canPair($0)
-                    && (
-                        source == .provider && !providerHasSummary
-                            || self.isPlaceholderToolArgs($0.toolArgsJSON)
-                            || (trackerHasEmptyArgs && self.isToolSummaryOnly($0.toolArgsJSON))
-                    )
+                    && (source == .provider || self.isPlaceholderToolArgs($0.toolArgsJSON))
             })
             inspectedItemCount += candidates.scannedItemCount
             if let index = candidates.indices.first {
-                session.noteUncertainToolCorrelation()
                 MCPToolObserverAttributionContext.record(correlationPath: "late_placeholder_active_turn_scan", scannedItemCount: inspectedItemCount)
                 return index
             }
@@ -481,7 +440,6 @@ extension ACPIntegratedAgentModeRunner {
                 correlationPath: fallback.indices.first == nil ? "none" : "name_active_turn_scan",
                 scannedItemCount: inspectedItemCount
             )
-            if !fallback.indices.isEmpty { session.noteUncertainToolCorrelation() }
             return fallback.indices.first
         }
         MCPToolObserverAttributionContext.record(
@@ -563,16 +521,9 @@ extension ACPIntegratedAgentModeRunner {
     }
 
     private func accountToolOutput(
-        _ payload: String, item: AgentChatItem, previousResult: String?, source: ToolObservationSource, session: AgentTabSession
+        _ payload: String, item _: AgentChatItem, previousResult: String?, source _: ToolObservationSource, session: AgentTabSession
     ) {
-        guard hasNonEmptyPayload(payload) else { return }
-        if session.selectedAgent == .antigravity, item.toolName == MCPWindowToolName.selfNoop {
-            // Pairing can change the invocation ID or store lifecycle JSON before a real result.
-            if source == .provider, AgentToolResultPayloadRetention.isProviderLifecycleOnly(payload) { return }
-            guard toolTrackingState.correlation.claimAccountedAntigravitySelfNoopRow(item.id, tabID: session.tabID) else { return }
-        } else {
-            guard !hasNonEmptyPayload(previousResult) else { return }
-        }
+        guard hasNonEmptyPayload(payload), !hasNonEmptyPayload(previousResult) else { return }
         toolTrackingHooks.addToolOutputTokens(payload, session)
     }
 
@@ -588,48 +539,11 @@ extension ACPIntegratedAgentModeRunner {
         )
     }
 
-    private func recordQualifiedAntigravitySelfNoop(
-        _ invocationID: UUID?, toolName: String, storedToolName: String, session: AgentTabSession
-    ) {
-        // Rows store the canonical name, so preserve the ACP server qualification by invocation.
-        guard session.selectedAgent == .antigravity, storedToolName == MCPWindowToolName.selfNoop,
-              MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(toolName), let invocationID else { return }
-        toolTrackingState.correlation.recordQualifiedAntigravitySelfNoop(invocationID, tabID: session.tabID)
-    }
-
-    private func isToolSummaryOnly(_ payload: String?) -> Bool {
-        ACPToolCorrelationState.isToolSummaryOnly(payload)
-    }
-
     private func isPlaceholderToolArgs(_ payload: String?) -> Bool {
         ACPToolCorrelationState.isPlaceholderToolArgs(payload)
     }
 
     #if DEBUG
-        func testConsumeQuietEvents(_ events: [NormalizedAgentRuntimeEvent], session: AgentTabSession, runID: UUID, owner: AgentRunOwnership) async {
-            let stream = AsyncStream<NormalizedAgentRuntimeEvent> { continuation in
-                for event in events {
-                    continuation.yield(event)
-                }
-                continuation.finish()
-            }
-            _ = await consumeEvents(stream, session: session, runID: runID, runAttemptID: owner.attemptID)
-        }
-
-        func testSettleQuietReplay(
-            session: AgentTabSession, runID: UUID, owner: AgentRunOwnership, controller: ACPAgentSessionController,
-            replay: () async -> Void
-        ) async {
-            await startToolTracking(for: session, runID: runID, clientNameHint: "antigravity")
-            await replay()
-            await finalize(
-                session: session, runID: runID, runAttemptID: owner.attemptID, controller: controller,
-                attachmentReservationID: nil, terminalState: .completed, errorText: nil,
-                notifyTurnComplete: true, shouldShutdownController: false
-            )
-            await prepareToolTrackingTeardown(for: session, matchingRunID: runID)?()
-        }
-
         func testRetireToolCorrelation(tabID: UUID) {
             resetACPToolCorrelation(for: tabID)
         }
@@ -784,7 +698,6 @@ extension ACPIntegratedAgentModeRunner {
             toolTrackingHooks.endActiveAssistantSegment(session)
             toolTrackingHooks.endActiveReasoningSegment(session)
             let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
-            recordQualifiedAntigravitySelfNoop(call.invocationID, toolName: toolName, storedToolName: storedToolName, session: session)
             if let id = call.invocationID { toolTrackingState.correlation.recordProviderInvocationSeen(id, tabID: session.tabID) }
             if let index = correlatedToolItemIndex(
                 in: session,
@@ -852,7 +765,6 @@ extension ACPIntegratedAgentModeRunner {
             toolTrackingHooks.endActiveReasoningSegment(session)
             removeProviderPlaceholderInvocation(result.invocationID, tabID: session.tabID)
             let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
-            recordQualifiedAntigravitySelfNoop(result.invocationID, toolName: providerToolName, storedToolName: storedToolName, session: session)
             if let index = correlatedToolItemIndex(
                 in: session,
                 storedToolName: storedToolName,

@@ -13,6 +13,34 @@ import XCTest
 /// generic canonical marker, which is the only thing provider replay and every cross-session
 /// projection serialize.
 final class AgentLaneUpdateDisplayAttributionTests: XCTestCase {
+    @MainActor
+    func testHostMarkerRequiresCanonicalRowAndDeduplicatesThroughTranscriptRetention() {
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let marker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date())
+        var invalid = marker
+        invalid.kind = .assistant
+        XCTAssertFalse(session.appendAcceptedHostMarker(invalid))
+        invalid.kind = .system
+        invalid.text = "Not a wake receipt"
+        XCTAssertFalse(session.appendAcceptedHostMarker(invalid))
+        XCTAssertTrue(session.items.isEmpty)
+        let placement = session.reserveHostMarkerPlacement()
+        session.appendItem(.assistant("after acceptance", sequenceIndex: session.nextSequenceIndex))
+        XCTAssertTrue(session.appendAcceptedHostMarker(marker, placement: placement))
+        XCTAssertFalse(session.appendAcceptedHostMarker(marker))
+        XCTAssertEqual(session.items.map(\.text), [marker.text, "after acceptance"])
+
+        session.replaceItems([])
+        session.fullTranscriptProjection.rowAnchorIndex[marker.id] = .activity(
+            turnID: UUID(), spanID: UUID(), activityID: marker.id
+        )
+        XCTAssertFalse(session.liveItemIDs.contains(marker.id))
+        XCTAssertFalse(session.appendAcceptedHostMarker(marker))
+        XCTAssertTrue(session.items.isEmpty)
+        session.fullTranscriptProjection = .empty
+        XCTAssertFalse(session.containsHostMarkerID(marker.id))
+    }
+
     // MARK: - Fixtures
 
     private func reference(_ index: Int) -> DomainAgentSessionLinkReference {

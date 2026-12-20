@@ -291,9 +291,6 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
     /// retention drops the row.
     public var recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic?
 
-    /// Host-certified membership of this exact source row. Never inferred from model text.
-    public var quietCheckInWakeID: UUID?
-
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
@@ -318,8 +315,7 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         externalInputMetadata: AgentExternalInputMetadata? = nil,
         dispatchedProviderText: String? = nil,
         laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil,
-        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil,
-        quietCheckInWakeID: UUID? = nil
+        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -348,7 +344,6 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         self.dispatchedProviderText = dispatchedProviderText
         self.laneUpdateDisplayAttribution = laneUpdateDisplayAttribution?.validated
         self.recoveryDiagnostic = recoveryDiagnostic
-        self.quietCheckInWakeID = quietCheckInWakeID
     }
 
     public var hasDisplayableAssistantBody: Bool {
@@ -369,7 +364,6 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         case dispatchedProviderText
         case laneUpdateDisplayAttribution
         case recoveryDiagnostic
-        case quietCheckInWakeID
     }
 
     public init(from decoder: Decoder) throws {
@@ -412,7 +406,6 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
             AgentTranscriptRecoveryDiagnostic.self,
             forKey: .recoveryDiagnostic
         )
-        quietCheckInWakeID = try? c.decode(UUID.self, forKey: .quietCheckInWakeID)
     }
 
     // MARK: - Factory Methods
@@ -627,8 +620,7 @@ package extension AgentChatItem {
             crossSessionAttribution: crossSessionAttribution,
             externalInputMetadata: externalInputMetadata,
             dispatchedProviderText: dispatchedProviderText,
-            laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
-            quietCheckInWakeID: newID == id ? quietCheckInWakeID : nil
+            laneUpdateDisplayAttribution: laneUpdateDisplayAttribution
         )
     }
 }
@@ -725,9 +717,6 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
     /// Typed recovery record for a `.system` recovery notice row; bounded, payload-free.
     public var recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic?
 
-    /// Host-certified membership of this exact source row. Never inferred from model text.
-    public var quietCheckInWakeID: UUID?
-
     public init(from item: AgentChatItem, sanitizeToolResults: Bool = true) {
         id = item.id
         timestamp = item.timestamp
@@ -753,7 +742,6 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         dispatchedProviderText = item.dispatchedProviderText
         laneUpdateDisplayAttribution = item.laneUpdateDisplayAttribution?.validated
         recoveryDiagnostic = item.recoveryDiagnostic
-        quietCheckInWakeID = item.quietCheckInWakeID
         toolResultStatus = nil
 
         if sanitizeToolResults, item.kind == .toolResult {
@@ -833,8 +821,7 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             externalInputMetadata: externalInputMetadata,
             dispatchedProviderText: dispatchedProviderText,
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution,
-            recoveryDiagnostic: recoveryDiagnostic,
-            quietCheckInWakeID: quietCheckInWakeID
+            recoveryDiagnostic: recoveryDiagnostic
         )
     }
 
@@ -877,7 +864,6 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
         case dispatchedProviderText
         case laneUpdateDisplayAttribution
         case recoveryDiagnostic
-        case quietCheckInWakeID
     }
 
     public init(from decoder: Decoder) throws {
@@ -918,7 +904,6 @@ public struct AgentChatItemPersist: Codable, Identifiable, Sendable, Equatable {
             AgentTranscriptRecoveryDiagnostic.self,
             forKey: .recoveryDiagnostic
         )
-        quietCheckInWakeID = try? container.decode(UUID.self, forKey: .quietCheckInWakeID)
     }
 }
 

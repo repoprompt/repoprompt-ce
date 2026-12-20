@@ -1475,11 +1475,11 @@ final class ClaudeNativeRunnerSettlementTests: XCTestCase {
         let b = UUID(), c = UUID(), d = UUID()
         session.claudeExpectedTurnIDs = [b, c, d]
         let runner = try ClaudeIntegratedAgentModeRunner(claudeCoordinator: harness.host.claudeCoordinator, hooks: XCTUnwrap(harness.hooks), terminalCommitBarrier: AgentRunTerminalCommitBarrier())
-        let partial = await runner.testConsumeQuietEvents([.turnsCompleted(turnIDs: [b, c], status: .completed)], session: session, runID: runID, owner: owner)
-        XCTAssertFalse(partial)
+        let partial = await runner.testConsumeTurnStatus([.turnsCompleted(turnIDs: [b, c], status: .completed)], session: session, runID: runID, owner: owner)
+        XCTAssertNotEqual(partial, .completed)
         XCTAssertEqual(session.claudeExpectedTurnIDs, [d])
-        let terminal = await runner.testConsumeQuietEvents([.turnsCompleted(turnIDs: [d], status: .completed)], session: session, runID: runID, owner: owner)
-        XCTAssertTrue(terminal)
+        let terminal = await runner.testConsumeTurnStatus([.turnsCompleted(turnIDs: [d], status: .completed)], session: session, runID: runID, owner: owner)
+        XCTAssertEqual(terminal, .completed)
     }
 
     @MainActor
@@ -3762,10 +3762,6 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(history.compactionFrontier?.frozenPrefixTurnCount, 9999)
         XCTAssertEqual(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history), 70)
         print("C2 compacted setup=\(setupStarted.duration(to: .now)) seededItems=20000 turns=\(history.turns.count) workingRows=\(AgentTranscriptIO.workingSourceItems(from: history).count) frozenPrefix=\(history.compactionFrontier?.frozenPrefixTurnCount ?? 0) workingUnits=\(AgentTranscriptCompactor.estimatedWorkingUnitCount(for: history))")
-        AgentTranscriptDebugInstrumentation.configure(TestTranscriptDebugEventSink(refreshAttempt: { metrics in
-            print("C2 refresh tab=\(metrics.tabID) state=\(metrics.runState) path=\(metrics.incrementalPath)")
-        }))
-        defer { AgentTranscriptDebugInstrumentation.reset() }
         var counts: [Int] = []
         for seedCount in [0, 20000] {
             let setupStarted = ContinuousClock.now

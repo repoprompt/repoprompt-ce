@@ -40,9 +40,9 @@ extension AgentSessionLinkEndpointHost {
         nil
     }
 
-    func agentSessionLinkRunFacts(
-        for _: AgentSessionLinkEndpointCandidate, capturedStatus _: DomainAgentSessionLinkStatus
-    ) -> AgentRunQuietFacts? {
+    func agentSessionLinkSupplementalNeedsUser(
+        for _: AgentSessionLinkEndpointCandidate
+    ) -> Bool? {
         nil
     }
 
@@ -239,13 +239,13 @@ protocol AgentSessionLinkEndpointQueryHost: AnyObject {
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkEndpointCandidate?
 
-    /// Pure exact-binding lookup paired synchronously with the snapshot's own captured status.
-    func agentSessionLinkRunFacts(
-        for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
-    ) -> AgentRunQuietFacts?
+    /// Pure exact-binding lookup paired synchronously with the observation snapshot.
+    func agentSessionLinkSupplementalNeedsUser(
+        for candidate: AgentSessionLinkEndpointCandidate
+    ) -> Bool?
 
     /// Sanitized agent-facing snapshot. Preview redaction belongs to target publication and poll,
-    /// not to UI status rendering; run facts are sampled separately without repeating this read.
+    /// not to UI status rendering. Supplemental wait evidence is sampled separately.
     func agentSessionLinkObservationSnapshot(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot

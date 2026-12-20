@@ -1643,7 +1643,7 @@ extension CodexAgentModeCoordinator {
                 )
                 return false
             }
-            session.noteAcceptedTaskInput() // Application-managed auth replay is never a quiet check-in.
+            // Application-managed auth replay continues the active turn.
             // This replay bypasses `sendCodexNativeMessage`, so it must preserve accepted input
             // after both readiness gates and against the original logical dispatch ID.
             // Recovery follows possible handoff: reuse only the stored accepted baseline, never
@@ -1738,7 +1738,7 @@ extension CodexAgentModeCoordinator {
             }
             // Ordinary auth replay may compose against an existing dispatching wake. Its local
             // wrapper must retain that cohort through acceptance just like the native send path.
-            defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
+            // Continue auth recovery with the released replay context.
             let acquiredPhysicalDispatch = linkExecutionRuntime?.agentSessionLinkAcquirePhysicalDispatch(
                 for: session,
                 dispatchID: replayDispatchID

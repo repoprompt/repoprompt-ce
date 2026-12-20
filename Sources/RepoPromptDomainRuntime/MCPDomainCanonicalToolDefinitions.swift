@@ -40,7 +40,6 @@ package enum MCPDomainCanonicalToolDefinitions {
             MCPDomainSessionAdminToolDefinition.definition,
             becomeOverseerDefinition,
             agentSelfDefinition,
-            AgentSelfNoopTool.definition,
             selfConfigureWakeDefinition,
             shareThoughtsDefinition,
             setStatusDefinition,

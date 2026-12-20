@@ -127,21 +127,18 @@ extension AgentSessionLinkRuntimeBridge {
 
         let snapshot = host.agentSessionLinkObservationSnapshot(for: candidate)
         observeActivity(snapshot.lastActivityAt, for: endpoint)
-        let facts = host.agentSessionLinkRunFacts(for: candidate, capturedStatus: snapshot.status)
-        // An initial unknown pair adds no proof to an already seeded public snapshot. Preserve the
-        // upstream no-op behavior of unrelated/default-unknown hosts and temporarily unreadable tabs.
-        if chain.scheduledFrame == nil, facts == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
-        // Deduplicate the pair. Private settlement advancement is not public activity/readiness.
-        guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.runFacts != facts else { return }
+        let supplementalNeedsUser = host.agentSessionLinkSupplementalNeedsUser(for: candidate)
+        if chain.scheduledFrame == nil, supplementalNeedsUser == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
+        guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.supplementalNeedsUser != supplementalNeedsUser else { return }
         lastPublishedSnapshotBySession[sessionID] = snapshot
         let sequence = allocateSourcePublicationSequence(for: sessionID)
-        let frame = TargetPublicationFrame(endpoint: endpoint, sourceSequence: sequence, snapshot: snapshot, runFacts: facts)
+        let frame = TargetPublicationFrame(endpoint: endpoint, sourceSequence: sequence, snapshot: snapshot, supplementalNeedsUser: supplementalNeedsUser)
         chain.scheduledFrame = frame
         let previous = chain.tail
         chain.tail = Task { [weak self, weak chain, weak host, authority] in
             await previous?.value
             let result = await authority.publishTargetSnapshot(
-                endpoint: endpoint, snapshot: snapshot, sourcePublicationSequence: sequence, runFacts: facts
+                endpoint: endpoint, snapshot: snapshot, sourcePublicationSequence: sequence, supplementalNeedsUser: supplementalNeedsUser
             )
             #if DEBUG
                 await self?.test_afterTargetPublicationAcceptance?(sequence)
@@ -160,7 +157,7 @@ extension AgentSessionLinkRuntimeBridge {
                 break
             default: return
             }
-            // Private run facts and census availability lack an authority event. Reuse the existing directional
+            // Private wait evidence and census availability lack an authority event. Reuse the existing directional
             // inbound query and coalescer. Its inherited O(links) scans are measured, not optimized.
             #if DEBUG
                 let fanoutStart = test_onFactsFanout.map { _ in ContinuousClock.now }
@@ -632,7 +629,7 @@ extension AgentSessionLinkRuntimeBridge {
                     idleSince: observation.idleSince,
                     waitingOn: observation.waitingOn,
                     latestVisibleAssistantPreview: observation.latestVisibleAssistantPreview,
-                    runFacts: envelope.runFacts,
+                    supplementalNeedsUser: envelope.supplementalNeedsUser,
                     managedMetadata: item.capabilities.contains(.manage) ? .init(observation) : nil,
                     hasPendingInteraction: observation.hasPendingInteraction
                 ))

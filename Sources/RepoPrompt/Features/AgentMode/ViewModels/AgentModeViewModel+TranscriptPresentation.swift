@@ -1358,13 +1358,6 @@ extension AgentModeViewModel {
         )
     }
 
-    #if DEBUG
-        /// W0 paired harness access to the existing live-refresh commit, not a new owner.
-        func test_applyQuietW0ScalePresentation(_ presentation: BuiltTranscriptPresentation, to session: TabSession) {
-            AgentSessionTranscriptRefreshRuntime.applyBuiltTranscriptPresentation(presentation, sourceItems: session.items, isLiveRefresh: true, to: session)
-        }
-    #endif
-
     @discardableResult
     private func hydrateSession(
         _ session: TabSession,

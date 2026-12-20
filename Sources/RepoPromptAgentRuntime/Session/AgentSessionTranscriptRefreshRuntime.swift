@@ -36,7 +36,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         let inputs: AgentSessionLinkRetainedLocalInputIndex
         let ephemeral: AgentEphemeralToolResultPayloadStore
         let compressedHistoryRevealed: Bool
-        let quiet: AgentRunQuietDisplayCandidate?
     }
 
     private struct SaveResult {
@@ -105,7 +104,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
         else { return false }
         guard input.active else { return true }
         return session.isCompressedHistoryRevealed == input.compressedHistoryRevealed
-            && session.quietDisplayCandidate == input.quiet
             && session.localInputIndex.epoch == input.inputs.epoch
             && session.localInputIndex.revision == input.inputs.revision
             && session.ephemeralToolResultPayloads == input.ephemeral
@@ -160,7 +158,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             active: isActiveOwnedForSave, cached: cached,
             previous: cached || isActiveOwnedForSave ? builtTranscriptPresentationSnapshot(for: session) : nil,
             inputs: session.localInputIndex, ephemeral: session.ephemeralToolResultPayloads,
-            compressedHistoryRevealed: session.isCompressedHistoryRevealed, quiet: session.quietDisplayCandidate
+            compressedHistoryRevealed: session.isCompressedHistoryRevealed
         )
     }
 
@@ -199,8 +197,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 previousProjectionProtection: previous.projectionProtection,
                 projectionProtection: transcriptProjectionProtection(for: transcript, viewportState: input.viewport),
                 isCompressedHistoryRevealed: input.compressedHistoryRevealed,
-                isColdLoad: false,
-                quietDisplayCandidate: input.quiet
+                isColdLoad: false
             )
         }
 
@@ -520,8 +517,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             isColdLoad: reason == .coldLoad,
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
-            trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount,
-            quietDisplayCandidate: session.quietDisplayCandidate
+            trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount
         )
         let fullDetailTurnEnvelopeChanged: Bool = {
             if let trustedEqualPrefixTurnCount,
@@ -543,8 +539,6 @@ package enum AgentSessionTranscriptRefreshRuntime {
             builtPresentation,
             sourceItems: workingItemsSnapshot,
             expectedSourceItemsRevision: sourceItemsRevisionAtStart,
-            reconcilesQuietSourceRetirement: pendingMutationSummary?.containsStructuralMutation != false
-                || fullDetailTurnEnvelopeChanged || builtPresentation.sanitizedActivityCount > 0,
             isLiveRefresh: reason == .liveMutation,
             to: session
         )
@@ -828,14 +822,12 @@ package enum AgentSessionTranscriptRefreshRuntime {
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
         expectedSourceItemsRevision: Int? = nil,
-        reconcilesQuietSourceRetirement: Bool = true,
         isLiveRefresh: Bool = false,
         to session: AgentTabSession
     ) {
         guard AgentSessionTranscriptRuntime.apply(
             presentation, sourceItems: sourceItems,
             expectedSourceItemsRevision: expectedSourceItemsRevision,
-            reconcilesQuietSourceRetirement: reconcilesQuietSourceRetirement,
             isLiveRefresh: isLiveRefresh, to: session
         ) else {
             logCodexDebug(
@@ -874,8 +866,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             previousProjectionProtection: session.transcriptProjectionProtection,
             projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
-            isColdLoad: isColdLoad,
-            quietDisplayCandidate: session.quietDisplayCandidate
+            isColdLoad: isColdLoad
         )
         applyBuiltTranscriptPresentation(
             builtPresentation,

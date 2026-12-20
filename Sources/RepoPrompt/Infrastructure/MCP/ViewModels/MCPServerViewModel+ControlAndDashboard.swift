@@ -987,7 +987,6 @@ extension MCPServerViewModel {
         let selfCallOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake {
             wakeOrigin?.runID == indexedRunID ? wakeOrigin : nil
         } else if name == MCPWindowToolName.agentSelf
-            || name == MCPWindowToolName.selfNoop
             || name == MCPWindowToolName.manageWorktree,
             let context = resolvedContext?.snapshot,
             let runID = context.runID,

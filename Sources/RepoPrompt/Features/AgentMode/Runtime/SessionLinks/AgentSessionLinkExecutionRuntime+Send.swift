@@ -785,7 +785,6 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.workflowUnavailable)
         }
-        liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
         var userItem = AgentChatItem.user(
             displayText,

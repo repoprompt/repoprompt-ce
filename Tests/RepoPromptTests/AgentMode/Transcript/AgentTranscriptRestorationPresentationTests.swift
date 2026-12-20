@@ -4623,7 +4623,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         if terminal {
             items.append(.assistant(body, sequenceIndex: items.count))
         } else {
-            addTool("self_noop")
+            addTool("read_file")
         }
         return items
     }
@@ -4710,23 +4710,16 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(AgentTranscriptProjectionBuilder.build(from: restored), historical)
     }
 
-    func testReadableActivityColdExcludesCertifiedQuietAndPrivateFields() {
+    func testReadableActivityColdExcludesPrivateFields() {
         let request = AgentChatItem.user("Compare", sequenceIndex: 0)
         let answer = AgentChatItem.assistant("Public body", sequenceIndex: 1)
-        let wake = UUID()
-        var quiet = AgentChatItem.assistant("Private wake", sequenceIndex: 3)
-        quiet.quietCheckInWakeID = wake
-        var noop = AgentChatItem.toolCall(name: "self_noop", invocationID: UUID(), argsJSON: "{}", sequenceIndex: 4)
-        noop.quietCheckInWakeID = wake
-        let baseline = AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: nil, completedAt: request.timestamp)
         var source = AgentTranscriptIO.buildTranscript(
-            from: [request, answer, .thinking("Private thought", sequenceIndex: 2), quiet, noop],
-            terminalState: .completed, compact: false, quietLocalBaselines: [request.id: baseline]
+            from: [request, answer, .thinking("Private thought", sequenceIndex: 2)],
+            terminalState: .completed, compact: false
         )
         source.turns[0].responseSpans[0].activities[0].reasoning = "Private reasoning"
         source.turns[0].responseSpans[0].activities[0].attachments = [.init(source: .url("https://example.invalid/private"))]
         let blocks = localProjection(source, cold: true).workingBlocks
-        XCTAssertTrue(Set(blocks.flatMap(\.activityIDs)).isDisjoint(with: [quiet.id, noop.id]))
         let rows = blocks.flatMap(\.rows).filter { $0.kind == .assistant || $0.kind == .assistantInline }
         XCTAssertEqual(rows.map(\.text), [answer.text])
     }
@@ -4788,7 +4781,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         }
         let input = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed, compact: false)
         let baseline = AgentTranscriptProjectionBuilder.buildWithCaches(from: input, turnCaches: [:], replyPresentation: true).projection
-        let first = AgentTranscriptProjectionBuilder.buildWithCaches(from: input, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
+        let first = AgentTranscriptProjectionBuilder.buildWithCaches(from: input, turnCaches: [:], replyPresentation: true)
         XCTAssertEqual(first.projection.workingUnitCount, baseline.workingUnitCount)
         XCTAssertEqual(first.projection.workingBlocks.map(\.id), baseline.workingBlocks.map(\.id))
         XCTAssertEqual(first.projection.workingRows.map(\.id), baseline.workingRows.map(\.id))
@@ -4797,7 +4790,7 @@ final class AgentReadableActivityPresentationTests: XCTestCase {
         XCTAssertEqual(messages.map(\.id), items.filter { $0.kind == .assistant }.map(\.id))
         var classified: [UUID] = []
         let warm = AgentTranscriptProjectionBuilder.buildWithCaches(
-            from: input, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true,
+            from: input, turnCaches: first.updatedTurnCaches, replyPresentation: true,
             onReplyClassification: { classified.append($0) }
         )
         XCTAssertTrue(classified.isEmpty)

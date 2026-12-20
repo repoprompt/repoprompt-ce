@@ -42,7 +42,6 @@ package final class AgentSessionDraftRuntime {
             skipsSlashExpansion: workflow != nil, queuedTurn: turn
         ))
         session.composerState.recoveredQueue.removeAll()
-        session.noteAcceptedTaskInput()
         let fileIDs = Set(files.map(\.id))
         let tagIDs = Set(taggedFiles.map(\.id))
         session.pendingFileAttachments.removeAll { fileIDs.contains($0.id) }

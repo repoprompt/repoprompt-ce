@@ -1206,10 +1206,9 @@ struct ClusterSummaryCacheKey: Hashable {
 
 final class AgentTranscriptProjectionBuildContext {
     let processingContext: AgentToolResultProcessingContext
-    let excludingQuiet: Bool
     let replyPresentation: Bool
     var isLocalReplyPresentation: Bool {
-        replyPresentation && excludingQuiet
+        replyPresentation
     }
 
     var replyState: AgentTranscriptReplyClassifier.State = .inactive
@@ -1220,9 +1219,8 @@ final class AgentTranscriptProjectionBuildContext {
     var activityToolSlots: [UUID: Int] = [:]
     var clusterSummaryByRowIDs: [ClusterSummaryCacheKey: AgentTranscriptClusterSummary] = [:]
 
-    init(processingContext: AgentToolResultProcessingContext = AgentToolResultProcessingContext(), excludingQuiet: Bool = false, replyPresentation: Bool = false) {
+    init(processingContext: AgentToolResultProcessingContext = AgentToolResultProcessingContext(), replyPresentation: Bool = false) {
         self.processingContext = processingContext
-        self.excludingQuiet = excludingQuiet
         self.replyPresentation = replyPresentation
     }
 }

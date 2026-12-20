@@ -1503,7 +1503,7 @@ extension AgentSessionLinkPromptViewModelTests {
 extension AgentOrchestrationGuidanceTests {
     func testOverseerMessageToolContractCopyCatalogAndGuidanceRevisions() {
         XCTAssertEqual(AgentSessionLinkMCPToolService.messageOverseerKeys, ["op", "message", "observer_session_id"])
-        XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 18)
+        XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 19)
         XCTAssertEqual(AgentSessionLinkPrompts.currentInventoryGuidanceRevision, 14)
         XCTAssertEqual(
             AgentSessionLinkMCPToolService.untrustedContentNotice,

@@ -207,8 +207,6 @@ final class AgentSessionLinkRunnerHarness {
     /// view-model seam does. This lets adapter tests exercise required-claim refusal at the physical
     /// provider boundary without duplicating runner logic.
     var forcedAutoWakeID: UUID?
-    /// Fake exact-returned support at reservation and final provider handoff.
-    var routineQuietCheckIn = false
     /// Explicit opt-in for harness-backed overseer message proof and release (fail-closed by default).
     var allowsOverseerMessages = false
     private(set) var restoredDraftTexts: [String] = []
@@ -395,8 +393,7 @@ final class AgentSessionLinkRunnerHarness {
                             dispatchID: effectiveDispatchID,
                             epoch: harnessBox.promptEpoch,
                             inventory: harnessBox.inventory,
-                            passiveNotices: harnessBox.passiveNotices,
-                            routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil
+                            passiveNotices: harnessBox.passiveNotices
                         ) { request in
                             AgentSessionLinkPrompts.rendered(request)
                         }
@@ -446,13 +443,13 @@ final class AgentSessionLinkRunnerHarness {
                         proof: proof,
                         allowsOverseerMessages: allowMessages,
                         isOverseerMessageStillAuthorized: { _ in allowMessages },
-                        wakeClaimSupportsAdmission: { $0.passive != nil || $0.overseerMessage != nil || $0.routineQuietMode != nil },
+                        wakeClaimSupportsAdmission: { $0.passive != nil || $0.overseerMessage != nil },
                         current: {
                             guard let harnessBox else { return .nothingOwed }
                             let effectiveID = harnessBox.forcedAutoWakeID.map { AgentSessionLinkPromptDispatchID.autoWake(wakeID: $0) } ?? dispatchID
                             return harnessBox.claimStore.claimOutcome(
                                 dispatchID: effectiveID, epoch: harnessBox.promptEpoch, inventory: harnessBox.inventory,
-                                passiveNotices: harnessBox.passiveNotices, routineQuietMode: harnessBox.routineQuietCheckIn ? harnessBox.promptEpoch.providerContext.quietMode : nil,
+                                passiveNotices: harnessBox.passiveNotices,
                                 render: AgentSessionLinkPrompts.rendered
                             )
                         },
@@ -874,7 +871,6 @@ enum AgentSessionLinkACPServerScript {
     ///   receiving a partial (>= 16 KiB) newline-free frame, triggering a mid-write `EPIPE`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
-    /// - `ACP_REPLY_TO_QUIET_TOKEN` (`1`): reply with the token only when the prompt invites it.
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
     /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
     /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
@@ -1159,9 +1155,6 @@ enum AgentSessionLinkACPServerScript {
                         "size": int(size)
                     })
                 text = json.dumps(params)
-                if os.environ.get("ACP_REPLY_TO_QUIET_TOKEN") == "1":
-                    reply = "[rp:noop]" if "reply with exactly [rp:noop]" in text else "Ordinary check-in"
-                    notify_update(params.get("sessionId"), {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
                 if defer_prompts:
                     prompt_ordinal += 1
                     pending_prompts[prompt_ordinal] = (request.get("id"), params.get("sessionId"), params)

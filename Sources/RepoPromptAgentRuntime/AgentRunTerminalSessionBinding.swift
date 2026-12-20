@@ -2,28 +2,13 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// Provider-specific terminal observation hooks attached to an `AgentRunTerminalSessionBinding`
-/// (quiet-check-in tool observation flushing/completeness and provider follow-up deferral).
+/// (provider follow-up deferral).
 @MainActor
 package protocol AgentRunTerminalObservationDelegate: AnyObject {
-    var canFlushQuietToolObservations: Bool { get }
-    func flushQuietToolObservations() async -> Bool
-    func quietToolObservationsAreComplete() -> Bool
     func deferQueuedFollowUp(_ revision: AgentRunTerminalCommitRevision) -> Bool
 }
 
 package extension AgentRunTerminalObservationDelegate {
-    var canFlushQuietToolObservations: Bool {
-        false
-    }
-
-    func flushQuietToolObservations() async -> Bool {
-        false
-    }
-
-    func quietToolObservationsAreComplete() -> Bool {
-        true
-    }
-
     func deferQueuedFollowUp(_: AgentRunTerminalCommitRevision) -> Bool {
         false
     }
@@ -54,12 +39,6 @@ package protocol AgentRunTerminalSessionBinding: AnyObject {
     var assistantDeltaFlushGeneration: UInt64 { get }
     var latestFailureText: String? { get }
 
-    func sealQuietCheckIn(
-        owner: AgentRunOwnership,
-        terminalState: AgentSessionRunState,
-        normal: Bool,
-        hasSuccessor: Bool
-    )
     func flushPendingAssistantDelta()
     func finalizeStreamingItems()
     func finalizePendingToolCalls(_ terminalState: AgentSessionRunState)
@@ -107,13 +86,6 @@ package extension AgentRunTerminalSessionBinding {
     func discardStaleFollowUp() {
         if !preservesStaleQueuedInput { _ = removeFirstQueuedFollowUp() }
     }
-
-    func sealQuietCheckIn(
-        owner _: AgentRunOwnership,
-        terminalState _: AgentSessionRunState,
-        normal _: Bool,
-        hasSuccessor _: Bool
-    ) {}
 
     func notifyAgentTurnFailed(_: String?) {}
 

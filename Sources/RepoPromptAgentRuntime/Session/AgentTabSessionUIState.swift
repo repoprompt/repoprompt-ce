@@ -20,15 +20,7 @@ package struct AgentTabSessionUIState {
     package var workingTranscriptProjection: AgentTranscriptProjection = .empty
     package var transcriptProjection: AgentTranscriptProjection = .empty
     package var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
-    package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
-        didSet {
-            quietTranscriptDisplayCacheStorage = nil
-            quietTranscriptArchiveDisplayCacheStorage = nil
-        }
-    }
-
-    package var quietTranscriptDisplayCacheStorage: Any?
-    package var quietTranscriptArchiveDisplayCacheStorage: Any?
+    package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty
     package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
     package var transcriptCanonicalVisibleRowCount: Int = 0
     package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero

@@ -244,7 +244,6 @@ final class ClaudeIntegratedAgentModeRunner {
             Task { await lease.cancelAndCleanup() }
             return
         }
-        let qualifiesQuietProvider = session.selectedAgent == .claudeCode
         let ownership = session.beginRunAttempt(source: "claudeNative")
         startOutcome?.recordNewAttempt(ownership)
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak session] terminalState in
@@ -543,7 +542,6 @@ final class ClaudeIntegratedAgentModeRunner {
                         terminalState: terminalState,
                         errorText: outcome.kind == .failed ? nativeFailureMetadata?.errorText : nil,
                         notifyTurnComplete: outcome.kind == .completed && providerControlCommand?.claudeWakeCompaction == nil,
-                        classifiesQuietCheckIn: qualifiesQuietProvider && outcome.kind == .completed && providerControlCommand == nil && selfCompactDispatchID == nil,
                         shouldShutdownSession: outcome.kind == .failed
                             && (nativeFailureMetadata?.shouldShutdownSession == true || listener.runtimeFailure != nil),
                         sizeFailure: outcome.kind == .failed ? claudeSizeFailure : nil,
@@ -585,7 +583,7 @@ final class ClaudeIntegratedAgentModeRunner {
     }
 
     #if DEBUG
-        func testConsumeAndFinalizeQuietEvents(
+        func testConsumeAndFinalizeEvents(
             _ events: AsyncStream<NativeAgentRuntimeEvent>,
             session: AgentTabSession,
             runID: UUID,
@@ -599,15 +597,8 @@ final class ClaudeIntegratedAgentModeRunner {
                 attachmentReservationID: nil,
                 terminalState: .completed,
                 errorText: nil,
-                notifyTurnComplete: true,
-                classifiesQuietCheckIn: true
+                notifyTurnComplete: true
             )
-        }
-
-        @discardableResult
-        func testConsumeQuietEvents(_ events: [NativeAgentRuntimeEvent], session: AgentTabSession, runID: UUID, owner: AgentRunOwnership) async -> Bool {
-            if case .completed = await testConsumeTurnStatus(events, session: session, runID: runID, owner: owner) { return true }
-            return false
         }
 
         func testConsumeTurnStatus(_ events: [NativeAgentRuntimeEvent], session: AgentTabSession, runID: UUID, owner: AgentRunOwnership) async -> NativeAgentRuntimeTurnStatus {
@@ -1075,7 +1066,6 @@ final class ClaudeIntegratedAgentModeRunner {
         terminalState: AgentSessionRunState,
         errorText: String?,
         notifyTurnComplete: Bool,
-        classifiesQuietCheckIn: Bool = false,
         shouldShutdownSession: Bool = false,
         sizeFailure: ClaudeTurnSizeFailure? = nil,
         overflowInput: ClaudeAgentModeCoordinator.OverflowInputEvidence? = nil,
@@ -1130,7 +1120,6 @@ final class ClaudeIntegratedAgentModeRunner {
             finalizeNonCodexUsage: true,
             supportsFollowUp: true,
             notifyTurnComplete: notifyTurnComplete,
-            classifiesQuietCheckIn: classifiesQuietCheckIn,
             terminalAnchor: session.terminalAnchor(for: ownership),
             prepareProviderState: { [claudeCoordinator] in
                 if let hold { session.oversight.claudeContextAutoWakeHold = hold }

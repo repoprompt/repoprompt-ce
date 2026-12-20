@@ -42,27 +42,4 @@ extension AgentTabSession {
         get { codexControllerPermissionProfileStorage?.base as? AgentProviderPermissionProfile }
         set { codexControllerPermissionProfileStorage = newValue.map(AnyHashable.init) }
     }
-
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache? {
-        get { uiState.quietTranscriptDisplayCache }
-        set { uiState.quietTranscriptDisplayCache = newValue }
-    }
-
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive? {
-        get { uiState.quietTranscriptArchiveDisplayCache }
-        set { uiState.quietTranscriptArchiveDisplayCache = newValue }
-    }
-}
-
-@MainActor
-extension AgentTabSessionUIState {
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache? {
-        get { quietTranscriptDisplayCacheStorage as? AgentQuietTranscriptDisplayCache }
-        set { quietTranscriptDisplayCacheStorage = newValue }
-    }
-
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive? {
-        get { quietTranscriptArchiveDisplayCacheStorage as? AgentQuietTranscriptDisplayCache.Archive }
-        set { quietTranscriptArchiveDisplayCacheStorage = newValue }
-    }
 }

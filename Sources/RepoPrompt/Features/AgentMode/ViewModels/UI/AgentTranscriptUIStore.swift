@@ -12,7 +12,6 @@ struct AgentTranscriptUISnapshot: Equatable {
     var renderEntries: AgentTranscriptRenderEntries?
     var isHydrated: Bool
     var presentationRevision: Int
-    var displayMaskRevision: UInt64 = 0
     var followBindingState: AgentModeViewModel.ActiveTranscriptFollowBindingState
     var activeSessionLoadInProgressTabID: UUID?
     var activeBashLiveExecutionByItemID: [UUID: AgentModeViewModel.BashLiveExecutionState]
@@ -63,7 +62,6 @@ struct AgentTranscriptUISnapshot: Equatable {
     static func == (lhs: AgentTranscriptUISnapshot, rhs: AgentTranscriptUISnapshot) -> Bool {
         lhs.currentTabID == rhs.currentTabID
             && lhs.presentationRevision == rhs.presentationRevision
-            && lhs.displayMaskRevision == rhs.displayMaskRevision
             && lhs.presentation.tabID == rhs.presentation.tabID
             && lhs.isHydrated == rhs.isHydrated
             && lhs.followBindingState == rhs.followBindingState
@@ -182,7 +180,14 @@ final class AgentTranscriptUIStore: ObservableObject {
         }
         var snapshot = snapshot
         if snapshot.renderEntries == nil {
-            snapshot.renderEntries = .init(blocks: snapshot.presentation.visibleBlocks)
+            let previousRenderEntries = self.snapshot.presentation.tabID == snapshot.presentation.tabID
+                ? self.snapshot.renderEntries
+                : nil
+            snapshot.renderEntries = .init(
+                blocks: snapshot.presentation.visibleBlocks,
+                recentAssistantItemIDs: snapshot.presentation.metadata.recentAssistantItemIDs,
+                reusing: previousRenderEntries
+            )
         }
         #if DEBUG
             perfRecorder.recordStoreUpdate(

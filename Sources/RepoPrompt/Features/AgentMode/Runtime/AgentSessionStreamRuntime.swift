@@ -283,7 +283,6 @@ final class AgentSessionStreamRuntime {
               session.activeRunAttemptID == runAttemptID,
               let owner = session.activeRunOwnership,
               session.isCurrentRunAttemptForCurrentBinding(owner) else { return }
-        session.noteAcceptedStream(result, owner: owner)
         var shouldUpdateBindings = false
         @MainActor func consumedProviderToolEvent(_ toolName: String) -> Bool {
             flushPendingAssistantDelta(session)
@@ -316,7 +315,9 @@ final class AgentSessionStreamRuntime {
             // very last item if system events (e.g. rate-limit telemetry) were
             // interleaved, which can prematurely finalize the streaming segment.
             // Walk past system items but stop at tool calls, user messages, etc.
-            let attemptStartKey = session.quietLedger.startKey(owner: owner) ?? session.nextSequenceIndex
+            let attemptStartKey = session.activeRunAttemptStartSequenceIndex.flatMap {
+                $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil
+            } ?? session.nextSequenceIndex
             let providerStartKey = session.claudeProviderOutputBoundary.flatMap { $0.attemptID == owner.attemptID ? $0.startSequenceIndex : nil }
             let outputStartKey = max(attemptStartKey, providerStartKey ?? attemptStartKey)
             let tailAssistantIndex: Int? = {
@@ -608,8 +609,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func finalizeStreamingItems(in session: AgentTabSession) {
-        // This owner changes streaming flags only, never membership, keys or completed text.
-        session.mutateItemsBatch(touchActivity: false, preservesQuietRange: true) { items in
+        session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].isStreaming {
                 items[index].isStreaming = false
             }
@@ -749,15 +749,6 @@ final class AgentSessionStreamRuntime {
         }
 
         guard AgentDisplayableText.hasDisplayableBody(delta) else {
-            // Display filtering must not make a malformed token qualify only because it arrived
-            // in separate flushes. Keep the existing canonical rendering and veto the exact owner.
-            if let owner = session.activeRunOwnership,
-               session.isCurrentRunAttemptForCurrentBinding(owner),
-               session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken,
-               !delta.utf8.allSatisfy(AgentQuietCheckInMode.isTokenBoundaryWhitespace)
-            {
-                session.quietLedger.noteOccurrence(owner: owner, reason: .discardedDelta)
-            }
             return false
         }
         var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)
@@ -767,8 +758,7 @@ final class AgentSessionStreamRuntime {
     }
 
     func endActiveAssistantSegment(_ session: AgentTabSession) {
-        // Only streaming flags change here; source identity, text and order remain complete.
-        session.mutateItemsBatch(touchActivity: false, preservesQuietRange: true) { items in
+        session.mutateItemsBatch(touchActivity: false) { items in
             for index in items.indices where items[index].kind == .assistant && items[index].isStreaming {
                 items[index].isStreaming = false
             }

@@ -49,7 +49,7 @@ extension AgentTranscriptProjectionBuilder {
         return true
     }
 
-    static func normalizedFrozenDetailedToolTailLimit(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false) -> Int? {
+    static func normalizedFrozenDetailedToolTailLimit(for turn: AgentTranscriptTurn) -> Int? {
         guard turn.retentionTier == .full,
               turn.isCompleted,
               let rawFrozen = turn.frozenDetailedToolTailLimit
@@ -57,24 +57,23 @@ extension AgentTranscriptProjectionBuilder {
             return nil
         }
         let frozen = max(0, rawFrozen)
-        guard standaloneToolBlockCount(for: turn, excludingQuiet: excludingQuiet) > frozen else { return nil }
-        return groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: frozen, excludingQuiet: excludingQuiet) ? frozen : nil
+        guard standaloneToolBlockCount(for: turn) > frozen else { return nil }
+        return groupedHistoryWouldCollapse(in: turn, detailedToolTailLimit: frozen) ? frozen : nil
     }
 
-    static func detailedToolTailLimits(for transcript: AgentTranscript, excludingQuiet: Bool = false) -> [UUID: Int] {
+    static func detailedToolTailLimits(for transcript: AgentTranscript) -> [UUID: Int] {
         var remainingBudget = globalDetailedToolTailLimit
         var limits: [UUID: Int] = [:]
 
-        for canonicalTurn in transcript.turns.reversed() {
+        for turn in transcript.turns.reversed() {
             if remainingBudget <= 0 {
                 break
             }
-            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
             guard turn.retentionTier == .full else {
                 continue
             }
-            let visibleToolCeiling = normalizedFrozenDetailedToolTailLimit(for: turn, excludingQuiet: excludingQuiet)
-                ?? standaloneToolBlockCount(for: turn, excludingQuiet: excludingQuiet)
+            let visibleToolCeiling = normalizedFrozenDetailedToolTailLimit(for: turn)
+                ?? standaloneToolBlockCount(for: turn)
             let visibleToolCount = min(visibleToolCeiling, remainingBudget)
             if visibleToolCount > 0 {
                 limits[turn.id] = visibleToolCount
@@ -196,13 +195,13 @@ extension AgentTranscriptProjectionBuilder {
         return detailedToolTailBoostToolNames.contains(toolName)
     }
 
-    static func standaloneToolBlockCount(for turn: AgentTranscriptTurn, excludingQuiet: Bool = false) -> Int {
+    static func standaloneToolBlockCount(for turn: AgentTranscriptTurn) -> Int {
         var emittedConclusionActivityIDs = Set<UUID>()
         return turn.responseSpans.reduce(into: 0) { partial, span in
             let kinds = fullSpanLeafBlockKinds(
                 for: span,
                 in: turn,
-                emittedConclusionActivityIDs: &emittedConclusionActivityIDs, excludingQuiet: excludingQuiet
+                emittedConclusionActivityIDs: &emittedConclusionActivityIDs
             )
             // A companion cluster is one visible tool leaf for tail-budget purposes.
             partial += kinds.count(where: { $0 == .standaloneTool || $0 == .activityCluster })
@@ -397,12 +396,10 @@ extension AgentTranscriptProjectionBuilder {
     package static func fullTurnVisibleRowCount(
         for turn: AgentTranscriptTurn,
         detailedToolTailLimit: Int,
-        replyPresentation: Bool = false,
-        excludingQuiet: Bool = false
+        replyPresentation: Bool = false
     ) -> Int {
-        let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(turn) : turn
         var count = turn.request == nil ? 0 : 1
-        let info = replyPresentation ? replyPresentationInfo(in: turn, excludingQuiet: excludingQuiet, detailedToolTailLimit: detailedToolTailLimit) : nil
+        let info = replyPresentation ? replyPresentationInfo(in: turn, detailedToolTailLimit: detailedToolTailLimit) : nil
         let replies = info?.ids ?? [:]
         var emittedConclusionActivityIDs = Set<UUID>()
         for span in turn.responseSpans {
@@ -411,7 +408,6 @@ extension AgentTranscriptProjectionBuilder {
                 for: span,
                 in: turn,
                 emittedConclusionActivityIDs: &emittedConclusionActivityIDs,
-                excludingQuiet: excludingQuiet,
                 replyIDs: replyIDs,
                 replyBuckets: info?.buckets ?? [:],
                 toolSlots: info?.toolSlots ?? [:],
@@ -469,15 +465,14 @@ extension AgentTranscriptProjectionBuilder {
     package static func fullSpanLeafBlockKinds(
         for span: AgentTranscriptProviderResponseSpan,
         in turn: AgentTranscriptTurn,
-        emittedConclusionActivityIDs: inout Set<UUID>,
-        excludingQuiet: Bool = false
+        emittedConclusionActivityIDs: inout Set<UUID>
     ) -> [AgentTranscriptRenderBlockKind] {
         let orderedActivities = activitiesInRenderOrder(span.activities)
         var kinds: [AgentTranscriptRenderBlockKind] = []
         var leafIsCompanion: [Bool] = []
         var currentToolExecutionID: String?
         var emittedToolExecutionKeys = Set<String>()
-        visitProjectionActivities(orderedActivities, in: turn, excludingQuiet: excludingQuiet) { activity, classification in
+        visitProjectionActivities(orderedActivities, in: turn) { activity, classification in
             switch classification {
             case .conclusion:
                 currentToolExecutionID = nil
@@ -514,7 +509,6 @@ extension AgentTranscriptProjectionBuilder {
         for span: AgentTranscriptProviderResponseSpan,
         in turn: AgentTranscriptTurn,
         emittedConclusionActivityIDs: inout Set<UUID>,
-        excludingQuiet: Bool = false,
         replyIDs: Set<UUID> = [],
         replyBuckets: [UUID: Int] = [:],
         toolSlots: [UUID: Int] = [:],
@@ -539,7 +533,7 @@ extension AgentTranscriptProjectionBuilder {
             currentToolIsCompanion = false
         }
 
-        visitProjectionActivities(orderedActivities, in: turn, excludingQuiet: excludingQuiet) { activity, classification in
+        visitProjectionActivities(orderedActivities, in: turn) { activity, classification in
             switch classification {
             case .conclusion:
                 flushStandaloneToolDescriptor()

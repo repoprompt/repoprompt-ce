@@ -789,7 +789,6 @@ final class ACPIntegratedAgentModeRunner {
         // its write receipt before requeueing: a written prompt with a lost response must never be replayed.
         let oversightDispatch = AgentSessionLinkPromptDispatchID.acpActiveSteering(batchID: batchID)
         var monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?
-        defer { withExtendedLifetime(monitoring?.quietMarkerProducerLifetime) {} }
         var inputProof: AgentSessionLinkProviderInputRelease.Proof?
         if !carry.exactNote {
             let decorated = hooks.providerInput.decoratedAgentMessage(
@@ -867,9 +866,6 @@ final class ACPIntegratedAgentModeRunner {
                 abandonBeforeWrite()
                 await abandonReplacementIfNeeded()
                 return false
-            }
-            if let owner = session.activeRunOwnership, session.quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
-                session.quietLedger.noteOccurrence(owner: owner, reason: .repeatedInput)
             }
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             let released = inputProof.map { hooks.providerInput.handoffAgentSessionLinkProviderInput(session, oversightDispatch, monitoring?.claim, $0) }

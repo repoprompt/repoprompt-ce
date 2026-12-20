@@ -628,7 +628,6 @@ extension AgentModeViewModel {
             streamRuntime.flushPendingAssistantDelta(session)
         }
         linkExecutionRuntime.agentSelfCompactCancelForAcceptedLocalInput(session)
-        session.noteAcceptedTaskInput()
         userItem.sequenceIndex = session.nextSequenceIndex
         let acceptedSwitchPreparation = providerSwitchPreparation?.accepting(userItem.id, session: session)
         let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
@@ -1128,7 +1127,6 @@ extension AgentModeViewModel {
         composerOrigin: AgentUserInputOrigin? = nil
     ) {
         guard case let .setObjective(objective) = action else { return }
-        session.noteAcceptedTaskInput()
         let userItem = AgentChatItem.user(
             objective,
             sequenceIndex: session.nextSequenceIndex,

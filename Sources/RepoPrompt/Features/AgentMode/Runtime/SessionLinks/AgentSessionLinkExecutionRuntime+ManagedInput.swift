@@ -141,7 +141,6 @@ extension AgentSessionLinkExecutionRuntime {
         )
         if session.runState != .waitingForUser { owner.stream.flushPendingAssistantDelta(session) }
         cancelSelfCompactForAcceptedInput(session)
-        session.noteAcceptedTaskInput()
         let row = AgentChatItem.user(
             displayText, sequenceIndex: session.nextSequenceIndex, workflow: workflow,
             crossSessionAttribution: turn.attribution, externalInputMetadata: turn.externalInputMetadata,
@@ -484,7 +483,7 @@ extension AgentSessionLinkExecutionRuntime {
                 return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
                     && ownsInstructionWait(command: command, waitID: waitID)
                     && (
-                        ownership.map { session.isCurrentRunAttemptForCurrentBinding($0) && session.quietLedger.isOpen(owner: $0) }
+                        ownership.map { session.isCurrentRunAttemptForCurrentBinding($0) }
                             ?? (session.activeRunOwnership == nil)
                     )
                     && session.instructionContinuation != nil && session.instructionWaitID == waitID

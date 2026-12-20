@@ -117,7 +117,6 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
     /// Typed recovery record for a `.system` notice row. Same retention rationale as the
     /// fields above: the summary extraction reads it before the activity is trimmed.
     public var recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic?
-    public var quietCheckInWakeID: UUID?
 
     public init(
         id: UUID,
@@ -141,8 +140,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         crossSessionAttribution: AgentCrossSessionAttribution? = nil,
         externalInputMetadata: AgentExternalInputMetadata? = nil,
         laneUpdateDisplayAttribution: AgentLaneUpdateDisplayAttribution? = nil,
-        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil,
-        quietCheckInWakeID: UUID? = nil
+        recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -166,7 +164,6 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         self.externalInputMetadata = externalInputMetadata
         self.laneUpdateDisplayAttribution = laneUpdateDisplayAttribution?.validated
         self.recoveryDiagnostic = recoveryDiagnostic
-        self.quietCheckInWakeID = quietCheckInWakeID
     }
 
     public init(from item: AgentChatItem, toolExecution: AgentTranscriptToolExecution? = nil, role: AgentTranscriptActivityRole? = nil, sealsAssistantBoundary: Bool = false) {
@@ -192,7 +189,6 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         externalInputMetadata = item.externalInputMetadata
         laneUpdateDisplayAttribution = item.laneUpdateDisplayAttribution?.validated
         recoveryDiagnostic = item.recoveryDiagnostic
-        quietCheckInWakeID = item.quietCheckInWakeID
         // The activity is the authoritative carrier once inside a turn: re-key the record
         // to this activity so sequence rewrites at append time cannot desync it.
         recoveryDiagnostic?.align(to: id, timestamp: timestamp, sequenceIndex: sequenceIndex)
@@ -224,8 +220,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
             // Synthesized decoding cannot reject a malformed nested value without failing the whole
             // activity, so the drop happens here instead.
             laneUpdateDisplayAttribution: laneUpdateDisplayAttribution?.validated,
-            recoveryDiagnostic: recoveryDiagnostic,
-            quietCheckInWakeID: quietCheckInWakeID
+            recoveryDiagnostic: recoveryDiagnostic
         )
     }
 
@@ -233,7 +228,7 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         case id, timestamp, sequenceIndex, role, itemKind, text, attachments, taggedFileAttachments
         case workflow, codexGoalMode, isLocalControlPlaneEcho, isStreaming, toolExecution, reasoning
         case isSubstantiveAssistant, sealsAssistantBoundary, userInputOrigin, delegationDecisionBatch, crossSessionAttribution, externalInputMetadata
-        case laneUpdateDisplayAttribution, recoveryDiagnostic, quietCheckInWakeID
+        case laneUpdateDisplayAttribution, recoveryDiagnostic
     }
 
     public init(from decoder: Decoder) throws {
@@ -260,7 +255,6 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         externalInputMetadata = AgentExternalInputMetadata.decode(from: c, forKey: .externalInputMetadata)
         laneUpdateDisplayAttribution = try c.decodeIfPresent(AgentLaneUpdateDisplayAttribution.self, forKey: .laneUpdateDisplayAttribution)?.validated
         recoveryDiagnostic = try c.decodeIfPresent(AgentTranscriptRecoveryDiagnostic.self, forKey: .recoveryDiagnostic)
-        quietCheckInWakeID = try? c.decodeIfPresent(UUID.self, forKey: .quietCheckInWakeID)
     }
 
     package static func defaultRole(for item: AgentChatItem) -> AgentTranscriptActivityRole {
@@ -604,47 +598,6 @@ package struct AgentTranscriptFullRenderGroupedHistoryCache: Equatable {
     }
 }
 
-/// Local-only formatter inputs. Reuse the existing bounded summaries, never retained source arrays.
-public struct AgentTranscriptQuietLocalTurn: Codable, Sendable, Equatable {
-    public var summary: AgentTranscriptTurnSummary?
-    public var conclusionActivityID: UUID?
-    public var completedAt: Date?
-
-    public init(
-        summary: AgentTranscriptTurnSummary? = nil,
-        conclusionActivityID: UUID? = nil,
-        completedAt: Date? = nil
-    ) {
-        self.summary = summary
-        self.conclusionActivityID = conclusionActivityID
-        self.completedAt = completedAt
-    }
-}
-
-public struct AgentTranscriptQuietLocalSpan: Codable, Sendable, Equatable {
-    public var collapsedSummary: AgentTranscriptGroupedHistorySummary?
-
-    public init(collapsedSummary: AgentTranscriptGroupedHistorySummary?) {
-        self.collapsedSummary = collapsedSummary
-    }
-
-    private enum CodingKeys: String, CodingKey { case collapsedSummary }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        // An explicit null is a valid empty local span; a missing field is not proof.
-        guard container.contains(.collapsedSummary) else {
-            throw DecodingError.keyNotFound(CodingKeys.collapsedSummary, .init(codingPath: decoder.codingPath, debugDescription: "Missing local summary"))
-        }
-        collapsedSummary = try container.decodeIfPresent(AgentTranscriptGroupedHistorySummary.self, forKey: .collapsedSummary)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(collapsedSummary, forKey: .collapsedSummary)
-    }
-}
-
 public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendable, Equatable {
     public let id: UUID
     public var providerTurnID: String?
@@ -663,7 +616,6 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
     package var activityRevision = UUID()
     /// Durable for compacted turns; rebuildable cache for full turns.
     public var collapsedSummary: AgentTranscriptGroupedHistorySummary?
-    public var quietLocal: AgentTranscriptQuietLocalSpan?
     /// Transient in-memory cache for completed full-turn grouped-history rendering.
     package var fullRenderGroupedHistoryCache: AgentTranscriptFullRenderGroupedHistoryCache?
 
@@ -687,7 +639,6 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         self.completedAt = completedAt
         self.activities = activities
         self.collapsedSummary = collapsedSummary
-        quietLocal = nil
         fullRenderGroupedHistoryCache = nil
     }
 
@@ -701,7 +652,6 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         case completedAt
         case activities
         case collapsedSummary
-        case quietLocal
     }
 
     public init(from decoder: Decoder) throws {
@@ -715,7 +665,6 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         completedAt = try container.decodeIfPresent(Date.self, forKey: .completedAt)
         activities = try container.decodeIfPresent([AgentTranscriptActivity].self, forKey: .activities) ?? []
         collapsedSummary = try container.decodeIfPresent(AgentTranscriptGroupedHistorySummary.self, forKey: .collapsedSummary)
-        quietLocal = try? container.decodeIfPresent(AgentTranscriptQuietLocalSpan.self, forKey: .quietLocal)
         fullRenderGroupedHistoryCache = nil
     }
 
@@ -730,7 +679,6 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
         try container.encodeIfPresent(completedAt, forKey: .completedAt)
         try container.encode(activities, forKey: .activities)
         try container.encodeIfPresent(collapsedSummary, forKey: .collapsedSummary)
-        try container.encodeIfPresent(quietLocal, forKey: .quietLocal)
     }
 
     public static func == (lhs: AgentTranscriptProviderResponseSpan, rhs: AgentTranscriptProviderResponseSpan) -> Bool {
@@ -743,7 +691,6 @@ public struct AgentTranscriptProviderResponseSpan: Codable, Identifiable, Sendab
             && lhs.completedAt == rhs.completedAt
             && lhs.activities == rhs.activities
             && lhs.collapsedSummary == rhs.collapsedSummary
-            && lhs.quietLocal == rhs.quietLocal
     }
 
     public var hasStoredActivities: Bool {
@@ -759,7 +706,6 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
     public var retentionTier: AgentTranscriptRetentionTier
     /// Durable for non-full turns; rebuildable cache for full turns.
     public var summary: AgentTranscriptTurnSummary?
-    public var quietLocal: AgentTranscriptQuietLocalTurn?
     public var terminalState: AgentSessionRunState?
     public var startedAt: Date
     public var lastActivityAt: Date?
@@ -787,7 +733,6 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         self.conclusionActivityID = conclusionActivityID
         self.retentionTier = retentionTier
         self.summary = summary
-        quietLocal = nil
         self.terminalState = terminalState
         self.startedAt = startedAt
         self.lastActivityAt = lastActivityAt
@@ -802,7 +747,6 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         case conclusionActivityID
         case retentionTier
         case summary
-        case quietLocal
         case terminalState
         case startedAt
         case lastActivityAt
@@ -818,7 +762,6 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         conclusionActivityID = try container.decodeIfPresent(UUID.self, forKey: .conclusionActivityID)
         retentionTier = try container.decode(AgentTranscriptRetentionTier.self, forKey: .retentionTier)
         summary = try container.decodeIfPresent(AgentTranscriptTurnSummary.self, forKey: .summary)
-        quietLocal = try? container.decodeIfPresent(AgentTranscriptQuietLocalTurn.self, forKey: .quietLocal)
         terminalState = try container.decodeIfPresent(AgentSessionRunState.self, forKey: .terminalState)
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         lastActivityAt = try container.decodeIfPresent(Date.self, forKey: .lastActivityAt)
@@ -834,7 +777,6 @@ public struct AgentTranscriptTurn: Codable, Identifiable, Sendable, Equatable {
         try container.encodeIfPresent(conclusionActivityID, forKey: .conclusionActivityID)
         try container.encode(retentionTier, forKey: .retentionTier)
         try container.encodeIfPresent(summary, forKey: .summary)
-        try container.encodeIfPresent(quietLocal, forKey: .quietLocal)
         try container.encodeIfPresent(terminalState, forKey: .terminalState)
         try container.encode(startedAt, forKey: .startedAt)
         try container.encodeIfPresent(lastActivityAt, forKey: .lastActivityAt)
@@ -1268,56 +1210,7 @@ public struct AgentTranscriptCollapsedHistoryRange: Sendable, Equatable {
     }
 }
 
-/// Lossless summary inputs omitted from rendered sections, not source rows or an ID index.
-/// All content is generated with the existing materialized block and dies with that value.
-package struct AgentTranscriptDisplaySummaryInput: Equatable {
-    package struct Row: Equatable {
-        package let id: UUID
-        package let kind: AgentChatItemKind
-        package let hasAssistantBody: Bool
-        package let narration: String?
-
-        package init(
-            id: UUID,
-            kind: AgentChatItemKind,
-            hasAssistantBody: Bool,
-            narration: String?
-        ) {
-            self.id = id
-            self.kind = kind
-            self.hasAssistantBody = hasAssistantBody
-            self.narration = narration
-        }
-    }
-
-    package let blockID: String
-    package let kind: AgentTranscriptRenderBlockKind
-    package let primaryAnchor: AgentTranscriptAnchor?
-    package let anchorActivityID: UUID?
-    package let activityIDs: [UUID]
-
-    package init(
-        blockID: String,
-        kind: AgentTranscriptRenderBlockKind,
-        primaryAnchor: AgentTranscriptAnchor?,
-        anchorActivityID: UUID?,
-        activityIDs: [UUID],
-        rows: [Row]
-    ) {
-        self.blockID = blockID
-        self.kind = kind
-        self.primaryAnchor = primaryAnchor
-        self.anchorActivityID = anchorActivityID
-        self.activityIDs = activityIDs
-        self.rows = rows
-    }
-
-    package let rows: [Row]
-}
-
 public struct AgentTranscriptRenderBlock: Identifiable, Sendable, Equatable {
-    /// No raw rows/payloads. Full groups reuse sections and only retain a summary-only prefix.
-    package var displaySummaryInputs: [AgentTranscriptDisplaySummaryInput] = []
     public let id: String
     public let kind: AgentTranscriptRenderBlockKind
     public let turnID: UUID

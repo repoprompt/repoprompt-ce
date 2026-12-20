@@ -152,7 +152,6 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                 _ = try await harness.composition.startRun(tabID: tabID, session: session, origin: harness.startCommand(for: session), initialUserMessage: "turn \(turn)", initialMessageForRun: "turn \(turn)", attachments: [])
                 let owner = try XCTUnwrap(session.activeRunOwnership, "\(agent) turn \(turn)")
                 XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(owner))
-                XCTAssertTrue(session.quietLedger.isOpen(owner: owner))
                 if agent == .claudeCode {
                     try await AsyncTestWait.waitUntil("Claude sends through the real runner") { await claude.sentCount == turn }
                     XCTAssertEqual(session.providerSessionID, "monitor-native-session")
@@ -188,7 +187,6 @@ final class AgentRunServiceWaitingOwnershipTests: XCTestCase {
                         XCTAssertEqual(host.agentSessionLinkManagedSteerRoute(for: session), .waitingInstruction)
                     }
                     XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(owner))
-                    XCTAssertTrue(session.quietLedger.isOpen(owner: owner))
                     let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(host, tabID: tabID)
                     let sink = AgentSessionLinkManagedSteerSink()
                     let metadata = AgentExternalInputMetadata(origin: .externalClient, context: "<reference>")

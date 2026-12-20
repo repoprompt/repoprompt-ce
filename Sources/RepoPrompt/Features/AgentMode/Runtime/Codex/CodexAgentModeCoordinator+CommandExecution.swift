@@ -902,11 +902,6 @@ extension CodexAgentModeCoordinator {
         }
 
         @_spi(TestSupport)
-        public func test_settleQuietIdleRecovery(session: AgentTabSession, snapshot: CodexNativeSessionController.ThreadSnapshot) async {
-            _ = await settleCodexIdleRecovery(session: session, snapshot: snapshot)
-        }
-
-        @_spi(TestSupport)
         public func test_attemptCodexStallRecovery(
             session: AgentTabSession
         ) async -> Bool {

@@ -213,14 +213,14 @@ enum CommandCenterConversationRows {
     /// Saved values are presentation only: no runtime normalization or persistence repair.
     static func buildSaved(_ session: AgentSession, limit: Int) -> (rows: [AgentChatItem], hasEarlier: Bool) {
         if let transcript = session.transcript {
-            return build(transcript: transcript, working: session.workingSourceItems(), hiddenIDs: [], limit: limit)
+            return build(transcript: transcript, working: session.workingSourceItems(), limit: limit)
         }
         let limit = max(1, min(limit, 5000))
         return (session.items.suffix(limit).map { $0.toItem() }, session.items.count > limit)
     }
 
     static func build(
-        transcript: AgentTranscript, working: [AgentChatItem], hiddenIDs: Set<UUID>, limit requested: Int
+        transcript: AgentTranscript, working: [AgentChatItem], limit requested: Int
     ) -> (rows: [AgentChatItem], hasEarlier: Bool) {
         let limit = max(1, min(requested, 5000))
         let turns = transcript.turns.suffix(limit)
@@ -229,7 +229,7 @@ enum CommandCenterConversationRows {
         let retained = turns.filter { $0.retentionTier != .full }.flatMap {
             AgentTranscriptProjectionBuilder.rows(for: $0, archived: $0.retentionTier == .archived)
         }.filter { !liveIDs.contains($0.id) }
-        let visible = (retained + live).filter { !hiddenIDs.contains($0.id) }
+        let visible = retained + live
         return (Array(visible.suffix(limit)), transcript.turns.count > turns.count || working.count > live.count || visible.count > limit)
     }
 }

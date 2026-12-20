@@ -180,18 +180,20 @@ final class CommandCenterConversationTests: XCTestCase {
         transcript.turns[0].retentionTier = .summary
         let canonical = transcript
         let live = AgentChatItem.assistant("live response", sequenceIndex: 10)
-        let projected = CommandCenterConversationRows.build(transcript: transcript, working: [live], hiddenIDs: [], limit: 500)
+        let projected = CommandCenterConversationRows.build(transcript: transcript, working: [live], limit: 500)
         XCTAssertTrue(projected.rows.contains { $0.id == old.id })
         XCTAssertEqual(projected.rows.last?.text, "live response")
         var replaced = live
         replaced.text = "streamed update"
-        let updated = CommandCenterConversationRows.build(transcript: transcript, working: [replaced], hiddenIDs: [], limit: 1)
+        let updated = CommandCenterConversationRows.build(transcript: transcript, working: [replaced], limit: 1)
         XCTAssertEqual(updated.rows.map(\.text), ["streamed update"])
         XCTAssertTrue(updated.hasEarlier)
-        let removed = CommandCenterConversationRows.build(transcript: transcript, working: [], hiddenIDs: [], limit: 500)
+        let removed = CommandCenterConversationRows.build(transcript: transcript, working: [], limit: 500)
         XCTAssertFalse(removed.rows.contains { $0.id == live.id })
-        let hidden = CommandCenterConversationRows.build(transcript: transcript, working: [live], hiddenIDs: [live.id], limit: 500)
-        XCTAssertFalse(hidden.rows.contains { $0.id == live.id })
+        var overlapping = old
+        overlapping.text = "amended request"
+        let updatedHistory = CommandCenterConversationRows.build(transcript: transcript, working: [overlapping, live], limit: 500)
+        XCTAssertEqual(updatedHistory.rows.filter { $0.id == old.id }.map(\.text), ["amended request"])
         XCTAssertEqual(transcript, canonical)
     }
 

@@ -10,7 +10,6 @@ enum MCPIndependentHostCapabilities {
         case applyEdits = "apply_edits"
         case askUser = "ask_user"
         case agentSelf = "self_compact"
-        case selfNoop = "self_noop"
         case selfConfigureWake = "self_configure_wake"
         case setStatus = "set_status"
         case agentSessionLink = "agent_session_link"

@@ -207,7 +207,7 @@ package actor DomainAgentSessionLinkAuthority {
     private struct TargetRecord {
         var endpoint: DomainAgentSessionLinkEndpointIdentity
         var snapshot: DomainAgentSessionObservationSnapshot
-        var runFacts: AgentRunQuietFacts?
+        var supplementalNeedsUser: Bool?
         var changeSequence: UInt64
         /// Only publications strictly newer than this mark are accepted.
         var sourcePublicationHighWater: UInt64
@@ -463,7 +463,7 @@ package actor DomainAgentSessionLinkAuthority {
         reservation: DomainAgentSessionLinkPendingReservation,
         initialSnapshot: DomainAgentSessionObservationSnapshot,
         sourcePublicationSequence: UInt64,
-        runFacts: AgentRunQuietFacts? = nil
+        supplementalNeedsUser: Bool? = nil
     ) -> DomainAgentSessionLinkActivationDisposition {
         guard !isDraining, !isShutDown else {
             pendingReservations.removeValue(forKey: reservation.linkID)
@@ -534,7 +534,7 @@ package actor DomainAgentSessionLinkAuthority {
             targets[reservation.target.sessionID] = TargetRecord(
                 endpoint: reservation.target,
                 snapshot: canonicalSnapshot(initialSnapshot, previous: nil),
-                runFacts: runFacts,
+                supplementalNeedsUser: supplementalNeedsUser,
                 changeSequence: sequence,
                 // Seeded only from the chain that is actually installing.
                 sourcePublicationHighWater: sourcePublicationSequence,
@@ -1253,7 +1253,7 @@ package actor DomainAgentSessionLinkAuthority {
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         snapshot: DomainAgentSessionObservationSnapshot,
         sourcePublicationSequence: UInt64,
-        runFacts: AgentRunQuietFacts? = nil
+        supplementalNeedsUser: Bool? = nil
     ) -> DomainAgentSessionLinkTargetChangeDisposition {
         guard !isShutDown else { return .shuttingDown }
         guard var record = targets[endpoint.sessionID] else { return .unknownTarget }
@@ -1264,11 +1264,10 @@ package actor DomainAgentSessionLinkAuthority {
             return .stale(currentSourcePublicationSequence: record.sourcePublicationHighWater)
         }
         record.sourcePublicationHighWater = sourcePublicationSequence
-        // Nil is an accepted producer value too. Update it before public equality can return.
-        record.runFacts = runFacts
+        record.supplementalNeedsUser = supplementalNeedsUser
         let canonical = canonicalSnapshot(snapshot, previous: record.snapshot)
         let publishedStateChanged = !canonical.hasSamePublishedState(as: record.snapshot)
-        // Accept private availability as well as run facts/high-water without creating public debt.
+        // Accept private availability and wait evidence without creating a public change.
         record.snapshot = canonical
         guard publishedStateChanged else {
             targets[endpoint.sessionID] = record
@@ -1323,7 +1322,7 @@ package actor DomainAgentSessionLinkAuthority {
         guard let record = targets[endpoint.sessionID], record.endpoint == endpoint else { return nil }
         return DomainAgentSessionLinkObservationEnvelope(
             endpoint: record.endpoint, sourcePublicationSequence: record.sourcePublicationHighWater,
-            snapshot: record.snapshot, runFacts: record.runFacts
+            snapshot: record.snapshot, supplementalNeedsUser: record.supplementalNeedsUser
         )
     }
 

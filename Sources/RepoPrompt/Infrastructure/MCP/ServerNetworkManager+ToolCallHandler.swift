@@ -419,7 +419,6 @@ extension ServerNetworkManager {
                 toolName == MCPWindowToolName.agentSessionLink
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
-                    || toolName == MCPWindowToolName.selfNoop
                     || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)
@@ -530,7 +529,6 @@ extension ServerNetworkManager {
                 toolName == MCPWindowToolName.agentSessionLink
                     || toolName == MCPWindowToolName.becomeOverseer
                     || toolName == MCPWindowToolName.sessionAdmin
-                    || toolName == MCPWindowToolName.selfNoop
                     || toolName == MCPWindowToolName.selfConfigureWake
             )
                 ? await liveSessionLinkGrantSnapshot(connectionID: connectionID, modelOnly: isMemoryOnlyModelCall)

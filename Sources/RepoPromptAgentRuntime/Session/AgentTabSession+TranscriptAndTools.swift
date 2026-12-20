@@ -60,64 +60,14 @@ package extension AgentTabSession {
         case batchDiff
     }
 
-    /// Ordinary edits cannot carry a certificate across changed content or identity.
-    /// Only explicit hydration/route-activation/retention copies bypass this comparison.
-    private func invalidatingQuietCertificate(in item: AgentChatItem, previous: AgentChatItem) -> AgentChatItem {
-        guard item != previous else { return item }
-        var changed = item
-        changed.quietCheckInWakeID = nil
-        if previous.quietCheckInWakeID != nil { invalidateQuietSourceCaches(for: previous.id) }
-        return changed
-    }
-
-    private func invalidateQuietSourceCaches(for sourceID: UUID) {
-        let revision = quietLedger.displayMaskRevision
-        quietLedger.retireSourceIDs([sourceID])
-        quietDisplayMaskDidChange(since: revision)
-        uiState.quietTranscriptDisplayCacheStorage = nil
-        uiState.quietTranscriptArchiveDisplayCacheStorage = nil
-        // The normal turn cache token intentionally omits source payloads. A changed
-        // formerly hidden row can leave conclusion/date/count unchanged, so evict its
-        // exact turn through the existing source-anchor index as well.
-        if let anchor = fullTranscriptProjection.rowAnchorIndex[sourceID] ?? baseTranscriptProjection.rowAnchorIndex[sourceID] {
-            let turnID: UUID = switch anchor {
-            case let .request(id), let .activity(id, _, _), let .conclusion(id, _), let .summary(id), let .groupedHistory(id, _): id
-            }
-            turnProjectionCaches.removeValue(forKey: turnID)
-        }
-    }
-
-    func reconcilingQuietCertificates(in newItems: [AgentChatItem], previousItems: [AgentChatItem]) -> [AgentChatItem] {
-        var previousByID = Dictionary(previousItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let reconciled = newItems.map { item in
-            guard let previous = previousByID.removeValue(forKey: item.id) else {
-                var unstamped = item
-                unstamped.quietCheckInWakeID = nil
-                return unstamped
-            }
-            return invalidatingQuietCertificate(in: item, previous: previous)
-        }
-        // Rekey/replacement can keep the row count and all formatter inputs unchanged.
-        // A removed certified identity still invalidates its old turn's prepared cache.
-        for previous in previousByID.values where previous.quietCheckInWakeID != nil {
-            invalidateQuietSourceCaches(for: previous.id)
-        }
-        return reconciled
-    }
-
     private func commitSourceItems(
         _ newItems: [AgentChatItem],
         dispatch: SourceItemsDispatch,
         payloadUpdate: SourceItemPayloadUpdate = .rebuildFromSource,
         localInputIdentity: LocalInputIdentityDisposition = .invalidate,
-        diagnosticContext: String,
-        preservesQuietRange: Bool = false,
-        preservesQuietCertificates: Bool = false
+        diagnosticContext: String
     ) {
-        if !preservesQuietRange, let owner = activeRunOwnership { quietLedger.invalidateRange(owner: owner) }
-        let previousIDs = liveItemIDs
-        let candidateItems = preservesQuietCertificates ? newItems : reconcilingQuietCertificates(in: newItems, previousItems: items)
-        let repair = repairedSourceItems(candidateItems, diagnosticContext: diagnosticContext)
+        let repair = repairedSourceItems(newItems, diagnosticContext: diagnosticContext)
         let repairedItems = repair.items
         let previousItemsByID: [UUID: AgentChatItem]? = if case .preserveUnchangedRows = payloadUpdate {
             Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -146,9 +96,6 @@ package extension AgentTabSession {
         items = repairedItems
         suppressSourceItemsChanged = false
         rebuildSourceItemDerivedState(payloadUpdate: payloadUpdate)
-        if !preservesQuietRange || !previousIDs.isSubset(of: liveItemIDs) {
-            reconcileQuietSourceIDs(previousLiveIDs: previousIDs)
-        }
         if let previousItemsByID {
             // Unchanged summary rows cannot reconstruct their retained raw result. Re-inspect
             // only changed/new rows, after ID repair and live-ID pruning, before notifying.
@@ -170,7 +117,6 @@ package extension AgentTabSession {
         let repair = AgentSourceItemIDRepair.repairDuplicateIDs(in: candidateItems)
         assert(repair.didRepair == (repair.items != candidateItems))
         if repair.didRepair {
-            if let owner = activeRunOwnership { quietLedger.invalidateRange(owner: owner) }
             AgentSourceItemIDRepair.logDiagnostics(
                 repair.diagnostics,
                 context: "tab_session tab_id=\(tabID.uuidString) \(diagnosticContext)"
@@ -196,7 +142,6 @@ package extension AgentTabSession {
     ) -> Bool {
         let repair = AgentSourceItemIDRepair.repairDuplicateIDs(in: candidateItems)
         guard repair.didRepair else { return false }
-        if let owner = activeRunOwnership { quietLedger.invalidateRange(owner: owner) }
         AgentSourceItemIDRepair.logDiagnostics(
             repair.diagnostics,
             context: "tab_session tab_id=\(tabID.uuidString) \(diagnosticContext)"
@@ -263,11 +208,6 @@ package extension AgentTabSession {
     ) {
         if let previousItem, previousItem.id != updatedItem?.id {
             liveItemIDs.remove(previousItem.id)
-            if fullTranscriptProjection.rowAnchorIndex[previousItem.id] == nil {
-                let maskRevision = quietLedger.displayMaskRevision
-                quietLedger.retireSourceIDs([previousItem.id])
-                quietDisplayMaskDidChange(since: maskRevision)
-            }
             ephemeralToolResultPayloads.setPayload(nil, for: previousItem.id)
         }
         guard let updatedItem else { return }
@@ -296,79 +236,7 @@ package extension AgentTabSession {
         onSourceItemsChanged?(self, mutation)
     }
 
-    /// Commit a caller-certified exact membership batch. This is a proof *mutation* seam,
-    /// not declaration qualification: the terminal owner supplies complete membership and the
-    /// current ownership/observer cut.
-    /// Validate everything before either row stamps or the matching local inputs change.
-    /// The supplied baseline is provisional until the normal rebuild recomputes it from
-    /// complete source. The committed source callback, not @Published's willSet event,
-    /// pairs the complete row batch with the updated baseline and source revision.
-    @discardableResult
-    func stampQuietCheckInMembers(
-        _ members: [(index: Int, id: UUID)], wakeID: UUID,
-        turnID: UUID, baseline: AgentTranscriptQuietLocalTurn, expectedSourceRevision: Int,
-        examinedRows: [AgentChatItem]? = nil,
-        beforeSourceChange: (() -> Bool)? = nil
-    ) -> Bool {
-        guard sourceItemsRevision == expectedSourceRevision, !members.isEmpty,
-              let turnIndex = transcript.turns.indices.last,
-              transcript.turns[turnIndex].id == turnID,
-              transcript.turns[turnIndex].retentionTier == .full,
-              baseline.completedAt != nil else { return false }
-        // Inspect only the current user-anchored source unit: an unprojected new request
-        // must not acquire the previous turn's proof, even with a fresh source revision.
-        let requestIndex = items.lastIndex { $0.kind == .user }
-        guard requestIndex.map({ items[$0].id }) == transcript.turns[turnIndex].request?.id else { return false }
-        guard examinedRows == nil || examinedRows?.count == members.count else { return false }
-        var indices = Set<Int>()
-        for (offset, member) in members.enumerated() {
-            #if DEBUG
-                test_quietMetadataVisitedItems += 1
-            #endif
-            guard items.indices.contains(member.index), member.index > (requestIndex ?? -1), indices.insert(member.index).inserted,
-                  items[member.index].id == member.id, items[member.index].kind != .user,
-                  items[member.index].sequenceIndex > (transcript.turns[turnIndex].request?.sequenceIndex ?? Int.min),
-                  items[member.index].quietCheckInWakeID == nil,
-                  examinedRows == nil || items[member.index] == examinedRows?[offset] else { return false }
-        }
-        /// Main-actor synchronous transaction: callbacks and save preparation see all or none.
-        func applyStamps(to source: inout [AgentChatItem]) {
-            for member in members {
-                #if DEBUG
-                    test_quietMetadataVisitedItems += 1
-                #endif
-                source[member.index].quietCheckInWakeID = wakeID
-            }
-        }
-        guard beforeSourceChange?() != false else { return false }
-        suppressSourceItemsChanged = true
-        // One inout access publishes one complete array, not per-member @Published updates.
-        applyStamps(to: &items)
-        suppressSourceItemsChanged = false
-        transcript.turns[turnIndex].quietLocal = AgentTranscriptQuietLocalTurn(
-            summary: nil, conclusionActivityID: baseline.conclusionActivityID, completedAt: baseline.completedAt
-        )
-        uiState.quietTranscriptDisplayCacheStorage = nil
-        uiState.quietTranscriptArchiveDisplayCacheStorage = nil
-        turnProjectionCaches.removeValue(forKey: turnID)
-        isDirty = true
-        finishIncrementalSourceItemsMutation(.metadataRange(indices.min()! ... indices.max()!))
-        return true
-    }
-
     #if DEBUG
-        /// W0 injects already-qualified exact membership; no production caller can certify a wake.
-        @discardableResult
-        func test_stampQuietMetadata(range: ClosedRange<Int>, expectedIDs: [UUID], wakeID: UUID) -> Bool {
-            guard range.lowerBound >= 0, range.upperBound < items.count,
-                  range.count == expectedIDs.count else { return false }
-            guard let turn = transcript.turns.last, let baseline = turn.quietLocal else { return false }
-            return stampQuietCheckInMembers(
-                zip(range, expectedIDs).map { (index: $0.0, id: $0.1) }, wakeID: wakeID,
-                turnID: turn.id, baseline: baseline, expectedSourceRevision: sourceItemsRevision
-            )
-        }
-
         func testAssertSourceItemDerivedStateIsConsistent() {
             assertSourceItemDerivedStateIsConsistent()
         }
@@ -403,7 +271,6 @@ package extension AgentTabSession {
     func mutateItemsBatch(
         mutation: AgentSourceItemsMutation = .structural,
         touchActivity: Bool = true,
-        preservesQuietRange: Bool = false,
         _ body: (inout [AgentChatItem]) -> Void
     ) -> Bool {
         let previousItems = items
@@ -415,8 +282,7 @@ package extension AgentTabSession {
             dispatch: .notify(mutation),
             payloadUpdate: .preserveUnchangedRows,
             localInputIdentity: .batchDiff,
-            diagnosticContext: "mutateItemsBatch",
-            preservesQuietRange: preservesQuietRange
+            diagnosticContext: "mutateItemsBatch"
         )
         if touchActivity {
             lastActivityAt = Date()
@@ -459,7 +325,6 @@ package extension AgentTabSession {
     ) {
         if reason == .persistedSessionHydration || reason == .routeActivation || reason == .clearedChat || reason == .stressHarnessReset {
             hostMarkerSequenceGeneration &+= 1
-            discardMaterializedQuietSourceProof()
         }
         #if DEBUG
             if AgentTranscriptDebugInstrumentation.isEnabled {
@@ -489,45 +354,13 @@ package extension AgentTabSession {
             dispatch: .silent,
             payloadUpdate: payloadUpdate,
             localInputIdentity: localInputIdentity,
-            diagnosticContext: "setItemsSilently reason=\(reason.rawValue)",
-            preservesQuietRange: reason == .retentionCompaction && retentionPreservesQuietDeclaration(in: items),
-            preservesQuietCertificates: reason == .persistedSessionHydration || reason == .routeActivation || reason == .retentionCompaction
+            diagnosticContext: "setItemsSilently reason=\(reason.rawValue)"
         )
         pendingSourceItemsMutationSummary = nil
         pendingDerivedTranscriptRefreshReason = nil
         derivedTranscriptRefreshGeneration &+= 1
         derivedTranscriptRefreshTask?.cancel()
         derivedTranscriptRefreshTask = nil
-    }
-
-    private func retentionPreservesQuietDeclaration(in replacement: [AgentChatItem]) -> Bool {
-        guard let owner = activeRunOwnership, let start = quietLedger.candidateStartKey(owner: owner) else { return false }
-        let before = quietSourceSuffix(in: items, startKey: start)
-        let after = quietSourceSuffix(in: replacement, startKey: start)
-        guard before.count == after.count else { return false }
-        // Retention can trim older rows while ACP is still awaiting the marker receipt.
-        // A zero-tool wake has no declaration to compact. Its entire suffix must survive intact.
-        if quietLedger.quietMode(owner: owner) == .exactZeroToolToken {
-            return before.elementsEqual(after)
-        }
-        var compactedDeclaration = false
-        let preservesMembership = zip(before, after).allSatisfy { previous, current in
-            if previous == current { return true }
-            // The declaration was proved at ingress. Summary retention must not erase that
-            // proof, but it cannot change the invocation, outcome, or source membership.
-            guard previous.kind == .toolResult, previous.toolName == MCPWindowToolName.selfNoop,
-                  previous.toolIsError != true, previous.toolResultJSON != nil,
-                  let sanitized = AgentToolResultPersistencePolicy.sanitizedToolResult(for: previous),
-                  sanitized.shouldRetainEphemeralRawPayload, sanitized.resultJSON != nil,
-                  sanitized.toolIsError == previous.toolIsError else { return false }
-            var expected = previous
-            expected.text = sanitized.text
-            expected.toolResultJSON = sanitized.resultJSON
-            guard expected == current else { return false }
-            compactedDeclaration = true
-            return true
-        }
-        return preservesMembership && compactedDeclaration
     }
 
     @discardableResult
@@ -545,13 +378,6 @@ package extension AgentTabSession {
             return false
         }
 
-        if let owner = activeRunOwnership, let start = quietLedger.startKey(owner: owner),
-           previousItem.sequenceIndex >= start || compactedItem.sequenceIndex >= start,
-           previousItem.id != compactedItem.id || previousItem.sequenceIndex != compactedItem.sequenceIndex
-           || (previousItem.kind != compactedItem.kind && !(previousItem.kind == .toolCall && compactedItem.kind == .toolResult))
-        {
-            quietLedger.invalidateRange(owner: owner)
-        }
         suppressSourceItemsChanged = true
         items[index] = compactedItem
         suppressSourceItemsChanged = false
@@ -646,7 +472,6 @@ package extension AgentTabSession {
     }
 
     func clearDerivedTranscriptCaches() {
-        let previousAnchors = fullTranscriptProjection.rowAnchorIndex
         transcript = .empty
         baseTranscriptProjection = .empty
         fullTranscriptProjection = .empty
@@ -662,7 +487,6 @@ package extension AgentTabSession {
         transcriptPerformanceSnapshot = .empty
         rawToolResultPayloadRenderRevisionByItemID = [:]
         derivedTranscriptSyncState = nil
-        reconcileQuietSourceIDs(previousAnchors: previousAnchors)
     }
 
     func replaceItems(_ items: [AgentChatItem]) {
@@ -681,26 +505,30 @@ package extension AgentTabSession {
         return .init(sequenceIndex: nextSequenceIndex, generation: hostMarkerSequenceGeneration)
     }
 
+    /// A late acceptance can arrive after a marker moves from the live suffix into history.
+    /// Let the transcript retire its identity with the last retained anchor.
+    func containsHostMarkerID(_ id: UUID) -> Bool {
+        liveItemIDs.contains(id) || fullTranscriptProjection.rowAnchorIndex[id] != nil
+    }
+
     @discardableResult
     func appendAcceptedHostMarker(_ marker: AgentChatItem, placement: AgentSessionLinkHostMarkerPlacement? = nil) -> Bool {
-        guard !liveItemIDs.contains(marker.id), quietLedger.registerHostMarker(marker) else { return false }
-        let certifiedWakeID = quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil
+        guard marker.kind == .system, marker.text == AgentLaneUpdateDisplayAttribution.canonicalSystemText,
+              !containsHostMarkerID(marker.id) else { return false }
         if let placement,
            placement.generation == hostMarkerSequenceGeneration,
            placement.sequenceIndex < nextSequenceIndex
         {
-            let index = quietSourceSuffix(in: items, startKey: placement.sequenceIndex).startIndex
+            let index = items.firstIndex { $0.sequenceIndex >= placement.sequenceIndex } ?? items.endIndex
             if index == items.endIndex || items[index].sequenceIndex != placement.sequenceIndex {
                 var placed = marker
                 placed.sequenceIndex = placement.sequenceIndex
-                placed.quietCheckInWakeID = certifiedWakeID
                 var ordered = items
                 ordered.insert(placed, at: index)
                 // A confirmed marker fills its original key without rekeying any already published row.
                 commitSourceItems(
                     ordered, dispatch: .notify(.structural), payloadUpdate: .preserveUnchangedRows,
-                    localInputIdentity: .positionsOnly, diagnosticContext: "acceptedACPHostMarker",
-                    preservesQuietRange: true, preservesQuietCertificates: true
+                    localInputIdentity: .positionsOnly, diagnosticContext: "acceptedACPHostMarker"
                 )
                 lastActivityAt = Date()
                 isDirty = true
@@ -708,24 +536,15 @@ package extension AgentTabSession {
             }
         }
         // An accepted marker still belongs to this transcript after its reserved key is lost.
-        appendItem(marker, certifiedWakeID: certifiedWakeID)
+        appendItem(marker)
         return true
     }
 
     func appendItem(_ item: AgentChatItem) {
-        appendItem(item, certifiedWakeID: nil)
-    }
-
-    private func appendItem(_ item: AgentChatItem, certifiedWakeID: UUID?) {
         if item.kind == .user, let owner = activeRunOwnership, claudeTerminalAnchor?.0 == owner {
             claudeTerminalAnchor = (owner, .exact(item.id))
         }
-        if item.kind == .user {
-            noteAcceptedTaskInput()
-        }
         var newItem = item
-        // Ordinary insertion cannot mint or resurrect proof from a captured row copy.
-        newItem.quietCheckInWakeID = certifiedWakeID
         newItem.sequenceIndex = nextSequenceIndex
         nextSequenceIndex += 1
         let candidateItems = items + [newItem]
@@ -768,11 +587,10 @@ package extension AgentTabSession {
     private func commitUpdatedItem(
         at index: Int,
         previous previousItem: AgentChatItem,
-        updated proposedItem: AgentChatItem,
+        updated updatedItem: AgentChatItem,
         mutation: AgentSourceItemsMutation,
         diagnosticContext: String
     ) {
-        let updatedItem = invalidatingQuietCertificate(in: proposedItem, previous: previousItem)
         guard updatedItem != previousItem else { return }
         if updatedItem.id != previousItem.id {
             var candidateItems = items
@@ -782,13 +600,6 @@ package extension AgentTabSession {
                 isDirty = true
                 return
             }
-        }
-        if let owner = activeRunOwnership, let start = quietLedger.startKey(owner: owner),
-           previousItem.sequenceIndex >= start || updatedItem.sequenceIndex >= start,
-           previousItem.id != updatedItem.id || previousItem.sequenceIndex != updatedItem.sequenceIndex
-           || (previousItem.kind != updatedItem.kind && !(previousItem.kind == .toolCall && updatedItem.kind == .toolResult))
-        {
-            quietLedger.invalidateRange(owner: owner)
         }
         suppressSourceItemsChanged = true
         items[index] = updatedItem
@@ -826,17 +637,9 @@ package extension AgentTabSession {
         else {
             return false
         }
-        let itemID = items[index].id
-        let hadQuietCertificate = items[index].quietCheckInWakeID != nil
         suppressSourceItemsChanged = true
         items[index].text += delta
-        if hadQuietCertificate {
-            items[index].quietCheckInWakeID = nil
-        }
         suppressSourceItemsChanged = false
-        if hadQuietCertificate {
-            invalidateQuietSourceCaches(for: itemID)
-        }
         nextSequenceIndex = max(nextSequenceIndex, items[index].sequenceIndex + 1)
         finishIncrementalSourceItemsMutation(.mutate(index: index, itemKind: .assistant))
         lastActivityAt = Date()
@@ -848,10 +651,6 @@ package extension AgentTabSession {
     func removeItem(at index: Int) -> AgentChatItem? {
         guard items.indices.contains(index) else { return nil }
         let removed = items[index]
-        if removed.quietCheckInWakeID != nil { invalidateQuietSourceCaches(for: removed.id) }
-        if let owner = activeRunOwnership, let start = quietLedger.startKey(owner: owner), removed.sequenceIndex >= start {
-            quietLedger.invalidateRange(owner: owner)
-        }
         localInputIndex.remove(at: index, itemID: removed.id)
         for token in Array(localComposerCandidates.keys) {
             guard var candidate = localComposerCandidates[token] else { continue }

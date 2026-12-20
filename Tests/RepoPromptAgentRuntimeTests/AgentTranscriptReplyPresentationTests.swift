@@ -44,6 +44,51 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         assertVisible(transcript, ids: ids)
     }
 
+    func testLegacyQuietMetadataCannotHideOrReplaceCanonicalSavedContent() throws {
+        let marker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(timeIntervalSince1970: 100))
+        let reply = AgentChatItem.assistant("retained answer", sequenceIndex: 1)
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        func object(_ value: some Encodable) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(value)) as? [String: Any])
+        }
+        func legacyRow<T: Codable>(_ value: T) throws -> T {
+            var row = try object(value)
+            row["quietCheckInWakeID"] = marker.id.uuidString
+            return try decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: row))
+        }
+        let saved = try legacyRow(AgentChatItemPersist(from: marker)).toItem()
+        XCTAssertEqual(saved.id, marker.id)
+        XCTAssertEqual(saved.text, marker.text)
+        XCTAssertEqual(try legacyRow(reply).text, reply.text)
+
+        let transcript = AgentTranscriptIO.importLegacyItems([.user("question", sequenceIndex: 0), reply])
+        let turn = try XCTUnwrap(transcript.turns.first)
+        let span = try XCTUnwrap(turn.responseSpans.first)
+        let activity = try XCTUnwrap(span.activities.first { $0.id == reply.id })
+        var savedTurn = try object(turn)
+        var savedSpan = try object(span)
+        var savedActivity = try object(activity)
+        savedActivity["quietCheckInWakeID"] = marker.id.uuidString
+        savedSpan["activities"] = [savedActivity]
+        savedSpan["quietLocal"] = ["collapsedSummary": NSNull()]
+        savedTurn["responseSpans"] = [savedSpan]
+        savedTurn["quietLocal"] = ["conclusionActivityID": UUID().uuidString]
+        for tier in [AgentTranscriptRetentionTier.full, .summary] {
+            savedTurn["retentionTier"] = try JSONSerialization.jsonObject(
+                with: encoder.encode(tier), options: .fragmentsAllowed
+            )
+            let decoded = try decoder.decode(AgentTranscriptTurn.self, from: JSONSerialization.data(withJSONObject: savedTurn))
+            XCTAssertEqual(decoded.retentionTier, tier)
+            XCTAssertEqual(decoded.id, turn.id)
+            XCTAssertEqual(decoded.conclusionActivityID, turn.conclusionActivityID)
+            let restored = try XCTUnwrap(decoded.responseSpans.first?.activities.first)
+            XCTAssertEqual(restored.id, reply.id)
+            XCTAssertEqual(restored.text, reply.text)
+            let resaved = try decoder.decode(AgentTranscriptTurn.self, from: encoder.encode(decoded))
+            XCTAssertEqual(resaved, decoded)
+        }
+    }
+
     func testHistoricalOutputsUnaffectedByPresentation() throws {
         let transcript = AgentTranscriptIO.importLegacyItems([.user("question", sequenceIndex: 0), .assistant("answer", sequenceIndex: 1)])
         let encoder = JSONEncoder()
@@ -372,20 +417,6 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertEqual(reused.projection.workingBlocks.flatMap(\.rows).first { $0.text == "synthetic conclusion" }?.timestamp, transcript.turns[0].startedAt)
     }
 
-    func testQuietConclusionUsesLocalAnswerForCount() {
-        let answer = AgentChatItem.assistant("ordinary answer", sequenceIndex: 1)
-        let quiet = AgentChatItem.assistant("quiet", sequenceIndex: 2)
-        var transcript = AgentTranscriptIO.importLegacyItems([.user("question", sequenceIndex: 0), answer, quiet])
-        transcript.turns[0].responseSpans[0].activities[1].quietCheckInWakeID = UUID()
-        transcript.turns[0].conclusionActivityID = quiet.id
-        transcript.turns[0].quietLocal = AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: answer.id, completedAt: Date(timeIntervalSince1970: 1))
-        let turn = transcript.turns[0]
-        let projection = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], excludingQuiet: true, replyPresentation: true).projection
-        let count = AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: turn, detailedToolTailLimit: 8, replyPresentation: true, excludingQuiet: true)
-        XCTAssertEqual(count, 2)
-        XCTAssertEqual(projection.workingBlocks.flatMap(\.rows).count, 2)
-    }
-
     func testBothSplitGroupsRetainUniqueAnchors() throws {
         var (transcript, ids) = fixture(interrupted: false)
         let span = transcript.turns[0].responseSpans[0]
@@ -435,35 +466,6 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertTrue(blocks[2].activityIDs.contains(tools[2].id))
         let actual = projection.workingBlocks.reduce(0) { $0 + (($1.kind == .groupedHistory || $1.kind == .activityCluster) ? 1 : $1.rows.count) }
         XCTAssertEqual(AgentTranscriptProjectionBuilder.fullTurnVisibleRowCount(for: transcript.turns[0], detailedToolTailLimit: 8, replyPresentation: true), actual)
-    }
-
-    func testFrozenPrefixReuseInvalidatesQuietSpanSummary() throws {
-        let (fixtureTranscript, _) = fixture(interrupted: false)
-        var prefix = fixtureTranscript.turns[0]
-        prefix.retentionTier = .summary
-        var suffix = fixture(interrupted: false).0.turns[0]
-        suffix.retentionTier = .condensed
-        suffix.terminalState = .completed
-        let summary = AgentTranscriptTurnSummary(requestText: nil, conclusionText: "done", compactConclusionText: nil, middleSummaryText: nil, toolCount: 0, notableToolNames: [], keyPaths: [], compactedActivityCount: 0, hadWarning: false, hadError: false)
-        suffix.summary = summary
-        suffix.quietLocal = AgentTranscriptQuietLocalTurn(summary: summary, conclusionActivityID: suffix.conclusionActivityID, completedAt: Date(timeIntervalSince1970: 1))
-        suffix.responseSpans[0].quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: nil)
-        var emptySpan = AgentTranscriptProviderResponseSpan(startedAt: suffix.startedAt)
-        emptySpan.lifecycle = .completed
-        let card = AgentTranscriptGroupedHistorySummary(hiddenToolCardCount: 1, hiddenAssistantCount: 0, hiddenProgressCount: 0, hiddenNoteCount: 0, toolSummary: nil)
-        emptySpan.quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: card)
-        suffix.responseSpans.append(emptySpan)
-        var original = AgentTranscript(version: 3, turns: [prefix, suffix], nextSequenceIndex: 100)
-        original.compactionFrontier = AgentTranscriptCompactionFrontier(frozenPrefixTurnCount: 1, lastFrozenTurnID: prefix.id)
-        let first = AgentTranscriptProjectionBuilder.buildWithCaches(from: original, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
-        var changed = original
-        changed.turns[1].responseSpans[1].quietLocal = AgentTranscriptQuietLocalSpan(collapsedSummary: nil)
-        let reused = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: first.projection, previousProtection: .none, previousExcludingQuiet: true, previousReplyPresentation: true, reusableFrozenPrefixTurnCount: 1, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true))
-        let fresh = AgentTranscriptProjectionBuilder.buildWithCaches(from: changed, turnCaches: [:], excludingQuiet: true, replyPresentation: true)
-        let wrongMode = AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(from: changed, previousTranscript: original, previousProjection: first.projection, previousProtection: .none, previousExcludingQuiet: false, previousReplyPresentation: true, reusableFrozenPrefixTurnCount: 1, turnCaches: first.updatedTurnCaches, excludingQuiet: true, replyPresentation: true)
-        XCTAssertNil(wrongMode)
-        XCTAssertEqual(reused.projection, fresh.projection)
-        XCTAssertGreaterThan(first.projection.workingBlocks.count, reused.projection.workingBlocks.count)
     }
 
     func testInterleavedExecutionAndCompanionPreserveEightToolSlots() throws {
@@ -598,24 +600,6 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         XCTAssertEqual(ordered, [a.id, tools[0].id, conclusion.id, tools[1].id])
     }
 
-    func testProbeRejectsIncompleteQuietBaselineLikeRenderer() throws {
-        var (transcript, _) = fixture(interrupted: false)
-        let original = transcript.turns[0].responseSpans[0]
-        var tools = Array(original.activities.filter { $0.itemKind == .toolCall || $0.itemKind == .toolResult }.prefix(16))
-        var quiet = try XCTUnwrap(original.activities.first { $0.itemKind == .assistant })
-        quiet.quietCheckInWakeID = UUID()
-        quiet.sequenceIndex = 2
-        for i in tools.indices {
-            tools[i].sequenceIndex = i == 0 ? 1 : i + 2
-        }
-        transcript.turns[0].responseSpans[0].activities = [tools[0], quiet] + Array(tools.dropFirst())
-        transcript.turns[0].conclusionActivityID = nil
-        transcript.turns[0].quietLocal = AgentTranscriptQuietLocalTurn(summary: nil, conclusionActivityID: nil, completedAt: nil)
-        let projection = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], excludingQuiet: true, replyPresentation: true).projection
-        XCTAssertTrue(projection.workingBlocks.contains { $0.kind == .groupedHistory })
-        XCTAssertTrue(AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(in: transcript.turns[0], detailedToolTailLimit: 8, excludingQuiet: true, replyPresentation: true))
-    }
-
     func testMultiSpanGrowthRemainsBounded() {
         func make(_ count: Int) -> AgentTranscript {
             var items: [AgentChatItem] = [.user("question", sequenceIndex: 0)]
@@ -700,7 +684,8 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let after = AgentTranscriptProjectionBuilder.buildWithCaches(from: transcript, turnCaches: [:], replyPresentation: true).projection
         let moved = try XCTUnwrap(after.workingBlocks.first { $0.kind == .groupedHistory })
         XCTAssertEqual(original.groupedHistory?.summary, moved.groupedHistory?.summary)
-        XCTAssertEqual(original.displaySummaryInputs, moved.displaySummaryInputs)
+        XCTAssertEqual(original.rows.map(\.id), moved.rows.map(\.id))
+        XCTAssertEqual(original.rows.map(\.text), moved.rows.map(\.text))
         let conclusionIndex = try XCTUnwrap(after.workingBlocks.firstIndex { $0.activityIDs.contains(item.id) })
         XCTAssertTrue(after.workingBlocks.dropFirst(conclusionIndex + 1).contains { $0.kind == .standaloneTool })
     }
@@ -774,7 +759,8 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let moved = try XCTUnwrap(after.workingBlocks.first { $0.kind == .groupedHistory })
         XCTAssertEqual(original.activityIDs, moved.activityIDs)
         XCTAssertEqual(original.groupedHistory?.summary, moved.groupedHistory?.summary)
-        XCTAssertEqual(original.displaySummaryInputs, moved.displaySummaryInputs)
+        XCTAssertEqual(original.rows.map(\.id), moved.rows.map(\.id))
+        XCTAssertEqual(original.rows.map(\.text), moved.rows.map(\.text))
     }
 
     func testConclusionSpanOwnershipDoesNotChangeBufferedSummary() throws {
@@ -798,7 +784,8 @@ final class AgentTranscriptReplyPresentationTests: XCTestCase {
         let moved = try XCTUnwrap(after.workingBlocks.first { $0.kind == .groupedHistory })
         XCTAssertEqual(original.activityIDs, moved.activityIDs)
         XCTAssertEqual(original.groupedHistory?.summary, moved.groupedHistory?.summary)
-        XCTAssertEqual(original.displaySummaryInputs, moved.displaySummaryInputs)
+        XCTAssertEqual(original.rows.map(\.id), moved.rows.map(\.id))
+        XCTAssertEqual(original.rows.map(\.text), moved.rows.map(\.text))
     }
 
     func testSuppressedToolEndsReplyInSingleAndInterleavedSpans() throws {

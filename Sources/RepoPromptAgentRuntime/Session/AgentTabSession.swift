@@ -8,18 +8,6 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
-package extension AgentQuietMarkerProducerLifetime {
-    @MainActor
-    convenience init(wakeID: UUID, binding: AgentSessionRestorationBindingToken, session: AgentTabSession) {
-        self.init { [weak session, binding, wakeID] in
-            Task { @MainActor in
-                guard let session, session.currentRestorationBindingToken == binding else { return }
-                session.retireQuietUnmaterializedWake(wakeID)
-            }
-        }
-    }
-}
-
 // MARK: - Agent Tab Session
 
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
@@ -27,23 +15,6 @@ package extension AgentQuietMarkerProducerLifetime {
 @MainActor
 package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     package let tabID: UUID
-    package var quietLedger = AgentRunQuietLedger() {
-        didSet {
-            guard oldValue.displayCandidate != quietLedger.displayCandidate else { return }
-            // Candidate loss may have no source mutation (Stop, uncertainty, successor).
-            // Reuse the existing UI refresh owner; never build from this callback.
-            derivedTranscriptSyncState = nil
-            uiState.quietTranscriptDisplayCacheStorage = nil
-            onQuietDisplayMaskChanged?(self)
-        }
-    }
-
-    package var quietDisplayCandidate: AgentRunQuietLedger.DisplayCandidate? {
-        guard let candidate = quietLedger.displayCandidate,
-              isCurrentRunAttemptForCurrentBinding(candidate.owner) else { return nil }
-        return candidate
-    }
-
     package let perfRecorder: any AgentModePerfRecording
     package var suppressSourceItemsChanged = false
 
@@ -53,17 +24,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     @Published package var items: [AgentChatItem] = [] {
         didSet {
             guard !suppressSourceItemsChanged else { return }
-            if let owner = activeRunOwnership { quietLedger.invalidateRange(owner: owner) }
-            let previousIDs = liveItemIDs
-            let reconciled = reconcilingQuietCertificates(in: items, previousItems: oldValue)
-            if reconciled != items {
-                suppressSourceItemsChanged = true
-                items = reconciled
-                suppressSourceItemsChanged = false
-            }
             repairStoredSourceItemsIfNeeded(diagnosticContext: "items.didSet")
             rebuildSourceItemDerivedState()
-            reconcileQuietSourceIDs(previousLiveIDs: previousIDs)
             invalidateLocalInputStructure()
             onSourceItemsChanged?(self, .structural)
         }
@@ -272,7 +234,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         set { ephemeralToolResultPayloads.nextRevision = newValue }
     }
 
-    package var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
     package var liveItemIDs: Set<UUID> = []
     package var toolCorrelationIndexes = ToolCorrelationIndexes()
     package var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
@@ -301,9 +262,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     @Published package var runState: AgentSessionRunState = .idle {
         didSet {
             guard runState != oldValue else { return }
-            if runState == .waitingForApproval || runState == .waitingForQuestion {
-                noteAcceptedTaskInput()
-            }
             noteMonitorObservationInputsChanged()
             invalidateWriterState()
             onRunStateChanged?(self)
@@ -387,6 +345,9 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var claudeTerminalAnchor: (AgentRunOwnership, AgentRunTerminalCommitBarrier.TerminalAnchor)?
+    /// Sequence index recorded when the active run attempt began, used so a trailing `final_content`
+    /// cannot overwrite an assistant bubble from an earlier turn.
+    package var activeRunAttemptStartSequenceIndex: (attemptID: UUID, startSequenceIndex: Int)?
     /// A provider execution that starts after host input owns a fresh assistant segment,
     /// even when its deferred predecessor keeps the same run attempt alive.
     package var claudeProviderOutputBoundary: (attemptID: UUID, startSequenceIndex: Int)?
@@ -1739,21 +1700,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         runLifecycle.terminalCommitInProgress
     }
 
-    private var quietDisplayDeferredForTerminalCommit = false
-
-    /// Only quiet-relevant publication needs to wait for the terminal stamp/settlement cut.
-    /// Remember an actual deferral even if the attempt or last live marker retires before phase end.
-    package func deferQuietDisplayForTerminalCommitIfNeeded() -> Bool {
-        guard terminalCommitInProgress else { return false }
-        let routineAttempt = activeRunOwnership.map {
-            isCurrentRunAttemptForCurrentBinding($0) && quietLedger.routineWakeID(owner: $0) != nil
-        } == true
-        guard quietDisplayDeferredForTerminalCommit || routineAttempt || !quietLedger.hiddenSourceIDs.isEmpty else { return false }
-        quietDisplayDeferredForTerminalCommit = true
-        uiState.quietTranscriptDisplayCacheStorage = nil
-        return true
-    }
-
     package var lastTerminalCommitRevision: AgentRunTerminalCommitRevision? {
         runLifecycle.lastTerminalCommitRevision
     }
@@ -1948,11 +1894,6 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
             guard let self else { return }
             noteMonitorObservationInputsChanged()
             guard !terminalCommitInProgress else { return }
-            let deferred = quietDisplayDeferredForTerminalCommit
-            quietDisplayDeferredForTerminalCommit = false
-            if deferred || (uiState.quietTranscriptDisplayCacheStorage == nil && !quietLedger.hiddenSourceIDs.isEmpty) {
-                onQuietDisplayMaskChanged?(self)
-            }
             onTerminalCommitSettled?(self)
         }
     }
@@ -2090,7 +2031,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
         codexHookGateAudit = nil
     }
 
-    // MARK: - Restoration, Creation & Quiet Diagnostics Stored State
+    // MARK: - Restoration & Creation Stored State
 
     /// A negative lifecycle fact read from the holding runtime scopes, not another writer or a
     /// replacement for the earned restoration proof. Installation/removal follows scope membership.
@@ -2115,15 +2056,4 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var unpublishedCarrier: PendingCarrier?
-
-    #if DEBUG
-        package var test_beforeQuietMetadataSeal: (() -> Void)?
-        package var test_observeQuietSealEligibility: ((Bool) -> Void)?
-        package var test_flushQuietToolObservations: (@MainActor () async -> Bool)?
-        package var test_quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
-        package var test_quietDeclarationMembership: ((AIStreamResult) -> Bool)?
-        package var test_codexQuietDeclarationMembership: ((CodexMCPToolIdentity) -> Bool)?
-        /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
-        package var test_quietMetadataVisitedItems = 0
-    #endif
 }

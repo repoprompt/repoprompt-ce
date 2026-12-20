@@ -120,9 +120,6 @@ package final class AgentSessionObservationRuntime {
             scope.persistence.scheduleSave(for: session)
             scheduleDerivedTranscriptRefresh(for: session, reason: .liveMutation, mutation: mutation)
         }
-        session.onQuietDisplayMaskChanged = { [self] session in
-            scope?.presentation.requestUIRefresh(for: session, scope: .transcriptRuntime)
-        }
         session.onTerminalCommitSettled = { [self] session in
             scope?.presentation.transcriptSnapshotChanged(session)
         }

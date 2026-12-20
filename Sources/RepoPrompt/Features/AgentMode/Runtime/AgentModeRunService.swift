@@ -72,7 +72,7 @@ final class AgentModeRunService {
             _ events: AsyncStream<NativeAgentRuntimeEvent>, session: AgentTabSession,
             runID: UUID, owner: AgentRunOwnership
         ) async -> AgentRunTerminalCommitRevision? {
-            await claudeRunner.testConsumeAndFinalizeQuietEvents(events, session: session, runID: runID, owner: owner)
+            await claudeRunner.testConsumeAndFinalizeEvents(events, session: session, runID: runID, owner: owner)
         }
 
         func test_publishNaturalCompletion(_ session: AgentTabSession, supportsFollowUp: Bool = false) async {
