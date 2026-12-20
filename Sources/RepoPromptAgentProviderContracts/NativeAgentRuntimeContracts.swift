@@ -89,7 +89,7 @@ package protocol NativeAgentRuntimeControlling: Actor {
     /// True when the event should not be shown for manual approval, including retired receipts.
     func autoApproveAdmittedPermissionRequest(
         id: String,
-        admission: @MainActor @Sendable (_ mode: String) -> NativeAgentRuntimePermissionAdmission
+        admission: @Sendable (_ mode: String) async -> NativeAgentRuntimePermissionAdmission
     ) async -> Bool
     /// Echo the opaque response ID from the emitted approval; never reconstruct it from a
     /// provider wire request ID. Controllers may invalidate it when that request is withdrawn.
@@ -108,7 +108,7 @@ package extension NativeAgentRuntimeControlling {
 
     func autoApproveAdmittedPermissionRequest(
         id _: String,
-        admission _: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+        admission _: @Sendable (String) async -> NativeAgentRuntimePermissionAdmission
     ) async -> Bool {
         false
     }

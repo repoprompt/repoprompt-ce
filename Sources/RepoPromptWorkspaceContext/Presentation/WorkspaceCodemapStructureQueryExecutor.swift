@@ -35,14 +35,13 @@ package struct WorkspaceCodemapStructureQueryExecutor {
         self.store = store
     }
 
-    @MainActor
     package func execute(
         files: [WorkspaceFileRecord],
         request: WorkspaceCodemapStructureRequest,
         includePathNotFoundIssue: Bool,
         rootScope: WorkspaceLookupRootScope,
         boundLogicalNames: [UUID: String],
-        presentationWillStart: () -> Void,
+        presentationWillStart: @Sendable () async -> Void,
         phaseDidChange: @escaping @Sendable (WorkspaceCodemapStructureExecutionPhase) async -> Void
     ) async throws -> WorkspaceCodemapStructureExecutionResult {
         switch await store.rootScopeAvailability(rootScope) {
@@ -76,7 +75,7 @@ package struct WorkspaceCodemapStructureQueryExecutor {
         }
         let presentation: WorkspaceCodemapOperationPresentation?
         if request.includesSignatures, !renderableFileIDs.isEmpty {
-            presentationWillStart()
+            await presentationWillStart()
             presentation = try await WorkspaceCodemapPresentationCoordinator(
                 store: store,
                 policy: WorkspaceCodemapPresentationRequestPolicy(

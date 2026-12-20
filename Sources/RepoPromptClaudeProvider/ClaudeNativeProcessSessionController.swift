@@ -785,7 +785,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     package func autoApproveAdmittedPermissionRequest(
         id: String,
-        admission: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+        admission: @Sendable (String) async -> NativeAgentRuntimePermissionAdmission
     ) async -> Bool {
         guard !isShuttingDown, let pending = pendingPermissionRequests[id] else { return true }
         let toolName = Self.permissionToolName(from: pending.request)

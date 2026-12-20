@@ -2,7 +2,6 @@ import Foundation
 @testable import RepoPromptProviderQuota
 import XCTest
 
-@MainActor
 final class ProviderUsageBalancerTests: XCTestCase {
     private let instant = Date(timeIntervalSince1970: 2_000_000_000)
 
@@ -20,8 +19,14 @@ final class ProviderUsageBalancerTests: XCTestCase {
         return try ClaudeAccountUsageMapper.snapshot(data: Data("{\"seven_day\":{\"utilization\":\(used),\"resets_at\":\"\(reset)\"}}".utf8), account: .init(lineage: .anthropicFirstParty, opaqueAccountID: nil, credentialProfileID: "test"), observedAt: instant)
     }
 
-    private func choose(_ balancer: ProviderUsageBalancer, _ selected: ProviderUsageModelOption, _ options: [ProviderUsageModelOption], strategy: ProviderUsageBalancePolicy.Strategy = .evenPace) -> ProviderUsageModelOption {
-        balancer.preferredPeerIndex(selected: selected, options: options, strategy: strategy, now: instant).map { options[$0] } ?? selected
+    private func choose(
+        _ balancer: ProviderUsageBalancer,
+        _ selected: ProviderUsageModelOption,
+        _ options: [ProviderUsageModelOption],
+        strategy: ProviderUsageBalancePolicy.Strategy = .evenPace,
+        onRoutingActivity: () -> Void = {}
+    ) -> ProviderUsageModelOption {
+        balancer.preferredPeerIndex(selected: selected, options: options, strategy: strategy, now: instant, onRoutingActivity: onRoutingActivity).map { options[$0] } ?? selected
     }
 
     func testOnlyChangedSnapshotsReportAnEffectiveMutation() throws {
@@ -39,16 +44,42 @@ final class ProviderUsageBalancerTests: XCTestCase {
         XCTAssertTrue(balancer.clear())
     }
 
+    func testPeerSelectionUsesReadingsAfterProfileReconciliation() throws {
+        let balancer = ProviderUsageBalancer()
+        let claude = option("claude"), codex = option("codex")
+        let options = [claude, codex]
+        try balancer.update(snapshot(95), provider: claude.provider)
+        try balancer.update(snapshot(10), provider: codex.provider)
+        XCTAssertEqual(choose(balancer, claude, options), codex)
+
+        let result = choose(balancer, claude, options) {
+            balancer.update(nil, provider: claude.provider)
+        }
+        XCTAssertEqual(result, claude, "The old profile's usage cannot switch the current decision")
+    }
+
+    func testOverrideUsesReadingsAfterProfileReconciliation() throws {
+        let balancer = ProviderUsageBalancer()
+        let options = [option("claude"), option("codex")]
+        try balancer.update(weeklySnapshot(30, resetIn: 24 * 3600), provider: "claude")
+        try balancer.update(weeklySnapshot(30, resetIn: 120 * 3600), provider: "codex")
+        XCTAssertEqual(balancer.usageOverride(options: options, now: instant)?.provider, "claude")
+
+        let override = balancer.usageOverride(options: options, now: instant) {
+            balancer.clear()
+        }
+        XCTAssertNil(override, "A profile change invalidates the old account's expiring allowance immediately")
+    }
+
     func testNearLimitMovesToPeerDeterministicallyForEveryStrategy() throws {
         let balancer = ProviderUsageBalancer()
         var activities = 0
-        balancer.onRoutingActivity = { activities += 1 }
         let claude = option("claude"), codex = option("codex")
         try balancer.update(snapshot(95), provider: claude.provider)
         try balancer.update(snapshot(10), provider: codex.provider)
         for strategy in ProviderUsageBalancePolicy.Strategy.allCases {
             for _ in 0 ..< 2 {
-                XCTAssertEqual(choose(balancer, claude, [claude, codex], strategy: strategy), codex)
+                XCTAssertEqual(choose(balancer, claude, [claude, codex], strategy: strategy) { activities += 1 }, codex)
             }
         }
         XCTAssertEqual(activities, 6, "Repeated identical inputs remain deterministic, not alternating admissions")
@@ -138,12 +169,11 @@ final class ProviderUsageBalancerTests: XCTestCase {
     func testPeerClassesSingletonsPaidFastAndModelLimitsAreRespected() throws {
         let balancer = ProviderUsageBalancer()
         var activities = 0
-        balancer.onRoutingActivity = { activities += 1 }
         let claude = option("claude"), codex = option("codex")
         try balancer.update(snapshot(95), provider: claude.provider)
         try balancer.update(snapshot(5), provider: codex.provider)
         for options in [[claude], [claude, option("codex", peer: "light")], [claude, option("codex", fast: true)], [option("claude", peer: nil), codex]] {
-            XCTAssertEqual(choose(balancer, options[0], options), options[0])
+            XCTAssertEqual(choose(balancer, options[0], options) { activities += 1 }, options[0])
         }
         XCTAssertEqual(activities, 0, "No balanceable peer means no refresh activity")
         let base = try snapshot(10), id = ProviderQuotaBucketID(rawValue: "model-limit")

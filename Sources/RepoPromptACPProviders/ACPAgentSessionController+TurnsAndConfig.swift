@@ -20,7 +20,7 @@ extension ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
         if !steeringActivePrompt {
@@ -755,7 +755,7 @@ extension ACPAgentSessionController {
     package func respondToPermissionRequestForOverseer(
         id: String,
         decision: AgentApprovalDecision,
-        authorize: @MainActor @Sendable () async -> Bool
+        authorize: @Sendable () async -> Bool
     ) async -> OverseerPermissionResponseResult {
         guard let storageKey = permissionStorageKeyByApprovalID[id],
               let initial = pendingPermissionRequests[storageKey]
@@ -776,7 +776,7 @@ extension ACPAgentSessionController {
         case .acceptForSession, .acceptWithExecpolicyAmendment:
             return .noOneTimeOption
         }
-        guard await authorize(),
+        guard await authorize(), !Task.isCancelled, !isRetired,
               permissionStorageKeyByApprovalID[id] == storageKey,
               let pending = pendingPermissionRequests[storageKey],
               pending.request.id == initial.request.id
@@ -806,7 +806,7 @@ extension ACPAgentSessionController {
     ) async -> Bool {
         guard let key = permissionStorageKeyByApprovalID[id],
               pendingPermissionRequests[key]?.request.id == expectedID,
-              await authorize(), state == .promptRunning,
+              await authorize(), !Task.isCancelled, state == .promptRunning,
               permissionStorageKeyByApprovalID[id] == key,
               let pending = pendingPermissionRequests[key], pending.request.id == expectedID
         else { return false }

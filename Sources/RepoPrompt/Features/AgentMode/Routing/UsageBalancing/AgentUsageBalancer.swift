@@ -66,10 +66,7 @@ final class AgentUsageBalancer {
     private let core = ProviderUsageBalancer()
     private(set) var revision: UInt64 = 0
 
-    var onRoutingActivity: (() -> Void)? {
-        get { core.onRoutingActivity }
-        set { core.onRoutingActivity = newValue }
-    }
+    var onRoutingActivity: (() -> Void)?
 
     func update(_ snapshot: ProviderQuotaSnapshot?, provider: String) {
         if core.update(snapshot, provider: provider) { revision &+= 1 }
@@ -88,7 +85,7 @@ final class AgentUsageBalancer {
         now: Date = Date()
     ) -> (candidates: [AgentTaskRoutingCandidateBuilder.Candidate], reason: String)? {
         guard configuration.usageBalancing.overridesRouter,
-              let forced = core.usageOverride(options: candidates.map(Self.option), now: now) else { return nil }
+              let forced = core.usageOverride(options: candidates.map(Self.option), now: now, onRoutingActivity: onRoutingActivity ?? {}) else { return nil }
         let usable = forced.indices.map { candidates[$0] }
         // Narrowing the provider must not lower the main session's tier: a single-provider list
         // lets the router pick Haiku or Sonnet where mixed routing would choose Opus or Sol.
@@ -109,7 +106,7 @@ final class AgentUsageBalancer {
     ) -> Decision {
         let settings = configuration.usageBalancing
         if settings.overridesRouter,
-           let forced = core.usageOverride(options: candidates.map(Self.option), now: now)
+           let forced = core.usageOverride(options: candidates.map(Self.option), now: now, onRoutingActivity: onRoutingActivity ?? {})
         {
             let usable = forced.indices.map { candidates[$0] }
             if usable.contains(selected) { return Decision(candidate: selected, reason: nil) }
@@ -122,7 +119,8 @@ final class AgentUsageBalancer {
                   selected: Self.option(selected),
                   options: candidates.map(Self.option),
                   strategy: settings.preset.strategy,
-                  now: now
+                  now: now,
+                  onRoutingActivity: onRoutingActivity ?? {}
               ) else { return Decision(candidate: selected, reason: nil) }
         return Decision(candidate: candidates[index], reason: "usage_balance_\(settings.preset.rawValue)")
     }

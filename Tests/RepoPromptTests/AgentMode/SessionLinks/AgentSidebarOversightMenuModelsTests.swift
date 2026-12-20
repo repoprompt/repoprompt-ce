@@ -1888,7 +1888,7 @@ private struct SidebarHydrationRecorder: WorkspaceRestorePerfRecording {
         fallback.shortID(id)
     }
 
-    @MainActor func nextAgentActivationTrueCount() -> Int {
+    func nextAgentActivationTrueCount() -> Int {
         0
     }
 

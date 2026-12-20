@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Provider-neutral description of one routable model option, sufficient for usage balancing.
 /// Callers adapt their own routing candidates into this shape; no app routing types leak in.
@@ -21,26 +22,34 @@ package struct ProviderUsageModelOption: Equatable {
 }
 
 /// Attributed memory cache over `ProviderUsageBalancePolicy`. No provider IO, timer, or external disclosure.
-@MainActor
-package final class ProviderUsageBalancer {
-    private var snapshots: [String: ProviderQuotaSnapshot] = [:]
-    /// Invoked only when a balanceable peer exists, so callers can schedule a bounded refresh.
-    package var onRoutingActivity: (() -> Void)?
+package final class ProviderUsageBalancer: Sendable {
+    private let readings = OSAllocatedUnfairLock(initialState: [String: ProviderQuotaSnapshot]())
+
+    /// The caller may synchronously discard readings for an old account. Reconcile outside
+    /// the lock, then take one consistent snapshot for the whole routing decision.
+    private func reconciledSnapshots(_ onRoutingActivity: () -> Void) -> [String: ProviderQuotaSnapshot] {
+        onRoutingActivity()
+        return readings.withLock { $0 }
+    }
 
     package init() {}
 
     @discardableResult
     package func update(_ snapshot: ProviderQuotaSnapshot?, provider: String) -> Bool {
-        guard snapshots[provider] != snapshot else { return false }
-        snapshots[provider] = snapshot
-        return true
+        readings.withLock { snapshots in
+            guard snapshots[provider] != snapshot else { return false }
+            snapshots[provider] = snapshot
+            return true
+        }
     }
 
     @discardableResult
     package func clear() -> Bool {
-        guard !snapshots.isEmpty else { return false }
-        snapshots.removeAll()
-        return true
+        readings.withLock { snapshots in
+            guard !snapshots.isEmpty else { return false }
+            snapshots.removeAll()
+            return true
+        }
     }
 
     /// Returns the index in `options` of the comparable peer to use instead of `selected`, or `nil` to keep it.
@@ -49,17 +58,17 @@ package final class ProviderUsageBalancer {
         selected: ProviderUsageModelOption,
         options: [ProviderUsageModelOption],
         strategy: ProviderUsageBalancePolicy.Strategy,
-        now: Date = Date()
+        now: Date = Date(),
+        onRoutingActivity: () -> Void = {}
     ) -> Int? {
         guard let peerClass = selected.peerClass,
               let index = options.firstIndex(where: {
                   $0.peerClass == peerClass && $0.provider != selected.provider && !$0.isPaidFast
               }) else { return nil }
-        // Only a balanceable decision justifies refreshing usage readings.
-        onRoutingActivity?()
+        let snapshots = reconciledSnapshots(onRoutingActivity)
         let preferPeer = ProviderUsageBalancePolicy.preferPeer(
-            base: reading(for: selected, now: now),
-            peer: reading(for: options[index], now: now),
+            base: Self.reading(for: selected, snapshots: snapshots, now: now),
+            peer: Self.reading(for: options[index], snapshots: snapshots, now: now),
             strategy: strategy
         )
         return preferPeer ? index : nil
@@ -71,14 +80,15 @@ package final class ProviderUsageBalancer {
     package func usageOverride(
         options: [ProviderUsageModelOption],
         thresholds: ProviderUsageBalancePolicy.OverrideThresholds = .standard,
-        now: Date = Date()
+        now: Date = Date(),
+        onRoutingActivity: () -> Void = {}
     ) -> (provider: String, reason: ProviderUsageBalancePolicy.OverrideReason, indices: [Int])? {
         var providers: [String] = []
         for option in options where option.peerClass != nil && !providers.contains(option.provider) {
             providers.append(option.provider)
         }
         guard providers.count >= 2 else { return nil }
-        onRoutingActivity?()
+        let snapshots = reconciledSnapshots(onRoutingActivity)
         let readings = providers.map { ProviderUsageBalancePolicy.reading(snapshots[$0], now: now) }
         for (index, provider) in providers.enumerated() {
             // Dominance must hold against every other provider, not just one of them.
@@ -89,7 +99,7 @@ package final class ProviderUsageBalancer {
             let usable = options.indices.filter { position in
                 let option = options[position]
                 guard option.provider == provider, option.peerClass != nil, !option.isPaidFast else { return false }
-                let value = self.reading(for: option, now: now)
+                let value = Self.reading(for: option, snapshots: snapshots, now: now)
                 return !value.blocked && !value.nearLimit
             }
             return usable.isEmpty ? nil : (provider, reason, usable)
@@ -97,7 +107,11 @@ package final class ProviderUsageBalancer {
         return nil
     }
 
-    private func reading(for option: ProviderUsageModelOption, now: Date) -> ProviderUsageBalancePolicy.Reading {
+    private static func reading(
+        for option: ProviderUsageModelOption,
+        snapshots: [String: ProviderQuotaSnapshot],
+        now: Date
+    ) -> ProviderUsageBalancePolicy.Reading {
         ProviderUsageBalancePolicy.reading(snapshots[option.provider], now: now, modelAliases: option.modelAliases)
     }
 }

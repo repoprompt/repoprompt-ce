@@ -770,7 +770,7 @@ package actor ACPAgentSessionController {
         _ modeID: String,
         yolo: Bool,
         allowPrivilegeIncrease: Bool = true,
-        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+        isCurrent: (@Sendable () async -> Bool)? = nil
     ) async throws {
         guard provider.providerID == .antigravity, await isCurrent?() != false,
               !yolo || antigravityFullAccessIsCurrent,
@@ -815,7 +815,7 @@ package actor ACPAgentSessionController {
     }
 
     func applyAntigravityPermissionModeSerialized(
-        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@MainActor @Sendable () -> Bool)?
+        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@Sendable () async -> Bool)?
     ) async throws {
         guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID,
               !yolo || antigravityFullAccessIsCurrent else { return }
@@ -915,7 +915,7 @@ package actor ACPAgentSessionController {
         openCodeLimitGrace = grace
     }
 
-    package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
+    package func bootstrap(permitsLaunch: (@Sendable () async -> Bool)? = nil) async throws -> BootstrapResult {
         guard state == .idle else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
@@ -1164,7 +1164,7 @@ package actor ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
             try Task.checkCancellation()

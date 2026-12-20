@@ -26,11 +26,10 @@ package actor SessionCatalogStore {
     /// `revalidate` must only read the owner's live authority and maintained membership indexes:
     /// it must not re-enter this store, perform filesystem discovery, or publish an owner mutation.
     /// This catalog locates facts; the caller remains the authority and must fail closed.
-    @MainActor
-    package func commitFromOwner(
+    package nonisolated func commitFromOwner(
         operationID: UUID,
         mutations: [SessionCatalogMutation],
-        revalidate: @MainActor () throws -> Void
+        revalidate: () throws -> Void
     ) throws -> SessionCatalogCommit {
         try connection.withLockUnchecked { core in
             try Task.checkCancellation()

@@ -712,7 +712,7 @@ final class ClaudeAgentModeCoordinator {
                   let runID = session.runID, let owner = session.activeRunOwnership
             else { return }
             for receipt in approvalReceipts {
-                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
+                _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { @MainActor appliedMode in
                     guard self.sessionOwnsClaudeController(controller, for: session),
                           session.pendingApproval(matching: .claudeControl(receipt)) != nil,
                           session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)

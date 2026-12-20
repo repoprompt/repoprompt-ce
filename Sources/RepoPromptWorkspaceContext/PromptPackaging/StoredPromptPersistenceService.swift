@@ -36,7 +36,6 @@ package struct StoredPromptPersistenceMutationResult: Equatable {
     }
 }
 
-@MainActor
 package protocol StoredPromptPersistenceServing {
     func loadPrompts() -> Result<[StoredPromptRecord], Error>
     func savePrompts(_ prompts: [StoredPromptRecord])
@@ -54,7 +53,6 @@ package protocol StoredPromptPersistenceServing {
     func importPrompts(from url: URL) throws -> StoredPromptImportResult
 }
 
-@MainActor
 package struct StoredPromptPersistenceService: StoredPromptPersistenceServing {
     private let storage: PromptStorage
 

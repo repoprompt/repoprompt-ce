@@ -572,7 +572,7 @@ extension ACPIntegratedAgentModeRunner {
                             admission() && session.permissionProfile == profile && antigravityPermission(profile) == permission
                         }
                         try await controller.applyAntigravityPermissionMode(
-                            mode, yolo: yolo, allowPrivilegeIncrease: false, isCurrent: isCurrent
+                            mode, yolo: yolo, allowPrivilegeIncrease: false, isCurrent: { @MainActor in isCurrent() }
                         )
                         guard isCurrent(), await controller.hasConfiguredAntigravityPermissionMode(mode, yolo: yolo), isCurrent() else {
                             throw ConfigurationInterrupted()
