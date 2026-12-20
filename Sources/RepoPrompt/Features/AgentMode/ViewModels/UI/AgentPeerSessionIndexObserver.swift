@@ -6,7 +6,7 @@ import RepoPromptAgentRuntime
 /// through their existing local overlay. Live lineage belongs to the writer.
 @MainActor
 final class AgentPeerSessionIndexObserver {
-    private var peerIndexObservation: AnyCancellable?
+    private var peerIndexObservation: AgentRuntimeSubscription?
     var pendingPeerBindings: [UUID: AnyCancellable] = [:]
 
     func observe(owner: AgentModeViewModel.SessionIndexOwner, in viewModel: AgentModeViewModel) {

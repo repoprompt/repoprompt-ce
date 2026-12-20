@@ -72,8 +72,12 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         let sessionID = UUID()
         child.installPersistentSessionBinding(.init(tabID: child.tabID, sessionID: sessionID, workspaceID: workspaceID))
         let installed = expectation(description: "initial writer delivered")
-        let changes = store.writerRunStateChanges.filter { $0.contains(sessionID) }
-        let initial = changes.prefix(1).sink { _ in installed.fulfill() }
+        var didFulfillInstalled = false
+        let initial = store.observeWriterRunStateChanges { ids in
+            guard !didFulfillInstalled, ids.contains(sessionID) else { return }
+            didFulfillInstalled = true
+            installed.fulfill()
+        }
         defer { initial.cancel() }
         scope?.installSession(child)
         await fulfillment(of: [installed], timeout: 5)
@@ -81,7 +85,12 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
         // Only a separate invalidation after release can satisfy the second expectation.
         let released = expectation(description: "writer no longer present")
-        let observer = changes.prefix(1).sink { _ in released.fulfill() }
+        var didFulfillReleased = false
+        let observer = store.observeWriterRunStateChanges { ids in
+            guard !didFulfillReleased, ids.contains(sessionID) else { return }
+            didFulfillReleased = true
+            released.fulfill()
+        }
         defer { observer.cancel() }
         scope = nil
         await fulfillment(of: [released], timeout: 5)

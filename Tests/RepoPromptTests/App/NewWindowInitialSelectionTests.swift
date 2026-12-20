@@ -1157,7 +1157,7 @@ import XCTest
 
                     XCTAssertTrue(writer.session.runLifecycle.beginTerminalCommit())
                     var publishedAfterBarrier = false
-                    let barrierObservation = writer.scope.presentation.transcriptChanges(for: writer.session).sink {
+                    let barrierObservation = writer.scope.presentation.observeTranscriptChanges(for: writer.session) {
                         if !writer.session.terminalCommitInProgress { publishedAfterBarrier = true }
                     }
                     defer { barrierObservation.cancel() }

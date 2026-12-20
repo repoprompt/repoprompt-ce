@@ -604,7 +604,7 @@ final class AgentSessionLinkLaneBoardTests: XCTestCase {
         registry.installWriterStore(runtime)
         let id = UUID()
         var observed: [AgentSessionDeletionStatus] = []
-        let subscription = runtime.writerRunStateChanges.sink { ids in
+        let subscription = runtime.observeWriterRunStateChanges { ids in
             if ids.contains(id) { observed.append(runtime.deletionStatus(id)) }
         }
         defer { subscription.cancel() }

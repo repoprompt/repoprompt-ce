@@ -1030,9 +1030,11 @@ package extension HistoryMCPToolService {
     /// `AgentSessionMetadataRecord.defaultIdleThresholdMinutes`; out-of-range or
     /// non-integer values throw a validation error (no clamping). Callers map the thrown
     /// error to an error reply.
-    static func resolveIdleThreshold(_ value: HistoryToolArgumentValue?) throws -> Int {
-        let rawDefault = (UserDefaults.standard.object(forKey: Self.idleThresholdSettingsKey) as? Int) ?? AgentSessionMetadataRecord.defaultIdleThresholdMinutes
-        // Clamp the stored default: explicit args are validated to 0...1440, but a raw
+    static func resolveIdleThreshold(
+        _ value: HistoryToolArgumentValue?,
+        defaultThreshold rawDefault: Int = AgentSessionMetadataRecord.defaultIdleThresholdMinutes
+    ) throws -> Int {
+        // Clamp the configured default: explicit args are validated to 0...1440, but a raw
         // `defaults write` (or any future writer) could store an out-of-range value.
         let defaultThreshold = min(max(0, rawDefault), 1440)
         guard let value else { return defaultThreshold }

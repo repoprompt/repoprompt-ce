@@ -63,14 +63,14 @@ extension AgentSessionLinkExecutionRuntime {
         if session.oversight.periodicObservation == nil,
            session.oversight.periodicIdleWakeEnabled || session.oversight.pendingAutoWake?.isPeriodic == true
         {
-            session.oversight.periodicObservation = session.monitorReadinessChangePublisher
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self, weak session] _ in
-                    MainActor.assumeIsolated {
-                        guard let self, let session, self.sessions[endpoint.tabID] === session else { return }
-                        self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
-                    }
+            session.oversight.periodicObservation = session.observeMonitorReadinessChanges(
+                deliverOnMainAsync: true
+            ) { [weak self, weak session] in
+                MainActor.assumeIsolated {
+                    guard let self, let session, self.sessions[endpoint.tabID] === session else { return }
+                    self.agentSessionLinkReconcilePeriodicWake(for: endpoint)
                 }
+            }
         }
         // A busy observer cannot start an idle span, but an owned periodic producer still needs
         // eligibility-loss settlement and the continuation handling above.

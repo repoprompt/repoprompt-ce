@@ -583,7 +583,7 @@ package enum AgentTranscriptProjectionBuilder {
         #if DEBUG
             let workingRowTail = Array(workingRows.suffix(8)).map(debugRowSummary).joined(separator: ", ")
             let workingBlockTail = Array(workingBlocks.suffix(8)).map(debugBlockSummary).joined(separator: " | ")
-            if UserDefaults.standard.bool(forKey: "enableCodexDebugLogging") {
+            if CodexDebugLogging.isEnabled {
                 print(
                     "[AgentTranscriptProjection] build turns=\(transcript.turns.count) workingRows=\(workingRows.count) workingBlocks=\(workingBlocks.count) reusedPrefixTurns=\(reusablePrefix?.turnCount ?? 0) cacheHits=\(cacheHitCount) workingRowTail=[\(workingRowTail)] workingBlockTail=[\(workingBlockTail)]"
                 )

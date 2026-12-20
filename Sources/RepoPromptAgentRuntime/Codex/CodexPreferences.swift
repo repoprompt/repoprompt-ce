@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptSettingsCore
 
 package enum CodexCapabilityPreference: CaseIterable {
@@ -51,5 +52,19 @@ package enum CodexMemories {
 
     package static func setEnabled(_ value: Bool, defaults: UserDefaults = .standard) {
         defaults.set(value, forKey: defaultsKey)
+    }
+}
+
+package enum CodexDebugLogging {
+    package static let defaultsKey = "enableCodexDebugLogging"
+    private static let providerLock = OSAllocatedUnfairLock<@Sendable () -> Bool>(initialState: { false })
+
+    package static var isEnabled: Bool {
+        let provider = providerLock.withLock { $0 }
+        return provider()
+    }
+
+    package static func installProvider(_ provider: @escaping @Sendable () -> Bool) {
+        providerLock.withLock { $0 = provider }
     }
 }

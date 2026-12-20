@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
@@ -41,7 +40,7 @@ package extension AgentTabSession {
         set {
             let oldValue = restorationReadiness
             if newValue != oldValue {
-                objectWillChange.send()
+                notifyObjectWillChange()
             }
             bindingRestoration.restorationReadiness = newValue
             if oldValue != restorationReadiness {

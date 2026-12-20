@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 private extension HistoryToolArgumentValue {
     init(mcpScalar: Value) {
@@ -50,7 +51,11 @@ final class MCPHistoryToolProvider {
         if args["op"]?.stringValue == "get_session", let roles = args["roles"]?.arrayValue {
             historyArgs["roles"] = .strings(roles.compactMap(\.stringValue))
         }
-        let reply = try await HistoryMCPToolService.execute(args: historyArgs, scanner: scanner)
+        let reply = try await HistoryMCPToolService.execute(
+            args: historyArgs,
+            scanner: scanner,
+            defaultIdleThresholdMinutes: GlobalSettingsStore.shared.historyIdleThresholdMinutes()
+        )
         return try Self.encode(reply)
     }
 

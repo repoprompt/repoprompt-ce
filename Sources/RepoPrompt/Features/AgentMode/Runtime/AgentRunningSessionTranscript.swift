@@ -48,6 +48,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
     @Published private(set) var isDetached = false
     @Published private(set) var snapshot: Snapshot?
     private var observation: AnyCancellable?
+    private var runtimeObservations: [AgentRuntimeSubscription] = []
     private var deletion: AnyCancellable?
     var onSnapshotUpdated: (@MainActor (Snapshot) -> Void)?
     var onWriterReleased: (@MainActor () -> Void)?
@@ -66,10 +67,9 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
             guard store?.deletionStatus(identity.sessionID) == .deleted else { return }
             self?.invalidate()
         }
-        let membership = writer.scope.store.writerRunStateChanges.filter { $0.contains(identity.sessionID) }.map { _ in () }
+        let trigger = PassthroughSubject<Void, Never>()
         // The projection installs its callbacks after initialization. Resolve them at delivery time.
-        observation = writer.scope.presentation.transcriptChanges(for: writer.session)
-            .merge(with: membership)
+        observation = trigger
             .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self, weak scope = writer.scope, weak session = writer.session] _ in
                 guard let self else { return }
@@ -91,6 +91,15 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                     isLoading = false
                 }
             }
+        runtimeObservations = [
+            writer.scope.store.observeWriterRunStateChanges { ids in
+                guard ids.contains(identity.sessionID) else { return }
+                trigger.send(())
+            },
+            writer.scope.presentation.observeTranscriptChanges(for: writer.session) {
+                trigger.send(())
+            }
+        ]
     }
 
     private var hasCarrier = true
@@ -112,6 +121,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
 
     private func invalidate() {
         observation = nil
+        runtimeObservations.removeAll()
         deletion = nil
         isLoading = false
         snapshot = nil

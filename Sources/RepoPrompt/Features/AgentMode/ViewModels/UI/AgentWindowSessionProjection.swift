@@ -518,9 +518,11 @@ final class AgentWindowSessionStore: ObservableObject {
     @Published private(set) var current: AgentWindowSessionProjection?
     @Published private(set) var unavailableTabID: UUID?
     private var claimObservation: AnyCancellable?
+    private var claimWriterObservation: AgentRuntimeSubscription?
 
     func detach() {
         claimObservation = nil
+        claimWriterObservation = nil
         if unavailableTabID != nil { unavailableTabID = nil }
         current?.cancelPendingHandoff()
         if current != nil { current = nil }
@@ -538,10 +540,7 @@ final class AgentWindowSessionStore: ObservableObject {
               let manager = model.workspaceManager else { return true }
         let generation = model.sessionActivationGeneration
         let scopeID = scope.id
-        let writers = scope.store.writerRunStateChanges.filter { $0.contains(sessionID) }.map { _ in () }
-        // A duplicate carrier can disappear without changing the live writer.
-        let carriers = manager.$workspaces.dropFirst().map { _ in () }.receive(on: DispatchQueue.main)
-        claimObservation = writers.merge(with: carriers).sink { [weak self, weak model, weak manager] in
+        let handleChange: @MainActor () -> Void = { [weak self, weak model, weak manager] in
             guard let self, unavailableTabID == tabID, let model, model.currentTabID == tabID,
                   !model.hasPreparedForWindowClose, !model.hasDetachedClosingPresentation,
                   model.sessionActivationGeneration == generation, model.runtimeSessionStore.id == scopeID,
@@ -555,11 +554,20 @@ final class AgentWindowSessionStore: ObservableObject {
                 _ = model.presentSharedSessionIfNeeded(tabID: tabID)
             }
         }
+        claimWriterObservation = scope.store.observeWriterRunStateChanges { ids in
+            guard ids.contains(sessionID) else { return }
+            handleChange()
+        }
+        // A duplicate carrier can disappear without changing the live writer.
+        claimObservation = manager.$workspaces.dropFirst().map { _ in () }.receive(on: DispatchQueue.main).sink {
+            handleChange()
+        }
         return true
     }
 
     func attach(_ projection: AgentWindowSessionProjection) {
         claimObservation = nil
+        claimWriterObservation = nil
         if unavailableTabID != nil { unavailableTabID = nil }
         current?.cancelPendingHandoff()
         current = projection

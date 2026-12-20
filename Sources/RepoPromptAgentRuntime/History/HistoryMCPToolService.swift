@@ -67,6 +67,7 @@ package enum HistoryMCPToolService {
         scanner: HistorySessionScanning,
         budget: HistoryExecutionBudget = .default,
         calendar: Calendar = .current,
+        defaultIdleThresholdMinutes: Int = AgentSessionMetadataRecord.defaultIdleThresholdMinutes,
         nowProvider: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock().now }
     ) async throws -> HistoryToolReply {
         let startedAt = nowProvider()
@@ -88,11 +89,22 @@ package enum HistoryMCPToolService {
         do {
             switch op {
             case "list_sessions":
-                return try await executeListSessions(args: args, scanner: scanner, requestBudget: requestBudget)
+                return try await executeListSessions(
+                    args: args,
+                    scanner: scanner,
+                    requestBudget: requestBudget,
+                    defaultIdleThresholdMinutes: defaultIdleThresholdMinutes
+                )
             case "search":
                 return try await executeSearch(args: args, scanner: scanner, requestBudget: requestBudget)
             case "time":
-                return try await executeTime(args: args, scanner: scanner, requestBudget: requestBudget, calendar: calendar)
+                return try await executeTime(
+                    args: args,
+                    scanner: scanner,
+                    requestBudget: requestBudget,
+                    calendar: calendar,
+                    defaultIdleThresholdMinutes: defaultIdleThresholdMinutes
+                )
             case "get_session":
                 return try await executeGetSession(args: args, scanner: scanner, requestBudget: requestBudget)
             default:
@@ -108,7 +120,8 @@ package enum HistoryMCPToolService {
     package static func executeListSessions(
         args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
-        requestBudget: HistoryRequestBudget
+        requestBudget: HistoryRequestBudget,
+        defaultIdleThresholdMinutes: Int = AgentSessionMetadataRecord.defaultIdleThresholdMinutes
     ) async throws -> HistoryToolReply {
         let workspaceFilter = args["workspace"]?.stringValue
         let agentKindFilter = args["agent_kind"]?.stringValue
@@ -122,7 +135,10 @@ package enum HistoryMCPToolService {
         }
         let limit = clampLimit(args["limit"]?.intValue, default: 30, max: 100)
 
-        let idleThresholdMinutes = try resolveIdleThreshold(args["idle_threshold_minutes"])
+        let idleThresholdMinutes = try resolveIdleThreshold(
+            args["idle_threshold_minutes"],
+            defaultThreshold: defaultIdleThresholdMinutes
+        )
         let maxSessionsScanned = try resolveMaxSessionsScanned(args["max_sessions_scanned"])
         let inventory = try await scanner.scanWorkspaces(
             matching: workspaceFilter,
@@ -746,7 +762,8 @@ package enum HistoryMCPToolService {
         args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
         requestBudget: HistoryRequestBudget,
-        calendar: Calendar
+        calendar: Calendar,
+        defaultIdleThresholdMinutes: Int = AgentSessionMetadataRecord.defaultIdleThresholdMinutes
     ) async throws -> HistoryToolReply {
         guard let groupBy = args["group_by"]?.stringValue, !groupBy.isEmpty else {
             return .error(HistoryErrorReply(error: "Missing or empty required parameter 'group_by'. Valid values: day, week, month, session, workspace"))
@@ -792,7 +809,10 @@ package enum HistoryMCPToolService {
             from: dateFrom,
             to: dateTo
         )
-        let idleThresholdMinutes = try resolveIdleThreshold(args["idle_threshold_minutes"])
+        let idleThresholdMinutes = try resolveIdleThreshold(
+            args["idle_threshold_minutes"],
+            defaultThreshold: defaultIdleThresholdMinutes
+        )
 
         // Calendar grouping (day/week/month) uses per-day attribution via transcript
         // loading — each turn's duration is attributed to the day it occurred, preventing

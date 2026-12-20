@@ -129,7 +129,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         let session = scope.makeSession(tabID: tab)
         session.installPersistentSessionBinding(.init(tabID: tab, sessionID: id, workspaceID: workspace))
         var observed: [AgentSessionRunState?] = []
-        let token = store.writerRunStateChanges.sink { changed in
+        let token = store.observeWriterRunStateChanges { changed in
             guard changed.contains(id) else { return }
             observed.append(store.writerRunState(workspaceID: workspace, tabID: tab, sessionID: id)?.state)
         }

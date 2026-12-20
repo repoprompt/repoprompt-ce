@@ -60,6 +60,9 @@ private struct LiveAgentSessionDataServiceRuntimeDelegate: AgentSessionDataServi
 enum AgentSessionDataServiceAppIntegration {
     private static let delegateInstallation: Void = {
         AgentSessionDataServiceRuntimeRegistry.install(LiveAgentSessionDataServiceRuntimeDelegate())
+        CodexDebugLogging.installProvider {
+            UserDefaults.standard.bool(forKey: CodexDebugLogging.defaultsKey)
+        }
     }()
 
     @MainActor

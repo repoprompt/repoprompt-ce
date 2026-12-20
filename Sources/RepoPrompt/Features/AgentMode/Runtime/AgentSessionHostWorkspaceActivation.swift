@@ -708,14 +708,14 @@ private extension AgentSessionWorkspaceDescriptor {
 final class AgentSessionLinkCensusObservation {
     private weak var runtime: AgentSessionRuntimeStore?
     private var store: AgentSessionLinkCensusStore
-    private var bindings: AnyCancellable?
+    private var bindings: AgentRuntimeSubscription?
     private var subscriptions: [AnyCancellable] = []
     let changed = PassthroughSubject<Set<UUID>, Never>()
 
     init(workspaceID: UUID, runtime: AgentSessionRuntimeStore) {
         store = AgentSessionLinkCensusStore(workspaceID: workspaceID)
         self.runtime = runtime
-        bindings = runtime.writerRunStateChanges.sink { [weak self] ids in
+        bindings = runtime.observeWriterRunStateChanges { [weak self] ids in
             self?.writersChanged(ids)
         }
     }

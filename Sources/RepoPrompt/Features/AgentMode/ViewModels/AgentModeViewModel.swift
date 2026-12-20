@@ -1442,13 +1442,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func observeSessionWriters() {
-        runtimeSessionStore.store.writerRunStateChanges
-            .sink { [weak self] ids in
-                guard let self else { return }
-                sidebarWriters.refresh(ids, in: self)
-                refreshAgentSessionLinkSubagentWriters(ids)
-            }
-            .store(in: &cancellables)
+        let observation = runtimeSessionStore.store.observeWriterRunStateChanges { [weak self] ids in
+            guard let self else { return }
+            sidebarWriters.refresh(ids, in: self)
+            refreshAgentSessionLinkSubagentWriters(ids)
+        }
+        AnyCancellable { observation.cancel() }.store(in: &cancellables)
     }
 
     #if DEBUG

@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -87,7 +86,7 @@ package struct AgentSessionOversightState {
 
     /// Scheduling only: execution is owned by the existing pendingAutoWake slot.
     package var periodicEndpoint: DomainAgentSessionLinkEndpointIdentity?
-    package var periodicObservation: AnyCancellable?
+    package var periodicObservation: AgentRuntimeSubscription?
     package var periodicIdleSince: ContinuousClock.Instant?
     package var periodicDeadline: ContinuousClock.Instant?
     package var periodicDeadlineToken: UUID?

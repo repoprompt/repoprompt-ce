@@ -10102,7 +10102,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(childSession.runID, activeRunID)
             // Stop between the claim and the workspace response must fence even an active steer.
             var fenced = false
-            let observation = childHost.scope.presentation.transcriptChanges(for: childSession).sink {
+            let observation = childHost.scope.presentation.observeTranscriptChanges(for: childSession) {
                 guard !fenced, childSession.composerStartCancellation != nil else { return }
                 fenced = true
                 childSession.stopState.invalidateScheduledStarts()
