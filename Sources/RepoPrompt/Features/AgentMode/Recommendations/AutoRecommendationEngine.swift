@@ -24,7 +24,7 @@ final class AutoRecommendationEngine {
     // MARK: - Dependencies
 
     private let settingsStore: GlobalSettingsStore
-    private let profileSettingsManager: any SettingsManaging
+    private let profileSettingsManager: any AgentModelsSettingsManaging
     private(set) weak var apiSettingsViewModel: APISettingsViewModel?
 
     // MARK: - Constants
@@ -36,7 +36,7 @@ final class AutoRecommendationEngine {
 
     init(
         settingsStore: GlobalSettingsStore,
-        profileSettingsManager: any SettingsManaging,
+        profileSettingsManager: any AgentModelsSettingsManaging,
         apiSettingsViewModel: APISettingsViewModel
     ) {
         self.settingsStore = settingsStore

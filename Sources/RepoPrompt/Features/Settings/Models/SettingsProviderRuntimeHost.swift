@@ -2,27 +2,46 @@ import Foundation
 import RepoPromptCodexProvider
 import RepoPromptSettingsCore
 
-/// Narrow app-runtime surface consumed by `Features/Settings` without depending on `App/WindowStateManager`.
+/// Provider quota UI stores and display/consent runtime hooks consumed by `Features/Settings`.
 @MainActor
-protocol SettingsProviderRuntimeHost: AnyObject {
+protocol SettingsProviderQuotaRuntimeHost: AnyObject {
     var codexQuotaUI: ProviderQuotaUIStore { get }
     var claudeQuotaUI: ProviderQuotaUIStore { get }
     var antigravityQuotaUI: ProviderQuotaUIStore { get }
-    var currentClaudeUsageProfileID: String { get }
-    var remoteGatewayController: RemoteGatewayController { get }
 
     func invalidateClaudeQuota() async
-    func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult
     func applyAcquisitionConsent()
     func applyCodexUsageEnabled(_ enabled: Bool)
     func applyUsageDisplayEnabled(_ enabled: Bool)
     func applyAntigravityUsageEnabled(_ enabled: Bool)
+}
+
+/// Claude usage connection and setup lifecycle consumed by `Features/Settings`.
+@MainActor
+protocol SettingsProviderClaudeUsageRuntimeHost: AnyObject {
+    var currentClaudeUsageProfileID: String { get }
+
     func connectClaudeUsage(startReading: Bool)
     func disconnectClaudeUsage()
     func prepareClaudeUsageSetup() async throws -> URL
     func completeClaudeUsageSetup() async throws
+}
+
+/// Remote gateway and managed provider auth actions consumed by `Features/Settings`.
+@MainActor
+protocol SettingsProviderGatewayAndAuthRuntimeHost: AnyObject {
+    var remoteGatewayController: RemoteGatewayController { get }
+
+    func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult
     func configureRemoteGateway()
 }
+
+/// Narrow app-runtime surface consumed by `Features/Settings` without depending on `App/WindowStateManager`.
+@MainActor
+protocol SettingsProviderRuntimeHost:
+    SettingsProviderQuotaRuntimeHost,
+    SettingsProviderClaudeUsageRuntimeHost,
+    SettingsProviderGatewayAndAuthRuntimeHost {}
 
 @MainActor
 enum SettingsProviderRuntimeAccess {

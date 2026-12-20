@@ -94,9 +94,9 @@ final class AgentSessionRunStateRefusals {
     }
 }
 
-/// The organizing mutations a handler may perform, all on loaded sessions only.
+/// Read-only inspection of loaded sessions and their live run state.
 @MainActor
-protocol AgentSessionOrganizingBackend: AnyObject {
+protocol AgentSessionOrganizingReadBackend: AnyObject {
     /// `nil` when the session is not in any open window's active workspace.
     func state(of sessionID: UUID) -> AgentSessionOrganizeState?
     /// Fresh values for one synchronous read region, never an authority cache.
@@ -107,7 +107,15 @@ protocol AgentSessionOrganizingBackend: AnyObject {
     func pinnedSessionOrder(workspaceID: UUID) -> [UUID]?
     /// Group mirrors for every active tab in one loaded workspace.
     func groupEntries(workspaceID: UUID) -> [(sessionID: UUID, group: String, order: Int?)]?
+    /// Run state aggregated across every open window: `running` if any window runs the session,
+    /// otherwise `unknown` if any lookup fails, otherwise `idle` (also for sessions with no live run).
+    func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState
+    func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
+}
 
+/// Naming, pinning, and grouping mutations on loaded sessions.
+@MainActor
+protocol AgentSessionOrganizingMetadataBackend: AnyObject {
     func rename(_ sessionID: UUID, to name: String) -> Bool
     func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID>
     func rename(_ names: [UUID: String]) -> Set<UUID>
@@ -129,10 +137,11 @@ protocol AgentSessionOrganizingBackend: AnyObject {
         expected: Set<AgentSessionGroupOrderEntry>, affectedSessionIDs: Set<UUID>,
         isAuthorized: @escaping @MainActor (UUID) -> Bool
     ) async -> AgentSessionGroupOrderWriteOutcome
-    /// Run state aggregated across every open window: `running` if any window runs the session,
-    /// otherwise `unknown` if any lookup fails, otherwise `idle` (also for sessions with no live run).
-    func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState
-    func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
+}
+
+/// Archiving, unarchiving, and run-stop lifecycle operations on loaded sessions.
+@MainActor
+protocol AgentSessionOrganizingLifecycleBackend: AnyObject {
     /// Archives (stashes) active sessions, one stash per session. `isAuthorized(sessionID)` is folded
     /// into that session's stash mutation-context check, which the stash re-evaluates after its own
     /// suspensions and immediately before it commits. Durable success requires an exact stash readback.
@@ -148,6 +157,13 @@ protocol AgentSessionOrganizingBackend: AnyObject {
         _ sessionID: UUID, isStillAuthorized: @escaping @MainActor () -> Bool
     ) async -> AgentSessionRunStopOutcome
 }
+
+/// The organizing mutations a handler may perform, all on loaded sessions only.
+@MainActor
+protocol AgentSessionOrganizingBackend:
+    AgentSessionOrganizingReadBackend,
+    AgentSessionOrganizingMetadataBackend,
+    AgentSessionOrganizingLifecycleBackend {}
 
 extension AgentSessionOrganizingBackend {
     func commitGroupOrderValues(
