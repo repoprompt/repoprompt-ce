@@ -473,16 +473,14 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
             } catch let error as MCPError {
                 XCTAssertEqual(error.code, -32602)
             } catch is CancellationError {}
-        }
-        gate.finish(ticket)
-        held = false
-        if cancelling {
-            try await AsyncTestWait.waitUntil("unaccepted row removed") {
-                !session.items.contains { $0.kind == .user && $0.text == marker }
+            try await AsyncTestWait.waitUntil("cancelled reply withdrawn while predecessor is still blocked") {
+                gate.test_waitingTicketCount == 0 && !session.items.contains { $0.kind == .user && $0.text == marker }
             }
             XCTAssertEqual(session.instructionWaitID, instruction)
             return
         }
+        gate.finish(ticket)
+        held = false
         try await AsyncTestWait.waitUntil("reply accepted") { session.instructionWaitID == nil }
         let delivered = try await resumed.value
         XCTAssertEqual(delivered.text, marker)

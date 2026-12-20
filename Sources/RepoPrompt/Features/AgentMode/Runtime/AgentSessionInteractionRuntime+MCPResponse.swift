@@ -258,6 +258,7 @@ enum AgentMCPActiveInput {
             captureProviderLaunchInput: origin.captureProviderLaunchInput
         )
         let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: text, sink: sink)
+        var withdrawQueuedInstruction: (() -> Void)?
         guard executor.submitNoncomposerSteer(
             tabID: session.tabID,
             session: session,
@@ -266,7 +267,8 @@ enum AgentMCPActiveInput {
             route: route,
             workflow: workflow,
             environment: environment,
-            originatingCommand: command
+            originatingCommand: command,
+            onInstructionQueued: { gate, ticket in withdrawQueuedInstruction = { gate.cancel(ticket) } }
         ) else {
             throw MCPError.invalidParams("The requested agent run changed before input could be submitted.")
         }
@@ -280,6 +282,9 @@ enum AgentMCPActiveInput {
             default: return .dispatchedCodexTurn
             }
         case let .notAccepted(message), let .unconfirmed(message):
+            // Wake the retained producer to roll back an unsent row, even if an earlier
+            // dispatch is blocked. The gate never cancels an already admitted ticket.
+            withdrawQueuedInstruction?()
             throw MCPError.invalidParams(message)
         }
     }
