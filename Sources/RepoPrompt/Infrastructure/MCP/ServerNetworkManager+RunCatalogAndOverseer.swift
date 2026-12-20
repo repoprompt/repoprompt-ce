@@ -365,14 +365,14 @@ extension ServerNetworkManager {
         runCatalogCausalWatermarkByRunID[runID] = nextRunCatalogCausalWatermark
     }
 
-    func runCatalogSocketIncarnation(for connectionID: UUID) -> RunCatalogSocketIncarnation? {
+    func runCatalogSocketIncarnation(for connectionID: UUID) -> MCPRunCatalogSocketIncarnation? {
         guard !connectionsBeingRemoved.contains(connectionID), let connection = connections[connectionID],
               let generation = connectionLifecycleGenerationByID[connectionID], isCurrentLifecycle(generation)
         else { return nil }
         return .init(connectionID: connectionID, connectionIdentity: ObjectIdentifier(connection), lifecycleGeneration: generation)
     }
 
-    func runCatalogSocketIsCurrent(_ incarnation: RunCatalogSocketIncarnation) -> Bool {
+    func runCatalogSocketIsCurrent(_ incarnation: MCPRunCatalogSocketIncarnation) -> Bool {
         runCatalogSocketIncarnation(for: incarnation.connectionID) == incarnation
     }
 
@@ -392,7 +392,7 @@ extension ServerNetworkManager {
     @discardableResult
     func completeRunCatalogObservation(
         connectionID: UUID,
-        incarnation capturedIncarnation: RunCatalogSocketIncarnation? = nil,
+        incarnation capturedIncarnation: MCPRunCatalogSocketIncarnation? = nil,
         initialRouteToken: AgentSessionLinkRunCatalogRouteToken?,
         returnedSessionLinkPresence: Bool,
         returnedSurface: Data? = nil,
@@ -725,7 +725,7 @@ extension ServerNetworkManager {
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
         supersedesWaiters: Bool,
-        origin: RunCatalogObservationOrigin = .invalidation
+        origin: MCPRunCatalogObservationOrigin = .invalidation
     ) async -> AgentSessionLinkRunCatalogProjection {
         let projection = prepareRunCatalogObservation(
             runID: runID,
@@ -757,11 +757,11 @@ extension ServerNetworkManager {
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
         supersedesWaiters: Bool = false,
-        origin: RunCatalogObservationOrigin = .invalidation
+        origin: MCPRunCatalogObservationOrigin = .invalidation
     ) -> AgentSessionLinkRunCatalogProjection {
         advanceRunCatalogCausalWatermark(for: runID)
         runCatalogProjectionRevision &+= 1
-        let observation = RunCatalogObservation(
+        let observation = MCPRunCatalogObservation(
             origin: origin,
             runID: runID,
             observerEndpoint: routeToken?.observerEndpoint,
@@ -834,6 +834,8 @@ extension ServerNetworkManager {
     }
 
     func terminateRunCatalogObservation(runID: UUID) async {
+        // A retiring socket can still own this observation after its successor
+        // has queued a list. Only route retirement may discard run-wide waiters.
         guard let ownedObservation = runCatalogObservationByRunID[runID] else {
             guard runCatalogWaitersByRunID[runID] != nil else { return }
             let projection = await publishRunCatalogObservation(
@@ -976,7 +978,7 @@ extension ServerNetworkManager {
                     }
                     await self?.finishRunCatalogWaiter(runID: runID, waiterID: waiterID, outcome: .timedOut)
                 }
-                runCatalogWaitersByRunID[runID, default: [:]][waiterID] = RunCatalogWaiter(
+                runCatalogWaitersByRunID[runID, default: [:]][waiterID] = MCPRunCatalogWaiter(
                     observerEndpoint: observerEndpoint,
                     minimumRevision: minimumRevision,
                     continuation: continuation,
@@ -1107,7 +1109,7 @@ extension ServerNetworkManager {
                           liveRoute.connectionLifecycleGeneration == incarnation.lifecycleGeneration,
                           liveRoute.observerEndpoint.sessionID == sessionID,
                           isCurrentCatalogRouteToken(liveRoute) else { continue }
-                    await notifyToolListChanged(connectionID: connectionID)
+                    await notifyToolListChanged(connectionID: connectionID, force: forceRelist)
                     continue
                 }
                 guard let observedRoute = runCatalogObservationByRunID[runID]?.routeToken,
@@ -1128,7 +1130,7 @@ extension ServerNetworkManager {
                 // A newer owner already published during shaping. Its expected fingerprint covers
                 // configuration/client shaping as well as membership; role equality cannot make
                 // this older computation authoritative again.
-                await notifyToolListChanged(connectionID: connectionID)
+                await notifyToolListChanged(connectionID: connectionID, force: forceRelist)
                 continue
             }
             let expectedSurface = computedSurface
@@ -1168,7 +1170,7 @@ extension ServerNetworkManager {
                 origin: sameRoute ? (observation?.origin ?? .invalidation) : .invalidation
             )
             if isCurrentAgentSessionRelistRecipient(recipient), runCatalogSocketIsCurrent(incarnation) {
-                await notifyToolListChanged(connectionID: connectionID)
+                await notifyToolListChanged(connectionID: connectionID, force: forceRelist)
             }
         }
     }

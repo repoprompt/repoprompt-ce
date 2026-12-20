@@ -7,6 +7,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import XCTest

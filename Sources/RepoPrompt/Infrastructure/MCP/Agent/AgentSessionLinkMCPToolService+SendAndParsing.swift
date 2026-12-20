@@ -1,6 +1,8 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 
 extension AgentSessionLinkMCPToolService {
     // MARK: - snooze_auto_wake

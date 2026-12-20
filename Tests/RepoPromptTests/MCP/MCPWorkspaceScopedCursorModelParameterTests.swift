@@ -5,6 +5,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
@@ -1200,7 +1201,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             bindCurrentRequestToTab: { _, _ in },
             restrictDiscoveryToRoleLabels: { _ in false },
             openCodeOneShotObservationProvider: openCodeOneShotObservationProvider
-                ?? AgentMCPModelParameterSupport.liveOneShotObservationProvider
+                ?? OpenCodeACPModelPollingService.liveOneShotObservation
         )
     }
 

@@ -1,14 +1,35 @@
 import Foundation
 import MCP
+import RepoPromptACPProviders
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+
+struct AgentRunStartSelection {
+    let resolved: AgentMCPSelectionResolver.ResolvedSelection
+    let routedTarget: AgentRoutingExecutableTarget?
+
+    func resolveParameters(_ value: Value?, workspacePath: String?) async throws -> [ACPModelParameterSelection] {
+        // Resolve advertised parameters only after worktree preparation. Stored role pins
+        // are captured with model selection; explicit request parameters take precedence.
+        let explicit = try await AgentMCPModelParameterSupport.resolve(
+            value: routedTarget == nil ? value : nil,
+            agent: resolved.agentRaw.flatMap(AgentProviderKind.init(rawValue:)),
+            modelRaw: resolved.modelRaw,
+            workspacePath: workspacePath,
+            oneShot: OpenCodeACPModelPollingService.liveOneShotObservation,
+            cursorParameterSet: ACPModelParameterResolver.cursorParameterSet
+        )
+        return AgentMCPModelParameterSupport.merged(inherited: resolved.modelParameterSelections, explicit: explicit)
+    }
+}
 
 @MainActor
 struct AgentRunMCPToolService {
@@ -115,23 +136,6 @@ struct AgentRunMCPToolService {
         return AgentModelCatalog.taskLabels.contains { $0.label == normalized }
     }
 
-    struct StartSelection {
-        let resolved: AgentMCPSelectionResolver.ResolvedSelection
-        let routedTarget: AgentRoutingExecutableTarget?
-
-        func resolveParameters(_ value: Value?, workspacePath: String?) async throws -> [ACPModelParameterSelection] {
-            // Resolve advertised parameters only after worktree preparation. Stored role pins
-            // are captured with model selection; explicit request parameters take precedence.
-            let explicit = try await AgentMCPModelParameterSupport.resolve(
-                value: routedTarget == nil ? value : nil,
-                agent: resolved.agentRaw.flatMap(AgentProviderKind.init(rawValue:)),
-                modelRaw: resolved.modelRaw,
-                workspacePath: workspacePath
-            )
-            return AgentMCPModelParameterSupport.merged(inherited: resolved.modelParameterSelections, explicit: explicit)
-        }
-    }
-
     static func resolveStartSelection(
         requestedModelID: String?,
         hasExplicitModelParameters: Bool,
@@ -141,7 +145,7 @@ struct AgentRunMCPToolService {
         availability: () -> AgentModelCatalog.AvailabilityContext,
         usageBalancingEnabled: () -> Bool,
         route: (_ task: String, _ baseline: AgentRoutingExecutableTarget?, _ allowUsageBalance: Bool) async throws -> AgentRoutingExecutableTarget?
-    ) async throws -> StartSelection {
+    ) async throws -> AgentRunStartSelection {
         let defaultTaskLabel = defaultTaskLabelForStart(resolvedTabID: resolvedTabID)
         let shouldRouteStart = shouldRouteModelForStart(
             requestedModelID: requestedModelID,
@@ -162,7 +166,7 @@ struct AgentRunMCPToolService {
         if shouldRouteStart, let routed = try await route(
             message, baselineTarget, resolvedTabID == nil && usageBaseline?.usageBalancingEligible == true
         ) {
-            return StartSelection(
+            return AgentRunStartSelection(
                 resolved: .init(
                     agentRaw: routed.agentRaw,
                     modelRaw: routed.modelRaw,
@@ -174,7 +178,7 @@ struct AgentRunMCPToolService {
                 routedTarget: routed
             )
         }
-        return try StartSelection(resolved: usageBaseline ?? resolveBaseline(), routedTarget: nil)
+        return try AgentRunStartSelection(resolved: usageBaseline ?? resolveBaseline(), routedTarget: nil)
     }
 
     let toolName: String
@@ -548,7 +552,7 @@ struct AgentRunMCPToolService {
             }
         }
 
-        let startSelection: StartSelection
+        let startSelection: AgentRunStartSelection
         do {
             startSelection = try await Self.resolveStartSelection(
                 requestedModelID: normalizedString(args["model_id"]),
