@@ -70,6 +70,111 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
         XCTAssertFalse(degraded)
     }
 
+    func testCachedAuthorityCannotProveAbsenceAfterAnotherWriterChangesMembership() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let missing = try await fixture.seedMissing()
+        let reader = fixture.store()
+        let before = await reader.snapshot()
+        let original = await reader.unavailableWorkspacesAreProvenAbsent([missing.workspaceID])
+        XCTAssertTrue(original)
+
+        let added = try fixture.document()
+        let outcome = await fixture.store().execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(added)))
+        XCTAssertEqual(outcome.disposition, .applied)
+        let stale = await reader.snapshot()
+        XCTAssertEqual(stale.catalogRevision, before.catalogRevision)
+        let cached = await reader.unavailableWorkspacesAreProvenAbsent([missing.workspaceID])
+        XCTAssertFalse(cached)
+
+        let fresh = fixture.store()
+        let latest = await fresh.snapshot()
+        XCTAssertGreaterThan(latest.catalogRevision, before.catalogRevision)
+        XCTAssertEqual(latest.workspaces.map(\.document.workspaceID), [added.workspaceID])
+        let proven = await fresh.unavailableWorkspacesAreProvenAbsent([missing.workspaceID])
+        XCTAssertTrue(proven)
+    }
+
+    func testRestoredCatalogCannotHideADeletionFromTheCachedReader() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let missing = try await fixture.seedMissing()
+        let document = try fixture.document()
+        let writer = fixture.store()
+        let created = await writer.execute(.init(operationID: UUID(), origin: .standalone, command: .createWorkspace(document)))
+        XCTAssertEqual(created.disposition, .applied)
+        let reader = fixture.store()
+        _ = await reader.snapshot()
+        let before = await reader.unavailableWorkspacesAreProvenAbsent([missing.workspaceID])
+        XCTAssertTrue(before)
+        let original = try Data(contentsOf: fixture.catalog)
+        let deleted = await writer.execute(.init(
+            operationID: UUID(), expectedWorkspaceRevision: created.after?.workingRevision,
+            origin: .appPresentation(windowID: 1), command: .deleteWorkspace(workspaceID: document.workspaceID)
+        ))
+        XCTAssertEqual(deleted.disposition, .applied)
+        let catalog = try fixture.json(fixture.catalog)
+        let tombstones = try XCTUnwrap(catalog["deletions"] as? [[String: Any]])
+        XCTAssertEqual(tombstones.count, 1)
+        try original.write(to: fixture.catalog)
+        let sidecar = fixture.runtime.appendingPathComponent("deletion-tombstones/\(document.workspaceID.uuidString).json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+        let sidecarOnly = await reader.unavailableWorkspacesAreProvenAbsent([missing.workspaceID])
+        XCTAssertFalse(sidecarOnly)
+
+        try FileManager.default.removeItem(at: sidecar)
+        var restored = try fixture.json(fixture.catalog)
+        restored["deletions"] = tombstones
+        try JSONSerialization.data(withJSONObject: restored).write(to: fixture.catalog)
+        let catalogOnly = await reader.unavailableWorkspacesAreProvenAbsent([missing.workspaceID])
+        XCTAssertFalse(catalogOnly)
+    }
+
+    func testChangedCatalogRegistrationIsRejectedEvenAtTheSameRevision() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let document = try await fixture.seedMissing()
+        let reader = fixture.store()
+        _ = await reader.snapshot()
+        var catalog = try fixture.json(fixture.catalog)
+        var entries = try XCTUnwrap(catalog["entries"] as? [[String: Any]])
+        XCTAssertEqual(entries.count, 1)
+        entries[0]["fileURL"] = try fixture.document().fileURL.absoluteString
+        catalog["entries"] = entries
+        try JSONSerialization.data(withJSONObject: catalog).write(to: fixture.catalog)
+        let proven = await reader.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertFalse(proven)
+    }
+
+    func testJournalProbeRejectsSearchOnlyDirectoryAndLinkedRuntimeAncestor() async throws {
+        let fixture = ProofFixture()
+        defer { fixture.remove() }
+        let document = try await fixture.seedMissing()
+        let reader = fixture.store()
+        _ = await reader.snapshot()
+        let fm = FileManager.default
+        try fm.removeItem(at: fixture.journal(document))
+        let directory = fixture.journal(document).deletingLastPathComponent()
+        if geteuid() != 0 {
+            XCTAssertEqual(chmod(directory.path, 0o100), 0)
+            let searchOnly = await reader.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+            XCTAssertEqual(chmod(directory.path, 0o700), 0)
+            XCTAssertFalse(searchOnly)
+        }
+        let accessible = await reader.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+        XCTAssertTrue(accessible)
+
+        for ancestor in [fixture.runtime, fixture.runtime.deletingLastPathComponent()] {
+            let alternate = fixture.root.appendingPathComponent("renamed-runtime", isDirectory: true)
+            try fm.moveItem(at: ancestor, to: alternate)
+            try fm.createSymbolicLink(at: ancestor, withDestinationURL: alternate)
+            let linked = await reader.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
+            XCTAssertFalse(linked, ancestor.path)
+            try fm.removeItem(at: ancestor)
+            try fm.moveItem(at: alternate, to: ancestor)
+        }
+    }
+
     func testExistingParentMalformedAndUnreadableDocumentsBlockProof() async throws {
         let fixture = ProofFixture()
         defer { fixture.remove() }
@@ -195,6 +300,17 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
         let proven = await store.unavailableWorkspacesAreProvenAbsent([document.workspaceID])
         XCTAssertTrue(proven)
 
+        func canProveMissingParent(_ url: URL) async -> Bool {
+            let candidate = DomainPersistenceBootstrap.UnavailableWorkspace(
+                workspaceID: UUID(), fileURL: url, reason: "workspace_document_unavailable", fileMetadata: .missing
+            )
+            return await persistence.unavailableDocumentsAreProvenAbsent(
+                [candidate], catalogRevision: snapshot.catalogRevision, registrations: [document.workspaceID: document.fileURL]
+            )
+        }
+        let ordinary = await canProveMissingParent(document.fileURL)
+        XCTAssertTrue(ordinary)
+
         // Direct paths targeting protected release roots (default or custom) must still fail closed.
         let releaseDoc = releaseStateRoot.appendingPathComponent("Workspaces/gone/workspace.json")
         let customReleaseDoc = customReleaseRoot.appendingPathComponent("gone/workspace.json")
@@ -202,9 +318,7 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
             XCTAssertThrowsError(try policy.validateReadOnlyNonReleasePath(protectedURL)) { error in
                 XCTAssertTrue(String(describing: error).contains("releaseAlias"), "\(error)")
             }
-            let result = await persistence.unavailableDocumentsAreProvenAbsent([.init(
-                workspaceID: UUID(), fileURL: protectedURL, reason: "workspace_document_unavailable", fileMetadata: .missing
-            )])
+            let result = await canProveMissingParent(protectedURL)
             XCTAssertFalse(result, protectedURL.path)
         }
 
@@ -216,18 +330,14 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
         XCTAssertThrowsError(try policy.validateReadOnlyNonReleasePath(liveAliasedDoc)) { error in
             XCTAssertTrue(String(describing: error).contains("releaseAlias"), "\(error)")
         }
-        let liveAliasedResult = await persistence.unavailableDocumentsAreProvenAbsent([.init(
-            workspaceID: UUID(), fileURL: liveAliasedDoc, reason: "workspace_document_unavailable", fileMetadata: .missing
-        )])
+        let liveAliasedResult = await canProveMissingParent(liveAliasedDoc)
         XCTAssertFalse(liveAliasedResult)
 
         // Dangling symlinks targeting a protected release root are also blocked by the lstat walk.
         let danglingAlias = fixture.root.appendingPathComponent("alias-dangling-custom-release")
         try fm.createSymbolicLink(at: danglingAlias, withDestinationURL: customReleaseRoot)
         let danglingAliasedDoc = danglingAlias.appendingPathComponent("gone/workspace.json")
-        let danglingAliasedResult = await persistence.unavailableDocumentsAreProvenAbsent([.init(
-            workspaceID: UUID(), fileURL: danglingAliasedDoc, reason: "workspace_document_unavailable", fileMetadata: .missing
-        )])
+        let danglingAliasedResult = await canProveMissingParent(danglingAliasedDoc)
         XCTAssertFalse(danglingAliasedResult)
     }
 
@@ -302,7 +412,7 @@ final class DomainUnavailableDocumentProofTests: XCTestCase {
     func testOnlyLocalAbsoluteTemporaryURLsQualify() async throws {
         let fixture = ProofFixture()
         defer { fixture.remove() }
-        _ = try await fixture.seedMissing()
+        try FileManager.default.createDirectory(at: fixture.storage, withIntermediateDirectories: true)
         let persistence = fixture.persistence()
         let unique = UUID().uuidString
         var roots = ["/tmp", "/private/tmp"]

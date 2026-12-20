@@ -635,7 +635,7 @@ struct AgentModeSessionsListView: View, Equatable {
 
                     if snapshot.hasMoreSessions {
                         Button {
-                            agentModeVM.showMoreSidebarSessions()
+                            agentModeVM.showMoreSidebarSessions(after: snapshot.pagedSessions)
                         } label: {
                             Text("Show more (\(snapshot.remainingSessionCount))")
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))

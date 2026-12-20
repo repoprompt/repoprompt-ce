@@ -452,6 +452,12 @@ actor DomainWorkspaceContextAuthority {
         private var testBeforeExternalReconciliation: (@Sendable (UUID) async -> Void)?
         private var testBeforeWorkingPersistence: (@Sendable (UUID) async -> Void)?
         private var testBeforeSavedPersistence: (@Sendable (UUID) async -> Void)?
+        private var testAfterSavedPersistence: (@Sendable (UUID) async -> Void)?
+
+        func testSetAfterSavedPersistence(_ hook: (@Sendable (UUID) async -> Void)?) {
+            testAfterSavedPersistence = hook
+        }
+
         private var testAfterUnchangedPersistence: (@Sendable (UUID) async -> Void)?
 
         func testSetAfterUnchangedPersistence(_ hook: (@Sendable (UUID) async -> Void)?) {
@@ -484,6 +490,13 @@ actor DomainWorkspaceContextAuthority {
         var fileMetadata: DomainFileMetadata
         var diagnosticDirtyOrigin: DomainWorkspaceTransitionDiagnostic.DirtyOrigin?
         var diagnosticLastSave: DomainWorkspaceTransitionDiagnostic.LastSave?
+
+        mutating func mergeReceipts(from journal: DomainWorkingJournal) {
+            let ids = Set(journal.operations.map(\.operationID))
+            let concurrent = operations.filter { !ids.contains($0.operationID) }
+            operations = Array((journal.operations + concurrent).suffix(DomainWorkspaceContextAuthority.maximumWorkspaceOperations))
+            operationIndex.replace(with: operations)
+        }
     }
 
     private let identity: DomainRuntimeIdentity
@@ -1014,10 +1027,18 @@ actor DomainWorkspaceContextAuthority {
         guard didBootstrap, health.acceptsMutations, !Task.isCancelled else { return false }
         let revision = catalogRevision
         let candidates = ids.compactMap { unavailableDocumentCandidate($0) }
-        guard candidates.count == ids.count, await persistence.unavailableDocumentsAreProvenAbsent(candidates),
-              !Task.isCancelled, health.acceptsMutations, revision == catalogRevision else { return false }
+        guard candidates.count == ids.count else { return false }
+        var registrations = records.mapValues { $0.document.fileURL }
+        for candidate in candidates {
+            registrations[candidate.workspaceID] = candidate.fileURL
+        }
+        guard await persistence.unavailableDocumentsAreProvenAbsent(
+            candidates, catalogRevision: revision, registrations: registrations
+        ), !Task.isCancelled, health.acceptsMutations, revision == catalogRevision else { return false }
         // Recovery may replace a registration without changing the durable catalog revision.
         return candidates.allSatisfy { unavailableDocumentCandidate($0.workspaceID) == $0 }
+            && records.count + candidates.count == registrations.count
+            && records.allSatisfy { registrations[$0.key] == $0.value.document.fileURL }
     }
 
     func readySnapshot() async -> DomainWorkspaceCatalogSnapshot {
@@ -1798,13 +1819,25 @@ actor DomainWorkspaceContextAuthority {
 
     private func rebaseDirtyWorkingDocument(
         workspaceID: UUID,
-        localDocument: DomainWorkspaceDocument,
+        local: WorkspaceRecord,
         externalDocument: DomainWorkspaceDocument,
         fileMetadata: DomainFileMetadata
     ) async -> DirtyExternalRebaseResult {
+        let localDocument = local.document
         guard localDocument.workspaceID == workspaceID,
               externalDocument.workspaceID == workspaceID
         else { return .failed }
+
+        // Serialize the whole retry loop with local edits. A different authority can
+        // still change the durable baseline, but a newer edit here supersedes this save.
+        await acquireCatalogMutation()
+        defer { releaseCatalogMutation() }
+        guard let current = records[workspaceID],
+              current.revisions == local.revisions,
+              current.document.contentDigest == localDocument.contentDigest,
+              current.savedDigest == local.savedDigest,
+              current.fileMetadata == local.fileMetadata
+        else { return .recoveryPending }
 
         // Recovery intentionally replays the captured local document as a whole-document winner.
         // A refresh updates only its durable CAS baseline; substituting refreshed bytes here would
@@ -1985,12 +2018,13 @@ actor DomainWorkspaceContextAuthority {
                 contextTombstones: record.contextTombstones.merging(
                     contextUpdate.tombstones
                 ) { _, new in new },
-                operations: record.operations,
+                operation: nil,
                 requiresMatchingConsolidationLifecycle: true,
                 now: Date()
             )
             catalogRevision = max(catalogRevision, persisted.catalogRevision)
             record.document = localDocument
+            record.savedDigest = persisted.journal.savedDigest
             record.revisions = persisted.journal.revisions
             record.contextRevisions = persisted.journal.contextRevisions
             record.contextTombstones = persisted.journal.contextTombstones
@@ -2069,7 +2103,7 @@ actor DomainWorkspaceContextAuthority {
                 guard allowDirtyRebase else { return .recoveryPending }
                 return await rebaseDirtyWorkingDocument(
                     workspaceID: workspaceID,
-                    localDocument: record.document,
+                    local: record,
                     externalDocument: externalDocument,
                     fileMetadata: fileMetadata
                 )
@@ -2735,7 +2769,6 @@ actor DomainWorkspaceContextAuthority {
                 resultingDigest: patchedDocument.contentDigest
             )
             let recorded = DomainRecordedOperation(fingerprint: fingerprint, recordedAt: now, outcome: provisional)
-            let operations = record.operations + [recorded]
 
             do {
                 #if DEBUG
@@ -2746,10 +2779,9 @@ actor DomainWorkspaceContextAuthority {
                     document: patchedDocument,
                     expectedWorkingRevision: before.workingRevision,
                     metadataBaseDigest: before.dirtyRevision == nil ? record.document.contentDigest : record.savedDigest,
-                    operationID: envelope.operationID,
+                    operation: recorded,
                     contextRevisions: contextUpdate.revisions,
                     contextTombstones: mergedTombstones,
-                    operations: operations,
                     now: now
                 )
                 catalogRevision = max(catalogRevision, savedCommit.catalogRevision)
@@ -2971,7 +3003,6 @@ actor DomainWorkspaceContextAuthority {
                 workspace: nil
             )
             let recorded = DomainRecordedOperation(fingerprint: fingerprint, recordedAt: Date(), outcome: provisional)
-            let operations = record.operations + [recorded]
             let requiresDirtyLifecycleFence = before.dirtyRevision != nil
                 && envelope.conflictRecoveryPolicy != .failClosed
             let persisted: DomainPersistenceWorkingCommit
@@ -2990,7 +3021,7 @@ actor DomainWorkspaceContextAuthority {
                     newRevision: revisions,
                     contextRevisions: contextUpdate.revisions,
                     contextTombstones: record.contextTombstones.merging(contextUpdate.tombstones) { _, new in new },
-                    operations: operations,
+                    operation: recorded,
                     requiresMatchingConsolidationLifecycle: requiresMatchingSavedDocument || isDurableReplay || requiresDirtyLifecycleFence,
                     requiresMatchingSavedDigest: requiresMatchingSavedDocument || isDurableReplay,
                     now: recorded.recordedAt
@@ -3051,13 +3082,14 @@ actor DomainWorkspaceContextAuthority {
                 return persistenceFailureOutcome(envelope, record: record, error: error)
             }
             record.document = document
+            record.savedDigest = persisted.journal.savedDigest
             record.revisions = persisted.journal.revisions
             record.contextRevisions = persisted.journal.contextRevisions
             record.contextTombstones = persisted.journal.contextTombstones
             record.operations = persisted.journal.operations
             record.operationIndex.replace(with: persisted.journal.operations)
             installRecordPreservingDiagnostics(record)
-            globalOperations.insert(recorded)
+            globalOperations.insert(recorded.recordingAfter(record.revisions))
             let applied = DomainCommandOutcome(
                 operationID: envelope.operationID,
                 disposition: .applied,
@@ -3098,7 +3130,7 @@ actor DomainWorkspaceContextAuthority {
         allowsExternalRecovery: Bool = true,
         diagnosticSaveGeneration: UInt64? = nil
     ) async -> DomainCommandOutcome {
-        guard var record = records[workspaceID] else {
+        guard let record = records[workspaceID] else {
             return recordTransientOutcome(
                 envelope: envelope,
                 fingerprint: fingerprint,
@@ -3134,7 +3166,6 @@ actor DomainWorkspaceContextAuthority {
             resultingDigest: record.document.contentDigest
         )
         let recorded = DomainRecordedOperation(fingerprint: fingerprint, recordedAt: Date(), outcome: provisional)
-        let operations = record.operations + [recorded]
         if let token = pendingDiagnosticSaves.first(where: { $0.value.generation == diagnosticSaveGeneration })?.key {
             pendingDiagnosticSaves[token]?.state = .started
         }
@@ -3152,39 +3183,67 @@ actor DomainWorkspaceContextAuthority {
             let saved = try await persistence.persistSaved(
                 document: record.document,
                 expectedWorkingRevision: before.workingRevision,
-                operationID: envelope.operationID,
+                operation: recorded,
                 contextRevisions: record.contextRevisions,
                 contextTombstones: record.contextTombstones,
-                operations: operations,
                 now: recorded.recordedAt
             )
+            #if DEBUG
+                await testAfterSavedPersistence?(workspaceID)
+            #endif
             catalogRevision = max(catalogRevision, saved.catalogRevision)
-            record.savedDigest = saved.journal.savedDigest
-            record.revisions = saved.journal.revisions
-            record.contextRevisions = saved.journal.contextRevisions
-            record.operations = saved.journal.operations
-            record.operationIndex.replace(with: saved.journal.operations)
-            installRecordPreservingDiagnostics(record)
+            // Only this exact working document can become clean. A later working commit
+            // already inherited the saved baseline and receipt under the same file lock.
+            if var current = records[workspaceID],
+               current.revisions.workingRevision == before.workingRevision,
+               current.document.contentDigest == record.document.contentDigest
+            {
+                current.savedDigest = saved.journal.savedDigest
+                current.revisions = saved.journal.revisions
+                current.contextRevisions = saved.journal.contextRevisions
+                current.mergeReceipts(from: saved.journal)
+                installRecordPreservingDiagnostics(current)
+            }
             globalOperations.insert(recorded)
         } catch let error as DomainPersistenceError {
             if case .stateConflict = error {
-                await refreshAfterCASConflict(
-                    workspaceID: workspaceID,
-                    fileURL: record.document.fileURL
-                )
-                guard allowsCASRecovery else {
-                    return conflictOutcome(
-                        envelope,
-                        record: records[workspaceID] ?? record,
-                        diagnostic: envelope.conflictRecoveryPolicy == .failClosed
-                            ? "durable_save_revision_mismatch"
-                            : "durable_save_revision_mismatch_after_replay"
+                // Wait for a local working commit to publish before distinguishing it
+                // from another authority's durable change. Never replay over a newer edit.
+                let recovery: DirtyExternalRebaseResult
+                do {
+                    await acquireCatalogMutation()
+                    defer { releaseCatalogMutation() }
+                    guard let live = records[workspaceID] else {
+                        return recordTransientOutcome(
+                            envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                            errorCode: .stateConflict, diagnostic: "workspace_removed_during_save"
+                        )
+                    }
+                    guard live.revisions.workingRevision == before.workingRevision,
+                          live.document.contentDigest == record.document.contentDigest
+                    else {
+                        // This is the same durable mismatch that admission callers use for recovery.
+                        return conflictOutcome(envelope, record: live, diagnostic: "durable_save_revision_mismatch")
+                    }
+                    await refreshAfterCASConflict(
+                        workspaceID: workspaceID,
+                        fileURL: record.document.fileURL
+                    )
+                    guard allowsCASRecovery else {
+                        return conflictOutcome(
+                            envelope,
+                            record: records[workspaceID] ?? record,
+                            diagnostic: envelope.conflictRecoveryPolicy == .failClosed
+                                ? "durable_save_revision_mismatch"
+                                : "durable_save_revision_mismatch_after_replay"
+                        )
+                    }
+                    recovery = await replayCapturedWorkingDocument(
+                        workspaceID: workspaceID,
+                        localDocument: record.document
                     )
                 }
-                switch await replayCapturedWorkingDocument(
-                    workspaceID: workspaceID,
-                    localDocument: record.document
-                ) {
+                switch recovery {
                 case .applied:
                     return await saveWorkspace(
                         workspaceID,
@@ -3246,9 +3305,12 @@ actor DomainWorkspaceContextAuthority {
 
             switch external {
             case let .changed(document, metadata):
+                #if DEBUG
+                    await testBeforeExternalReconciliation?(workspaceID)
+                #endif
                 switch await rebaseDirtyWorkingDocument(
                     workspaceID: workspaceID,
-                    localDocument: record.document,
+                    local: current,
                     externalDocument: document,
                     fileMetadata: metadata
                 ) {
@@ -3310,24 +3372,29 @@ actor DomainWorkspaceContextAuthority {
         } catch {
             return persistenceFailureOutcome(envelope, record: record, error: error)
         }
+        // The receipt describes the bytes saved. The attached snapshot is live and
+        // may already be dirty again, or absent if this workspace was deleted.
+        let current = records[workspaceID]
         let applied = DomainCommandOutcome(
             operationID: envelope.operationID,
             disposition: .applied,
             before: before,
-            after: record.revisions,
+            after: after,
             catalogRevision: catalogRevision,
-            resultingDigest: record.document.contentDigest,
-            workspace: makeSnapshot(record)
+            resultingDigest: provisional.resultingDigest,
+            workspace: current.map(makeSnapshot)
         )
-        publish(
-            kind: .savedDocumentCommitted,
-            workspaceID: workspaceID,
-            contextID: nil,
-            operationID: envelope.operationID,
-            origin: envelope.origin,
-            revisions: record.revisions,
-            diagnostic: allowsExternalRecovery ? nil : "external_document_rebased_and_saved"
-        )
+        if let current {
+            publish(
+                kind: .savedDocumentCommitted,
+                workspaceID: workspaceID,
+                contextID: nil,
+                operationID: envelope.operationID,
+                origin: envelope.origin,
+                revisions: current.revisions,
+                diagnostic: allowsExternalRecovery ? nil : "external_document_rebased_and_saved"
+            )
+        }
         recordMetric(envelope: envelope, outcome: applied, byteCount: record.document.documentBytes.count)
         return applied
     }
@@ -3339,6 +3406,19 @@ actor DomainWorkspaceContextAuthority {
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String
     ) async -> DomainCommandOutcome {
+        await acquireCatalogMutation()
+        defer { releaseCatalogMutation() }
+
+        if let recorded = await recordedOutcome(for: envelope, fingerprint: fingerprint) {
+            return recorded
+        }
+        if let expected = envelope.expectedCatalogRevision, expected != catalogRevision {
+            return recordTransientOutcome(
+                envelope: envelope, fingerprint: fingerprint, disposition: .conflict,
+                errorCode: .stateConflict, diagnostic: "catalog_revision_mismatch"
+            )
+        }
+
         guard var record = records[workspaceID],
               case .externalConflict = record.health,
               let external = record.externalDocument
@@ -3774,12 +3854,7 @@ actor DomainWorkspaceContextAuthority {
             // catalog gate held. Neither the captured record nor the returned journal
             // is permission to overwrite the current document, revisions, or health.
             if var current = records[record.document.workspaceID] {
-                let persistedIDs = Set(persisted.journal.operations.map(\.operationID))
-                let concurrentOperations = current.operations.filter { !persistedIDs.contains($0.operationID) }
-                current.operations = Array(
-                    (persisted.journal.operations + concurrentOperations).suffix(Self.maximumWorkspaceOperations)
-                )
-                current.operationIndex.replace(with: current.operations)
+                current.mergeReceipts(from: persisted.journal)
                 installRecordPreservingDiagnostics(current)
             }
             globalOperations.insert(operation)
@@ -3822,6 +3897,13 @@ actor DomainWorkspaceContextAuthority {
         record: WorkspaceRecord?,
         error: Error
     ) -> DomainCommandOutcome {
+        if case let DomainPersistenceError.operationAlreadyRecorded(prior) = error {
+            let current = envelope.workspaceID.flatMap(canonicalWorkspaceSnapshot)
+            guard prior.fingerprint == envelope.fingerprint else {
+                return collisionOutcome(envelope.operationID, workspace: current)
+            }
+            return replayOutcome(prior, command: envelope.command, fallbackWorkspace: current)
+        }
         let code: DomainCommandErrorCode = switch error {
         case DomainPersistenceError.lockTimedOut: .lockTimedOut
         case DomainPersistenceError.cancelled: .cancelled

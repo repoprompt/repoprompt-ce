@@ -133,6 +133,7 @@ enum ToolCardRouter {
 
     static func callView(
         for item: AgentChatItem,
+        isReadOnly: Bool = false,
         oracleOpenContext: AgentOracleOpenContext? = nil,
         contextBuilder: ContextBuilderCardContext? = nil,
         showRunScopedToolCancel: Bool = false,
@@ -143,6 +144,7 @@ enum ToolCardRouter {
         if key == "agent_session_link" {
             return AnyView(AgentSessionLinkToolCard(
                 item: item,
+                allowsSessionNavigation: !isReadOnly,
                 showRunScopedToolCancel: showRunScopedToolCancel,
                 cancelActiveToolsAction: cancelActiveToolsAction
             ))
@@ -163,6 +165,7 @@ enum ToolCardRouter {
 
     static func resultView(
         for item: AgentChatItem,
+        isReadOnly: Bool = false,
         isMostRecentEditBubble: Bool = true,
         oracleOpenContext: AgentOracleOpenContext? = nil,
         contextBuilder: ContextBuilderCardContext? = nil,
@@ -200,7 +203,7 @@ enum ToolCardRouter {
         case "workspace_context":
             return AnyView(WorkspaceContextResultCard(item: item))
         case "prompt":
-            return AnyView(PromptResultCard(item: item, promptManager: promptManager))
+            return AnyView(PromptResultCard(item: item, promptManager: promptManager, autoExpandExports: !isReadOnly))
         case "ask_oracle", "oracle_send":
             return AnyView(ChatSendResultCard(item: item, oracleOpenContext: oracleOpenContext))
         case "oracle_chat_log":
@@ -231,7 +234,7 @@ enum ToolCardRouter {
         case "agent_manage":
             return AnyView(AgentManageResultCard(item: item))
         case "agent_session_link":
-            return AnyView(AgentSessionLinkToolCard(item: item))
+            return AnyView(AgentSessionLinkToolCard(item: item, allowsSessionNavigation: !isReadOnly))
         case "app_settings":
             return AnyView(AppSettingsResultCard(item: item))
         default:

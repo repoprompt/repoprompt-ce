@@ -442,7 +442,9 @@ struct DomainWorkspaceAuthorityClient {
     ) async throws -> AgentFolderResolution {
         try Task.checkCancellation()
         guard canDispatch() else { return .ineligible }
-        guard case let .success(current) = await planAgentFolder(input) else { return .unavailable }
+        let replanned = await planAgentFolder(input)
+        try Task.checkCancellation()
+        guard case let .success(current) = replanned else { return .unavailable }
         guard canDispatch() else { return .ineligible }
         let plan = approved ?? current
         guard plan.folder == current.folder else { return .unavailable }
@@ -470,6 +472,7 @@ struct DomainWorkspaceAuthorityClient {
         }
         let outcome = await store.createAgentWorkspace(envelope, validatesOrigin: validatesCreation)
         guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else {
+            try Task.checkCancellation()
             return canDispatch() ? .unavailable : .ineligible
         }
         NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])

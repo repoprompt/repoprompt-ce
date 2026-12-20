@@ -147,10 +147,11 @@ struct OverseerWorkspaceOpen {
         guard let current = await routing.savedWorkspaceForAgentOpen(id: id, source: livePresenter(), client: client),
               current.agentOpenDestination == destination else { return unavailable }
         if let folderPlan {
-            guard let client,
-                  case let .success(latest) = await client.planAgentFolder(folderPlan.folder.input),
-                  latest.creation == nil, latest.destination == destination, latest.folder == folderPlan.folder
-            else { return unavailable }
+            guard let client else { return unavailable }
+            let replanned = await client.planAgentFolder(folderPlan.folder.input)
+            try Task.checkCancellation()
+            guard case let .success(latest) = replanned, latest.creation == nil,
+                  latest.destination == destination, latest.folder == folderPlan.folder else { return unavailable }
         }
         let rootsExist = await WorkspaceManagerViewModel.agentOpenRootsExist(current.repoPaths)
         guard await ServerNetworkManager.shared.overseerWorkspaceOpenRouteToken(

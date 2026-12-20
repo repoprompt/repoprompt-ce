@@ -252,7 +252,7 @@ extension ServerNetworkManager {
         await server.withMethodHandler(ListTools.self) { [weak self] _ in
             guard let self, let listSocketIncarnation else { throw MCPError.internalError(Self.runCatalogNotReadyDetail) }
             do {
-                return try await listTools(incarnation: listSocketIncarnation)
+                return try await handleListTools(incarnation: listSocketIncarnation)
             } catch is CatalogSampleRejected {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
@@ -288,11 +288,11 @@ extension ServerNetworkManager {
     private struct CatalogSampleRejected: Error {}
     private static let listReadinessTimeout: TimeInterval = 2
 
-    private func catalogSampleRejected(_ stage: String, incarnation: RunCatalogSocketIncarnation, runID: UUID?) -> CatalogSampleRejected {
+    private func catalogSampleRejected(_ stage: String, incarnation: MCPRunCatalogSocketIncarnation, runID: UUID?) -> CatalogSampleRejected {
         #if DEBUG
             if let runID {
                 let connectionID = incarnation.connectionID
-                let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+                let receipt = MCPRunCatalogListReceipt(socket: incarnation, runID: runID)
                 debugRecordRunRoutingEvent(
                     runID: runID, event: "catalog_list_sample_rejected", connectionID: connectionID,
                     fields: [
@@ -305,7 +305,15 @@ extension ServerNetworkManager {
         return CatalogSampleRejected()
     }
 
-    private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
+    private func handleListTools(incarnation: MCPRunCatalogSocketIncarnation) async throws -> ListTools.Result {
+        try Task.checkCancellation()
+        if let token = try MCPAntigravityListAdmissionToken.resolve(incarnation, on: self, notReady: Self.runCatalogNotReadyDetail) {
+            try await token.admit(on: self, notReady: Self.runCatalogNotReadyDetail)
+        }
+        return try await listTools(incarnation: incarnation)
+    }
+
+    private func listTools(incarnation: MCPRunCatalogSocketIncarnation) async throws -> ListTools.Result {
         let connectionID = incarnation.connectionID
         guard let runID = runIDByConnectionID[connectionID],
               let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
@@ -313,7 +321,7 @@ extension ServerNetworkManager {
         else {
             return try await listToolsOnce(incarnation: incarnation)
         }
-        let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+        let receipt = MCPRunCatalogListReceipt(socket: incarnation, runID: runID)
         guard runCatalogListSuccessByConnectionID[connectionID] != receipt else {
             return try await listToolsOnce(incarnation: incarnation)
         }
@@ -371,7 +379,7 @@ extension ServerNetworkManager {
     }
 
     private func listToolsOnce(
-        incarnation: RunCatalogSocketIncarnation,
+        incarnation: MCPRunCatalogSocketIncarnation,
         readinessDeadline: ContinuousClock.Instant? = nil,
         admissionIsCurrent: () -> Bool = { true }
     ) async throws -> ListTools.Result {
@@ -441,13 +449,13 @@ extension ServerNetworkManager {
         return completed.result
     }
 
-    private func finishCatalogList(incarnation: RunCatalogSocketIncarnation, runID: UUID?, needsRelist: Bool) async {
+    private func finishCatalogList(incarnation: MCPRunCatalogSocketIncarnation, runID: UUID?, needsRelist: Bool) async {
         if needsRelist, runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[incarnation.connectionID] == runID {
             await notifyToolListChanged(connectionID: incarnation.connectionID)
         }
     }
 
-    private func listToolsWithinScope(incarnation: RunCatalogSocketIncarnation, readinessDeadline: ContinuousClock.Instant?) async throws -> CompletedCatalogList {
+    private func listToolsWithinScope(incarnation: MCPRunCatalogSocketIncarnation, readinessDeadline: ContinuousClock.Instant?) async throws -> CompletedCatalogList {
         let connectionID = incarnation.connectionID
         let initialRunID = runIDByConnectionID[connectionID]
         connectionLog("Handling ListTools request for \(connectionID)")
@@ -677,26 +685,33 @@ extension ServerNetworkManager {
 
         let liveSockets = connections.keys.compactMap { runCatalogSocketIncarnation(for: $0) }
         for incarnation in liveSockets {
-            Task {
-                guard self.runCatalogSocketIsCurrent(incarnation), let manager = self.connections[incarnation.connectionID] else { return }
-                await manager.notifyToolListChanged()
-            }
+            enqueueToolListChangedNotification(for: incarnation, force: false)
         }
     }
 
     /// Notify every connected client that the advertised tool catalogue
     /// has changed (e.g. user enabled/disabled a tool in Settings).
     func broadcastToolListChanged() async {
-        connectionLog("Broadcasting ToolListChanged notification to all clients")
-        invalidateToolSchemaCache()
-        for runID in Array(runCatalogCausalWatermarkByRunID.keys) {
-            advanceRunCatalogCausalWatermark(for: runID)
+        await broadcastToolListChanged(affectedWindowIDs: nil)
+    }
+
+    func broadcastToolListChanged(affectedWindowIDs: Set<Int>?) async {
+        MCPToolListNotifications.broadcast(on: self, affectedWindowIDs: affectedWindowIDs)
+    }
+
+    func enqueueToolListChangedNotification(
+        for socket: MCPRunCatalogSocketIncarnation,
+        force: Bool,
+        completion: CheckedContinuation<Void, Never>? = nil
+    ) {
+        guard runCatalogSocketIsCurrent(socket) else {
+            completion?.resume()
+            return
         }
-        for connectionID in connections.keys {
-            guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { continue }
-            Task {
-                guard self.runCatalogSocketIsCurrent(incarnation) else { return }
-                await self.notifyToolListChanged(connectionID: connectionID)
+        toolListChangedDeliveries.enqueue(for: socket, force: force, completion: completion) {
+            Task { [weak self] in
+                guard let self else { return }
+                await MCPToolListNotifications.drain(socket, on: self)
             }
         }
     }

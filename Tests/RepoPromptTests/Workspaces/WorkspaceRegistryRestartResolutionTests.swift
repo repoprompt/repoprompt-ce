@@ -1137,6 +1137,26 @@ final class WorkspaceCatalogStoreTests: XCTestCase {
             }
         }
 
+        func testCancellationDuringApprovedFolderRecheckPropagates() async throws {
+            let fixture = try CatalogStoreRuntimeFixture()
+            defer { fixture.remove() }
+            let client = Client(store: fixture.makeRuntime().workspaceStore, windowID: -12062)
+            let approved = try await client.planAgentFolder(fixture.root.path).get()
+            let proposed = try XCTUnwrap(approved.creation)
+            try await Task { @MainActor in
+                do {
+                    _ = try await client.resolveAgentFolder(
+                        fixture.root.path, approved: approved, fileURL: fixture.workspaceURL(for:), canDispatch: {
+                            withUnsafeCurrentTask { $0?.cancel() }
+                            return true
+                        }
+                    )
+                    XCTFail("A cancelled recheck must not be reported as an unavailable workspace")
+                } catch is CancellationError {}
+            }.value
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.workspaceURL(for: proposed).path))
+        }
+
         func testCancelledFolderPlanPropagatesCancellationInsteadOfRefusal() async throws {
             let fixture = try CatalogStoreRuntimeFixture()
             defer { fixture.remove() }
