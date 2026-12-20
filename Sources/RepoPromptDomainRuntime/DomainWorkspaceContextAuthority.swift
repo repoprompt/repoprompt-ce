@@ -3195,7 +3195,8 @@ actor DomainWorkspaceContextAuthority {
                     guard live.revisions.workingRevision == before.workingRevision,
                           live.document.contentDigest == record.document.contentDigest
                     else {
-                        return conflictOutcome(envelope, record: live, diagnostic: "working_document_advanced_during_save")
+                        // This is the same durable mismatch that admission callers use for recovery.
+                        return conflictOutcome(envelope, record: live, diagnostic: "durable_save_revision_mismatch")
                     }
                     await refreshAfterCASConflict(
                         workspaceID: workspaceID,

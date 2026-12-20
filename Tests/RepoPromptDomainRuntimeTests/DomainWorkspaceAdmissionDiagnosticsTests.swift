@@ -413,6 +413,7 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
             let result = await save.value
             XCTAssertEqual(newer.disposition, .applied)
             XCTAssertEqual(result.errorCode, .stateConflict)
+            XCTAssertEqual(result.diagnostic, "durable_save_revision_mismatch")
             XCTAssertEqual(result.workspace?.document.contentDigest, edit.contentDigest)
             XCTAssertEqual(try Data(contentsOf: edit.fileURL), original)
             let restarted = await fixture.authority().readySnapshot()
