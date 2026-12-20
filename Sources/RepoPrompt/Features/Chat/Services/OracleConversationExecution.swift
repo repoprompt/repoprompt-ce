@@ -143,7 +143,9 @@ struct OracleConversationExecution {
         let prepared = try await prepare(args, context: context)
         let existingGroup: OracleGroupID? = if case let .continuation(target)? = prepared.group { target.group.id } else { nil }
         let singleChatID = prepared.group == nil ? prepared.lanes.first?.session.id : nil
-        return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
+        return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: {
+            OracleHistoryAdmission.shared.isCurrent(prepared.ticket, sessionID: singleChatID, groupID: prepared.lanes.first?.session.oracleGroupID)
+        }) { job in
             _ = try await worker.execute(prepared, args: args, context: context, job: job)
         }
     }
@@ -228,10 +230,10 @@ struct OracleConversationExecution {
                 do {
                     try job.registerSingleQuery(
                         identity: query,
-                        isCurrent: { identity in
+                        isCurrent: { @MainActor identity in
                             OracleHistoryAdmission.shared.activeTurn(for: identity.sessionID)?.queryID == identity.queryID
                         },
-                        cancel: { identity in
+                        cancel: { @MainActor identity in
                             await runtime.cancelStream(for: identity.queryID)
                         }
                     )
@@ -299,14 +301,14 @@ struct OracleConversationExecution {
             var lane = prepared.lanes[invocation.member.laneID.index]
             if lane.session.fileURL == nil { lane.session = try await history.lookup(lane.session.id.uuidString) }
             let query = OracleBackgroundInvocationRegistry.QueryIdentity(sessionID: lane.session.id, queryID: UUID())
-            try await job?.registerQuery(laneIndex: invocation.member.laneID.index, identity: query, isCurrent: { $0 == query }, cancel: { _ in
+            try job?.registerQuery(laneIndex: invocation.member.laneID.index, identity: query, isCurrent: { $0 == query }, cancel: { _ in
                 await runtime.cancelStream(for: query.queryID)
             })
             return try await executeGroupLane(lane, queryID: query.queryID, message: message, context: context, invocation: invocation, invocationID: id, ticket: prepared.ticket)
         }, progress: { event in
             await history.publish(.progress(event, owner, invocationID: id))
             if event.kind == .laneSettled, let index = event.laneID?.index, let status = event.text.flatMap(OracleLaneResultStatus.init(rawValue:)), let sequence = event.sequence {
-                await job?.recordLaneOutcome(status, laneIndex: index, sequence: sequence)
+                job?.recordLaneOutcome(status, laneIndex: index, sequence: sequence)
             }
         })
         defer { history.publish(.finished(invocationID: id)) }

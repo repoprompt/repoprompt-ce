@@ -1484,7 +1484,7 @@ extension AgentSessionLinkExecutionRuntime {
               let session = sessions[endpoint.tabID],
               agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
               session.permitsBoundOperationAndSave,
-              !session.liveItemIDs.contains(wakeID)
+              !session.containsHostMarkerID(wakeID)
         else {
             return
         }

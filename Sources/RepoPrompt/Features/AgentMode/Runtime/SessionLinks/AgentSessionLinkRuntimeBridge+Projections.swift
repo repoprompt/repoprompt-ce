@@ -157,7 +157,7 @@ extension AgentSessionLinkRuntimeBridge {
                 break
             default: return
             }
-            // Private run facts and census availability lack an authority event. Reuse the existing directional
+            // Private wait evidence and census availability lack an authority event. Reuse the existing directional
             // inbound query and coalescer. Its inherited O(links) scans are measured, not optimized.
             #if DEBUG
                 let fanoutStart = test_onFactsFanout.map { _ in ContinuousClock.now }
@@ -639,7 +639,6 @@ extension AgentSessionLinkRuntimeBridge {
                 generation: item.generation,
                 targetSessionID: item.targetSessionID,
                 targetEndpoint: targetEndpoint,
-                linkCreatedAt: item.createdAt,
                 displayName: item.displayName ?? target?.resolvedDisplayName
                     ?? candidatesBySessionID[item.targetSessionID]?.resolvedDisplayName
                     ?? AgentMonitorSessionIDFormatter.short(item.targetSessionID),

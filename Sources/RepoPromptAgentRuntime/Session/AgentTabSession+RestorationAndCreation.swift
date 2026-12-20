@@ -54,7 +54,6 @@ package extension AgentTabSession {
 
     @discardableResult
     func beginPersistentBindingTransition() -> UInt64 {
-        registeredHostMarkerIDs.removeAll()
         oversight.clearWakeSuppression()
         invalidateLocalInputStructure()
         oversight.overseerActivation = nil
@@ -80,7 +79,6 @@ package extension AgentTabSession {
             invalidateLocalInputStructure()
             oversight.overseerActivation = nil
             oversight.clearWakeSuppression()
-            registeredHostMarkerIDs.removeAll()
         }
         let replacesSession = persistentSessionBindingIdentity.map { $0.sessionID != binding?.sessionID } ?? false
         bindingRestoration.persistentSessionBindingIdentity = binding

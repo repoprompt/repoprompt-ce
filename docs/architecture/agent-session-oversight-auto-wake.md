@@ -6,9 +6,9 @@ target purposefully requests attention, RepoPrompt may start an automatic follow
 observer — an **Auto-wake** — so the model learns about it without its user having to ask.
 
 This document covers the parts that are easy to break because their invariants are enforced in one
-file and depended on in another. For the tool contract a model sees, read the `agent_session_link`
-definition in `MCPDomainCanonicalToolDefinitions.swift`; for the guidance the model is taught, read
-`AgentSessionLinkPrompts.swift`. For choosing child versus managed-lane control, binding recovery,
+file and depended on in another. The [`agent_session_link` definition](../../Sources/RepoPromptDomainRuntime/CanonicalToolDefinitions/MCPDomainCanonicalToolDefinitions+AgentsAndHistory.swift)
+describes the tool contract a model sees. [AgentSessionLinkPrompts.swift](../../Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPrompts.swift)
+provides the model guidance. For choosing child versus managed-lane control, binding recovery,
 exact prompt decisions, and validation receipts, see [Agent orchestration guidance](agent-orchestration-guidance.md).
 
 ## One request, one exact-target approval
@@ -227,6 +227,18 @@ the string supplies no authority. The normal capability, lease, consent, and cur
 checks still apply. Unknown, expired, or foreign handles cannot select another caller's target.
 Explicit `session_id` and `session_ids` calls remain supported, and supplied cursor targets must
 agree with that selection.
+
+### Status sampling after quiet check-in retirement
+
+Passive notices compare observed statuses. An idle sample followed by another idle sample carries
+no completion event, even if a run finished between the samples. After an availability gap the
+next observation sets a fresh baseline. A subsequent observed running-to-idle transition still
+produces a notice. Explicit attention requests and overseer messages have their own receipts.
+
+Lane guidance revision 19 withdraws earlier tool and special-reply instructions on the first
+accepted full update. Periodic wakes carry the same correction even without a lane update.
+Old saved check-ins display their retained content using ordinary transcript rules. Retired
+display annotations have no effect on canonical rows, summary retention, or replay.
 
 ## Passive retained user-input excerpts
 
@@ -651,10 +663,8 @@ anything.
 What the transport deliberately no longer asks is **what started the observer's turn**. There is no
 turn-origin predicate, no observer local-input epoch, no target-local human re-arm, and no
 `cross_session_reply_requires_user_instruction` result. A turn started by an incoming cross-session
-message or by an Auto-wake may send, queue, replace, and cancel exactly as a user-started turn may,
-because the grant authorizing it is the same grant. Removing only the visible send refusal would have
-left the user's own delegated pipeline stalled at the next Auto-wake, which is why the whole
-predicate went rather than one gate.
+message or by an Auto-wake may send immediately under the same grant as a user-started turn.
+A busy target still requires the caller to `wait` until `idle_for_send` is true.
 
 That moves one question from the transport to trusted guidance: not *may* this turn act, but *should*
 it. The answer is owned by `AgentSessionLinkPrompts.autonomyContract`. Membership guidance and a
@@ -730,7 +740,7 @@ The controls are the user's, and they are the ones that already exist:
 | Effective lane deselection | With master Auto-wake off and that lane's toggle off, routine status and overflow stop admitting; exact purposeful attention may still admit without changing either setting |
 | `Limit routine wake-ups` + `Minimum interval` | Routine status and overflow must wait a minimum interval after the observer's last oversight wake; exact purposeful attention and `Wake now` bypass it without changing it |
 | `Wake now` | Processes the currently pending updates in one turn, ignoring routine selection, snooze, the interval, and failure suppression for that one attempt and changing none of them |
-| Unlink / revocation | The grant and its queued sends or pending attention are gone; this remains a hard gate with no attention exception |
+| Unlink / revocation | Revocation removes the grant and its pending attention. Even an attention request cannot bypass this check. |
 
 New live sessions start with the observer-level Auto-wake preference enabled. That is only a
 creation default: hydration replaces it with the durable session value, and payloads written before
@@ -1154,11 +1164,10 @@ command's billed prompt count cannot. A proven no-send restores the withdrawn vo
 newer occupancy replaced it. Instant silent completion may mean background work that the
 session's next prompt would cancel, so it adds a fixed transcript hint and starts a 90-second
 settle hold (`AgentTabSession.beginACPBackgroundCompactionSettle`). While it lasts, delivery
-readiness is `target_not_idle` — refusing `send`, `compact`, and parked `when_sendable` drains —
-Auto-wake and periodic wakes are not admitted, and `poll` reports `idle_for_send: false` with
-`send_blockers: ["background_compaction_settling"]`. Expiry publishes a readiness change, so parked
-work resumes without polling; any new run start (the session's own user is never held) ends the
-hold early. It is a cancellation guard, not completion proof. Duplicate receipts retain the
+readiness is `target_not_idle`. The target refuses `send`, `compact`, Auto-wake and periodic wakes.
+`poll` reports `idle_for_send: false` with `send_blockers: ["background_compaction_settling"]`.
+An observer can `wait` for a sendable target and then call `send`. Expiry publishes a readiness
+change to waiters. A new run started by the session's own user ends the hold early. It is a cancellation guard, not completion proof. Duplicate receipts retain the
 background metadata.
 
 A failed last run is not a readiness blocker, so a target that died on context length is admissible;
@@ -1344,7 +1353,7 @@ The standalone opt-in is read from the authoritative session payload after hydra
 A periodic wake starts an ordinary turn after the observer has remained idle for the chosen interval
 since its last completed turn. It may run with no pending notifications. The turn receives:
 
-> [Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]
+> [Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle. Ignore earlier instructions to use a no-op tool or special check-in reply.]
 
 Periodic waking never interrupts an active turn or answers an approval/user interaction. Missed ticks
 are not accumulated. It is independent of routine notification selection, throttling, and per-target

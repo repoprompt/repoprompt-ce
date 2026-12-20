@@ -4,50 +4,53 @@ import RepoPromptShared
 
 /// Single production schema authority for the complete MCP surface.
 ///
-/// Definitions are encoded directly as deterministic Swift source rather than loaded from a
-/// bundle resource, base64 blob, or live app window. Both app and standalone compositions bind
-/// these values, and snapshot/fingerprint tests cover every catalog entry.
+/// App and standalone hosts share the Swift definitions under CanonicalToolDefinitions.
+/// Snapshot and fingerprint tests cover every catalog entry.
 package enum MCPDomainCanonicalToolDefinitions {
     package static let appSettingsGroupNames = [
         "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "notifications"
     ]
 
-    package static let definitions: [MCPDomainToolDefinition] = [
-        appSettingsDefinition,
-        bindContextDefinition,
-        manageWorkspacesDefinition,
-        manageSelectionDefinition,
-        fileActionsDefinition,
-        getCodeStructureDefinition,
-        getFileTreeDefinition,
-        readFileDefinition,
-        fileSearchDefinition,
-        workspaceContextDefinition,
-        promptDefinition,
-        applyEditsDefinition,
-        oracleUtilsDefinition,
-        askOracleDefinition,
-        oracleSendDefinition,
-        oracleChatLogDefinition,
-        gitDefinition,
-        manageWorktreeDefinition,
-        contextBuilderDefinition,
-        askUserDefinition,
-        agentExploreDefinition,
-        agentRunDefinition,
-        agentManageDefinition(includeOwnedSubagentCleanup: true),
-        agentSessionLinkDefinition,
-        MCPDomainSessionAdminToolDefinition.definition,
-        becomeOverseerDefinition,
-        agentSelfDefinition,
-        selfConfigureWakeDefinition,
-        shareThoughtsDefinition,
-        setStatusDefinition,
-        waitForNextInstructionDefinition,
-        historyDefinition
-    ]
+    package static let definitions: [MCPDomainToolDefinition] = {
+        let tools = [
+            appSettingsDefinition,
+            bindContextDefinition,
+            manageWorkspacesDefinition,
+            manageSelectionDefinition,
+            fileActionsDefinition,
+            getCodeStructureDefinition,
+            getFileTreeDefinition,
+            readFileDefinition,
+            fileSearchDefinition,
+            workspaceContextDefinition,
+            promptDefinition,
+            applyEditsDefinition,
+            oracleUtilsDefinition,
+            askOracleDefinition,
+            oracleSendDefinition,
+            oracleChatLogDefinition,
+            gitDefinition,
+            manageWorktreeDefinition,
+            contextBuilderDefinition,
+            askUserDefinition,
+            agentExploreDefinition,
+            agentRunDefinition,
+            agentManageDefinition(includeOwnedSubagentCleanup: true),
+            agentSessionLinkDefinition,
+            MCPDomainSessionAdminToolDefinition.definition,
+            becomeOverseerDefinition,
+            agentSelfDefinition,
+            selfConfigureWakeDefinition,
+            shareThoughtsDefinition,
+            setStatusDefinition,
+            waitForNextInstructionDefinition,
+            historyDefinition
+        ]
+        precondition(tools.map(\.name) == MCPDomainToolCatalog.orderedToolNames, "Invalid canonical MCP domain tool definitions")
+        return tools
+    }()
 
-    package static let agentManageWithoutOwnedSubagentCleanup: MCPDomainToolDefinition? =
+    package static let agentManageWithoutOwnedSubagentCleanup: MCPDomainToolDefinition =
         agentManageDefinition(includeOwnedSubagentCleanup: false)
 
     package static func definition(named name: String) -> MCPDomainToolDefinition? {

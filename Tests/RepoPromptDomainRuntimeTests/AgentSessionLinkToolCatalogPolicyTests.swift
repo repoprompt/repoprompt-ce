@@ -28,6 +28,22 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
         let cursorVariants = try XCTUnwrap(properties["cursors"]?.objectValue?["items"]?.objectValue?["anyOf"]?.arrayValue)
         XCTAssertEqual(cursorVariants.count, 2)
         XCTAssertEqual(cursorVariants.first, .object(["type": .string("string")]))
+        let record = try XCTUnwrap(cursorVariants.last?.objectValue)
+        XCTAssertEqual(record["type"], .string("object"))
+        XCTAssertEqual(record["required"], .array([.string("session_id"), .string("cursor")]))
+        let fields = try XCTUnwrap(record["properties"]?.objectValue)
+        for key in ["session_id", "cursor"] {
+            XCTAssertEqual(fields[key]?.objectValue?["type"], .string("string"), key)
+        }
+    }
+
+    func testCompleteSessionLinkDefinitionStaysWithinTheAdvertisedSizeBudget() throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let encoded = try encoder.encode(definition)
+        // Retain the previous full-entry ceiling of 10,409 scalars plus 850 for later additions.
+        XCTAssertLessThanOrEqual(String(decoding: encoded, as: UTF8.self).unicodeScalars.count, 11259)
     }
 
     func testCanonicalEntryDeclaresItsOwnCapabilityAndControlAdmission() throws {
@@ -147,6 +163,13 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
             .compactMap(\.stringValue)
         XCTAssertTrue(operations.contains("steer"))
         for invariant in [
+            "direct link or overseer opt-in",
+            "Its first message assigns the lane's job",
+            "No unrelated authority is inherited",
+            "not authority over targets-of-targets",
+            "exact Manage grants use task framing",
+            "Pending prompts block steering",
+            "ACP live steering is supported",
             "New outbound links include `manage`",
             "Only a current exact grant with `manage` permits pending-prompt disclosure, `respond`, `steer`, or `stop`",
             "managed-only redacted `pending_interaction`",

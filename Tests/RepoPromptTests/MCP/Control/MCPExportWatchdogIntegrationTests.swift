@@ -114,7 +114,7 @@ import XCTest
         }
 
         /// W0(a): exercises the real network handler, wrapper active set, context UUID, observer
-        /// delivery and tracker FIFO. No self_noop registration or provider process is involved.
+        /// delivery and tracker FIFO. No provider process is involved.
         func testW0WrapperCleanupAndMailboxIdleDoNotFenceFutureObserverAndResponseDoesNotDrainMailbox() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)

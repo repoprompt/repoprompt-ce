@@ -625,7 +625,7 @@ extension AgentTranscriptProjectionBuilder {
         }
         let summaryBlocks = summarySourceBlocks ?? childBlocks
         let presentationSummary = frozenSummary.map(sanitizedGroupedHistorySummaryForPresentation)
-        var block = AgentTranscriptRenderBlock(
+        return AgentTranscriptRenderBlock(
             id: groupID ?? groupedHistoryBlockID(turnID: turn.id, spanID: spanID),
             kind: .groupedHistory,
             turnID: turn.id,
@@ -651,30 +651,6 @@ extension AgentTranscriptProjectionBuilder {
                     : []
             ),
             defaultPresentation: .collapsed
-        )
-        // Full sections already own their children. Only a buffered leading source, excluded
-        // from those sections but included in the frozen summary, needs the lightweight helper.
-        let summaryOnlyPrefix = summaryBlocks.prefix(max(0, summaryBlocks.count - childBlocks.count))
-        block.displaySummaryInputs = (turn.retentionTier == .full ? Array(summaryOnlyPrefix) : childBlocks)
-            .map(displaySummaryInput)
-
-        return block
-    }
-
-    static func displaySummaryInput(_ child: AgentTranscriptRenderBlock) -> AgentTranscriptDisplaySummaryInput {
-        .init(
-            blockID: child.id, kind: child.kind, primaryAnchor: child.primaryAnchor,
-            anchorActivityID: child.anchorActivityID, activityIDs: child.activityIDs,
-            rows: child.rows.map { row in
-                let assistant = row.hasDisplayableAssistantBody
-                let thinking = row.kind == .thinking
-                return .init(
-                    id: row.id,
-                    kind: row.kind,
-                    hasAssistantBody: assistant,
-                    narration: assistant || thinking ? ownedDisplayNarration(row.text) : nil
-                )
-            }
         )
     }
 
@@ -1063,19 +1039,6 @@ extension AgentTranscriptProjectionBuilder {
         )
         context.clusterSummaryByRowIDs[cacheKey] = renderedSummary
         return renderedSummary
-    }
-
-    static func ownedDisplayNarration(_ text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix = String(trimmed.prefix(122))
-        // The sanitizer only removes NUL Characters. Once the sanitized prefix has more than
-        // 120 graphemes, its first 120 boundaries are closed regardless of later input. Otherwise
-        // NUL removal may join graphemes or leave too few, so preserve the full-input formatter.
-        let input = prefix.sanitizedForDisplay.count > 120 ? prefix : trimmed
-        guard let narration = AgentTranscriptSummaryTextFormatter.displayNarration(input) else { return nil }
-        // A new bounded UTF-8 buffer, never a Substring/full-body storage reference. Character
-        // truncation is the existing policy; UTF-8 byte size is measured, not assumed to be 120.
-        return String(decoding: Array(narration.utf8), as: UTF8.self)
     }
 
     static func latestNarrationText(from rows: [AgentChatItem]) -> String? {

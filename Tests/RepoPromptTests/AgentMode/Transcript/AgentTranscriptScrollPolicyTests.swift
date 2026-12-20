@@ -1427,6 +1427,29 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
 
 @MainActor
 final class AgentTranscriptRenderEntriesTests: XCTestCase {
+    func testUnchangedBlockStorageReusesEntriesButRecentAssistantMembershipRebuildsChunks() {
+        let text = String(repeating: "A full paragraph in a finalized reply.\n\n", count: 500)
+        let item = AgentChatItem.assistant(text, sequenceIndex: 1)
+        let blocks = [AgentTranscriptRenderBlock(
+            id: "reply", kind: .conclusion, turnID: UUID(), retentionTier: .full,
+            rows: [item], isArchived: false
+        )]
+        let initial = AgentTranscriptRenderEntries(blocks: blocks)
+        XCTAssertEqual(initial.entries.count, 1)
+        let same = AgentTranscriptRenderEntries(blocks: blocks, reusing: initial)
+        initial.entries.withUnsafeBufferPointer { old in
+            same.entries.withUnsafeBufferPointer { new in
+                XCTAssertEqual(old.baseAddress, new.baseAddress)
+            }
+        }
+        let recent = AgentTranscriptRenderEntries(blocks: blocks, recentAssistantItemIDs: [item.id], reusing: same)
+        let chunks = recent.entries.compactMap(\.assistantChunk)
+        XCTAssertGreaterThan(chunks.count, 1)
+        XCTAssertEqual(chunks.map(\.slice.text).joined(), text)
+        let settled = AgentTranscriptRenderEntries(blocks: blocks, reusing: recent)
+        XCTAssertEqual(settled.entries.map(\.id), initial.entries.map(\.id))
+    }
+
     func testLongAssistantMessagePromotesToChunkLeavesAndReusesPrefixIncrementally() {
         let turn1ID = UUID()
         let turn2ID = UUID()

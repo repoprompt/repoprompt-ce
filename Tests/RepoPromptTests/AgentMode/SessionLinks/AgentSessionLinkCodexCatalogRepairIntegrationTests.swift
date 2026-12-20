@@ -602,7 +602,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     "message": "Return exactly LANE_OK."
                 ])
                 XCTAssertEqual(created["result"] as? String, "created", String(describing: created))
-                XCTAssertTrue(["delivered", "queued"].contains(created["first_task"] as? String ?? ""))
+                XCTAssertEqual(created["first_task"] as? String, "delivered", String(describing: created))
                 let id = try XCTUnwrap(created["session_id"] as? String)
                 let sessionID = try XCTUnwrap(UUID(uuidString: id))
                 laneCreated(sessionID)

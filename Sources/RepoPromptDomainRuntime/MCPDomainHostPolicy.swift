@@ -196,7 +196,7 @@ package extension MCPDomainHost {
         let hidesOwnedCleanup = definition.name == MCPWindowToolName.agentManage && !request.hasActiveAgentRoute
         let routeDefinition = hidesOwnedCleanup
             && definition.inputSchema.objectValue?["properties"]?.objectValue?["action"] != nil
-            ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup ?? definition
+            ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup
             : definition
         return routeSupport.project(surface.project(routeDefinition))
     }

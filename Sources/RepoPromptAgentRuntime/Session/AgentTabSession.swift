@@ -15,7 +15,6 @@ import RepoPromptSettingsCore
 @MainActor
 package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     package let tabID: UUID
-    package var registeredHostMarkerIDs: Set<UUID> = []
     package let perfRecorder: any AgentModePerfRecording
     package var suppressSourceItemsChanged = false
 
@@ -1540,10 +1539,8 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     ///
     /// Until then the provider may still be compacting in the background, where the session's next
     /// prompt cancels the work. Delivery readiness, the published `idle_for_send`, and every
-    /// automatic wake treat the session as not idle for the whole span, so a parked `when_sendable`
-    /// send, another overseer, or an Auto-wake cannot start that cancelling turn. The session's own
-    /// user is never held. Every transition — including expiry — publishes an observation change,
-    /// which is what lets parked work resume the moment the hold lifts.
+    /// automatic wake treat the session as busy for the whole span. Its own user can still start
+    /// a turn. Every transition, including expiry, publishes an observation change to waiters.
     package var acpBackgroundCompactionSettlesAt: Date? {
         didSet {
             if oldValue != acpBackgroundCompactionSettlesAt {

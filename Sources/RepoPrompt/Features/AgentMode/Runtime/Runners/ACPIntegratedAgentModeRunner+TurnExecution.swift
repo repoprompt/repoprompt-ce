@@ -486,8 +486,7 @@ extension ACPIntegratedAgentModeRunner {
                 text: AgentChatItem.acpBackgroundCompactionNoteText,
                 sequenceIndex: session.nextSequenceIndex
             ))
-            // Enforced, not only advised: overseer sends and compactions, parked `when_sendable`
-            // sends, and automatic wakes all see this session as not idle until the span ends.
+            // Overseer sends, compactions and automatic wakes see a busy session until the hold ends.
             session.beginACPBackgroundCompactionSettle(duration: Self.acpBackgroundCompactionSettleDuration)
             toolTrackingHooks.requestUIRefresh(session, false)
             toolTrackingHooks.scheduleSave(session)
@@ -683,7 +682,7 @@ extension ACPIntegratedAgentModeRunner {
               let claim, claim.passive != nil, let wakeID = claim.dispatchID.autoWakeID,
               let owner = session.activeRunOwnership,
               var wake = session.oversight.pendingAutoWake, wake.wakeID == wakeID,
-              !session.liveItemIDs.contains(wakeID) else { return nil }
+              !session.containsHostMarkerID(wakeID) else { return nil }
         if wake.acpMarkerPlacement?.owner != owner
             || wake.acpMarkerPlacement?.placement.generation != session.hostMarkerSequenceGeneration
         {

@@ -332,6 +332,18 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertFalse(operations.contains(.string("cleanup_subagents")))
         XCTAssertNil(properties["action"])
         XCTAssertFalse(advertisement.description.contains("cleanup_subagents"))
+        XCTAssertTrue(advertisement.description.contains("they cannot delete persisted sessions, including their own children."))
+
+        var expected = try XCTUnwrap(definition.inputSchema.objectValue)
+        var fields = try XCTUnwrap(expected["properties"]?.objectValue)
+        XCTAssertNotNil(fields.removeValue(forKey: "action"))
+        var op = try XCTUnwrap(fields["op"]?.objectValue)
+        let allOperations = try XCTUnwrap(op["enum"]?.arrayValue)
+        XCTAssertTrue(allOperations.contains(.string("cleanup_subagents")))
+        op["enum"] = .array(allOperations.filter { $0 != .string("cleanup_subagents") })
+        fields["op"] = .object(op)
+        expected["properties"] = .object(fields)
+        XCTAssertEqual(advertisement.inputSchema, .object(expected))
     }
 
     func testHeadlessWorkflowSelectionAppliesCanonicalPromptAndRejectsInvalidReferences() throws {

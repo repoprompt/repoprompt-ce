@@ -178,7 +178,7 @@ final class AgentSessionLinkObservationProjectionTests: XCTestCase {
     }
 
     @MainActor
-    func testRunFactsFailsClosedWhenSessionDoesNotPermitBoundOperations() {
+    func testSupplementalNeedsUserFailsClosedWhenSessionDoesNotPermitBoundOperations() {
         let tabID = UUID()
         let session = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
         let binding = AgentPersistentSessionBindingIdentity(
@@ -193,6 +193,40 @@ final class AgentSessionLinkObservationProjectionTests: XCTestCase {
         )
         session.bindingRestoration.persistentSessionBindingIdentity = binding
         session.bindingRestoration.restorationReadiness = .pending(token)
+        XCTAssertNil(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session))
+    }
+
+    @MainActor
+    func testSupplementalNeedsUserRequiresTheCurrentBindingEvenAfterSameSessionRestoration() {
+        let tabID = UUID(), sessionID = UUID(), workspaceID = UUID()
+        let session = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+        func restore() {
+            session.installPersistentSessionBinding(.init(
+                tabID: tabID, sessionID: sessionID, generation: UUID(), workspaceID: workspaceID
+            ))
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertTrue(session.permitsBoundOperationAndSave)
+        }
+        restore()
+        session.installRunID(UUID())
+        let owner = session.beginRunAttempt(source: "hook review")
+        XCTAssertTrue(session.isCurrentRunAttemptForCurrentBinding(owner))
+        XCTAssertEqual(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session), false)
+        session.pendingCodexHookReview = AgentCodexHookReviewRequest(
+            tabID: tabID, runAttemptID: owner.attemptID, runID: session.runID, executionCWD: "/tmp",
+            hooks: [], phase: .reviewRequired, gateGeneration: 1
+        )
+        XCTAssertEqual(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session), true)
+
+        let generation = session.beginPersistentBindingTransition()
+        XCTAssertNil(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session))
+        restore()
+        session.finishPersistentBindingTransition(generation: generation)
+        XCTAssertEqual(session.activeRunOwnership, owner)
+        XCTAssertFalse(session.isCurrentRunAttemptForCurrentBinding(owner))
+        XCTAssertNil(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session))
+        session.pendingCodexHookReview = nil
         XCTAssertNil(AgentSessionLinkObservationProjection.supplementalNeedsUser(for: session))
     }
 }

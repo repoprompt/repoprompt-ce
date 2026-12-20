@@ -1267,7 +1267,7 @@ package actor DomainAgentSessionLinkAuthority {
         record.supplementalNeedsUser = supplementalNeedsUser
         let canonical = canonicalSnapshot(snapshot, previous: record.snapshot)
         let publishedStateChanged = !canonical.hasSamePublishedState(as: record.snapshot)
-        // Accept private availability as well as run facts/high-water without creating public debt.
+        // Accept private availability and wait evidence without creating a public change.
         record.snapshot = canonical
         guard publishedStateChanged else {
             targets[endpoint.sessionID] = record
@@ -1892,46 +1892,6 @@ package actor DomainAgentSessionLinkAuthority {
     private static let stopMessageDigest = DomainContentDigest.sha256(
         Data("agent_session_link.stop/v1".utf8)
     )
-
-    /// Non-mutating ledger lookup for one exact lease, key, and digest.
-    ///
-    /// Reserves nothing, so a queued send can learn that its key is already spent — or already
-    /// conflicting — without occupying an in-flight slot for the whole time its message sits waiting
-    /// for the target to become sendable. The disposition order deliberately mirrors `beginSend`, so
-    /// the two can never disagree about what a stored entry means.
-    package func probeSend(
-        lease: DomainAgentSessionLinkLease,
-        idempotencyKey: String,
-        messageDigest: String
-    ) -> DomainAgentSessionLinkSendLedgerProbe {
-        guard !isDraining, !isShutDown else { return .rejected(.runtimeShuttingDown) }
-        if let error = validate(lease: lease) { return .rejected(error) }
-        guard Self.leaseMayUseSendLedger(lease) else { return .rejected(.capabilityDenied) }
-        let trimmedKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty,
-              trimmedKey.utf8.count <= DomainAgentSessionLinkTextBudget.idempotencyKeyMaxBytes,
-              !messageDigest.isEmpty,
-              messageDigest.utf8.count <= DomainAgentSessionLinkTextBudget.messageDigestMaxBytes
-        else {
-            return .rejected(.invalidRequest)
-        }
-        guard let existing = sendLedger[SendLedgerKey(
-            linkID: lease.linkID,
-            linkGeneration: lease.linkGeneration,
-            idempotencyKey: trimmedKey
-        )] else {
-            return .unused
-        }
-        guard existing.reservation.messageDigest == messageDigest else { return .conflict }
-        // Checked before the receipt for the same reason `beginSend` does it: a tombstone must never
-        // be mistaken for an undelivered retry.
-        if existing.isIndeterminate { return .indeterminate }
-        if let receipt = existing.receipt {
-            guard case let .send(sendReceipt) = receipt else { return .conflict }
-            return .duplicate(sendReceipt.markedDuplicate())
-        }
-        return .inProgress
-    }
 
     /// Only a send lease or a management lease may reserve in the shared idempotency ledger: a steer
     /// is a managed delivery and shares the same exactly-once bookkeeping as a send.

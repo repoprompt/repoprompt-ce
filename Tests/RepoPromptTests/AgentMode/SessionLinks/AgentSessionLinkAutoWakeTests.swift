@@ -5112,7 +5112,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var release: CheckedContinuation<Void, Never>?
         defer { release?.resume() }
         let request = Task {
-            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { _ in
+            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor _ in
                 await withCheckedContinuation { continuation in
                     release = continuation
                     entered.fulfill()
@@ -6904,7 +6904,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(reOwed.laneGuidanceMode, .full)
-        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 19 supersedes"))
         XCTAssertEqual(reOwed.inventoryGuidanceRevision, AgentSessionLinkPrompts.currentInventoryGuidanceRevision)
         XCTAssertTrue(reOwed.fragment.contains("`compact`"))
         XCTAssertTrue(reOwed.fragment.contains("`stop`"))
@@ -7973,7 +7973,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         func failAfterHandoff(_ message: AgentSessionLinkPassiveStatusNotices.PendingOverseerMessage) async throws {
             let attempt = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
             if !attempt.isManual { XCTAssertEqual(attempt.requiredOverseerMessageOccurrence, message.occurrence) }
-            let claim = try reserveQuietWake(fixture)
+            let claim = try reservePendingWake(fixture)
             let proof = await runtime.agentSessionLinkProveProviderInput(for: fixture.session, claim: claim)
             XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
             let released = runtime.agentSessionLinkHandoffProviderInput(
@@ -8151,7 +8151,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             runtime.agentSessionLinkPublishPassiveStatusNotices(Self.laneSnapshot(
                 observerEndpoint: observer, targetIndices: [], laneIndices: [0], overseerMessages: [message]
             ), to: observer)
-            let claim = try reserveQuietWake(fixture)
+            let claim = try reservePendingWake(fixture)
             XCTAssertEqual(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence, message.occurrence)
             let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
             XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
@@ -8206,7 +8206,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let snapshot = try publishWakeWithStatusAndMessage(fixture)
         session.runState = .idle
         let wake = try XCTUnwrap(session.oversight.pendingAutoWake)
-        let claim = try reserveQuietWake(fixture)
+        let claim = try reservePendingWake(fixture)
         defer { runtime.cancelAgentSessionLinkAutoWake(for: snapshot.observerEndpoint, reason: .eligibilityLost) }
         let message = try XCTUnwrap(claim.overseerMessage)
         let instructions = runtime.providerSwitchInstructionStrings(session)
@@ -8297,7 +8297,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             let runtime = fixture.viewModel.linkExecutionRuntime
             let snapshot = try publishWakeWithStatusAndMessage(fixture)
             let message = try XCTUnwrap(snapshot.overseerMessages.first)
-            let claim = try reserveQuietWake(fixture)
+            let claim = try reservePendingWake(fixture)
             let runAttemptID = UUID()
             let prompt = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: runAttemptID)
             let batchID = UUID()
@@ -8499,7 +8499,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         session.oversight.routineWakeIntervalSeconds = 300
         session.runState = .running
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-        let claim = try reserveQuietWake(fixture)
+        let claim = try reservePendingWake(fixture)
         XCTAssertNil(claim.overseerMessage)
         let proof = await runtime.agentSessionLinkProveProviderInput(for: session, claim: claim)
         XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
@@ -8526,7 +8526,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         let clock = installSnoozeClock(fixture)
         try enableRoutineInterval(fixture, clock: clock, seconds: 300)
         let snapshot = try publishWakeWithStatusAndMessage(fixture)
-        let claim = try reserveQuietWake(fixture)
+        let claim = try reservePendingWake(fixture)
         XCTAssertNotNil(session.oversight.pendingAutoWake?.requiredOverseerMessageOccurrence)
         XCTAssertEqual(claim.passive?.receipt.deliveredStatuses.count, 1)
         XCTAssertEqual(claim.overseerMessage?.occurrence, snapshot.overseerMessages.first?.occurrence)
@@ -13442,7 +13442,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
 // C3: real claim reservation, preparation and physical fences; no provider process is launched.
 extension AgentSessionLinkAutoWakeTests {
-    private func reserveQuietWake(_ fixture: Fixture) throws -> AgentSessionLinkOutboundPromptClaim {
+    private func reservePendingWake(_ fixture: Fixture) throws -> AgentSessionLinkOutboundPromptClaim {
         let reserved = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         reserved.task?.cancel()
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(
@@ -13460,14 +13460,14 @@ extension AgentSessionLinkAutoWakeTests {
             try publishInventory(fixture, revision: 1)
             fixture.session.oversight.autoWakeOnUpdates = true
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let first = try reserveQuietWake(fixture)
+            let first = try reservePendingWake(fixture)
             XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: first.dispatchID))
             fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: first.dispatchID)
             let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
             XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(false, for: endpoint))
             XCTAssertTrue(fixture.viewModel.agentSessionLinkSetAutoWakeOnUpdatesEnabled(true, for: endpoint))
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
-            let second = try reserveQuietWake(fixture)
+            let second = try reservePendingWake(fixture)
             XCTAssertNotEqual(first.dispatchID, second.dispatchID)
             XCTAssertEqual(first.passiveQueue, second.passiveQueue)
             XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: second.dispatchID))
@@ -13485,5 +13485,114 @@ extension AgentSessionLinkAutoWakeTests {
             try publishLane(fixture, linkSetRevision: 1, queueRevision: 3, edgeSequenceOffset: 10)
             XCTAssertNotNil(fixture.session.oversight.pendingAutoWake, "genuinely new edge remains admissible")
         }
+    }
+
+    private func installNativeWakeRoute(_ fixture: Fixture) throws {
+        let token = try XCTUnwrap(publishCatalogProjection(fixture, revision: 2, hasAgentSessionLink: true).routeToken)
+        fixture.viewModel.test_agentSessionLinkHasActiveOutboundLink = { _ in true }
+        fixture.viewModel.test_agentSessionLinkAuthoritativeRunCatalogRouteToken = { _, _, _ in token }
+        fixture.viewModel.test_agentSessionLinkCurrentRunCatalogRouteToken = { [expected = fixture.tabID] value, tabID in value == token && tabID == expected }
+    }
+
+    func testPersistentNativeFailureKeepsQueueAndIntervalAndHardGatesWithoutNewBackoff() async throws {
+        let fixture = try makeFixture()
+        fixture.session.selectedAgent = .claudeCode
+        try installNativeWakeRoute(fixture)
+        let clock = installSnoozeClock(fixture)
+        fixture.session.oversight.routineWakeIntervalEnabled = true
+        fixture.session.oversight.routineWakeIntervalSeconds = 300
+        fixture.session.oversight.autoWakeOnUpdates = true
+        try publishInventory(fixture, revision: 1)
+        try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
+        let claim = try reservePendingWake(fixture)
+        let owner = fixture.session.beginRunAttempt(source: "test.failedWake")
+        fixture.session.runState = .running
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
+        await fixture.nativeController.setFailSendAfterRecord(true)
+        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(fixture.session.runID))
+        _ = await fixture.viewModel.test_claudeCoordinator.test_sendClaudeNativeMessage(session: fixture.session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false)
+        let sendsAfterFailure = await fixture.nativeController.sentMessages.count
+        XCTAssertGreaterThan(sendsAfterFailure, 0)
+        let suppressed = try XCTUnwrap(fixture.session.oversight.suppressedWakeFingerprint)
+        fixture.session.runState = .completed
+        for _ in 0 ..< 100 {
+            clock.advanceWithoutFiring(seconds: 6)
+            try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
+            XCTAssertNil(fixture.session.oversight.pendingAutoWake)
+        }
+        let afterTicks = await fixture.nativeController.sentMessages.count
+        XCTAssertEqual(afterTicks, sendsAfterFailure)
+        XCTAssertEqual(fixture.session.oversight.suppressedWakeFingerprint, suppressed)
+        XCTAssertFalse(try XCTUnwrap(fixture.viewModel.agentSessionLinkPassiveNoticesBySessionID[fixture.sessionID]).entries.isEmpty, "Failure pays nothing and expiry does not erase queued work")
+        fixture.session.isPreparingInitialWorktree = true
+        try publishLane(fixture, linkSetRevision: 1, queueRevision: 2, edgeSequenceOffset: 1, metadataSequenceOffset: 1)
+        try await AsyncTestWait.waitUntil("new edge waits on the existing hard readiness gate") {
+            fixture.session.oversight.pendingAutoWake?.phase == .awaitingSettlement
+        }
+        let sendsWhileHardBlocked = await fixture.nativeController.sentMessages.count
+        XCTAssertEqual(sendsWhileHardBlocked, sendsAfterFailure)
+        fixture.session.oversight.pendingAutoWake?.task?.cancel()
+        fixture.session.isPreparingInitialWorktree = false
+        let successor = try reservePendingWake(fixture)
+        XCTAssertNotEqual(successor.dispatchID, claim.dispatchID)
+        XCTAssertEqual(fixture.session.oversight.routineWakeIntervalSeconds, 300)
+        fixture.viewModel.linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchFailure(for: fixture.session, dispatchID: successor.dispatchID)
+    }
+
+    func testSameValuedAuthoritativeQueueStillRedrivesObserverReadinessAfterHardGate() async throws {
+        let observer = try makeFixture()
+        observer.session.selectedAgent = .claudeCode
+        try installNativeWakeRoute(observer)
+        let target = try makeFixture(fenceProviderLaunch: true, windowID: 2)
+        let host = LiveWindowEndpointHost()
+        host.register(observer.viewModel, windowID: 1)
+        host.register(target.viewModel, windowID: 2)
+        let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: .distantPast))
+        let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { _ in })
+        guard case .added = await bridge.addMonitorLink(observerSessionID: observer.sessionID, rawTargetSessionID: target.sessionID.uuidString) else { return XCTFail("readiness grant failed") }
+        var targetSamples: [AgentSessionLinkPassiveStatusNotices.Sample] = []
+        bridge.test_onPassiveSample = { sample in
+            if sample.targetSessionID == target.sessionID { targetSamples.append(sample) }
+        }
+        await bridge.test_settleTargetPublications()
+        await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
+        XCTAssertEqual(targetSamples.last?.status, .idle)
+        observer.session.oversight.autoWakeOnUpdates = true
+        observer.session.isPreparingInitialWorktree = true
+        // Publish both edges explicitly. A run completed between idle samples creates no debt.
+        target.session.runState = .running
+        bridge.publishTargetSnapshot(forTargetSession: target.sessionID)
+        await bridge.test_settleTargetPublications()
+        await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
+        XCTAssertEqual(targetSamples.last?.status, .running)
+        target.session.runState = .completed
+        bridge.publishTargetSnapshot(forTargetSession: target.sessionID)
+        await bridge.test_settleTargetPublications()
+        await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
+        XCTAssertEqual(targetSamples.last?.status, .idle)
+        let owed = try XCTUnwrap(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID])
+        XCTAssertTrue(owed.entries.contains(where: \.isRoutineWakeEligible))
+        try await AsyncTestWait.waitUntil("owned readiness waiter is subscribed") {
+            observer.session.oversight.pendingAutoWake?.phase == .awaitingSettlement
+        }
+        let reserved = try XCTUnwrap(observer.session.oversight.pendingAutoWake)
+        let beforeReady = await observer.nativeController.sentMessages.count
+        XCTAssertEqual(beforeReady, 0)
+        var starts = [UUID]()
+        observer.viewModel.test_beforeRoutineIdleFollowUpStart = { session, id in
+            XCTAssertEqual(session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+            starts.append(id)
+            return false
+        }
+        // Reconcile while the gate is still closed, then let the readiness change wake the owner.
+        await bridge.test_refreshStatus(sessionIDs: [observer.sessionID])
+        XCTAssertEqual(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID], owed)
+        XCTAssertEqual(observer.session.oversight.pendingAutoWake?.wakeID, reserved.wakeID)
+        XCTAssertTrue(starts.isEmpty)
+        observer.session.isPreparingInitialWorktree = false
+        try await AsyncTestWait.waitUntil("the unchanged queue admits provider preparation") { !starts.isEmpty }
+        await reserved.task?.value
+        XCTAssertEqual(starts, [reserved.wakeID])
+        XCTAssertEqual(observer.viewModel.agentSessionLinkPassiveNoticesBySessionID[observer.sessionID], owed)
     }
 }

@@ -325,7 +325,6 @@ package extension AgentTabSession {
     ) {
         if reason == .persistedSessionHydration || reason == .routeActivation || reason == .clearedChat || reason == .stressHarnessReset {
             hostMarkerSequenceGeneration &+= 1
-            registeredHostMarkerIDs.removeAll()
         }
         #if DEBUG
             if AgentTranscriptDebugInstrumentation.isEnabled {
@@ -506,9 +505,16 @@ package extension AgentTabSession {
         return .init(sequenceIndex: nextSequenceIndex, generation: hostMarkerSequenceGeneration)
     }
 
+    /// A late acceptance can arrive after a marker moves from the live suffix into history.
+    /// Let the transcript retire its identity with the last retained anchor.
+    func containsHostMarkerID(_ id: UUID) -> Bool {
+        liveItemIDs.contains(id) || fullTranscriptProjection.rowAnchorIndex[id] != nil
+    }
+
     @discardableResult
     func appendAcceptedHostMarker(_ marker: AgentChatItem, placement: AgentSessionLinkHostMarkerPlacement? = nil) -> Bool {
-        guard !liveItemIDs.contains(marker.id), registeredHostMarkerIDs.insert(marker.id).inserted else { return false }
+        guard marker.kind == .system, marker.text == AgentLaneUpdateDisplayAttribution.canonicalSystemText,
+              !containsHostMarkerID(marker.id) else { return false }
         if let placement,
            placement.generation == hostMarkerSequenceGeneration,
            placement.sequenceIndex < nextSequenceIndex

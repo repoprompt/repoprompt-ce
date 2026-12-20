@@ -405,6 +405,25 @@ final class AgentSessionLinkPassiveStatusNoticeTests: XCTestCase {
         XCTAssertGreaterThan(completion.changeSequence, staleSequence)
     }
 
+    func testNewPreviewAtIdleDoesNotImplyCompletionAcrossCoalescingOrAGap() {
+        var reducer = makeReducer()
+        reducer.enable(samples: [sample(0, status: .idle, preview: "before")], linkSetRevision: 1)
+        func observe(_ status: Status, preview: String? = nil) {
+            reducer.reconcile(
+                samples: [sample(0, status: status, preview: preview)], linkSetRevision: 1, deliverable: true
+            )
+        }
+        observe(.idle, preview: "changed between observations")
+        XCTAssertTrue(reducer.snapshot.entries.isEmpty)
+        observe(.running)
+        observe(.unavailable)
+        observe(.idle, preview: "finished during the gap")
+        XCTAssertTrue(reducer.snapshot.entries.isEmpty)
+        observe(.running)
+        observe(.idle, preview: "observed completion")
+        XCTAssertEqual(reducer.snapshot.entries.map(transition), ["running->idle"])
+    }
+
     func testUnavailableRevocationAndEndpointReplacementDiscardStateAndRebaseline() {
         var reducer = makeReducer()
         reducer.enable(

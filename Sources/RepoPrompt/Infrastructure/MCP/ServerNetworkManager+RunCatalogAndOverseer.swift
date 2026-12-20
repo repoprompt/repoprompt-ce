@@ -567,30 +567,6 @@ extension ServerNetworkManager {
         )
     }
 
-    /// Reads only the existing run observation; never waits for catalog convergence or requests a
-    /// relist. Callers still own routine-role, exact attempt and final binding qualification.
-    func hasCurrentReturnedTool(
-        _ definition: MCP.Tool,
-        routeToken: AgentSessionLinkRunCatalogRouteToken,
-        projectionRevision: UInt64
-    ) async -> Bool {
-        guard let currentRoute = await authoritativeRunCatalogRouteToken(for: routeToken.runID),
-              currentRoute.hasSameClientIncarnation(as: routeToken) else { return false }
-        let enabled = ToolAvailabilityStore.isSharedToolEnabledSnapshot(definition.name)
-        let inputs = await runCatalogOfferInputs(route: currentRoute)
-        guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
-              let observation = runCatalogObservationByRunID[routeToken.runID],
-              observation.origin == .completeList,
-              case let projection = observation.projection,
-              projection.projectionRevision == projectionRevision,
-              projection.routeToken == routeToken,
-              let inputs, let offered = projection.offerInputs,
-              inputs.advertisementRevision == Self.catalogAdvertisementRevision,
-              projection.hasUnchangedOffer, projection.containsReturnedTool(definition)
-        else { return false }
-        return offered == inputs
-    }
-
     /// Two bounded revision collections establish a coherent sample across the input owners.
     /// No retry, convergence wait, catalog scan, or inventory scan on send. A mutation after the
     /// shared sample point linearizes after this proof, not as an atomic cross-actor send.

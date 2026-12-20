@@ -55,7 +55,7 @@ extension MCPDomainCanonicalToolDefinitions {
 
         **Creation defaults (app backend)**
         For an isolated new child use `{"op":"start","message":"<task>","worktree_create":true}` and omit `worktree_path` and `allow_external_worktree_path`. RepoPrompt chooses its `.repoprompt-worktrees` container beside the main repository; do not choose a temporary directory or ask for a location for ordinary creation. PRIMARY-only creation rules still apply; `worktree_create` suppresses parent worktree inheritance and binds only the requested worktree.
-        Never choose `/tmp`, `/private/tmp`, `/var/tmp`, `$TMPDIR`, macOS `/var/folders` temporary directories, or symlink aliases of temporary locations unless the user explicitly requests that location. Sandbox access, a dirty checkout, and historical examples are not location consent. A refused mutation must not be retried through shell, scripts, native tools, or escalation.
+        \(temporaryWorktreeLocationPolicy)
         Direct headless starts can bind existing worktrees only; they do not create worktrees.
 
         **Role labels** — pass as `model_id` to select via the effective workspace or global role defaults:

@@ -264,7 +264,6 @@ enum AgentSessionLaneMCPToolService {
         switch value {
         case .none: "none"
         case .delivered: "delivered"
-        case .queued: "queued"
         case .failed: "failed"
         }
     }

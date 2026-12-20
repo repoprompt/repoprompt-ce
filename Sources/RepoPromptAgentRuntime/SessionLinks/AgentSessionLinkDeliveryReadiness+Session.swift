@@ -287,6 +287,7 @@ package extension AgentSessionLinkObservationProjection {
 
     static func supplementalNeedsUser(for session: AgentTabSession) -> Bool? {
         guard session.permitsBoundOperationAndSave else { return nil }
+        if let owner = session.activeRunOwnership, !session.isCurrentRunAttemptForCurrentBinding(owner) { return nil }
         let instructionWait = session.runState == .waitingForUser
             && session.instructionContinuation != nil && session.instructionWaitID != nil
         return session.pendingCodexHookReview != nil || instructionWait

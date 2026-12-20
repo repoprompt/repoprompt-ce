@@ -63,6 +63,26 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
             XCTAssertTrue(String(describing: error).contains("session_admin is not available"), "\(error)")
         }
 
+        XCTAssertFalse(canonicalNames.contains("self_noop"))
+        let retired = await runtime.toolRegistry.resolve(toolName: "self_noop", scope: .standalone(id: scopeID))
+        XCTAssertNil(retired)
+        let wake = await runtime.toolRegistry.resolve(toolName: MCPWindowToolName.selfConfigureWake, scope: .standalone(id: scopeID))
+        let configure = try XCTUnwrap(wake).binding
+        do {
+            _ = try await configure([:])
+            XCTFail("Standalone must deny an ungranted wake configuration")
+        } catch let denial as MCPDomainCallPolicyDenial {
+            XCTAssertEqual(denial, .missingAdditionalGrant(toolName: MCPWindowToolName.selfConfigureWake))
+        }
+        let compact = await runtime.toolRegistry.resolve(toolName: MCPWindowToolName.agentSelf, scope: .standalone(id: scopeID))
+        let compactSession = try XCTUnwrap(compact).binding
+        do {
+            _ = try await compactSession([:])
+            XCTFail("Standalone must not compact a session without an app-owned run")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("self_compact is not available"), "\(error)")
+        }
+
         let protectedCandidate = await runtime.toolRegistry.resolve(
             toolName: MCPWindowToolName.manageSelection,
             scope: .standalone(id: scopeID)

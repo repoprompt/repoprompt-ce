@@ -414,7 +414,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
         XCTAssertTrue(rendered.contains("bypass a prompt (answer or steer only where `manage` is granted)"))
         XCTAssertTrue(rendered.contains("Surface ambiguity or surprises"))
         XCTAssertTrue(rendered.contains("or impersonate the user"))
-        XCTAssertFalse(rendered.contains("Guidance revision 17 supersedes"))
+        XCTAssertFalse(rendered.contains("Guidance revision 19 supersedes"))
     }
 
     func testAttentionDeliveredWithWaitingOnAbsentChangedBeforeAndChangedAfterComposition() throws {
@@ -780,7 +780,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
         XCTAssertLessThan(membershipIndex, statusIndex)
         XCTAssertEqual(rendered.passiveBatch?.entries.count, 1)
         XCTAssertEqual(rendered.passiveBatch?.includesUnattributedOverflow, false)
-        XCTAssertTrue(rendered.fragment.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(rendered.fragment.contains("Guidance revision 19 supersedes"))
         XCTAssertTrue(rendered.fragment.contains("op=snooze_auto_wake"))
         XCTAssertTrue(rendered.fragment.contains("Exact purposeful attention and overseer messages may bypass master Auto-wake"))
         for clause in AgentSessionLinkPrompts.autonomyContract {
@@ -902,7 +902,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
         XCTAssertTrue(rendered.contains("A snooze cannot enable Auto-wake, select a lane"))
         XCTAssertTrue(rendered.contains("waiting for its own user"))
         XCTAssertFalse(rendered.contains("effective deselection prevents every automatic wake"))
-        XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 17)
+        XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 19)
     }
 
     /// Revision 5 retains the retired caller-origin fence and attributed-untrusted attention rule
@@ -930,8 +930,8 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
 
         // The acknowledged revision recorded against a provider context may not stand for wording the
         // model was never shown, so the bump is part of the contract rather than bookkeeping.
-        XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 17)
-        XCTAssertTrue(rendered.contains("guidance_revision=\"17\""))
+        XCTAssertEqual(AgentSessionLinkPrompts.currentLaneGuidanceRevision, 19)
+        XCTAssertTrue(rendered.contains("guidance_revision=\"19\""))
         XCTAssertTrue(
             rendered.contains(
                 AgentSessionLinkMessageEnvelope.escaped(
@@ -939,7 +939,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
                 )
             )
         )
-        XCTAssertTrue(rendered.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(rendered.contains("Guidance revision 19 supersedes"))
         XCTAssertTrue(rendered.contains("retired fresh-user transport restriction still does not apply"))
         XCTAssertTrue(rendered.contains("Exact purposeful attention and overseer messages may bypass master Auto-wake"))
         XCTAssertTrue(rendered.contains("lane&apos;s own toggle"))
@@ -1020,7 +1020,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
         )
         XCTAssertTrue(rendered.contains("or impersonate the user"))
         // The full contract is owed once per provider context, not on every delivery.
-        XCTAssertFalse(rendered.contains("Guidance revision 17 supersedes"))
+        XCTAssertFalse(rendered.contains("Guidance revision 19 supersedes"))
         XCTAssertFalse(rendered.contains("Catalog visibility is not authority"))
     }
 
@@ -2198,7 +2198,7 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
         )
     }
 
-    func testStatusWakeUpgradeFromLane16AndInventory12IsTaughtOnce() throws {
+    func testLane18UpgradeRetiresOldCheckInInstructionsWithoutReissuingInventory() throws {
         let store = AgentSessionLinkOutboundPromptClaimStore()
         let live = inventory(revision: 7, targetCount: 1)
         func nextBatch(_ revision: UInt64) throws -> AgentSessionLinkOutboundPromptClaim {
@@ -2208,7 +2208,6 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
             ))
         }
 
-        // Keep the live epoch and membership fixed; only the accepted guidance predates status_wake.
         let first = try nextBatch(1)
         let passive = try XCTUnwrap(first.passive)
         store.accept(AgentSessionLinkOutboundPromptClaim(
@@ -2217,21 +2216,63 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
             passive: .init(
                 observerEndpoint: passive.observerEndpoint, receipt: passive.receipt,
                 includesUnattributedOverflow: passive.includesUnattributedOverflow,
-                guidanceRevision: 16, displayAttribution: passive.displayAttribution
+                guidanceRevision: 18, displayAttribution: passive.displayAttribution
             ),
-            laneGuidanceMode: first.laneGuidanceMode, inventoryGuidanceRevision: 12, fragment: first.fragment
+            laneGuidanceMode: first.laneGuidanceMode, inventoryGuidanceRevision: 14, fragment: first.fragment
         ))
-        XCTAssertEqual(store.test_lastAcceptedLaneGuidanceRevision(observerSessionID: observerSessionID), 16)
-        XCTAssertEqual(store.test_lastAcceptedInventoryGuidanceRevision(observerSessionID: observerSessionID), 12)
+        let upgrade = try nextBatch(2)
+        XCTAssertNil(upgrade.membership)
+        XCTAssertEqual(upgrade.laneGuidanceMode, .full)
+        XCTAssertEqual(upgrade.passive?.guidanceRevision, 19)
+        XCTAssertTrue(upgrade.fragment.contains("Ignore earlier instructions to use a no-op tool or special check-in reply."))
+        XCTAssertFalse(upgrade.fragment.contains("self_noop"))
+        XCTAssertFalse(upgrade.fragment.contains("[rp:noop]"))
+        store.accept(upgrade)
+
+        let reminder = try nextBatch(3)
+        XCTAssertEqual(reminder.laneGuidanceMode, .reminder)
+        XCTAssertFalse(reminder.fragment.contains("special check-in reply"))
+    }
+
+    func testImmediateSendUpgradeFromLane17AndInventory13IsTaughtOnce() throws {
+        let store = AgentSessionLinkOutboundPromptClaimStore()
+        let live = inventory(revision: 7, targetCount: 1)
+        func nextBatch(_ revision: UInt64) throws -> AgentSessionLinkOutboundPromptClaim {
+            try XCTUnwrap(claim(
+                store, dispatchID: .claudeNativeSend(UUID()), inventory: live,
+                passiveNotices: passiveSnapshot(linkSetRevision: 7, queueRevision: revision, targetIDs: [grantedTargetID(0)])
+            ))
+        }
+
+        // Keep the live epoch and membership fixed; the last accepted guidance still offered deferred sends.
+        let first = try nextBatch(1)
+        let passive = try XCTUnwrap(first.passive)
+        store.accept(AgentSessionLinkOutboundPromptClaim(
+            observerSessionID: first.observerSessionID, dispatchID: first.dispatchID, epochToken: first.epochToken,
+            membership: first.membership, passiveQueue: first.passiveQueue,
+            passive: .init(
+                observerEndpoint: passive.observerEndpoint, receipt: passive.receipt,
+                includesUnattributedOverflow: passive.includesUnattributedOverflow,
+                guidanceRevision: 17, displayAttribution: passive.displayAttribution
+            ),
+            laneGuidanceMode: first.laneGuidanceMode, inventoryGuidanceRevision: 13, fragment: first.fragment
+        ))
+        XCTAssertEqual(store.test_lastAcceptedLaneGuidanceRevision(observerSessionID: observerSessionID), 17)
+        XCTAssertEqual(store.test_lastAcceptedInventoryGuidanceRevision(observerSessionID: observerSessionID), 13)
 
         let upgrade = try nextBatch(2)
         XCTAssertEqual(upgrade.laneGuidanceMode, .full)
-        XCTAssertEqual(upgrade.passive?.guidanceRevision, 17)
-        XCTAssertEqual(upgrade.inventoryGuidanceRevision, 13)
-        XCTAssertTrue(upgrade.fragment.contains("<repoprompt_session_oversight revision=\"7\" guidance_revision=\"13\""))
-        XCTAssertTrue(upgrade.fragment.contains("<repoprompt_session_oversight_status_changes revision=\"2\" guidance_revision=\"17\""))
-        XCTAssertTrue(upgrade.fragment.contains("Guidance revision 17 supersedes all earlier oversight guidance"))
-        XCTAssertFalse(upgrade.fragment.contains("Guidance revision 16 supersedes"))
+        XCTAssertEqual(upgrade.passive?.guidanceRevision, 19)
+        XCTAssertEqual(upgrade.inventoryGuidanceRevision, 14)
+        XCTAssertTrue(upgrade.fragment.contains("<repoprompt_session_oversight revision=\"7\" guidance_revision=\"14\""))
+        XCTAssertTrue(upgrade.fragment.contains("<repoprompt_session_oversight_status_changes revision=\"2\" guidance_revision=\"19\""))
+        XCTAssertTrue(upgrade.fragment.contains("Guidance revision 19 supersedes all earlier oversight guidance"))
+        XCTAssertFalse(upgrade.fragment.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(upgrade.fragment.contains("`send` requires `idle_for_send: true`"))
+        XCTAssertTrue(upgrade.fragment.contains("`wait` until sendable"))
+        for obsolete in ["when_sendable", "cancel_pending_send", "replace_pending", "a queued send"] {
+            XCTAssertFalse(upgrade.fragment.contains(obsolete), obsolete)
+        }
         XCTAssertEqual(upgrade.fragment.components(separatedBy: "status_wake").count - 1, 1)
         XCTAssertLessThanOrEqual(upgrade.fragment.utf8.count, 24 * 1024)
         store.accept(upgrade)
@@ -2240,7 +2281,7 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
         let reminder = try nextBatch(3)
         XCTAssertNil(reminder.membership)
         XCTAssertEqual(reminder.laneGuidanceMode, .reminder)
-        XCTAssertTrue(reminder.fragment.contains("guidance_revision=\"17\""))
+        XCTAssertTrue(reminder.fragment.contains("guidance_revision=\"19\""))
         XCTAssertTrue(reminder.fragment.contains(AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPrompts.laneGuidanceReminder)))
         XCTAssertFalse(reminder.fragment.contains("status_wake"))
         XCTAssertFalse(reminder.fragment.contains("supersedes all earlier oversight guidance"))
@@ -2618,7 +2659,7 @@ final class AgentSessionLinkPromptClaimStoreTests: XCTestCase {
             XCTAssertGreaterThan(deliveredCount, 0)
             if acceptedSubsetCount == 0 {
                 XCTAssertEqual(claimed.laneGuidanceMode, .full)
-                XCTAssertTrue(claimed.fragment.contains("Guidance revision 17 supersedes"))
+                XCTAssertTrue(claimed.fragment.contains("Guidance revision 19 supersedes"))
             } else {
                 XCTAssertEqual(claimed.laneGuidanceMode, .reminder)
                 XCTAssertTrue(claimed.fragment.contains("Lane update, attention, or overseer message"))

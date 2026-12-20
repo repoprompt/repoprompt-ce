@@ -36,9 +36,8 @@ extension AgentModeRunService {
     typealias CancellationIntent = DomainAgentRunCancellationIntent
     typealias CancellationCompletion = DomainAgentRunCancellationCompletion
 
-    /// Who asked for a cancellation. Only an explicit user or managed Stop withdraws queued
-    /// cross-session work, retracts auto-wake, or invalidates queued inbound sends; internal
-    /// lifecycle cancellations (instruction timeout, attachment restart, teardown) do not.
+    /// An explicit user or managed Stop cancels local queued work and retracts Auto-wake.
+    /// Internal cancellations such as instruction timeouts and attachment restarts leave those intact.
     typealias CancellationOrigin = AgentRunCancellationOrigin
 
     /// Strategy for restoring draft text back to the composer.

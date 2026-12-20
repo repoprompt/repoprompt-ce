@@ -47,8 +47,8 @@ extension MCPDomainCanonicalToolDefinitions {
             tool: MCPWindowToolName.askOracle,
             extending: objectSchema(
                 properties: [
-                    "additional_oracles": OracleAdditionalOraclesContract.schemaProperty(),
-                    "attachments": OracleAttachmentContract.schemaProperty(headlessLimitation: true),
+                    OracleAdditionalOraclesContract.argumentName: OracleAdditionalOraclesContract.schemaProperty(),
+                    OracleAttachmentContract.argumentName: OracleAttachmentContract.schemaProperty(headlessLimitation: true),
                     "chat_id": stringProp("Continue a specific chat in the current agent tab"),
                     "export_response": boolProp("When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."),
                     "message": stringProp("Your message to send", minLength: 1),
@@ -77,8 +77,8 @@ extension MCPDomainCanonicalToolDefinitions {
         """,
         inputSchema: objectSchema(
             properties: [
-                "additional_oracles": OracleAdditionalOraclesContract.schemaProperty(),
-                "attachments": OracleAttachmentContract.schemaProperty(headlessLimitation: true),
+                OracleAdditionalOraclesContract.argumentName: OracleAdditionalOraclesContract.schemaProperty(),
+                OracleAttachmentContract.argumentName: OracleAttachmentContract.schemaProperty(headlessLimitation: true),
                 "chat_id": stringProp("Continue a specific chat in the current tab or context. Omit to resume the selected or most recent eligible conversation."),
                 "export_response": boolProp("When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."),
                 "message": stringProp("Your message to send", minLength: 1),
@@ -207,6 +207,8 @@ extension MCPDomainCanonicalToolDefinitions {
         annotations: .init(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false)
     )
 
+    static let temporaryWorktreeLocationPolicy = "Never choose `/tmp`, `/private/tmp`, `/var/tmp`, `$TMPDIR`, macOS `/var/folders` temporary directories, or symlink aliases of temporary locations unless the user explicitly requests that location. Sandbox access, a dirty checkout, and historical examples are not location consent. A refused mutation must not be retried through shell, scripts, native tools, or escalation."
+
     static let manageWorktreeDefinition = MCPDomainToolDefinition(
         name: MCPWindowToolName.manageWorktree,
         description: """
@@ -215,7 +217,7 @@ extension MCPDomainCanonicalToolDefinitions {
         **Creation defaults (app backend)**
         For normal creation use `{"op":"create"}` (add `repo_root` when the session has multiple bindings, and `branch` and `base_ref` as needed) and omit `path` and `allow_external_path`. RepoPrompt chooses its `.repoprompt-worktrees` container beside the main repository. Do not invent a path, look for a writable scratch directory, or ask the user to choose a location for ordinary creation.
         Supply an explicit path only for a user-requested location. Selecting a location does not grant creation authority or bypass existing path checks.
-        Never choose `/tmp`, `/private/tmp`, `/var/tmp`, `$TMPDIR`, macOS `/var/folders` temporary directories, or symlink aliases of temporary locations unless the user explicitly requests that location. Sandbox access, a dirty checkout, and historical examples are not location consent. A refused mutation must not be retried through shell, scripts, native tools, or escalation.
+        \(temporaryWorktreeLocationPolicy)
         Direct headless creation requires a user-provided explicit `path`; it does not provide the app-managed default. If no location was supplied, request one rather than inventing a temporary destination.
 
         **Management ops**: list | show | create | bind | select | unbind

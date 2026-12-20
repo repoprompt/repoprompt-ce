@@ -871,7 +871,6 @@ enum AgentSessionLinkACPServerScript {
     ///   receiving a partial (>= 16 KiB) newline-free frame, triggering a mid-write `EPIPE`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
-    /// - `ACP_REPLY_TO_QUIET_TOKEN` (`1`): reply with the token only when the prompt invites it.
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
     /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
     /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
@@ -1156,9 +1155,6 @@ enum AgentSessionLinkACPServerScript {
                         "size": int(size)
                     })
                 text = json.dumps(params)
-                if os.environ.get("ACP_REPLY_TO_QUIET_TOKEN") == "1":
-                    reply = "[rp:noop]" if "reply with exactly [rp:noop]" in text else "Ordinary check-in"
-                    notify_update(params.get("sessionId"), {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
                 if defer_prompts:
                     prompt_ordinal += 1
                     pending_prompts[prompt_ordinal] = (request.get("id"), params.get("sessionId"), params)

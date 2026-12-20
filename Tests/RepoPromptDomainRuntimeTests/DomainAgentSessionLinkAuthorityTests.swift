@@ -2788,83 +2788,15 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertEqual(stored.targetItemID, "item-1")
         XCTAssertEqual(stored.deliveryState, .runStarted)
 
+        let settled = await authority.snapshot()
+        XCTAssertEqual(settled.inFlightSendCount, 0, "Replaying a receipt must not reserve another slot")
+
         // A new key permits an intentional repeat of the same message.
         let repeated = await authority.beginSend(lease: lease, idempotencyKey: "k2", messageDigest: "d1")
         guard case .reserved = repeated else { return XCTFail("expected a fresh reservation") }
     }
 
-    /// Queued admission has to learn what the ledger already holds for a key *before* it resolves a
-    /// workflow, and without reserving: a reservation held for a message that will not be delivered
-    /// until the target next becomes sendable would occupy the in-flight ceiling for that whole time.
-    func testSendLedgerProbeReportsStoredOutcomesWithoutReservingASlot() async throws {
-        let authority = makeAuthority()
-        let observer = makeEndpoint()
-        let target = makeEndpoint(windowID: 2)
-        try await activateLink(authority, observer: observer, target: target)
-        let lease = try await authority.authorize(
-            operation: .monitorSend,
-            observerEndpoint: observer,
-            targetSessionID: target.sessionID
-        ).get()
-
-        let unused = await authority.probeSend(lease: lease, idempotencyKey: "k1", messageDigest: "d1")
-        XCTAssertEqual(unused, .unused)
-        let idleSnapshot = await authority.snapshot()
-        XCTAssertEqual(
-            idleSnapshot.inFlightSendCount,
-            0,
-            "probing must not reserve; a queued message can wait for hours"
-        )
-
-        guard case let .reserved(reservation) = await authority.beginSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d1"
-        ) else { return XCTFail("expected reservation") }
-        let inProgress = await authority.probeSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d1"
-        )
-        XCTAssertEqual(inProgress, .inProgress)
-        let conflict = await authority.probeSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d2"
-        )
-        XCTAssertEqual(conflict, .conflict)
-
-        _ = await authority.commitSendAuthorization(
-            reservation: reservation,
-            linkGeneration: reservation.linkGeneration
-        )
-        let receipt = DomainAgentSessionLinkSendReceipt(
-            targetSessionID: target.sessionID,
-            targetItemID: "item-1",
-            acceptedAt: Date(timeIntervalSince1970: 42),
-            deliveryState: .runStarted,
-            resultingRunState: "running"
-        )
-        await authority.completeSend(reservation: reservation, receipt: receipt)
-
-        guard case let .duplicate(stored) = await authority.probeSend(
-            lease: lease,
-            idempotencyKey: "k1",
-            messageDigest: "d1"
-        ) else { return XCTFail("expected the stored receipt") }
-        XCTAssertTrue(stored.duplicate)
-        XCTAssertEqual(stored.targetItemID, "item-1")
-        let settledSnapshot = await authority.snapshot()
-        XCTAssertEqual(
-            settledSnapshot.inFlightSendCount,
-            0,
-            "no probe on any path may leave a slot behind"
-        )
-    }
-
-    /// An indeterminate tombstone must never read as an undelivered retry, on the probe exactly as on
-    /// `beginSend`: the row may be on disk, so re-queuing the key could duplicate it.
-    func testSendLedgerProbeReportsAnIndeterminateTombstoneRatherThanADuplicate() async throws {
+    func testSendRetryReportsAnIndeterminateTombstoneRatherThanADuplicate() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
         let target = makeEndpoint(windowID: 2)
@@ -2885,8 +2817,10 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         )
         await authority.settleIndeterminateSend(reservation: reservation)
 
-        let probe = await authority.probeSend(lease: lease, idempotencyKey: "k1", messageDigest: "d1")
-        XCTAssertEqual(probe, .indeterminate)
+        let retry = await authority.beginSend(lease: lease, idempotencyKey: "k1", messageDigest: "d1")
+        XCTAssertEqual(retry, .indeterminate)
+        let settled = await authority.snapshot()
+        XCTAssertEqual(settled.inFlightSendCount, 0)
     }
 
     func testManualRevocationRaceAroundTheSendCommitFence() async throws {

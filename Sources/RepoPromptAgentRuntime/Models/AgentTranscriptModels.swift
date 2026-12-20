@@ -1210,56 +1210,7 @@ public struct AgentTranscriptCollapsedHistoryRange: Sendable, Equatable {
     }
 }
 
-/// Lossless summary inputs omitted from rendered sections, not source rows or an ID index.
-/// All content is generated with the existing materialized block and dies with that value.
-package struct AgentTranscriptDisplaySummaryInput: Equatable {
-    package struct Row: Equatable {
-        package let id: UUID
-        package let kind: AgentChatItemKind
-        package let hasAssistantBody: Bool
-        package let narration: String?
-
-        package init(
-            id: UUID,
-            kind: AgentChatItemKind,
-            hasAssistantBody: Bool,
-            narration: String?
-        ) {
-            self.id = id
-            self.kind = kind
-            self.hasAssistantBody = hasAssistantBody
-            self.narration = narration
-        }
-    }
-
-    package let blockID: String
-    package let kind: AgentTranscriptRenderBlockKind
-    package let primaryAnchor: AgentTranscriptAnchor?
-    package let anchorActivityID: UUID?
-    package let activityIDs: [UUID]
-
-    package init(
-        blockID: String,
-        kind: AgentTranscriptRenderBlockKind,
-        primaryAnchor: AgentTranscriptAnchor?,
-        anchorActivityID: UUID?,
-        activityIDs: [UUID],
-        rows: [Row]
-    ) {
-        self.blockID = blockID
-        self.kind = kind
-        self.primaryAnchor = primaryAnchor
-        self.anchorActivityID = anchorActivityID
-        self.activityIDs = activityIDs
-        self.rows = rows
-    }
-
-    package let rows: [Row]
-}
-
 public struct AgentTranscriptRenderBlock: Identifiable, Sendable, Equatable {
-    /// No raw rows/payloads. Full groups reuse sections and only retain a summary-only prefix.
-    package var displaySummaryInputs: [AgentTranscriptDisplaySummaryInput] = []
     public let id: String
     public let kind: AgentTranscriptRenderBlockKind
     public let turnID: UUID

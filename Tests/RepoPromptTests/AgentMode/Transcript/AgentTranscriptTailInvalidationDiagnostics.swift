@@ -1031,15 +1031,13 @@
                             AgentTranscriptGroupedSection(id: section.id, kind: section.kind, title: section.title, icon: section.icon, childBlocks: blocks(section.childBlocks), clusterSummary: section.clusterSummary)
                         })
                     }
-                    var copy = AgentTranscriptRenderBlock(
+                    return AgentTranscriptRenderBlock(
                         id: block.id, kind: block.kind, turnID: block.turnID, spanID: block.spanID,
                         retentionTier: block.retentionTier, rows: rows(block.rows), isArchived: block.isArchived,
                         primaryAnchor: block.primaryAnchor, anchorActivityID: block.anchorActivityID, activityIDs: block.activityIDs,
                         clusterSummary: block.clusterSummary, groupedHistory: grouped, collapsedHistoryRange: block.collapsedHistoryRange,
                         defaultPresentation: block.defaultPresentation
                     )
-                    copy.displaySummaryInputs = block.displaySummaryInputs
-                    return copy
                 }
             }
             let p = base.presentation

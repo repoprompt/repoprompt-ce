@@ -5,7 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
-    static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
+    static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle. Ignore earlier instructions to use a no-op tool or special check-in reply.]"
 
     static func agentSessionLinkPeriodicWakeSessionIsIdle(_ session: TabSession) -> Bool {
         AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session)

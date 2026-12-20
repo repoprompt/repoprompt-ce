@@ -139,12 +139,12 @@ final class AgentSessionLinkStopAuthorityTests: XCTestCase {
             reservation: stopReservation,
             receipt: receipt(stopReservation, result: .notRunning)
         )
-        let probeConflict = await authority.probeSend(
+        let settledConflict = await authority.beginSend(
             lease: manageLease,
             idempotencyKey: "shared",
             messageDigest: "send-digest"
         )
-        XCTAssertEqual(probeConflict, .conflict)
+        XCTAssertEqual(settledConflict, .conflict)
 
         let restrictedAuthority = self.authority()
         let restrictedLease = try await lease(

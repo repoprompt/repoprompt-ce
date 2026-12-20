@@ -540,6 +540,31 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         XCTAssertEqual(f.session.runState, .running)
     }
 
+    func testFinalOnlyResponseSkipsSystemRowsWithinItsAttemptButNeverReplacesAPreviousReply() async throws {
+        let f = Fixture()
+        let runID = try XCTUnwrap(f.session.runID)
+        let previous = try XCTUnwrap(f.session.activeRunOwnership)
+        func finish(_ text: String, attemptID: UUID) async {
+            await f.scope.stream.handleStreamResult(
+                .init(type: "final_content", text: text), session: f.session, runID: runID, runAttemptID: attemptID
+            )
+        }
+        await finish("earlier reply", attemptID: previous.attemptID)
+        let earlierID = try XCTUnwrap(f.session.items.first?.id)
+        let current = f.session.beginRunAttempt(source: "final-only successor")
+        f.session.appendItem(.init(kind: .system, text: "telemetry", sequenceIndex: f.session.nextSequenceIndex))
+        await finish("new reply", attemptID: current.attemptID)
+        XCTAssertEqual(f.session.items.map(\.text), ["earlier reply", "telemetry", "new reply"])
+        let newID = try XCTUnwrap(f.session.items.last?.id)
+        XCTAssertNotEqual(newID, earlierID)
+
+        f.session.appendItem(.init(kind: .system, text: "status", sequenceIndex: f.session.nextSequenceIndex))
+        await finish("corrected reply", attemptID: current.attemptID)
+        let replies = f.session.items.filter { $0.kind == .assistant }
+        XCTAssertEqual(replies.map(\.id), [earlierID, newID])
+        XCTAssertEqual(replies.map(\.text), ["earlier reply", "corrected reply"])
+    }
+
     func testStaleAttemptAndReboundIncarnationCannotApplyStreamEvents() async throws {
         let f = Fixture()
         let owner = try XCTUnwrap(f.session.activeRunOwnership)

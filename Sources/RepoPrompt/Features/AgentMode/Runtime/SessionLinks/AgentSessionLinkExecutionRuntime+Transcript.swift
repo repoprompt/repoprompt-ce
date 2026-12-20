@@ -11,6 +11,25 @@ import RepoPromptDomainRuntime
 // from, so a rebind cannot serve a predecessor's transcript.
 
 extension AgentSessionLinkExecutionRuntime {
+    /// Exact memory-only target lookup. Never hydrates, materializes Read, or scans session history.
+    func agentSessionLinkLocalInputSnapshot(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        includeRecords: Bool
+    ) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot? {
+        guard agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              let session = sessions[endpoint.tabID], session.hasLoadedPersistedState,
+              !session.localInputCanonicalCommitPending,
+              let snapshot = session.localInputIndex.snapshot else { return nil }
+        if includeRecords { return snapshot }
+        return .init(
+            epoch: snapshot.epoch,
+            revision: snapshot.revision,
+            producedThrough: snapshot.producedThrough,
+            droppedThrough: snapshot.droppedThrough,
+            records: []
+        )
+    }
+
     /// Read admission carries exact session and scope incarnation without admitting a mutation.
     func transcriptWriter(
         for candidate: AgentSessionLinkEndpointCandidate

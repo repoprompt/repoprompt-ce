@@ -60,6 +60,15 @@ struct AgentTranscriptRenderEntries {
         recentAssistantItemIDs: Set<UUID> = [],
         reusing previous: AgentTranscriptRenderEntries? = nil
     ) {
+        // A footer or status publication can reuse the exact immutable block buffer.
+        // A changed suffix or a change to chunk eligibility still needs fresh entries.
+        if let previous,
+           Self.sameArrayStorage(blocks, previous.sourceBlocks),
+           recentAssistantItemIDs == previous.sourceRecentAssistantItemIDs
+        {
+            self = previous
+            return
+        }
         if let previous,
            blocks.count == previous.sourceBlocks.count,
            blocks.count >= 1,
@@ -128,8 +137,7 @@ struct AgentTranscriptRenderEntries {
               lhs.clusterSummary == rhs.clusterSummary,
               lhs.collapsedHistoryRange == rhs.collapsedHistoryRange,
               sameArrayStorage(lhs.rows, rhs.rows),
-              sameArrayStorage(lhs.activityIDs, rhs.activityIDs),
-              sameArrayStorage(lhs.displaySummaryInputs, rhs.displaySummaryInputs)
+              sameArrayStorage(lhs.activityIDs, rhs.activityIDs)
         else {
             return false
         }

@@ -9,6 +9,40 @@ import XCTest
 
 @MainActor
 final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
+    @MainActor
+    private final class DiscoverySettings: AgentModelSelectionProviding {
+        var providers: Set<RecommendationProviderKind> = [.claudeCode]
+        var readWorkspaceID: UUID?
+
+        func effectiveAgentModelsProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile {
+            readWorkspaceID = workspaceID
+            return AgentModelsSettingsProfile()
+        }
+
+        func globalRecommendationProviderFilter() -> Set<RecommendationProviderKind> {
+            providers
+        }
+    }
+
+    func testDiscoveryUsesScopedReadOnlySettingsAndTheLiveProviderFilter() {
+        let settings = DiscoverySettings()
+        let workspace = UUID()
+        let availability = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: true, codexAvailable: true, openCodeAvailable: false
+        )
+        let first = ContextBuilderExecutionService.discoverySelection(
+            availability: availability, workspaceID: workspace, settingsManager: settings
+        )
+        XCTAssertEqual(first?.agent, .claudeCode)
+        XCTAssertEqual(settings.readWorkspaceID, workspace)
+
+        settings.providers = []
+        XCTAssertNil(ContextBuilderExecutionService.discoverySelection(
+            availability: availability, workspaceID: nil, settingsManager: settings
+        ))
+        XCTAssertNil(settings.readWorkspaceID)
+    }
+
     func testInstalledAntigravityIsAvailableBeforeConnectionVerification() async {
         let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         var runtimeInstalled = true
