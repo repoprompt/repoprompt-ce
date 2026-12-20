@@ -213,7 +213,7 @@ extension ACPIntegratedAgentModeRunner {
             do {
                 try await controller.prompt(
                     oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
-                    maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge.map { fn in { @MainActor in fn() } }
+                    maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
                 )
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
                 // The successor's acceptance settles the written predecessor even without its own

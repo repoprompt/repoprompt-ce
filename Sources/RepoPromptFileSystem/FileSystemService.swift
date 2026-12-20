@@ -42,29 +42,6 @@ package final class FileSystemChangeSubscription: Sendable {
     }
 }
 
-/// Thread-safe synchronous broadcaster for ordered `FileSystemDeltaPublication` envelopes.
-/// Invokes observers outside its lock so task-local correlation propagates without reentrancy deadlocks.
-package final class FileSystemChangeBroadcaster: Sendable {
-    private let observers = OSAllocatedUnfairLock(initialState: [UUID: @Sendable (FileSystemDeltaPublication) -> Void]())
-
-    package init() {}
-
-    package func subscribe(_ handler: @escaping @Sendable (FileSystemDeltaPublication) -> Void) -> FileSystemChangeSubscription {
-        let id = UUID()
-        observers.withLock { $0[id] = handler }
-        return FileSystemChangeSubscription { [weak self] in
-            _ = self?.observers.withLock { $0.removeValue(forKey: id) }
-        }
-    }
-
-    package func send(_ publication: FileSystemDeltaPublication) {
-        let handlers = observers.withLock { Array($0.values) }
-        for handler in handlers {
-            handler(publication)
-        }
-    }
-}
-
 /// Callback-owned invalidation that cannot be erased by a later actor stop/restart.
 /// FSEvents may report EventIdsWrapped while the actor is suspended in an activation
 /// cut; this gate records that fact synchronously on the callback side and also
@@ -364,6 +341,27 @@ package actor FileSystemService {
         #endif
     }
 
+    /// Subscriptions can be installed synchronously. Only the service actor publishes.
+    package nonisolated func subscribeToChanges(
+        _ handler: @escaping @Sendable (FileSystemDeltaPublication) -> Void
+    ) -> FileSystemChangeSubscription {
+        let id = UUID()
+        changeObservers.withLock { $0[id] = handler }
+        return FileSystemChangeSubscription { [weak self] in
+            _ = self?.changeObservers.withLock { $0.removeValue(forKey: id) }
+        }
+    }
+
+    private func notifyChangeObservers(_ publication: FileSystemDeltaPublication) {
+        // A callback can cancel another token or subscribe a new observer. Snapshot membership,
+        // then check each registration before invoking it outside the lock in this task's context.
+        let ids = changeObservers.withLock { Array($0.keys) }
+        for id in ids {
+            let handler = changeObservers.withLock { $0[id] }
+            handler?(publication)
+        }
+    }
+
     @discardableResult
     package func publishFileSystemDeltas(
         _ deltas: [FileSystemDelta],
@@ -415,14 +413,14 @@ package actor FileSystemService {
                 )
             )
             guard let publicationCorrelation else {
-                changeBroadcaster.send(publication)
+                notifyChangeObservers(publication)
                 return servicePublicationSequence
             }
             EditFlowPerf.currentFileSystemPublicationCorrelationTaskLocal.withValue(publicationCorrelation) {
-                changeBroadcaster.send(publication)
+                notifyChangeObservers(publication)
             }
         #else
-            changeBroadcaster.send(publication)
+            notifyChangeObservers(publication)
         #endif
         return servicePublicationSequence
     }
@@ -547,7 +545,9 @@ package actor FileSystemService {
     package var nextFSEventStreamStartEventID: FSEventStreamEventId
 
     /// Publishes ordered delta envelopes whenever changes or watcher progress occur.
-    package nonisolated let changeBroadcaster = FileSystemChangeBroadcaster()
+    private nonisolated let changeObservers = OSAllocatedUnfairLock(
+        initialState: [UUID: @Sendable (FileSystemDeltaPublication) -> Void]()
+    )
     package var nextServicePublicationSequence: UInt64 = 0
     package var lastServicePublicationSequence: UInt64 = 0
     package var lastPublishedWatcherAcceptedWatermark = FileSystemWatcherIngressMailbox.Watermark.zero
