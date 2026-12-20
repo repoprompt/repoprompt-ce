@@ -34,38 +34,52 @@ package final class OracleBackgroundHandoff: Sendable {
         state.withLock { $0.worker = nil }
     }
 
-    @discardableResult
-    package func commit() -> Bool {
-        let result = state.withLock { state -> (Bool, CheckedContinuation<Void, Error>?) in
+    /// The registry can record a decision while serializing its own state. Waking the worker
+    /// or invoking a task's cancellation handlers must wait until both locks have been released.
+    fileprivate func claimCommit() -> (won: Bool, waiter: CheckedContinuation<Void, Error>?) {
+        state.withLock { state in
             guard state.decision == .pending, !state.cancelled else { return (false, nil) }
             state.decision = .committed
             let waiter = state.waiter
             state.waiter = nil
             return (true, waiter)
         }
-        result.1?.resume()
-        return result.0
+    }
+
+    @discardableResult
+    package func commit() -> Bool {
+        let decision = claimCommit()
+        decision.waiter?.resume()
+        return decision.won
+    }
+
+    fileprivate struct Cancellation {
+        let worker: Task<Void, Never>?
+        let waiter: CheckedContinuation<Void, Error>?
+
+        func execute() {
+            worker?.cancel()
+            waiter?.resume(throwing: CancellationError())
+        }
     }
 
     package func abortPending() {
-        cancel(pendingOnly: true)
+        claimCancellation(pendingOnly: true)?.execute()
     }
 
     package func cancel() {
-        cancel(pendingOnly: false)
+        claimCancellation()?.execute()
     }
 
-    private func cancel(pendingOnly: Bool) {
-        let actions = state.withLock { state -> (Task<Void, Never>?, CheckedContinuation<Void, Error>?) in
-            guard !state.cancelled, !pendingOnly || state.decision == .pending else { return (nil, nil) }
+    fileprivate func claimCancellation(pendingOnly: Bool = false) -> Cancellation? {
+        state.withLock { state in
+            guard !state.cancelled, !pendingOnly || state.decision == .pending else { return nil }
             state.cancelled = true
             if state.decision == .pending { state.decision = .aborted }
-            let waiter = state.waiter
+            let cancellation = Cancellation(worker: state.worker, waiter: state.waiter)
             state.waiter = nil
-            return (state.worker, waiter)
+            return cancellation
         }
-        actions.0?.cancel()
-        actions.1?.resume(throwing: CancellationError())
     }
 
     package func waitForCommit() async throws {
@@ -86,42 +100,6 @@ package final class OracleBackgroundHandoff: Sendable {
     }
 
     package init() {}
-}
-
-/// One-shot race-free latch delivering the initial receipt (or failure) from a detached worker
-/// back to the awaiting `start(...)` caller. Continuations always resume outside the lock.
-private final class OracleBackgroundReadyLatch<Value: Sendable>: Sendable {
-    private struct State {
-        var result: Result<Value, Error>?
-        var waiter: CheckedContinuation<Value, Error>?
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    func resolve(_ result: Result<Value, Error>) {
-        let waiter = state.withLock { state -> CheckedContinuation<Value, Error>? in
-            guard state.result == nil else { return nil }
-            state.result = result
-            let existing = state.waiter
-            state.waiter = nil
-            return existing
-        }
-        waiter?.resume(with: result)
-    }
-
-    func wait() async throws -> Value {
-        try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Value, Error>) in
-            let immediate = state.withLock { state -> Result<Value, Error>? in
-                if let result = state.result { return result }
-                precondition(state.waiter == nil)
-                state.waiter = waiter
-                return nil
-            }
-            if let immediate {
-                waiter.resume(with: immediate)
-            }
-        }
-    }
 }
 
 /// Process-local execution/discovery references only. Answers and terminal outcomes stay canonical.
@@ -315,7 +293,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         package let provenance: OracleBackgroundExecution
         fileprivate let epoch: UUID
         fileprivate let handoff = OracleBackgroundHandoff()
-        fileprivate let readyLatch = OracleBackgroundReadyLatch<Reference>()
+        fileprivate let receipt = AgentSessionLinkStopSignal<Result<Reference, Error>>()
         private let registryBox: OSAllocatedUnfairLock<WeakRegistry>
 
         private var registry: OracleBackgroundInvocationRegistry? {
@@ -323,7 +301,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         }
 
         fileprivate init(registry: OracleBackgroundInvocationRegistry, owner: Owner, epoch: UUID, runID: UUID, invocationID: UUID) {
-            registryBox = OSAllocatedUnfairLock(uncheckedState: WeakRegistry(value: registry))
+            registryBox = OSAllocatedUnfairLock(initialState: WeakRegistry(value: registry))
             self.owner = owner
             self.epoch = epoch
             provenance = OracleBackgroundExecution(agentSessionID: owner.binding.sessionID, agentRunID: runID, invocationID: invocationID)
@@ -398,23 +376,12 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         }
 
         fileprivate func joinQueryCleanup(slot: QuerySlot) async {
-            var index = 0
-            while true {
-                guard let step = registry?.queryCleanupStep(for: self, slot: slot, nextWorkIndex: index) else {
-                    return
+            var joined: Set<Task<Void, Never>> = []
+            while let pending = registry?.queryWork(for: self, slot: slot, excluding: joined), !pending.isEmpty {
+                for task in pending {
+                    await task.value
+                    joined.insert(task)
                 }
-                if let cleanup = step.cleanup {
-                    await cleanup.value
-                }
-                if let workTask = step.workTask {
-                    await workTask.value
-                    index += 1
-                    continue
-                }
-                if let trailingCleanup = registry?.queryCleanupTask(for: self, slot: slot) {
-                    await trailingCleanup.value
-                }
-                return
             }
         }
 
@@ -437,6 +404,10 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         var cleanup: Task<Void, Never>?
         var work: [Task<Void, Never>] = []
         var producer: Task<Void, Never>?
+
+        func pending(excluding joined: Set<Task<Void, Never>>) -> [Task<Void, Never>] {
+            ([cleanup].compactMap(\.self) + work).filter { !joined.contains($0) }
+        }
     }
 
     private struct Entry {
@@ -484,12 +455,12 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     }
 
     private struct CancelActions {
-        var handoffs: [OracleBackgroundHandoff] = []
+        var cancellations: [OracleBackgroundHandoff.Cancellation] = []
         var producers: [Task<Void, Never>] = []
 
         func execute() {
-            for handoff in handoffs {
-                handoff.cancel()
+            for cancellation in cancellations {
+                cancellation.execute()
             }
             for producer in producers {
                 producer.cancel()
@@ -537,8 +508,14 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     }
 
     package func hasLiveOwner(_ owner: Owner) -> Bool {
+        state.withLock { $0.owners[owner]?.liveInvocationIDs.isEmpty == false }
+    }
+
+    /// The composer can recheck its exact binding without scanning history or caching an epoch.
+    package func cancellableEpoch(for owner: Owner) -> UUID? {
         state.withLock { state in
-            state.entries.values.contains { $0.job.owner == owner && $0.phase.isLive }
+            guard let record = state.owners[owner], !record.closed, !record.liveInvocationIDs.isEmpty else { return nil }
+            return record.epoch
         }
     }
 
@@ -576,7 +553,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         state.withLock { state in
             guard state.activeSingles[chatID] == nil else { return }
             for handle in state.singleHandlesByChat[chatID] ?? [] {
-                if let id = state.singleInvocations[handle], let entry = state.entries[id] {
+                if let id = state.singleInvocations[handle], let entry = state.entries[id], entry.task == nil {
                     discardLocked(&state, invocationID: id)
                     changedLocked(&state, owner: entry.job.owner)
                 }
@@ -596,15 +573,21 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         return cancelled
     }
 
-    package func drainSingle(chatID: UUID) async {
-        let (task, actions) = state.withLock { state -> (Task<Void, Never>?, CancelActions) in
-            guard let id = state.activeSingles[chatID], let entry = state.entries[id] else { return (nil, CancelActions()) }
+    package func drainSingle(chatID: UUID, isolation _: isolated (any Actor)? = #isolation) async {
+        // A terminal result can outlive the live reservation while its host is settling.
+        // Deletion must join those workers too, before removing this chat's retained answers.
+        let (tasks, actions) = state.withLock { state -> ([Task<Void, Never>], CancelActions) in
+            let ids = (state.singleHandlesByChat[chatID] ?? []).compactMap { state.singleInvocations[$0] }
             var actions = CancelActions()
-            cancelLocked(&state, invocationID: id, actions: &actions)
-            return (entry.task, actions)
+            for id in ids {
+                cancelLocked(&state, invocationID: id, actions: &actions)
+            }
+            return (ids.compactMap { state.entries[$0]?.task }, actions)
         }
         actions.execute()
-        await task?.value
+        for task in tasks {
+            await task.value
+        }
     }
 
     package func hasLiveGroup(_ groupID: OracleGroupID) -> Bool {
@@ -620,7 +603,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     package func removeSettledGroup(_ groupID: OracleGroupID) {
         state.withLock { state in
             guard !hasLiveGroupLocked(state, groupID: groupID) else { return }
-            let matching = state.entries.values.filter { $0.reference?.groupID == groupID }
+            let matching = state.entries.values.filter { $0.reference?.groupID == groupID && $0.task == nil }
             for entry in matching {
                 discardLocked(&state, invocationID: entry.job.provenance.invocationID)
                 changedLocked(&state, owner: entry.job.owner)
@@ -646,25 +629,43 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         }
     }
 
-    /// Admission and logical receipt commit both revalidate the initiating run. After commit,
-    /// execution and cleanup use only the captured session binding/epoch, never a later run.
+    /// A standalone result can be published later on another executor. The caller must check
+    /// its own session authority and execute the synchronous commit in that same isolation turn.
+    package struct Publication {
+        let handoff: OracleBackgroundPublicationHandoff
+        let admit: @Sendable (@Sendable () throws -> Void) async throws -> Void
+
+        package init(
+            _ handoff: OracleBackgroundPublicationHandoff,
+            admit: @escaping @Sendable (@Sendable () throws -> Void) async throws -> Void
+        ) {
+            self.handoff = handoff
+            self.admit = admit
+        }
+    }
+
+    private func permitsAdmission(_ owner: Owner) -> Bool {
+        let deletion = activeDeletionFence
+        return !deletion.isDeletionInProgress(owner.binding.sessionID)
+            && !deletion.isPermanentlyDeleted(owner.binding.sessionID)
+    }
+
+    /// Reserve synchronously on the caller's executor, before an intervening Stop or deletion
+    /// can invalidate the session. A detached worker owns execution beyond the receipt.
     package func start(
+        isolation _: isolated (any Actor)? = #isolation,
         owner: Owner,
         runID: UUID,
         invocationID: UUID,
-        admissionIsCurrent: @escaping @Sendable () async -> Bool,
+        admissionIsCurrent: () -> Bool,
         settled: @escaping @Sendable () async -> Void = {},
-        publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
+        publication: Publication? = nil,
         operation: @escaping @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
-        let mayStart: @Sendable () async -> Bool = { [self] in
-            guard !isShuttingDown else { return false }
-            guard await admissionIsCurrent() else { return false }
-            let deletion = activeDeletionFence
-            return !deletion.isDeletionInProgress(owner.binding.sessionID)
-                && !deletion.isPermanentlyDeleted(owner.binding.sessionID)
-        }
-        guard await mayStart() else { throw RegistryError.staleOwner }
+        let createdAt = now()
+        guard !isShuttingDown, admissionIsCurrent(), permitsAdmission(owner) else { throw RegistryError.staleOwner }
+        try Task.checkCancellation()
+        let installed = AgentSessionLinkStopSignal<Void>()
         let (job, worker, ownerIdentity) = try state.withLock { state -> (Job, Task<Void, Never>, UUID) in
             guard !state.isShuttingDown else { throw RegistryError.staleOwner }
             guard state.owners[owner]?.closed != true, state.entries[invocationID] == nil else { throw RegistryError.busy }
@@ -675,9 +676,10 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
             guard live.count(where: { $0.job.owner.sessionKey == owner.sessionKey }) < Self.activeLimit else { throw RegistryError.limit }
             let ownerState = ensureOwnerStateLocked(&state, owner: owner)
             let job = Job(registry: self, owner: owner, epoch: ownerState.epoch, runID: runID, invocationID: invocationID)
-            var entry = Entry(job: job, createdAt: now())
+            var entry = Entry(job: job, createdAt: createdAt)
             // No inherited MCP task-local authority or request cancellation lifetime.
             let worker = Task.detached {
+                await installed.value()
                 await self.runWorker(job: job, settled: settled, operation: operation)
             }
             entry.task = worker
@@ -686,40 +688,47 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
             state.owners[owner]?.liveInvocationIDs.insert(invocationID)
             return (job, worker, ownerState.identity)
         }
-        job.handoff.install(worker)
-        notifyAvailabilityChanged(owner)
         let handoff = job.handoff
-        return try await withTaskCancellationHandler {
-            do {
-                let reference = try await job.readyLatch.wait()
-                let commit: @Sendable () async throws -> Void = {
-                    guard !Task.isCancelled, await mayStart() else { throw CancellationError() }
-                    let committed = self.state.withLock { state -> Bool in
-                        guard !state.isShuttingDown,
-                              state.owners[owner]?.identity == ownerIdentity,
-                              state.owners[owner]?.closed == false,
-                              state.entries[invocationID] != nil,
-                              job.handoff.commit()
-                        else { return false }
-                        state.entries[invocationID]?.phase = .running
-                        self.changedLocked(&state, owner: owner)
-                        return true
-                    }
-                    guard committed else { throw CancellationError() }
-                }
-                if case .single = reference.target, let publicationHandoff {
-                    try publicationHandoff.install(commit: { try await commit() }, abort: { handoff.abortPending() })
-                } else {
-                    try await commit()
-                }
-                return reference
-            } catch {
-                job.handoff.abortPending()
-                await worker.value
-                throw error
+        handoff.install(worker)
+        notifyAvailabilityChanged(owner)
+        installed.finish(())
+        do {
+            let reference = try await withTaskCancellationHandler {
+                try await job.receipt.value().get()
+            } onCancel: {
+                handoff.abortPending()
             }
-        } onCancel: {
+            let commit: @Sendable () throws -> Void = { [self] in
+                guard permitsAdmission(owner) else { throw CancellationError() }
+                let waiter = try state.withLock { state -> CheckedContinuation<Void, Error>? in
+                    guard !Task.isCancelled, !state.isShuttingDown,
+                          state.owners[owner]?.identity == ownerIdentity,
+                          state.owners[owner]?.closed == false,
+                          let id = matchingEntryIDLocked(state, for: job),
+                          state.entries[id]?.phase == .awaitingHandoff,
+                          state.entries[id]?.finishing == false
+                    else { throw CancellationError() }
+                    let decision = handoff.claimCommit()
+                    guard decision.won else { throw CancellationError() }
+                    state.entries[id]?.phase = .running
+                    changedLocked(&state, owner: owner)
+                    return decision.waiter
+                }
+                waiter?.resume()
+            }
+            try Task.checkCancellation()
+            if case .single = reference.target, let publication {
+                let admit = publication.admit
+                try publication.handoff.install(commit: { try await admit(commit) }, abort: { handoff.abortPending() })
+            } else {
+                guard admissionIsCurrent() else { throw CancellationError() }
+                try commit()
+            }
+            return reference
+        } catch {
             handoff.abortPending()
+            await worker.value
+            throw error
         }
     }
 
@@ -734,7 +743,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
             state.owners[owner]?.epoch = UUID()
             changedLocked(&state, owner: owner)
             let ownedIDs = state.entries.values
-                .filter { $0.job.owner == owner && $0.phase.isLive }
+                .filter { $0.job.owner == owner && $0.task != nil }
                 .map(\.job.provenance.invocationID)
             var actions = CancelActions()
             for id in ownedIDs {
@@ -778,7 +787,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     }
 
     private func isIdleForDeletionLocked(_ state: State, sessionID: UUID) -> Bool {
-        !state.entries.values.contains { $0.job.owner.binding.sessionID == sessionID && $0.phase.isLive }
+        !state.entries.values.contains { $0.job.owner.binding.sessionID == sessionID && $0.task != nil }
             && !state.owners.contains { $0.key.binding.sessionID == sessionID && $0.value.drain != nil && !$0.value.drained }
     }
 
@@ -817,7 +826,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     package func drainGroup(_ groupID: OracleGroupID) -> Task<Void, Never> {
         let (tasks, actions) = state.withLock { state -> ([Task<Void, Never>], CancelActions) in
             let selectedIDs = state.entries.values
-                .filter { $0.reference?.groupID == groupID && $0.phase.isLive }
+                .filter { $0.reference?.groupID == groupID && $0.task != nil }
                 .map(\.job.provenance.invocationID)
             var actions = CancelActions()
             for id in selectedIDs {
@@ -935,10 +944,23 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     /// Provider-input awareness needs only this exact owner's bounded live set, not process-wide
     /// retained history or its truncation metadata. Preparing/uncommitted entries stay invisible.
     package func liveInvocations(for owner: Owner) -> [Snapshot] {
+        state.withLock { liveInvocationsLocked($0, owner: owner) }
+    }
+
+    private func liveInvocationsLocked(_ state: State, owner: Owner) -> [Snapshot] {
+        let live = (state.owners[owner]?.liveInvocationIDs ?? []).compactMap { state.entries[$0] }
+            .filter { $0.phase.isLive && $0.job.owner == owner && $0.job.handoff.isCommitted }
+        return invocationSnapshots(live)
+    }
+
+    /// Version and contents must come from the same state. A nil list reuses the cached text.
+    func awarenessSnapshot(
+        for owner: Owner, cachedEpoch: UUID?, cachedRevision: UInt64?
+    ) -> (epoch: UUID, generation: UInt64, live: [Snapshot]?)? {
         state.withLock { state in
-            let live = (state.owners[owner]?.liveInvocationIDs ?? []).compactMap { state.entries[$0] }
-                .filter { $0.phase.isLive && $0.job.owner == owner && $0.job.handoff.isCommitted }
-            return invocationSnapshots(live)
+            guard let record = state.owners[owner], !record.closed else { return nil }
+            let reuse = record.epoch == cachedEpoch && record.generation == cachedRevision
+            return (record.epoch, record.generation, reuse ? nil : liveInvocationsLocked(state, owner: owner))
         }
     }
 
@@ -980,7 +1002,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
 
     private func removeLocked(_ state: inout State, owner: Owner) throws {
         guard state.owners[owner]?.drained == true,
-              !state.entries.values.contains(where: { $0.job.owner.sessionKey == owner.sessionKey && $0.phase.isLive })
+              !state.entries.values.contains(where: { $0.job.owner.sessionKey == owner.sessionKey && $0.task != nil })
         else { throw RegistryError.busy }
         let matchingIDs = state.entries.values
             .filter { $0.job.owner.sessionKey == owner.sessionKey }
@@ -1023,7 +1045,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
             state.entries[id]?.phase = job.isCancellationRequested ? .cancelling : .awaitingHandoff
             return reference
         }
-        job.readyLatch.resolve(.success(reference))
+        job.receipt.finish(.success(reference))
     }
 
     private func reserveSingle(
@@ -1050,19 +1072,19 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     private func preparedSingle(_ job: Job) throws {
         let reference = try state.withLock { state -> Reference in
             guard let id = matchingEntryIDLocked(state, for: job),
-                  let entry = state.entries[id], let reference = entry.reference,
-                  case .single = reference.target else { throw RegistryError.invalidExecution }
+                  let entry = state.entries[id], !entry.finishing, entry.phase == .preparing || entry.phase == .cancelling,
+                  let reference = entry.reference, case .single = reference.target else { throw RegistryError.invalidExecution }
             state.entries[id]?.reference = reference
             state.entries[id]?.phase = job.isCancellationRequested ? .cancelling : .awaitingHandoff
             return reference
         }
-        job.readyLatch.resolve(.success(reference))
+        job.receipt.finish(.success(reference))
     }
 
     private func recordSingleOutcome(_ job: Job, outcome: SingleOutcome) {
         state.withLock { state in
             guard let id = matchingEntryIDLocked(state, for: job),
-                  let entry = state.entries[id], let reference = entry.reference,
+                  let entry = state.entries[id], !entry.finishing, let reference = entry.reference,
                   case .single = reference.target else { return }
             if case .completed? = entry.singleOutcome { return }
             state.entries[id]?.singleOutcome = outcome
@@ -1105,11 +1127,11 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     private func retainQueryWork(_ job: Job, slot: QuerySlot, task: Task<Void, Never>, cancelOnStop: Bool) {
         let shouldCancel = state.withLock { state -> Bool in
             guard let id = matchingEntryIDLocked(state, for: job),
-                  state.entries[id]?.queries[slot] != nil else { return false }
+                  state.entries[id]?.queries[slot] != nil else { return cancelOnStop }
             state.entries[id]?.queries[slot]?.work.append(task)
             if cancelOnStop {
                 state.entries[id]?.queries[slot]?.producer = task
-                return job.isCancellationRequested
+                return job.isCancellationRequested || state.entries[id]?.queries[slot]?.cleanup != nil
             }
             return false
         }
@@ -1140,23 +1162,14 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         actions.execute()
     }
 
-    private func queryCleanupStep(
+    private func queryWork(
         for job: Job,
         slot: QuerySlot,
-        nextWorkIndex: Int
-    ) -> (cleanup: Task<Void, Never>?, workTask: Task<Void, Never>?)? {
-        state.withLock { state in
-            guard let id = matchingEntryIDLocked(state, for: job),
-                  let query = state.entries[id]?.queries[slot] else { return nil }
-            let workTask = nextWorkIndex < query.work.count ? query.work[nextWorkIndex] : nil
-            return (nextWorkIndex == 0 ? query.cleanup : nil, workTask)
-        }
-    }
-
-    private func queryCleanupTask(for job: Job, slot: QuerySlot) -> Task<Void, Never>? {
+        excluding joined: Set<Task<Void, Never>>
+    ) -> [Task<Void, Never>]? {
         state.withLock { state in
             guard let id = matchingEntryIDLocked(state, for: job) else { return nil }
-            return state.entries[id]?.queries[slot]?.cleanup
+            return state.entries[id]?.queries[slot]?.pending(excluding: joined)
         }
     }
 
@@ -1203,12 +1216,21 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         operation: @Sendable (Job) async throws -> Void
     ) async {
         do {
+            try Task.checkCancellation()
             try await operation(job)
             await finish(job, error: nil)
         } catch {
             await finish(job, error: error)
         }
+        // The host observes a terminal result, but close, join and deletion must still
+        // account for this worker while the host updates its own settlement state.
         await settled()
+        state.withLock { state in
+            guard let id = matchingEntryIDLocked(state, for: job) else { return }
+            state.entries[id]?.task = nil
+            if !job.handoff.isCommitted { discardLocked(&state, invocationID: id) }
+            pruneLocked(&state)
+        }
     }
 
     private func runQueryCleanup(
@@ -1235,9 +1257,11 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
     }
 
     private func cancelLocked(_ state: inout State, invocationID: UUID, actions: inout CancelActions) {
-        guard var entry = state.entries[invocationID] else { return }
+        guard var entry = state.entries[invocationID], entry.phase.isLive else { return }
         let changedPhase = entry.phase != .cancelling
-        actions.handoffs.append(entry.job.handoff)
+        if let cancellation = entry.job.handoff.claimCancellation() {
+            actions.cancellations.append(cancellation)
+        }
         entry.phase = .cancelling
         for slot in Array(entry.queries.keys) {
             if var query = entry.queries[slot] {
@@ -1249,12 +1273,18 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         if changedPhase { changedLocked(&state, owner: entry.job.owner) }
     }
 
+    private enum FinishStep {
+        case join([Task<Void, Never>])
+        case save(@Sendable () async -> Void)
+        case release([QuerySlot: Query])
+    }
+
     private func finish(_ job: Job, error: Error?) async {
-        let startFinish = state.withLock { state -> (slots: [QuerySlot], actions: CancelActions)? in
-            guard let id = matchingEntryIDLocked(state, for: job),
-                  var entry = state.entries[id] else { return nil }
-            entry.finishing = true
+        let actions = state.withLock { state -> CancelActions in
             var actions = CancelActions()
+            guard let id = matchingEntryIDLocked(state, for: job),
+                  var entry = state.entries[id] else { return actions }
+            entry.finishing = true
             if error != nil || job.isCancellationRequested {
                 for slot in Array(entry.queries.keys) {
                     if var query = entry.queries[slot] {
@@ -1263,61 +1293,51 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
                     }
                 }
             }
-            let slots = Array(entry.queries.keys)
             state.entries[id] = entry
-            return (slots, actions)
+            return actions
         }
-        guard let startFinish else { return }
         job.handoff.abortPending()
-        startFinish.actions.execute()
+        actions.execute()
 
-        for slot in startFinish.slots {
-            await job.joinQueryCleanup(slot: slot)
-        }
-
-        let drainSaves = state.withLock { state -> (@Sendable () async -> Void)? in
-            guard let id = matchingEntryIDLocked(state, for: job) else { return nil }
-            let drain = state.entries[id]?.drainSaves
-            state.entries[id]?.drainSaves = nil
-            return drain
-        }
-        if job.handoff.isCommitted { await drainSaves?() }
-
-        // Stop may have arrived while joining another lane or draining saves. It installs
-        // every cleanup atomically under the lock. Keep the reservation until those tasks finish.
-        if job.isCancellationRequested {
-            let cleanupTasks = state.withLock { state -> [Task<Void, Never>] in
+        // Stop or a producer can attach more work while a save or cleanup is suspended.
+        // Checking for unseen tasks and releasing the reservation are one locked transition.
+        var joined: Set<Task<Void, Never>> = []
+        while true {
+            let step = state.withLock { [joined] state -> FinishStep in
                 guard let id = matchingEntryIDLocked(state, for: job),
-                      let entry = state.entries[id] else { return [] }
-                return entry.queries.values.compactMap(\.cleanup)
-            }
-            for cleanup in cleanupTasks {
-                await cleanup.value
-            }
-        }
-
-        state.withLock { state in
-            guard let id = matchingEntryIDLocked(state, for: job),
-                  var entry = state.entries[id] else { return }
-            entry.queries.removeAll()
-            entry.task = nil
-            state.owners[job.owner]?.liveInvocationIDs.remove(id)
-            if let reference = entry.reference, case let .single(handle, _) = reference.target {
-                state.activeSingles.removeValue(forKey: handle.chatID)
-            }
-            if job.handoff.isCommitted {
+                      var entry = state.entries[id] else { return .release([:]) }
+                let pending = entry.queries.values.flatMap { $0.pending(excluding: joined) }
+                if !pending.isEmpty { return .join(pending) }
+                if let drain = entry.drainSaves {
+                    state.entries[id]?.drainSaves = nil
+                    return .save(drain)
+                }
+                let queries = entry.queries
+                entry.queries.removeAll()
+                state.owners[job.owner]?.liveInvocationIDs.remove(id)
+                if let reference = entry.reference, case let .single(handle, _) = reference.target {
+                    state.activeSingles.removeValue(forKey: handle.chatID)
+                }
                 entry.phase = entry.published || entry.singleOutcome != nil ? .settled : .orphaned
                 state.entries[id] = entry
-                changedLocked(&state, owner: job.owner)
-            } else {
-                state.entries[id] = entry
-                discardLocked(&state, invocationID: id)
+                if job.handoff.isCommitted { changedLocked(&state, owner: job.owner) }
+                return .release(queries)
             }
-            pruneLocked(&state)
+            switch step {
+            case let .join(tasks):
+                for task in tasks {
+                    await task.value
+                    joined.insert(task)
+                }
+            case let .save(drain):
+                if job.handoff.isCommitted { await drain() }
+            case .release:
+                job.handoff.releaseWorker()
+                job.receipt.finish(.failure(error ?? RegistryError.invalidExecution))
+                notifyAvailabilityChanged(job.owner)
+                return
+            }
         }
-        job.handoff.releaseWorker()
-        job.readyLatch.resolve(.failure(error ?? RegistryError.invalidExecution))
-        notifyAvailabilityChanged(job.owner)
     }
 
     private func discardLocked(_ state: inout State, invocationID: UUID) {
@@ -1348,7 +1368,7 @@ package final class OracleBackgroundInvocationRegistry: Sendable {
         var retained: [SessionKey: Int] = [:]
         var total = 0
         let settledEntries = state.entries.values
-            .filter { !$0.phase.isLive }
+            .filter { $0.task == nil && !$0.phase.isLive }
             .sorted(by: older)
             .reversed()
         for entry in settledEntries {

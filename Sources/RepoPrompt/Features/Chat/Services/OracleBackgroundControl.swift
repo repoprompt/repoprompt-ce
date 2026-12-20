@@ -96,13 +96,19 @@ struct OracleBackgroundControl {
             }
             // Install only after preparation/validation, without a suspension before registry reservation.
             // A different binding's outstanding drain must never lose its session Stop pointer.
+            let publication = publicationHandoff.map { handoff in
+                OracleBackgroundInvocationRegistry.Publication(handoff) { @MainActor commit in
+                    guard admits() else { throw CancellationError() }
+                    try commit()
+                }
+            }
             let reference = try await registry.start(
                 owner: caller.owner,
                 runID: caller.runID,
                 invocationID: invocationID,
-                admissionIsCurrent: { await MainActor.run { admits() } },
-                settled: { await MainActor.run { caller.settled() } },
-                publicationHandoff: publicationHandoff,
+                admissionIsCurrent: { admits() },
+                settled: { @MainActor in caller.settled() },
+                publication: publication,
                 operation: prepared.execute
             )
             var receipt = OracleBackgroundControl.backgroundIdentity(reference, caller: caller)

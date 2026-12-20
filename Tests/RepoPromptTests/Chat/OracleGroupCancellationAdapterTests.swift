@@ -134,6 +134,59 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertTrue(fresh.historyIsOpen())
     }
 
+    func testStandaloneDeletionFencesPreparedAndIncomingRequestsBeforeJoiningWorker() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        let execution = try oracle.agentOracleExecution(context: context, requireCurrent: {})
+        let seed = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, preferredAIModel: AIModel.gpt54Mini.rawValue, oracleExecutionAuthority: .frozen)
+        let file = try await oracle.chatData.saveChatSession(seed, for: workspace)
+        let args: [String: Value] = ["message": .string("continue"), "chat_id": .string(seed.shortID)]
+        let prepared = try await execution.prepareBackground(args, context: context, worker: execution)
+        XCTAssertEqual(prepared.singleChatID, seed.id)
+        XCTAssertTrue(prepared.historyIsOpen())
+
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspace.id, binding: .init(tabID: context.tabID, sessionID: UUID()))
+        let handle = OracleBackgroundInvocationRegistry.SingleHandle(chatID: seed.id, turnID: OracleBackgroundContract.makeStandaloneTurnID())
+        let settling = AgentSessionLinkStopSignal<Void>()
+        let resume = AgentSessionLinkStopSignal<Void>()
+        defer { resume.finish(()) }
+        _ = try await registry.start(
+            owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true },
+            settled: {
+                settling.finish(())
+                await resume.value()
+            }
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            job.recordSingleOutcome(.completed("private answer", saved: true))
+        }
+        await settling.value()
+        XCTAssertNil(registry.singleReservation(chatID: seed.id))
+        let started = AgentSessionLinkStopSignal<Void>()
+        let deleting = Task { @MainActor in
+            started.finish(())
+            await oracle.deleteSession(seed)
+        }
+        await started.value()
+        let admission = OracleHistoryAdmission.shared
+        let duringDeletion = try admission.capture(workspaceID: workspace.id)
+        XCTAssertFalse(prepared.historyIsOpen())
+        XCTAssertFalse(admission.isCurrent(duringDeletion, sessionID: seed.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        resume.finish(())
+        await deleting.value
+
+        XCTAssertFalse(prepared.historyIsOpen())
+        XCTAssertFalse(admission.isCurrent(duringDeletion, sessionID: seed.id))
+        let fresh = try admission.capture(workspaceID: workspace.id)
+        XCTAssertTrue(admission.isCurrent(fresh, sessionID: seed.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertNil(registry.singleSnapshot(handle, owner: owner))
+        await registry.close(owner).value
+        try registry.remove(owner)
+    }
+
     func testSingleProgressAndFinishAreBoundToExactQuery() async throws {
         let (oracle, context, workspace) = try await conversationFixture()
         var stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
@@ -405,7 +458,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let publication = OracleBackgroundPublicationHandoff()
         defer { publication.abort() }
         let seedID = seed.id
-        _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publicationHandoff: publication) { job in
+        _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publication: .init(publication) { try $0() }) { job in
             try job.reserveSingle(.init(chatID: seedID, turnID: OracleBackgroundContract.makeStandaloneTurnID()), mode: "chat")
             try await job.preparedSingle()
             XCTFail("The reserved turn was not published")
@@ -1141,7 +1194,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             args: args, promptVM: window.promptManager, tabContext: context, capturedProfile: profile,
             selectionSnapshotOverride: selection, freezeGroupLanes: true
         )
-        let reference = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+        let reference = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor job in
             _ = try await oracle.executePreparedOracleGroup(
                 prepared, args: args, promptVM: window.promptManager, tabContext: context,
                 callbacks: AppOracleGroupExecutionCallbacks(prepared: { _, _, _ in }, progress: { _ in }, laneProgress: { _, _, _ in }), backgroundJob: job
@@ -1282,7 +1335,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             selectionSnapshotOverride: selection, freezeGroupLanes: true
         )
         var retainedJob: OracleBackgroundInvocationRegistry.Job?
-        let reference = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { job in
+        let reference = try await registry.start(owner: owner, runID: runID, invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor job in
             retainedJob = job
             _ = try await oracle.executePreparedOracleGroup(
                 prepared, args: args, promptVM: window.promptManager, tabContext: context,
@@ -1546,7 +1599,9 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertEqual(collected.objectValue?["oracle_results"]?.arrayValue?.compactMap { $0.objectValue?["response"]?.stringValue }, expected)
         if change == .idleAvailability {
             XCTAssertNil(viewModel.composerOracleBackgroundCancelTarget(tabID: session.tabID))
-            XCTAssertNil(viewModel.ui.composer.props.backgroundCancelTarget, "Last-lane settlement must invalidate the composer")
+            try await AsyncTestWait.waitUntil("Last-lane settlement must invalidate the composer", timeout: 3) {
+                viewModel.ui.composer.props.backgroundCancelTarget == nil
+            }
         }
         if change == .idleStaleTargets {
             await registry.close(owner).value
@@ -1601,7 +1656,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             var request: Task<Registry.Reference, Error>?
             request = Task { @MainActor in
                 try await OracleFoundationContext.$marker.withValue(1) {
-                    try await registry.start(owner: owner, runID: creatingRun, invocationID: UUID(), admissionIsCurrent: { @MainActor in
+                    try await registry.start(owner: owner, runID: creatingRun, invocationID: UUID(), admissionIsCurrent: {
                         checks += 1
                         if checks == 2, schedule == "requestAtCommit" { request?.cancel() }
                         if checks == 2, schedule == "stopAtCommit" { _ = registry.close(owner) }
@@ -1772,7 +1827,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertNil(awareness.reserve(session: session, providerID: ObjectIdentifier(provider), registry: registry), "Empty means zero bytes, not an empty separator")
         var job: OracleBackgroundInvocationRegistry.Job?
         let entered = expectation(description: "awareness lane registered")
-        let reference = try await registry.start(owner: owner, runID: XCTUnwrap(session.runID), invocationID: UUID(), admissionIsCurrent: { true }) { active in
+        let reference = try await registry.start(owner: owner, runID: XCTUnwrap(session.runID), invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor active in
             job = active
             let document = try self.registryPrepared(active)
             try await active.prepared(document)
@@ -2185,6 +2240,46 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
 final class StandaloneOracleBackgroundTests: XCTestCase {
     private typealias Registry = OracleBackgroundInvocationRegistry
 
+    func testChatDeletionJoinsTerminalWorkerBeforeRemovingItsAnswer() async throws {
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let settling = AgentSessionLinkStopSignal<Void>()
+        let resume = AgentSessionLinkStopSignal<Void>()
+        defer { resume.finish(()) }
+        _ = try await registry.start(
+            owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true },
+            settled: {
+                settling.finish(())
+                await resume.value()
+            }
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            job.recordSingleOutcome(.completed("private answer", saved: true))
+        }
+        await settling.value()
+        XCTAssertEqual(registry.singleSnapshot(handle, owner: owner)?.phase, .settled)
+        XCTAssertNil(registry.singleReservation(chatID: handle.chatID))
+
+        // Both operations enter on this actor. The first suspension after starting deletion
+        // must be the join of the terminal worker, even without a live reservation.
+        let started = AgentSessionLinkStopSignal<Void>()
+        var removed = false
+        let deleting = Task { @MainActor in
+            started.finish(())
+            await registry.drainSingle(chatID: handle.chatID)
+            registry.removeSettledSingles(chatID: handle.chatID)
+            removed = true
+        }
+        await started.value()
+        XCTAssertFalse(removed)
+        resume.finish(())
+        await deleting.value
+        XCTAssertTrue(removed)
+        XCTAssertNil(registry.singleSnapshot(handle, owner: owner))
+    }
+
     func testHandoffRetainsExactReceiptAndRejectsCompetingChatReservation() async throws {
         let registry = Registry()
         let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
@@ -2492,7 +2587,7 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
             let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
             var dispatched = false
             var drainedSaves = false
-            let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publicationHandoff: publication) { @MainActor job in
+            let reference = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publication: .init(publication) { try $0() }) { @MainActor job in
                 try job.reserveSingle(handle, mode: "chat") { @MainActor in drainedSaves = true }
                 try await job.preparedSingle()
                 dispatched = true
@@ -2559,7 +2654,7 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
         var checks = 0
         do {
-            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { @MainActor in
+            _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: {
                 checks += 1
                 return checks == 1
             }) { job in

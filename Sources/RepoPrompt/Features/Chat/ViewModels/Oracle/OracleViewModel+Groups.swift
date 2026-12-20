@@ -481,7 +481,7 @@ extension OracleViewModel {
             progress: { [weak self] event in
                 await self?.receiveOracleGroupProgress(event, owner: owner, invocationID: invocationID)
                 if event.kind == .laneSettled, let lane = event.laneID, let status = event.text.flatMap(OracleLaneResultStatus.init(rawValue:)), let sequence = event.sequence {
-                    await backgroundJob?.recordLaneOutcome(status, laneIndex: lane.index, sequence: sequence)
+                    backgroundJob?.recordLaneOutcome(status, laneIndex: lane.index, sequence: sequence)
                 }
                 await callbacks?.progress(event)
             }

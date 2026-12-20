@@ -5112,7 +5112,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var release: CheckedContinuation<Void, Never>?
         defer { release?.resume() }
         let request = Task {
-            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { _ in
+            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor _ in
                 await withCheckedContinuation { continuation in
                     release = continuation
                     entered.fulfill()

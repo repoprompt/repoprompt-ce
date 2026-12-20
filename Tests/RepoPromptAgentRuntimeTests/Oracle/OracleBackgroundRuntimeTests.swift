@@ -94,6 +94,102 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         }
     }
 
+    func testPublicationCancelledDuringFinalAdmissionNeverDispatches() async throws {
+        typealias Registry = OracleBackgroundInvocationRegistry
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let publication = OracleBackgroundPublicationHandoff()
+        let entered = AgentSessionLinkStopSignal<Void>()
+        let resume = AgentSessionLinkStopSignal<Void>()
+        defer { resume.finish(()) }
+        _ = try await registry.start(
+            owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true },
+            publication: .init(publication) { commit in
+                entered.finish(())
+                await resume.value()
+                try commit()
+            }
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            XCTFail("A cancelled publication must not dispatch a provider")
+        }
+        let request = Task { try await publication.publish() }
+        await entered.value()
+        request.cancel()
+        publication.abort()
+        resume.finish(())
+        do {
+            try await request.value
+            XCTFail("Expected cancellation after the publisher took the hooks")
+        } catch is CancellationError {}
+        await registry.close(owner).value
+        XCTAssertFalse(registry.hasSingleReservation(handle))
+        XCTAssertTrue(registry.snapshot(for: owner).invocations.isEmpty)
+    }
+
+    func testCloseWaitsForHostSettlementAfterPublishingTheResult() async throws {
+        typealias Registry = OracleBackgroundInvocationRegistry
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let entered = AgentSessionLinkStopSignal<Void>()
+        let resume = AgentSessionLinkStopSignal<Void>()
+        defer { resume.finish(()) }
+        let reference = try await registry.start(
+            owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true },
+            settled: {
+                entered.finish(())
+                await resume.value()
+            }
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            job.recordSingleOutcome(.completed("done", saved: true))
+        }
+        await entered.value()
+        XCTAssertEqual(registry.singleSnapshot(handle, owner: owner)?.phase, .settled)
+        XCTAssertNil(registry.cancellableEpoch(for: owner))
+        let drain = registry.close(owner)
+        XCTAssertFalse(registry.isDrained(owner))
+        XCTAssertFalse(registry.isIdleForDeletion(owner.binding.sessionID))
+        XCTAssertThrowsError(try registry.reopen(owner, admissionIsCurrent: { true }))
+        resume.finish(())
+        try await registry.join(owner: owner, reference: reference)
+        await drain.value
+        XCTAssertTrue(registry.isIdleForDeletion(owner.binding.sessionID))
+        XCTAssertTrue(registry.isDrained(owner))
+    }
+
+    func testRetainedJobCannotResurrectOrRewriteASettledInvocation() async throws {
+        typealias Registry = OracleBackgroundInvocationRegistry
+        let registry = Registry()
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
+        let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
+        let retained = AgentSessionLinkStopSignal<Registry.Job>()
+        let reference = try await registry.start(
+            owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }
+        ) { job in
+            try job.reserveSingle(handle, mode: "chat")
+            try await job.preparedSingle()
+            job.recordSingleOutcome(.cancelled)
+            retained.finish(job)
+        }
+
+        try await registry.join(owner: owner, reference: reference)
+        let job = await retained.value()
+        let before = registry.awarenessVersion(for: owner)
+        job.cancelExecution()
+        job.recordSingleOutcome(.completed("late", saved: true))
+        let terminal = try XCTUnwrap(registry.singleSnapshot(handle, owner: owner))
+        XCTAssertEqual(terminal.phase, .settled)
+        guard case .cancelled? = terminal.singleOutcome else { return XCTFail("Late outcome replaced cancellation") }
+        XCTAssertEqual(registry.awarenessVersion(for: owner).generation, before.generation)
+        XCTAssertFalse(registry.hasLiveOwner(owner))
+        XCTAssertTrue(registry.isIdleForDeletion(owner.binding.sessionID))
+    }
+
     func testAwarenessReservesAndAcceptsOffMainActor() async throws {
         typealias Registry = OracleBackgroundInvocationRegistry
         let registry = Registry()
@@ -102,6 +198,7 @@ final class OracleBackgroundRuntimeTests: XCTestCase {
         let handle = Registry.SingleHandle(chatID: UUID(), turnID: UUID())
         let runID = UUID()
         let gate = OracleBackgroundHandoff()
+        defer { gate.cancel() }
 
         let reference = try await registry.start(
             owner: owner,

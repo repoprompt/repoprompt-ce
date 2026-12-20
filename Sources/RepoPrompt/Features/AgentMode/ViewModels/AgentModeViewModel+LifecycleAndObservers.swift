@@ -405,20 +405,15 @@ extension AgentModeViewModel {
                 }
                 .store(in: &cancellables)
         }
-        let oracleAvailabilityToken = OracleBackgroundInvocationRegistry.shared.addAvailabilityObserver { [weak self] owner in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.refreshOracleBackgroundCancelTarget(owner: owner)
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.refreshOracleBackgroundCancelTarget(owner: owner)
-                }
+        let registry = oracleBackgroundRegistry
+        let token = registry.addAvailabilityObserver { [weak self] owner in
+            Task { @MainActor [weak self] in
+                guard let self, !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+                      owner.binding.tabID == currentTabID, sessions[owner.binding.tabID]?.oracleBackgroundOwner == owner else { return }
+                syncComposerUIState(tabID: owner.binding.tabID)
             }
         }
-        listeners.addToken(oracleAvailabilityToken) { token in
-            OracleBackgroundInvocationRegistry.shared.removeAvailabilityObserver(token)
-        }
+        AnyCancellable { registry.removeAvailabilityObserver(token) }.store(in: &cancellables)
         guard let promptManager else { return }
         installPromptManagerCascadeResolvers(promptManager)
         installAgentSessionLifecycleProjectionAuthority()

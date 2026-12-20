@@ -87,33 +87,22 @@ package final class OracleBackgroundAwareness: Sendable {
         providerID: ObjectIdentifier?,
         registry: OracleBackgroundInvocationRegistry
     ) -> Reservation? {
-        guard !registry.admissionIsClosed(for: owner) else { return nil }
-        let version = registry.awarenessVersion(for: owner)
-        let needsRefresh = state.withLock { state -> Bool in
+        // The only nested acquisition is awareness -> registry. The registry never invokes
+        // observers under its lock. A reset or a new context cannot interleave with this read.
+        state.withLock { state in
+            guard let version = registry.awarenessSnapshot(
+                for: owner, cachedEpoch: state.cachedEpoch, cachedRevision: state.cachedRevision
+            ) else { return nil }
             let context = Context(owner: owner, runID: runID, providerID: providerID, generation: state.contextGeneration)
             if state.currentContext != context {
                 state.currentContext = context
                 state.accepted = nil
                 state.inFlight = nil
             }
-            return state.cachedRevision != version.generation || state.cachedEpoch != version.epoch
-        }
-        let refreshedText: String? = if needsRefresh {
-            Self.renderAwarenessText(for: owner, registry: registry)
-        } else {
-            nil
-        }
-        return state.withLock { state in
-            let context = Context(owner: owner, runID: runID, providerID: providerID, generation: state.contextGeneration)
-            if state.currentContext != context {
-                state.currentContext = context
-                state.accepted = nil
-                state.inFlight = nil
-            }
-            if needsRefresh {
+            if let live = version.live {
                 state.cachedEpoch = version.epoch
                 state.cachedRevision = version.generation
-                state.cachedText = refreshedText
+                state.cachedText = Self.renderAwarenessText(live)
             }
             guard let text = state.cachedText, state.inFlight == nil,
                   state.accepted?.0 != version.epoch || state.accepted?.1 != version.generation else { return nil }
@@ -123,11 +112,7 @@ package final class OracleBackgroundAwareness: Sendable {
         }
     }
 
-    private static func renderAwarenessText(
-        for owner: OracleBackgroundInvocationRegistry.Owner,
-        registry: OracleBackgroundInvocationRegistry
-    ) -> String? {
-        let open = registry.liveInvocations(for: owner)
+    private static func renderAwarenessText(_ open: [OracleBackgroundInvocationRegistry.Snapshot]) -> String? {
         guard let first = open.last else { return nil }
         let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
         if let groupID = first.reference.groupID {
@@ -147,10 +132,9 @@ package final class OracleBackgroundAwareness: Sendable {
     package func accept(_ reservation: Reservation?, registry: OracleBackgroundInvocationRegistry? = nil) {
         guard let reservation else { return }
         let registry = registry ?? OracleBackgroundInvocationRegistry.shared
-        let currentEpoch = registry.awarenessVersion(for: reservation.context.owner).epoch
         state.withLock { state in
             guard state.inFlight?.id == reservation.id, state.currentContext == reservation.context else { return }
-            guard currentEpoch == reservation.epoch else {
+            guard registry.awarenessVersion(for: reservation.context.owner).epoch == reservation.epoch else {
                 state.inFlight = nil
                 return
             }

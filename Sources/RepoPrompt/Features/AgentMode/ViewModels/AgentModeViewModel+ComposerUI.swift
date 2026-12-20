@@ -5,19 +5,6 @@ import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
 extension AgentModeViewModel {
-    /// Refresh only for registry lifecycle mutations, keeping process scans out of rendering.
-    func refreshOracleBackgroundCancelTarget(owner: OracleBackgroundInvocationRegistry.Owner) {
-        let tabID = owner.binding.tabID
-        let sessionOwnsWork = sessions[tabID].map { $0.oracleBackgroundOwner == owner && $0.persistentSessionBindingIdentity == owner.binding } ?? false
-        guard sessionOwnsWork || oracleBackgroundLiveEpochs[owner] != nil else { return }
-        let registry = oracleBackgroundRegistry
-        let epoch = !registry.admissionIsClosed(for: owner) && registry.hasLiveOwner(owner)
-            ? registry.awarenessVersion(for: owner).epoch : nil
-        guard oracleBackgroundLiveEpochs[owner] != epoch else { return }
-        oracleBackgroundLiveEpochs[owner] = epoch
-        if tabID == currentTabID { syncComposerUIState(tabID: tabID) }
-    }
-
     func composerOracleBackgroundCancelTarget(tabID: UUID?) -> OracleBackgroundCancelTarget? {
         guard let tabID, let session = sessions[tabID], !session.runState.isActive,
               session.activeRunAttemptID == nil, !session.bindingTransitionInProgress,
@@ -25,9 +12,7 @@ extension AgentModeViewModel {
               let owner = session.oracleBackgroundOwner,
               session.persistentSessionBindingIdentity == owner.binding,
               workspaceManager?.activeWorkspaceID == owner.workspaceID,
-              let epoch = oracleBackgroundLiveEpochs[owner],
-              !oracleBackgroundRegistry.admissionIsClosed(for: owner),
-              oracleBackgroundRegistry.awarenessVersion(for: owner).epoch == epoch
+              let epoch = oracleBackgroundRegistry.cancellableEpoch(for: owner)
         else { return nil }
         return .init(owner: owner, epoch: epoch, session: session, parentTerminalCommitID: session.lastTerminalCommitRevision?.commitID)
     }
