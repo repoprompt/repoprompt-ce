@@ -14,19 +14,10 @@
   ],
   "closure_bag_max_properties": 8,
   "ceilings": {
-    "RepoPromptACPProviders": {
-      "main_actor": 6
-    },
-    "RepoPromptAgentProviderContracts": {
-      "main_actor": 2
-    },
     "RepoPromptAgentRuntime": {
       "import_combine": 5,
-      "main_actor": 220,
+      "main_actor": 214,
       "userdefaults_standard": 3
-    },
-    "RepoPromptClaudeProvider": {
-      "main_actor": 2
     },
     "RepoPromptDomainRuntime": {
       "import_core_graphics": 2,
@@ -37,20 +28,11 @@
     "RepoPromptFileSystem": {
       "import_combine": 2
     },
-    "RepoPromptInstrumentation": {
-      "main_actor": 2
-    },
     "RepoPromptMCPCore": {
       "userdefaults_standard": 2
     },
     "RepoPromptMCPServer": {
       "dispatch_semaphore": 7
-    },
-    "RepoPromptPersistence": {
-      "main_actor": 2
-    },
-    "RepoPromptProviderQuota": {
-      "main_actor": 1
     },
     "RepoPromptSecureStorage": {
       "bundle_main": 3,
@@ -66,20 +48,11 @@
     },
     "RepoPromptWorkspaceContext": {
       "import_combine": 3,
-      "main_actor": 12,
+      "main_actor": 8,
       "type_erased_storage": 1
     }
   },
   "file_ceilings": {
-    "Sources/RepoPromptACPProviders/ACPAgentSessionController+TurnsAndConfig.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPromptACPProviders/ACPAgentSessionController.swift": {
-      "main_actor": 4
-    },
-    "Sources/RepoPromptAgentProviderContracts/NativeAgentRuntimeContracts.swift": {
-      "main_actor": 2
-    },
     "Sources/RepoPromptAgentRuntime/ACP/ACPExecutionPolicy.swift": {
       "main_actor": 2
     },
@@ -129,7 +102,7 @@
       "main_actor": 1
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentRunExecutionHooks.swift": {
-      "main_actor": 10
+      "main_actor": 8
     },
     "Sources/RepoPromptAgentRuntime/Execution/AgentRunStartOutcome.swift": {
       "main_actor": 5
@@ -227,7 +200,7 @@
     },
     "Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift": {
       "import_combine": 1,
-      "main_actor": 12
+      "main_actor": 8
     },
     "Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkDeliveryReadiness+Session.swift": {
       "main_actor": 2
@@ -255,12 +228,6 @@
     },
     "Sources/RepoPromptAgentRuntime/Transcript/AgentTranscriptProjectionBuilder.swift": {
       "userdefaults_standard": 1
-    },
-    "Sources/RepoPromptClaudeProvider/ClaudeHeadlessHost.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptClaudeProvider/ClaudeNativeProcessSessionController.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPromptDomainRuntime/Attachments/AttachmentImageNormalizer.swift": {
       "import_core_graphics": 1,
@@ -292,9 +259,6 @@
     "Sources/RepoPromptFileSystem/FileSystemService.swift": {
       "import_combine": 1
     },
-    "Sources/RepoPromptInstrumentation/WorkspaceRestorePerfInstrumentation.swift": {
-      "main_actor": 2
-    },
     "Sources/RepoPromptMCPCore/DirectHeadlessRuntimeConfiguration.swift": {
       "userdefaults_standard": 1
     },
@@ -303,12 +267,6 @@
     },
     "Sources/RepoPromptMCPServer/Transport/BootstrapSocketServer.swift": {
       "dispatch_semaphore": 7
-    },
-    "Sources/RepoPromptPersistence/SessionCatalog/SessionCatalogStore.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPromptProviderQuota/ProviderUsageBalancer.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPromptSecureStorage/BundleIdentityDefaultsMigration.swift": {
       "bundle_main": 1
@@ -355,15 +313,6 @@
     },
     "Sources/RepoPromptWorkspaceContext/Models/WorkspaceFileContextModels.swift": {
       "type_erased_storage": 1
-    },
-    "Sources/RepoPromptWorkspaceContext/Presentation/WorkspaceCodemapStructureQueryExecutor.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptWorkspaceContext/PromptPackaging/StoredPromptPersistenceService.swift": {
-      "main_actor": 2
-    },
-    "Sources/RepoPromptWorkspaceContext/Search/StoreBackedWorkspaceSearch.swift": {
-      "main_actor": 1
     },
     "Sources/RepoPromptWorkspaceContext/Selection/WorkspaceSelectionCoordinator.swift": {
       "import_combine": 1,

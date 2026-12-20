@@ -345,7 +345,7 @@ final class AgentModeProviderBindingService {
             do {
                 try await controller.applyAntigravityPermissionMode(
                     sessionModeID, yolo: runtime.autoApproveAllACPToolPermissions,
-                    allowPrivilegeIncrease: allowPrivilegeIncrease, isCurrent: isCurrent
+                    allowPrivilegeIncrease: allowPrivilegeIncrease, isCurrent: { @MainActor in isCurrent() }
                 )
             } catch {
                 if AgentRuntimeProviderService.enableDebugLogging {

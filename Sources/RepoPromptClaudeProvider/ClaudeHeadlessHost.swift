@@ -32,5 +32,5 @@ package protocol ClaudeHeadlessHosting {
     func registerExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID) async
     func clearExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID) async
     func startTracking(runID: UUID, clientNameHint: String, continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation)
-    @MainActor func stopTracking() async
+    func stopTracking() async
 }

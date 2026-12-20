@@ -559,7 +559,9 @@ extension MCPServerViewModel {
             store: promptVM.workspaceFileContextStore, codeMapsDisabled: promptVM.codeMapsGloballyDisabled,
             presentationWillStart: {
                 #if DEBUG
-                    self.codeStructureCoordinatorInvocationsForTesting += 1
+                    await MainActor.run {
+                        self.codeStructureCoordinatorInvocationsForTesting += 1
+                    }
                 #endif
             }
         )

@@ -1,8 +1,8 @@
 import Foundation
+import os
 @testable import RepoPromptProviderQuota
 import XCTest
 
-@MainActor
 final class ProviderUsageBalancerTests: XCTestCase {
     private let instant = Date(timeIntervalSince1970: 2_000_000_000)
 
@@ -41,8 +41,8 @@ final class ProviderUsageBalancerTests: XCTestCase {
 
     func testNearLimitMovesToPeerDeterministicallyForEveryStrategy() throws {
         let balancer = ProviderUsageBalancer()
-        var activities = 0
-        balancer.onRoutingActivity = { activities += 1 }
+        let activities = OSAllocatedUnfairLock(initialState: 0)
+        balancer.onRoutingActivity = { activities.withLock { $0 += 1 } }
         let claude = option("claude"), codex = option("codex")
         try balancer.update(snapshot(95), provider: claude.provider)
         try balancer.update(snapshot(10), provider: codex.provider)
@@ -51,7 +51,7 @@ final class ProviderUsageBalancerTests: XCTestCase {
                 XCTAssertEqual(choose(balancer, claude, [claude, codex], strategy: strategy), codex)
             }
         }
-        XCTAssertEqual(activities, 6, "Repeated identical inputs remain deterministic, not alternating admissions")
+        XCTAssertEqual(activities.withLock { $0 }, 6, "Repeated identical inputs remain deterministic, not alternating admissions")
         balancer.clear()
         XCTAssertEqual(choose(balancer, claude, [claude, codex]), claude, "Cleared readings are unknown and attract no work")
     }
@@ -137,15 +137,15 @@ final class ProviderUsageBalancerTests: XCTestCase {
 
     func testPeerClassesSingletonsPaidFastAndModelLimitsAreRespected() throws {
         let balancer = ProviderUsageBalancer()
-        var activities = 0
-        balancer.onRoutingActivity = { activities += 1 }
+        let activities = OSAllocatedUnfairLock(initialState: 0)
+        balancer.onRoutingActivity = { activities.withLock { $0 += 1 } }
         let claude = option("claude"), codex = option("codex")
         try balancer.update(snapshot(95), provider: claude.provider)
         try balancer.update(snapshot(5), provider: codex.provider)
         for options in [[claude], [claude, option("codex", peer: "light")], [claude, option("codex", fast: true)], [option("claude", peer: nil), codex]] {
             XCTAssertEqual(choose(balancer, options[0], options), options[0])
         }
-        XCTAssertEqual(activities, 0, "No balanceable peer means no refresh activity")
+        XCTAssertEqual(activities.withLock { $0 }, 0, "No balanceable peer means no refresh activity")
         let base = try snapshot(10), id = ProviderQuotaBucketID(rawValue: "model-limit")
         let window = ProviderQuotaWindow(key: .init(bucketID: id, nativeRole: "weekly"), percent: .init(rawValue: 100, sense: .used, declaredUpperBound: 100), windowDuration: 604_800, resetsAt: instant.addingTimeInterval(60), observedAt: instant)
         let bucket = ProviderQuotaBucket(bucketID: id, displayLabel: nil, nativeModelAlias: "codex", scope: .nativeModelAlias("codex"), reachedType: nil, isReached: nil, planType: nil, credits: nil, spendControl: nil, windows: [window])

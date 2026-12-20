@@ -311,7 +311,7 @@ extension AgentSessionInteractionRuntime {
         let result = await controller.respondToPermissionRequestForOverseer(
             id: requestID,
             decision: decision
-        ) { [weak self, weak session] in
+        ) { @MainActor [weak self, weak session] in
             guard await authorize(),
                   let self, let session,
                   owns(session), isCurrent(),

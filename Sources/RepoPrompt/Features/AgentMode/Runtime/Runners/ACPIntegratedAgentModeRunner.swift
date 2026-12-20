@@ -884,7 +884,7 @@ final class ACPIntegratedAgentModeRunner {
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
                 writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes, steeringActivePrompt: steersWithoutCancel,
                 replacementToken: replacementToken,
-                acknowledgeBeforeTerminal: acknowledge
+                acknowledgeBeforeTerminal: acknowledge.map { fn in { @MainActor in fn() } }
             )
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
@@ -1125,8 +1125,8 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
-                    { [self, session] in
+                let permitsLaunch: (@Sendable () async -> Bool)? = if runRequest.agentKind == .antigravity {
+                    { @MainActor [self, session] in
                         session.acpController === controller &&
                             antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
                     }

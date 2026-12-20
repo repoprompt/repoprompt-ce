@@ -213,7 +213,7 @@ extension ACPIntegratedAgentModeRunner {
             do {
                 try await controller.prompt(
                     oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt,
-                    maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge
+                    maximumTextBytes: maximumTextBytes, acknowledgeBeforeTerminal: acknowledge.map { fn in { @MainActor in fn() } }
                 )
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
                 // The successor's acceptance settles the written predecessor even without its own
@@ -572,7 +572,7 @@ extension ACPIntegratedAgentModeRunner {
                             admission() && session.permissionProfile == profile && antigravityPermission(profile) == permission
                         }
                         try await controller.applyAntigravityPermissionMode(
-                            mode, yolo: yolo, allowPrivilegeIncrease: false, isCurrent: isCurrent
+                            mode, yolo: yolo, allowPrivilegeIncrease: false, isCurrent: { @MainActor in isCurrent() }
                         )
                         guard isCurrent(), await controller.hasConfiguredAntigravityPermissionMode(mode, yolo: yolo), isCurrent() else {
                             throw ConfigurationInterrupted()

@@ -5,7 +5,7 @@ import RepoPromptShared
 import RepoPromptWorkspaceCore
 
 package protocol WorkspaceSearchReadinessProviding: AnyObject {
-    @MainActor func waitForSearchReadiness(timeout: Duration) async throws -> WorkspaceSearchReadinessTicket
+    func waitForSearchReadiness(timeout: Duration) async throws -> WorkspaceSearchReadinessTicket
     func validateSearchReadiness(_ ticket: WorkspaceSearchReadinessTicket) throws
 }
 

@@ -95,7 +95,7 @@ enum MCPCodeStructureRead {
         lookupContext: WorkspaceLookupContext,
         store: WorkspaceFileContextStore,
         codeMapsDisabled: Bool,
-        presentationWillStart: () -> Void = {}
+        presentationWillStart: @Sendable () async -> Void = {}
     ) async throws -> ToolResultDTOs.CodeStructureReplyDTO {
         try Task.checkCancellation()
         let worktreeScope = ToolResultDTOs.WorktreeScopeDTO.sessionBound(

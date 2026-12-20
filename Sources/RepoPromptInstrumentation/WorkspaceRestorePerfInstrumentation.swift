@@ -28,7 +28,7 @@ package protocol WorkspaceRestorePerfRecording: Sendable {
     func formatMS(_ value: Double) -> String
     func formatElapsedMS(since startMS: Double) -> String
     func shortID(_ id: UUID?) -> String
-    @MainActor func nextAgentActivationTrueCount() -> Int
+    func nextAgentActivationTrueCount() -> Int
     func log(_ message: @autoclosure () -> String)
     func event(_ name: String, fields: [String: String])
     func recordStartupPhase(_ phase: WorkspaceRestoreStartupPhase, debug: Bool, window: Int?, fields: [String: Int])
@@ -65,7 +65,7 @@ package struct NoopWorkspaceRestorePerfRecorder: WorkspaceRestorePerfRecording {
     package func formatMS(_ value: Double) -> String { String(format: "%.1fms", value) }
     package func formatElapsedMS(since startMS: Double) -> String { formatMS(elapsedMS(since: startMS)) }
     package func shortID(_ id: UUID?) -> String { id?.uuidString.prefix(8).description ?? "nil" }
-    @MainActor package func nextAgentActivationTrueCount() -> Int { 0 }
+    package func nextAgentActivationTrueCount() -> Int { 0 }
     package func log(_: @autoclosure () -> String) {}
     package func event(_: String, fields _: [String: String] = [:]) {}
 }

@@ -20,7 +20,7 @@ extension ACPAgentSessionController {
         maximumTextBytes: Int? = nil,
         steeringActivePrompt: Bool = false,
         replacementToken: SteeringReplacementToken? = nil,
-        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
+        acknowledgeBeforeTerminal: (@Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
         if !steeringActivePrompt {
@@ -755,7 +755,7 @@ extension ACPAgentSessionController {
     package func respondToPermissionRequestForOverseer(
         id: String,
         decision: AgentApprovalDecision,
-        authorize: @MainActor @Sendable () async -> Bool
+        authorize: @Sendable () async -> Bool
     ) async -> OverseerPermissionResponseResult {
         guard let storageKey = permissionStorageKeyByApprovalID[id],
               let initial = pendingPermissionRequests[storageKey]

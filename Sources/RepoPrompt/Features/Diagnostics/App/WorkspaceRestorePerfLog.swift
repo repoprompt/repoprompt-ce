@@ -71,13 +71,13 @@ import RepoPromptInstrumentation
             id?.uuidString.prefix(8).description ?? "nil"
         }
 
-        @MainActor
-        private static var agentActivationTrueCount = 0
+        private static let agentActivationTrueCount = OSAllocatedUnfairLock(initialState: 0)
 
-        @MainActor
         static func nextAgentActivationTrueCount() -> Int {
-            agentActivationTrueCount += 1
-            return agentActivationTrueCount
+            agentActivationTrueCount.withLock { count in
+                count += 1
+                return count
+            }
         }
 
         static func log(_ message: @autoclosure () -> String) {
@@ -210,7 +210,7 @@ struct AppWorkspaceRestorePerfRecorder: WorkspaceRestorePerfRecording {
         #endif
     }
 
-    @MainActor func nextAgentActivationTrueCount() -> Int {
+    func nextAgentActivationTrueCount() -> Int {
         #if DEBUG
             WorkspaceRestorePerfLog.nextAgentActivationTrueCount()
         #else

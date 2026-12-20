@@ -67,8 +67,13 @@ final class AgentUsageBalancer {
     private(set) var revision: UInt64 = 0
 
     var onRoutingActivity: (() -> Void)? {
-        get { core.onRoutingActivity }
-        set { core.onRoutingActivity = newValue }
+        didSet {
+            if let callback = onRoutingActivity {
+                core.onRoutingActivity = { MainActor.assumeIsolated { callback() } }
+            } else {
+                core.onRoutingActivity = nil
+            }
+        }
     }
 
     func update(_ snapshot: ProviderQuotaSnapshot?, provider: String) {
