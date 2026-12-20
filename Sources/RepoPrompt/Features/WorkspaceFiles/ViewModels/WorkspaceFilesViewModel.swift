@@ -450,7 +450,7 @@ class WorkspaceFilesViewModel: ObservableObject {
     }
 
     private weak var selectionCoordinator: WorkspaceSelectionCoordinator?
-    private var selectionCoordinatorCancellable: AnyCancellable?
+    private var selectionCoordinatorTask: Task<Void, Never>?
     private var pendingPresentationTasks: [UUID: Task<Void, Never>] = [:]
     var workspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
     var preloadedWorkspaceFileContextRootsByRootKey: [RootKey: WorkspaceRootRecord] = [:]
@@ -980,7 +980,7 @@ class WorkspaceFilesViewModel: ObservableObject {
             task.cancel()
         }
         pendingPresentationTasks.removeAll()
-        selectionCoordinatorCancellable?.cancel()
+        selectionCoordinatorTask?.cancel()
         partitionStoreSaveCancellable?.cancel()
         fileSystemSettingsCancellable?.cancel()
     }
@@ -1009,30 +1009,30 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     func attachSelectionCoordinator(_ coordinator: WorkspaceSelectionCoordinator) {
         selectionCoordinator = coordinator
-        selectionCoordinatorCancellable?.cancel()
-        selectionCoordinatorCancellable = coordinator.changes
-            .sink { [weak self, weak coordinator] change in
-                guard change.source != .uiFlush, !change.source.isMCPSelectionSource else { return }
-                MainActor.assumeIsolated {
-                    self?.launchPresentationTask { [weak self, weak coordinator] in
-                        guard let self, let coordinator else { return }
-                        if let changeTabID = change.tabID {
-                            guard let activeIdentity = coordinator.activeSelectionIdentity(),
-                                  activeIdentity.tabID == changeTabID,
-                                  coordinator.selectionSnapshot(
-                                      for: activeIdentity,
-                                      flushPendingUIIfActive: false
-                                  )?.selection == change.selection
-                            else { return }
-                        }
-                        let current = snapshotSelection()
-                        guard current != change.selection else { return }
-                        await coordinator.withApplyingSelectionMirror {
-                            await self.applyStoredSelection(change.selection)
-                        }
+        selectionCoordinatorTask?.cancel()
+        let changesStream = coordinator.changesStream()
+        selectionCoordinatorTask = Task { @MainActor [weak self, weak coordinator] in
+            for await change in changesStream {
+                guard let self, let coordinator else { break }
+                guard change.source != .uiFlush, !change.source.isMCPSelectionSource else { continue }
+                launchPresentationTask { [weak self, weak coordinator] in
+                    guard let self, let coordinator else { return }
+                    if let changeTabID = change.tabID {
+                        guard let activeIdentity = coordinator.activeSelectionIdentity(),
+                              activeIdentity.tabID == changeTabID,
+                              coordinator.selectionSnapshot(
+                                  for: activeIdentity,
+                                  flushPendingUIIfActive: false
+                              )?.selection == change.selection
+                        else { return }
+                    }
+                    guard snapshotSelection() != change.selection else { return }
+                    await coordinator.withApplyingSelectionMirror {
+                        await self.applyStoredSelection(change.selection)
                     }
                 }
             }
+        }
     }
 
     func setWorkspaceManager(_ manager: WorkspaceManagerViewModel) {

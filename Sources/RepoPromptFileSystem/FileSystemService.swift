@@ -1,13 +1,10 @@
-import Combine
+import CoreFoundation
 import CoreServices
+import Cuchardet
 import Dispatch
 import Foundation
+import os
 import RepoPromptDomainRuntime
-#if DEBUG || EDIT_FLOW_PERF
-    import os
-#endif
-import CoreFoundation
-import Cuchardet
 import UniversalCharsetDetection
 #if os(macOS) || os(iOS) || os(tvOS) || os(watchOS)
     import Darwin
@@ -21,6 +18,51 @@ package enum FileSystemUncancellableMutation: Equatable {
     case move
     case delete
     case trash
+}
+
+/// RAII token for a `FileSystemService` change observer. Cancels automatically on `deinit`.
+package final class FileSystemChangeSubscription: Sendable {
+    private let onCancel: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+
+    fileprivate init(onCancel: @escaping @Sendable () -> Void) {
+        self.onCancel = OSAllocatedUnfairLock(initialState: onCancel)
+    }
+
+    package func cancel() {
+        let cancel = onCancel.withLock { handler -> (@Sendable () -> Void)? in
+            let current = handler
+            handler = nil
+            return current
+        }
+        cancel?()
+    }
+
+    deinit {
+        cancel()
+    }
+}
+
+/// Thread-safe synchronous broadcaster for ordered `FileSystemDeltaPublication` envelopes.
+/// Invokes observers outside its lock so task-local correlation propagates without reentrancy deadlocks.
+package final class FileSystemChangeBroadcaster: Sendable {
+    private let observers = OSAllocatedUnfairLock(initialState: [UUID: @Sendable (FileSystemDeltaPublication) -> Void]())
+
+    package init() {}
+
+    package func subscribe(_ handler: @escaping @Sendable (FileSystemDeltaPublication) -> Void) -> FileSystemChangeSubscription {
+        let id = UUID()
+        observers.withLock { $0[id] = handler }
+        return FileSystemChangeSubscription { [weak self] in
+            _ = self?.observers.withLock { $0.removeValue(forKey: id) }
+        }
+    }
+
+    package func send(_ publication: FileSystemDeltaPublication) {
+        let handlers = observers.withLock { Array($0.values) }
+        for handler in handlers {
+            handler(publication)
+        }
+    }
 }
 
 /// Callback-owned invalidation that cannot be erased by a later actor stop/restart.
@@ -373,14 +415,14 @@ package actor FileSystemService {
                 )
             )
             guard let publicationCorrelation else {
-                changePublisher.send(publication)
+                changeBroadcaster.send(publication)
                 return servicePublicationSequence
             }
             EditFlowPerf.currentFileSystemPublicationCorrelationTaskLocal.withValue(publicationCorrelation) {
-                changePublisher.send(publication)
+                changeBroadcaster.send(publication)
             }
         #else
-            changePublisher.send(publication)
+            changeBroadcaster.send(publication)
         #endif
         return servicePublicationSequence
     }
@@ -505,7 +547,7 @@ package actor FileSystemService {
     package var nextFSEventStreamStartEventID: FSEventStreamEventId
 
     /// Publishes ordered delta envelopes whenever changes or watcher progress occur.
-    package var changePublisher = PassthroughSubject<FileSystemDeltaPublication, Never>()
+    package nonisolated let changeBroadcaster = FileSystemChangeBroadcaster()
     package var nextServicePublicationSequence: UInt64 = 0
     package var lastServicePublicationSequence: UInt64 = 0
     package var lastPublishedWatcherAcceptedWatermark = FileSystemWatcherIngressMailbox.Watermark.zero

@@ -1,5 +1,5 @@
-import Combine
 import Foundation
+import os
 import OSLog
 
 package struct WorkspaceSelectionIdentity: Hashable {
@@ -220,7 +220,7 @@ package final class WorkspaceSelectionCoordinator {
         mutationService = WorkspaceSelectionMutationService(store: store)
     }
 
-    private let changeSubject = PassthroughSubject<Change, Never>()
+    private let changeContinuations = OSAllocatedUnfairLock(initialState: [UUID: AsyncStream<Change>.Continuation]())
     private var applyingSelectionMirrorDepth = 0
     package enum SelectionMirrorOutcome: Equatable {
         case converged
@@ -299,8 +299,32 @@ package final class WorkspaceSelectionCoordinator {
 
     static let defaultMCPSelectionMirrorTimeout: Duration = .seconds(10)
 
-    package var changes: AnyPublisher<Change, Never> {
-        changeSubject.eraseToAnyPublisher()
+    package func changesStream() -> AsyncStream<Change> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            changeContinuations.withLock { $0[id] = continuation }
+            continuation.onTermination = { [changeContinuations] _ in
+                _ = changeContinuations.withLock { $0.removeValue(forKey: id) }
+            }
+        }
+    }
+
+    private func emitChange(_ change: Change) {
+        let continuations = changeContinuations.withLock { Array($0.values) }
+        for continuation in continuations {
+            continuation.yield(change)
+        }
+    }
+
+    deinit {
+        let continuations = changeContinuations.withLock { continuations -> [AsyncStream<Change>.Continuation] in
+            let current = Array(continuations.values)
+            continuations.removeAll()
+            return current
+        }
+        for continuation in continuations {
+            continuation.finish()
+        }
     }
 
     package var isApplyingSelectionMirror: Bool {
@@ -440,7 +464,7 @@ package final class WorkspaceSelectionCoordinator {
         if let identity = activeSelectionIdentity() {
             recordSelectionRevision(for: identity)
         }
-        changeSubject.send(Change(tabID: snapshot.tabID, selection: snapshot.selection, source: .uiFlush))
+        emitChange(Change(tabID: snapshot.tabID, selection: snapshot.selection, source: .uiFlush))
     }
 
     @discardableResult
@@ -593,7 +617,7 @@ package final class WorkspaceSelectionCoordinator {
         }
         let change = Change(tabID: identity.tabID, selection: selection, source: source)
         if mirrorToUI, source.isMCPSelectionSource {
-            changeSubject.send(change)
+            emitChange(change)
             await enqueueMCPSelectionMirror(
                 selection,
                 for: identity,
@@ -602,10 +626,10 @@ package final class WorkspaceSelectionCoordinator {
             )
         } else if mirrorToUI {
             await applySelectionMirror {
-                changeSubject.send(change)
+                emitChange(change)
             }
         } else {
-            changeSubject.send(change)
+            emitChange(change)
         }
         if let propagationRegistration {
             await workspaceManager.propagateMCPSelectionToPeerHosts(
@@ -657,7 +681,7 @@ package final class WorkspaceSelectionCoordinator {
             updateSelectionPresentation(after, for: identity, workspaceManager: workspaceManager)
         }
         if after != before, !mirrorToUI || source.isMCPSelectionSource {
-            changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+            emitChange(Change(tabID: identity.tabID, selection: after, source: source))
         }
 
         if mirrorToUI, source.isMCPSelectionSource {
@@ -669,7 +693,7 @@ package final class WorkspaceSelectionCoordinator {
             )
         } else if mirrorToUI, after != before {
             await applySelectionMirror {
-                changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+                emitChange(Change(tabID: identity.tabID, selection: after, source: source))
             }
         }
 

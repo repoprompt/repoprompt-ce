@@ -1,4 +1,3 @@
-import Combine
 import CoreServices
 import Dispatch
 import Foundation
@@ -843,15 +842,15 @@ extension WorkspaceFileContextStore {
 
     struct WatcherPublisherAttachment {
         let subscription: WorkspaceFileSystemIngressCoordinator.Subscription
-        private let cancellable: AnyCancellable
+        private let changeSubscription: FileSystemChangeSubscription
 
-        init(subscription: WorkspaceFileSystemIngressCoordinator.Subscription, cancellable: AnyCancellable) {
+        init(subscription: WorkspaceFileSystemIngressCoordinator.Subscription, changeSubscription: FileSystemChangeSubscription) {
             self.subscription = subscription
-            self.cancellable = cancellable
+            self.changeSubscription = changeSubscription
         }
 
         func cancel() {
-            cancellable.cancel()
+            changeSubscription.cancel()
         }
     }
 

@@ -195,9 +195,11 @@ struct AgentContextControlDrawerView: View {
         .onChange(of: currentSwitchKey) { _, newKey in
             handleSwitchKeyChange(newKey)
         }
-        .onReceive(exportContext.selectionChangesPublisher) { change in
-            guard exportContext.tabMatchesSelectionChange(change) else { return }
-            updateBlankingTargetsIfNeeded()
+        .task(id: exportContext.selectionCoordinatorID) {
+            for await change in exportContext.selectionChangesStream() {
+                guard exportContext.tabMatchesSelectionChange(change) else { continue }
+                updateBlankingTargetsIfNeeded()
+            }
         }
         .onChange(of: renderSnapshot.modelRequestIdentity) { _, _ in
             updateBlankingTargetsIfNeeded()

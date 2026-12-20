@@ -231,11 +231,13 @@ struct AgentContextDrawerFilesTab: View, AgentContextDrawerModelRefreshing {
 
     private var modelObservedContent: some View {
         lifecycleContent
-            .onReceive(exportContext.selectionChangesPublisher) { change in
-                guard !isSwitchBlankingRows else { return }
-                guard !exportContext.promptManager.isSwitchingComposeTab else { return }
-                browseModel.applySelectionChange(change, exportRows: modelCoordinator.rowSplit.rows)
-                handleSelectionChange(change, isVisible: true)
+            .task(id: exportContext.selectionCoordinatorID) {
+                for await change in exportContext.selectionChangesStream() {
+                    guard !isSwitchBlankingRows else { continue }
+                    guard !exportContext.promptManager.isSwitchingComposeTab else { continue }
+                    browseModel.applySelectionChange(change, exportRows: modelCoordinator.rowSplit.rows)
+                    handleSelectionChange(change, isVisible: true)
+                }
             }
             .onChange(of: renderSnapshot.modelRequestIdentity) { previousIdentity, currentIdentity in
                 guard !isSwitchBlankingRows else { return }

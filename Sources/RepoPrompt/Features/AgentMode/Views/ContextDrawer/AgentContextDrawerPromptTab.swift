@@ -91,10 +91,12 @@ struct AgentContextDrawerPromptTab: View, AgentContextDrawerModelRefreshing {
             }
         }
         .onReceive(GlobalSettingsStore.shared.optionalToolbarButtonChanges, perform: updateCodeMapButtonVisibility)
-        .onReceive(exportContext.selectionChangesPublisher) { change in
-            guard !isSwitchBlankingSelectedFiles else { return }
-            guard !exportContext.promptManager.isSwitchingComposeTab else { return }
-            handleSelectionChange(change, isVisible: true)
+        .task(id: exportContext.selectionCoordinatorID) {
+            for await change in exportContext.selectionChangesStream() {
+                guard !isSwitchBlankingSelectedFiles else { continue }
+                guard !exportContext.promptManager.isSwitchingComposeTab else { continue }
+                handleSelectionChange(change, isVisible: true)
+            }
         }
         .onChange(of: renderSnapshot.modelRequestIdentity) { _, _ in
             guard !isSwitchBlankingSelectedFiles else { return }
