@@ -9,6 +9,133 @@ import RepoPromptSettingsCore
 import Security
 import XCTest
 
+#if DEBUG
+    @MainActor
+    final class CodexAssistantStreamingNormalizationTests: XCTestCase {
+        private func makeCoordinator() -> CodexAgentModeCoordinator {
+            CodexAgentModeCoordinator(
+                windowID: 1, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                codexControllerFactory: { _, _, _, _, _, _, _, _, _ in fatalError("Streaming fixtures require no controller") },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+            )
+        }
+
+        func testSplitWordFlushAndSameSizeRowReplacements() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            session.appendItem(.assistant(" done.", isStreaming: true))
+            coordinator.test_enqueueAssistantDelta("T", session: session)
+            coordinator.test_enqueueAssistantDelta("he end.", session: session)
+            XCTAssertEqual(session.pendingAssistantDelta, "The end.")
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.first?.text, " done.\nThe end.")
+
+            // Same ID, byte length and suffix. Direct assignment does not advance the revision.
+            session.items[0].text = "`done.\nThe end."
+            coordinator.test_enqueueAssistantDelta("Next", session: session)
+            XCTAssertEqual(session.pendingAssistantDelta, "Next")
+            session.mutateItem(at: 0) { $0.text = " done.\nThe end." }
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.first?.text, " done.\nThe end.\nNext")
+        }
+
+        func testPendingReplacementClearAndScopeSwitch() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let first = CodexItemScope(turnID: "turn", itemID: "first")
+            let second = CodexItemScope(turnID: "turn", itemID: "second")
+            coordinator.test_enqueueAssistantDelta("`done.", scope: first, session: session)
+            session.pendingAssistantDelta = " done."
+            coordinator.test_enqueueAssistantDelta("Next", scope: first, session: session)
+            XCTAssertEqual(session.pendingAssistantDelta, " done.\nNext")
+            coordinator.clearPendingAssistantDelta(session)
+            coordinator.test_enqueueAssistantDelta("``", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("`done.", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("Next", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("done.", scope: second, session: session)
+            coordinator.test_enqueueAssistantDelta("Next", scope: second, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            coordinator.test_enqueueAssistantDelta(" end.", scope: first, session: session)
+            coordinator.test_enqueueAssistantDelta("After", scope: first, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.map(\.text), ["```done.Next end.After", "done.\nNext"])
+        }
+
+        func testScopedFlushKeepsRowIdentityWhenAnObserverTrimsThePrefix() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let scope = CodexItemScope(turnID: "turn", itemID: "answer")
+            session.appendItem(.assistant("old"))
+            coordinator.test_enqueueAssistantDelta("Answer.", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            let rowID = session.items.last?.id
+            XCTAssertEqual(session.items.count, 2)
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items.removeFirst()
+            }
+            coordinator.test_enqueueAssistantDelta("Next sentence", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.map(\.text), ["Answer.\nNext sentence"])
+            XCTAssertEqual(session.codexAssistantRowIDByScope[scope], rowID)
+        }
+
+        func testScopedFlushRespectsReplacementAndRemovalDuringNotification() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let scope = CodexItemScope(turnID: "turn", itemID: "answer")
+            let replacement = AgentChatItem.assistant("new", isStreaming: true)
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items = [replacement]
+                session.codexAssistantRowIDByScope[scope] = replacement.id
+            }
+            coordinator.test_enqueueAssistantDelta("old", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.codexAssistantRowIDByScope[scope], replacement.id)
+
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items = []
+            }
+            coordinator.test_enqueueAssistantDelta(" text", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertTrue(session.items.isEmpty)
+            XCTAssertNil(session.codexAssistantRowIDByScope[scope])
+        }
+
+        func testLinearCodeScanAcrossEnqueueAndFlush() {
+            let coordinator = makeCoordinator()
+            let ordinary = String(repeating: "word ", count: 12) + "word"
+            let sentence = "Word " + String(repeating: "word ", count: 11) + "end."
+            for (delta, separator) in [(ordinary, ""), (sentence, "\n")] {
+                for count in [1000, 2000] {
+                    let expected = Array(repeating: delta, count: count).joined(separator: separator)
+                    for flushEach in [false, true] {
+                        let session = AgentTabSession(tabID: UUID())
+                        let scanned = OSAllocatedUnfairLock(initialState: 0)
+                        CodexAssistantNormalizationState.recordScan.withValue({ bytes in
+                            scanned.withLock { $0 += bytes }
+                        }) {
+                            for _ in 0 ..< count {
+                                coordinator.test_enqueueAssistantDelta(delta, session: session)
+                                if flushEach { coordinator.test_flushPendingAssistantDelta(session) }
+                            }
+                            if !flushEach { coordinator.test_flushPendingAssistantDelta(session) }
+                        }
+                        XCTAssertEqual(session.items.count, 1)
+                        XCTAssertTrue(session.items.first?.text.utf8.elementsEqual(expected.utf8) == true)
+                        let work = scanned.withLock { $0 }
+                        XCTAssertGreaterThanOrEqual(work, expected.utf8.count)
+                        XCTAssertLessThanOrEqual(work, 2 * expected.utf8.count)
+                    }
+                }
+            }
+        }
+    }
+#endif
+
 @MainActor
 final class CodexIntegratedRunExecutionAdapterTests: XCTestCase {
     func testDeferredAuthRefreshAndErrorRepliesKeepIngressTransport() async throws {

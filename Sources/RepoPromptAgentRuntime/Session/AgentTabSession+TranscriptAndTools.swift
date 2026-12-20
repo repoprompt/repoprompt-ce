@@ -211,6 +211,8 @@ package extension AgentTabSession {
     }
 
     func rebuildSourceItemDerivedState(payloadUpdate: SourceItemPayloadUpdate = .rebuildFromSource) {
+        // Direct items.didSet rebuilds without advancing sourceItemsRevision.
+        uiState.codexAssistantCache = nil
         repairStoredSourceItemsIfNeeded(diagnosticContext: "rebuildSourceItemDerivedState")
         syncNextSequenceIndexFromItems()
         liveItemIDs = Set(items.map(\.id))

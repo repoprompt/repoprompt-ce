@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptProcess
+import RepoPromptShared
 
 /// Singleton actor that manages the cache of broken Codex MCP servers.
 /// Shared across all Codex provider instances (CLI and Exec Agent).
@@ -327,21 +328,75 @@ package enum CodexProviderHelpers {
         case .externalOverrideTooOld: "override-version-too-old"
         }
     }
+}
 
-    package static func normalizedAssistantDeltaForAppend(existingText: String, delta: String) -> String {
-        guard shouldInsertAssistantSentenceBreak(existingText: existingText, delta: delta) else {
+/// Code parity through the last complete Character. Only the final grapheme can grow on append.
+package struct CodexAssistantNormalizationState {
+    private var last: Character?
+    private var previousIsLowercase = false
+    private var oddFences = false
+    private var oddInlineTicks = false
+    private var remainingTicks = 0
+    private var needsFoundation = false
+
+    #if DEBUG
+        /// UTF-8 input to code detection, including any boundary replay or full fallback.
+        package static let recordScan = BoxedTaskLocal<(@Sendable (Int) -> Void)?>(nil)
+    #endif
+
+    package init() {}
+
+    package mutating func append(_ text: String) {
+        guard let first = text.utf8.first else { return }
+        if let last, !last.isASCII || first >= 128 || (last == "\r" && first == 10) {
+            self.last = nil
+            scan(String(last) + text)
+        } else {
+            scan(text)
+        }
+    }
+
+    private mutating func scan(_ text: String) {
+        #if DEBUG
+            Self.recordScan.get()?(text.utf8.count)
+        #endif
+        for character in text {
+            if let last {
+                previousIsLowercase = last.isLowercase
+                if last == "`" {
+                    remainingTicks += 1
+                    if remainingTicks == 3 {
+                        oddFences.toggle()
+                        remainingTicks = 0
+                    }
+                } else {
+                    if remainingTicks == 1 { oddInlineTicks.toggle() }
+                    remainingTicks = 0
+                }
+                // Foundation delimiter search can differ from Character equality for a
+                // decorated tick, a prepend scalar, or the canonically equivalent U+1FEF.
+                if !last.isASCII, last.unicodeScalars.contains(where: { $0 == "`" || $0 == "\u{1FEF}" }) {
+                    needsFoundation = true
+                }
+            }
+            last = character
+        }
+    }
+
+    /// The tail guards imply the preceding lowercase character already closed any tick run.
+    /// Borrow the source segments only for the rare ambiguous Foundation search.
+    package func normalizedDelta(_ delta: String, row: String, pending: String = "") -> String {
+        guard last == ".", previousIsLowercase, Self.startsWithSentenceLikeWord(delta) else { return delta }
+        if needsFoundation {
+            let text = pending.isEmpty ? row : row + pending
+            #if DEBUG
+                Self.recordScan.get()?(text.utf8.count)
+            #endif
+            guard !Self.isInsideFencedCodeBlock(text), !Self.isInsideInlineCodeSpan(text) else { return delta }
+        } else if oddFences || oddInlineTicks {
             return delta
         }
         return "\n" + delta
-    }
-
-    private static func shouldInsertAssistantSentenceBreak(existingText: String, delta: String) -> Bool {
-        guard !existingText.isEmpty, !delta.isEmpty else { return false }
-        guard !isInsideFencedCodeBlock(existingText) else { return false }
-        guard !isInsideInlineCodeSpan(existingText) else { return false }
-        guard let lastCharacter = existingText.last, lastCharacter == "." else { return false }
-        guard let previousCharacter = existingText.dropLast().last, previousCharacter.isLowercase else { return false }
-        return startsWithSentenceLikeWord(delta)
     }
 
     private static func startsWithSentenceLikeWord(_ text: String) -> Bool {
