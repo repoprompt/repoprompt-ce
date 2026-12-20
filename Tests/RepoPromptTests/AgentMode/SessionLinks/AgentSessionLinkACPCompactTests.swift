@@ -1161,7 +1161,7 @@ final class AgentSessionLinkACPBackgroundCompactionSettleTests: XCTestCase {
         XCTAssertEqual(
             admission(session),
             .blocked(.targetNotIdle),
-            "send, compact, and every parked when_sendable drain share this admission"
+            "send and compact share this admission"
         )
         XCTAssertFalse(
             AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),

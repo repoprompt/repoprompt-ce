@@ -247,7 +247,6 @@ package enum AgentSessionLinkResponseRenderer {
 
     package static func targetEntryValue(
         _ state: DomainAgentSessionLinkTargetState,
-        pendingSend projection: AgentSessionLinkPendingSendProjection = .empty,
         includeChildren: Bool = false
     ) -> Value {
         var payload: [String: Value] = [
@@ -258,39 +257,17 @@ package enum AgentSessionLinkResponseRenderer {
         if let url = AgentSessionDeepLink.canonicalSessionURL(workspaceID: state.targetWorkspaceID, sessionID: state.sessionID) {
             payload["deep_link"] = .string(url.absoluteString)
         }
-        payload.merge(
-            pendingSendFields(projection, targetSessionID: state.sessionID)
-        ) { _, new in new }
         return .object(payload)
-    }
-
-    /// The observer-only queue fields.
-    ///
-    /// Rendered beside `snapshot` rather than inside it, and that placement is the contract: the
-    /// snapshot is the authority's sanitized *target* state, identical for every observer of that
-    /// target, while these two describe one observer's own link and must never be visible through
-    /// another's. They are always present, so a caller can tell "nothing queued" apart from "this
-    /// build does not report queues".
-    package static func pendingSendFields(
-        _ projection: AgentSessionLinkPendingSendProjection,
-        targetSessionID: UUID
-    ) -> [String: Value] {
-        [
-            "pending_send": projection.pending.map(pendingSendValue) ?? .null,
-            "last_pending_send_result": projection.lastResult.map {
-                pendingSendResultValue($0, targetSessionID: targetSessionID)
-            } ?? .null
-        ]
     }
 
     package static func pollValue(
         _ states: [DomainAgentSessionLinkTargetState], isSingle: Bool,
-        pendingSends: [UUID: AgentSessionLinkPendingSendProjection], snoozes: [UUID: AgentSessionLinkAutoWakeSnoozeProjection],
+        snoozes: [UUID: AgentSessionLinkAutoWakeSnoozeProjection],
         inspections: [UUID: AgentSessionLinkPendingInteractionInspection], statusWake: Set<DomainAgentSessionLinkReference>
     ) -> Value {
         let rows = states.map { state in
             pollTargetEntryValue(
-                state, pendingSend: pendingSends[state.sessionID] ?? .empty,
+                state,
                 autoWakeSnooze: snoozes[state.sessionID], managed: inspections[state.sessionID] != nil,
                 statusWake: statusWake.contains(.init(linkID: state.linkID, generation: state.linkGeneration))
             )
@@ -307,13 +284,12 @@ package enum AgentSessionLinkResponseRenderer {
     /// call never read, which is worse than omitting the field.
     package static func pollTargetEntryValue(
         _ state: DomainAgentSessionLinkTargetState,
-        pendingSend projection: AgentSessionLinkPendingSendProjection = .empty,
         autoWakeSnooze: AgentSessionLinkAutoWakeSnoozeProjection?,
         managed: Bool = false,
         statusWake: Bool = false
     ) -> Value {
-        guard case var .object(payload) = targetEntryValue(state, pendingSend: projection, includeChildren: managed) else {
-            return targetEntryValue(state, pendingSend: projection)
+        guard case var .object(payload) = targetEntryValue(state, includeChildren: managed) else {
+            return targetEntryValue(state)
         }
         payload["auto_wake_snooze"] = autoWakeSnoozeValue(autoWakeSnooze)
         if statusWake, autoWakeSnooze == nil, state.snapshot.status == .running {
@@ -326,10 +302,9 @@ package enum AgentSessionLinkResponseRenderer {
 
     /// One lane's observer-local Auto-wake suppression, or `null` when it is not snoozed.
     ///
-    /// Rendered beside the snapshot rather than inside it, exactly like the pending-send fields and
-    /// for the same reason: the snapshot is the authority's sanitized *target* state, identical for
-    /// every observer, while this is one observer's own policy and must never be visible through
-    /// another's.
+    /// Rendered beside the snapshot rather than inside it: the snapshot is the authority's sanitized
+    /// *target* state, identical for every observer, while this is one observer's own policy and
+    /// must never be visible through another's.
     package static func autoWakeSnoozeValue(
         _ projection: AgentSessionLinkAutoWakeSnoozeProjection?
     ) -> Value {
@@ -339,93 +314,6 @@ package enum AgentSessionLinkResponseRenderer {
             "remaining_seconds": .int(projection.remainingSeconds),
             "set_by": .string(projection.origin.rawValue)
         ])
-    }
-
-    /// Fixed metadata for a queued message. Never the body: the queue owner wrote it and already
-    /// knows it, and a full copy would put an unbounded string in every poll.
-    package static func pendingSendValue(_ pending: AgentSessionLinkPendingSend) -> Value {
-        .object([
-            "idempotency_key": .string(pending.idempotencyKey),
-            "queued_at": .string(AgentMCPToolHelpers.timestamp(pending.queuedAt)),
-            // The workflow as *resolved at admission*, so the caller sees what the message will
-            // actually run under rather than the reference it happened to name.
-            "workflow_id": AgentMCPToolHelpers.stringOrNull(pending.workflow?.id),
-            "workflow_name": AgentMCPToolHelpers.stringOrNull(pending.workflow?.displayName),
-            "message_preview": AgentMCPToolHelpers.stringOrNull(pending.messagePreview)
-        ])
-    }
-
-    /// The one terminal outcome a link retains after its queued message settled.
-    ///
-    /// Deliberately the *same* shapes an immediate send returns, so a caller has one set of results
-    /// to understand rather than a parallel vocabulary for queued delivery.
-    package static func pendingSendResultValue(
-        _ result: AgentSessionLinkPendingSendResult,
-        targetSessionID: UUID
-    ) -> Value {
-        let rendered: Value = switch result.outcome {
-        case let .delivered(receipt):
-            sendReceiptValue(receipt)
-        case let .failed(failure):
-            sendBlockedValue(failure, targetSessionID: targetSessionID)
-        case let .rejected(rejection):
-            sendRejectedValue(rejection.sendRejection, targetSessionID: targetSessionID)
-        }
-        guard case var .object(payload) = rendered else { return rendered }
-        payload["idempotency_key"] = .string(result.idempotencyKey)
-        payload["settled_at"] = .string(AgentMCPToolHelpers.timestamp(result.settledAt))
-        return .object(payload)
-    }
-
-    /// A message accepted into the link's single queue slot.
-    package static func queuedValue(
-        targetSessionID: UUID,
-        replaced: Bool,
-        duplicate: Bool
-    ) -> Value {
-        .object([
-            "result": .string(AgentSessionLinkQueueResult.queued.rawValue),
-            "session_id": .string(targetSessionID.uuidString),
-            "delivered": .bool(false),
-            "replaced": .bool(replaced),
-            "duplicate": .bool(duplicate),
-            "detail": .string(queueResultDetail(.queued))
-        ])
-    }
-
-    /// Every other queue-state result. Nothing was delivered on any of these paths.
-    package static func queueResultValue(
-        _ result: AgentSessionLinkQueueResult,
-        targetSessionID: UUID
-    ) -> Value {
-        .object([
-            "result": .string(result.rawValue),
-            "session_id": .string(targetSessionID.uuidString),
-            "delivered": .bool(false),
-            "detail": .string(queueResultDetail(result))
-        ])
-    }
-
-    private static func queueResultDetail(_ result: AgentSessionLinkQueueResult) -> String {
-        switch result {
-        case .queued:
-            "The message is queued and will be delivered once the target is ready to accept it. "
-                + "Poll this session for pending_send and last_pending_send_result; nothing is "
-                + "retried after RepoPrompt restarts or the link is stopped."
-        case .pendingSendExists:
-            "A different queued message already occupies this link's single slot. Cancel it with "
-                + "cancel_pending_send, or resend with replace_pending: true."
-        case .cancelled:
-            "The queued message was removed before delivery started. Nothing was delivered."
-        case .notPending:
-            "No message is queued for this session."
-        case .pendingSendMismatch:
-            "That idempotency_key does not identify the queued message, so nothing was cancelled. "
-                + "Poll this session to see the current pending_send."
-        case .tooLate:
-            "Delivery already passed the point where it can be stopped. Poll this session for "
-                + "last_pending_send_result to see how it settled."
-        }
     }
 
     package static func transcriptItemValue(_ item: AgentSessionLinkTranscriptItem) -> Value {
@@ -679,7 +567,6 @@ package enum AgentSessionLinkResponseRenderer {
 
     package static func waitValue(
         _ result: DomainAgentSessionLinkWaitResult,
-        pendingSends: [UUID: AgentSessionLinkPendingSendProjection] = [:],
         isSingle: Bool,
         managedTargets: Set<UUID>? = nil
     ) -> Value {
@@ -711,14 +598,10 @@ package enum AgentSessionLinkResponseRenderer {
                 if let managedTargets {
                     payload["managed"] = .bool(managedTargets.contains(state.sessionID))
                 }
-                payload.merge(pendingSendFields(
-                    pendingSends[state.sessionID] ?? .empty,
-                    targetSessionID: state.sessionID
-                )) { _, new in new }
             }
         } else {
             payload["targets"] = .array(result.targets.map { state in
-                var entry = targetEntryValue(state, pendingSend: pendingSends[state.sessionID] ?? .empty)
+                var entry = targetEntryValue(state)
                 if let managedTargets, case var .object(fields) = entry {
                     fields["managed"] = .bool(managedTargets.contains(state.sessionID))
                     entry = .object(fields)

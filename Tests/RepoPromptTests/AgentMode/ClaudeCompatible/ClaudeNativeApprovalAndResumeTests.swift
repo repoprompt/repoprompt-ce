@@ -3987,7 +3987,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                     to: candidate,
                     request: .init(requestID: UUID(), linkID: UUID(), linkGeneration: 1, observerEndpoint: observer, observerDisplayName: "Overseer"),
                     liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
-                    queueHasCommittedDrain: { false }, withdrawInbound: { true }, commitAuthorization: { .committed }
+                    commitAuthorization: { .committed }
                 )
                 if case let .settled(receipt) = stop {
                     XCTAssertEqual(receipt.result, .stopped)

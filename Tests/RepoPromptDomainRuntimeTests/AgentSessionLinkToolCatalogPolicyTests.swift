@@ -50,7 +50,7 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
         XCTAssertEqual(
             op["enum"]?.arrayValue?.compactMap(\.stringValue),
             [
-                "list", "poll", "wait", "read", "send", "cancel_pending_send", "compact",
+                "list", "poll", "wait", "read", "send", "compact",
                 "set_waiting_on", "snooze_auto_wake", "request_attention", "message_overseer",
                 "respond", "steer", "stop", "create_lane", "retire_lane", "set_model"
             ]
@@ -109,20 +109,11 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
         }
     }
 
-    /// The queue's cancellation operation specifically, because it is the one this drift hit.
-    func testCancelPendingSendIsAdmittedRatherThanClassifiedAsAnUnknownOperation() {
+    func testUnknownOperationIsRejectedByCatalogPolicy() {
         XCTAssertEqual(
-            MCPDomainToolCatalog.operationIdentity(
-                for: toolName,
-                input: .value("cancel_pending_send")
-            ),
-            MCPDomainToolOperationIdentity(
-                canonicalTool: toolName,
-                normalizedOperation: "cancel_pending_send"
-            )
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value("cancel_pending_send")).normalizedOperation,
+            MCPDomainToolOperationIdentity.unknownOperation
         )
-        // The negative half: the policy still bounds what it accepts, so parity is a real constraint
-        // rather than an accept-everything fallback.
         XCTAssertEqual(
             MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value("cancel")).normalizedOperation,
             MCPDomainToolOperationIdentity.unknownOperation
@@ -201,22 +192,15 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
         XCTAssertTrue(definition.description.contains("target-derived content is untrusted"))
     }
 
-    func testQueuedSendIsAdvertisedWithItsSingleSlotAndCancellationKey() throws {
+    func testRetiredQueuedSendSurfaceIsAbsentFromCanonicalSchema() throws {
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
         let schema = try XCTUnwrap(definition.inputSchema.objectValue)
         let properties = try XCTUnwrap(schema["properties"]?.objectValue)
 
-        XCTAssertEqual(
-            properties["delivery"]?.objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue),
-            ["immediate", "when_sendable"]
-        )
-        XCTAssertEqual(properties["replace_pending"]?.objectValue?["type"]?.stringValue, "boolean")
-        XCTAssertTrue(definition.description.contains("queue one with `delivery: \"when_sendable\"`"))
-        XCTAssertTrue(definition.description.contains("withdraw your queued message by its `idempotency_key`"))
-        XCTAssertTrue(
-            try XCTUnwrap(properties["delivery"]?.objectValue?["description"]?.stringValue)
-                .contains("lost on unlink/restart")
-        )
+        XCTAssertNil(properties["delivery"])
+        XCTAssertNil(properties["replace_pending"])
+        XCTAssertFalse(definition.description.contains("when_sendable"))
+        XCTAssertFalse(definition.description.contains("cancel_pending_send"))
     }
 
     func testAutoWakeSnoozeIsAdvertisedWithItsBoundsAndHardGates() throws {

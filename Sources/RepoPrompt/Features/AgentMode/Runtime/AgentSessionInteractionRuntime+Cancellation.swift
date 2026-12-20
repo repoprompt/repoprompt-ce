@@ -44,15 +44,6 @@ extension AgentSessionInteractionRuntime {
         session.stopState.invalidateQueuedDeliveries()
         session.mcpFollowUpRunPending = false
         links.agentSessionLinkRetractAutoWakeForUserStop(session)
-        if scope?.sessions[session.tabID] === session,
-           let endpoint = links.agentSessionLinkObserverEndpoint(tabID: session.tabID),
-           scope?.sessions[session.tabID] === session
-        {
-            AgentSessionLinkRuntimeBridge.shared.withdrawCancellableInboundPendingSends(
-                to: endpoint,
-                requiringNoCommittedDrain: false
-            )
-        }
         return providerTeardown
     }
 

@@ -153,17 +153,6 @@ package enum AgentSessionLinkStopOutcome: Equatable {
     case rejected(AgentSessionLinkSendRejection)
 }
 
-/// What a queue admission or cancellation produced.
-package enum AgentSessionLinkQueueOutcome: Equatable {
-    /// The entry is now pending. `replaced` reports that it displaced a different key;
-    /// `duplicate` reports an idempotent same-key, same-payload retry.
-    case queued(replaced: Bool, duplicate: Bool)
-    /// A queue-state result with no delivery attempt.
-    case result(AgentSessionLinkQueueResult)
-    /// The ordinary send path answered.
-    case send(AgentSessionLinkSendOutcome)
-}
-
 package extension AgentSessionLinkPassiveStatusNotices.Status {
     /// The accepted private envelope carries domain status, not an independently rendered row.
     init(_ status: DomainAgentSessionLinkStatus) {

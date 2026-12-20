@@ -1718,9 +1718,6 @@ extension AgentSessionLinkRuntimeBridge {
                 passiveNoticesByObserver[observer]?.localInputFrontiers.removeValue(forKey: reference)
             }
         }
-        // Generation-qualified for the same reason, and released before anything republishes: a
-        // queued message must never outlive the exact grant that admitted it.
-        releasePendingSends(after: notices)
         var touched = Set(notices.map(\.targetSessionID))
         touched.formUnion(notices.map(\.observerSessionID))
         // Runs before the projection work so a revoked link's saved row is already gone by the time

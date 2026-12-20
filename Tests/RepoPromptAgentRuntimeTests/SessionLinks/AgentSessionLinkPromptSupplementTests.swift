@@ -1230,7 +1230,7 @@ final class AgentSessionLinkPromptRendererTests: XCTestCase {
                 inventory: inventory(revision: 7, items: []),
                 toolReference: "agent_session_link"
             )
-            XCTAssertTrue(closing.contains("cancel_pending_send, compact, snooze_auto_wake, respond, or steer"), "\(kind)")
+            XCTAssertTrue(closing.contains("send, compact, snooze_auto_wake, respond, or steer"), "\(kind)")
         }
     }
 

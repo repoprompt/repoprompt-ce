@@ -251,7 +251,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     /// A queued inbound send was withdrawn when its exact target endpoint was stopped.
     case targetStopped = "target_stopped"
     /// The target is running on a provider path that cannot take live steering. Nothing was
-    /// delivered; the message can be queued with `send` and `delivery: "when_sendable"`.
+    /// delivered; wait until the target is sendable and steer or send again.
     case steerUnavailable = "steer_unavailable"
     /// RepoPrompt withdrew the managed `steer` before any provider accepted it. Nothing was delivered.
     case steerNotAccepted = "steer_not_accepted"
@@ -395,8 +395,7 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
             "The queued message was withdrawn because the target was stopped and was not delivered."
         case .steerUnavailable:
             "This session's provider cannot take live steering while it runs. Nothing was "
-                + "delivered. Steer again once it is idle, or queue a message with send and "
-                + "delivery: \"when_sendable\"."
+                + "delivered. Wait until the session is sendable, then steer or send again."
         case .steerNotAccepted:
             "The provider did not accept the steer, and RepoPrompt withdrew it. Nothing was "
                 + "delivered; the same idempotency_key may be retried."

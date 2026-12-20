@@ -1377,8 +1377,6 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkStopRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-        withdrawInbound: @escaping @MainActor () -> Bool,
         commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome {
         guard !isTerminating else { return .blocked(.shuttingDown) }
@@ -1389,8 +1387,6 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
             to: candidate,
             request: request,
             liveness: liveness,
-            queueHasCommittedDrain: queueHasCommittedDrain,
-            withdrawInbound: withdrawInbound,
             commitAuthorization: commitAuthorization
         )
     }

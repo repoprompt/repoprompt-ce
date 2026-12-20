@@ -1146,7 +1146,6 @@
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkDeliveryReadiness.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkLocalInputDisclosure.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkManagedSteer.swift",
-        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPendingSend.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRetainedLocalInputIndex.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkSendTransaction.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkStopTransaction.swift",

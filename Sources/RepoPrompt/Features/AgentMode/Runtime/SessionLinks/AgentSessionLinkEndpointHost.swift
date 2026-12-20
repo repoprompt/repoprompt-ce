@@ -514,8 +514,6 @@ protocol AgentSessionLinkCommandHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkStopRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-        withdrawInbound: @escaping @MainActor () -> Bool,
         commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome
 
@@ -718,8 +716,6 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkStopRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain _: @escaping @MainActor () -> Bool,
-        withdrawInbound _: @escaping @MainActor () -> Bool,
         commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome {
         .blocked(.endpointInvalidated)

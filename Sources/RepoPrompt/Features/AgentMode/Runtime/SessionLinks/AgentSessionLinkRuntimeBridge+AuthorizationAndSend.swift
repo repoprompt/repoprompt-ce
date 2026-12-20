@@ -1099,9 +1099,6 @@ extension AgentSessionLinkRuntimeBridge {
                     await authority.abandonSend(reservation: reservation)
                     // Releasing a reservation is a ledger settlement like any other. Skipping the
                     // trigger here would strand every entry parked on this link's in-flight send or
-                    // on authority-wide saturation, because the slot this call just freed produced
-                    // no other event.
-                    notePendingSendLedgerSettled(on: target.lease.reference)
                     return .workflowUnavailable(reference: workflowReference.reference)
                 }
                 workflow = resolved
@@ -1239,7 +1236,6 @@ extension AgentSessionLinkRuntimeBridge {
                 recordInstruction(target.lease, at: delivery.acceptedAt)
             }
             publishTargetSnapshot(forTargetSession: target.lease.target.sessionID)
-            notePendingSendLedgerSettled(on: target.lease.reference)
             return .receipt(receipt)
         case let .blocked(failure):
             if failure.isDeliveryIndeterminate {
@@ -1247,7 +1243,6 @@ extension AgentSessionLinkRuntimeBridge {
             } else {
                 await authority.abandonSend(reservation: reservation)
             }
-            notePendingSendLedgerSettled(on: target.lease.reference)
             return .blocked(failure)
         }
     }
@@ -1365,7 +1360,6 @@ extension AgentSessionLinkRuntimeBridge {
         }
         if Task.isCancelled {
             await authority.abandonSend(reservation: reservation)
-            notePendingSendLedgerSettled(on: target.lease.reference)
             return .blocked(.targetBusy)
         }
         let request = AgentSessionLinkStopRequest(
@@ -1391,12 +1385,6 @@ extension AgentSessionLinkRuntimeBridge {
             to: target.candidate,
             request: request,
             liveness: liveness,
-            queueHasCommittedDrain: { [weak self] in
-                self?.hasCommittedInboundPendingSend(to: targetEndpoint) ?? true
-            },
-            withdrawInbound: { [weak self] in
-                self?.withdrawCancellableInboundPendingSends(to: targetEndpoint) ?? false
-            },
             commitAuthorization: {
                 guard !Task.isCancelled else { return .unknownReservation }
                 return await AgentSessionLinkSendCommitOutcome(authority.commitSendAuthorization(
@@ -1413,11 +1401,9 @@ extension AgentSessionLinkRuntimeBridge {
                 recordInstruction(target.lease, at: receipt.settledAt)
             }
             publishTargetSnapshot(forTargetSession: targetEndpoint.sessionID)
-            notePendingSendLedgerSettled(on: target.lease.reference)
             return .receipt(receipt)
         case let .blocked(failure):
             await authority.abandonSend(reservation: reservation)
-            notePendingSendLedgerSettled(on: target.lease.reference)
             return .blocked(failure)
         }
     }

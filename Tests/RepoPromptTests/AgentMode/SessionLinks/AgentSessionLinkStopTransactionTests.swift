@@ -95,8 +95,6 @@ final class AgentSessionLinkStopTransactionTests: XCTestCase {
                 observerEndpointIsLive: true, targetEndpointIsLive: true,
                 targetWindowIsClosing: false
             ) },
-            queueHasCommittedDrain: { false },
-            withdrawInbound: { true },
             commitAuthorization: commitAuthorization,
             teardownDeadlineSeconds: teardownDeadlineSeconds,
             auditDeadlineSeconds: auditDeadlineSeconds,

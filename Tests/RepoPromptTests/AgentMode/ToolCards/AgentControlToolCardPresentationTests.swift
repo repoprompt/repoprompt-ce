@@ -100,7 +100,7 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
     private let secondID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
 
     func testEveryTargetOperationShowsTheExplicitTargetBeforeAndAfterCompletion() throws {
-        for op in ["wait", "send", "steer", "poll", "read", "respond", "stop", "compact", "snooze_auto_wake", "retire_lane", "set_model", "cancel_pending_send"] {
+        for op in ["wait", "send", "steer", "poll", "read", "respond", "stop", "compact", "snooze_auto_wake", "retire_lane", "set_model"] {
             let args = #"{"op":"\#(op)","session_id":"\#(firstID)"}"#
             for result in [nil, #"{"session_id":"\#(secondID)"}"#] {
                 let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: result))
