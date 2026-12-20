@@ -429,7 +429,6 @@ final class AgentSessionLinkRuntimeBridge {
         menuCatalog = nil
         sidebarObserverIndex = nil
         projectedEndpoints.removeAll()
-        // Queued sends die with the process by design. They are pre-authorization for a delivery the
         // Queued notices die with the process by design: they were only ever owed to a *future*
         // naturally started turn, and quitting means there is none.
         passiveNoticesByObserver.removeAll()

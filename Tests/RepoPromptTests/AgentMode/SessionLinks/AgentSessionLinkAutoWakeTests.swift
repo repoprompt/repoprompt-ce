@@ -5112,7 +5112,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var release: CheckedContinuation<Void, Never>?
         defer { release?.resume() }
         let request = Task {
-            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { _ in
+            try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { @MainActor _ in
                 await withCheckedContinuation { continuation in
                     release = continuation
                     entered.fulfill()
@@ -6904,7 +6904,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             render: AgentSessionLinkPrompts.rendered
         ))
         XCTAssertEqual(reOwed.laneGuidanceMode, .full)
-        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 17 supersedes"))
+        XCTAssertTrue(reOwed.fragment.contains("Guidance revision 18 supersedes"))
         XCTAssertEqual(reOwed.inventoryGuidanceRevision, AgentSessionLinkPrompts.currentInventoryGuidanceRevision)
         XCTAssertTrue(reOwed.fragment.contains("`compact`"))
         XCTAssertTrue(reOwed.fragment.contains("`stop`"))

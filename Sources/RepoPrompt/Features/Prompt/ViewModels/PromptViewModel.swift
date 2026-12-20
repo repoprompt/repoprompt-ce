@@ -169,20 +169,20 @@ class PromptViewModel: ObservableObject {
 
     /// Prompt Section Ordering State
     var promptSectionsOrderRaw: String {
-        get { settingsManager.promptSectionsOrderRaw() }
+        get { packagingSettings.promptSectionsOrderRaw() }
         set {
             guard newValue != promptSectionsOrderRaw else { return }
-            settingsManager.setPromptSectionsOrderRaw(newValue, commit: true)
+            packagingSettings.setPromptSectionsOrderRaw(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     @Published var promptSectionsOrder: [PromptSection] = PromptAssemblyBuilder.defaultSectionOrder
     var duplicateUserInstructionsAtTop: Bool {
-        get { settingsManager.duplicateUserInstructionsAtTop() }
+        get { packagingSettings.duplicateUserInstructionsAtTop() }
         set {
             guard newValue != duplicateUserInstructionsAtTop else { return }
-            settingsManager.setDuplicateUserInstructionsAtTop(newValue, commit: true)
+            packagingSettings.setDuplicateUserInstructionsAtTop(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -194,19 +194,19 @@ class PromptViewModel: ObservableObject {
     // MARK: - File Display Properties
 
     var filePathDisplayOption: FilePathDisplay {
-        get { FilePathDisplay(rawValue: settingsManager.filePathDisplayOptionRaw()) ?? .full }
+        get { FilePathDisplay(rawValue: packagingSettings.filePathDisplayOptionRaw()) ?? .full }
         set {
             guard newValue != filePathDisplayOption else { return }
-            settingsManager.setFilePathDisplayOptionRaw(newValue.rawValue, commit: true)
+            packagingSettings.setFilePathDisplayOptionRaw(newValue.rawValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     var selectedFilesSortMethod: SortMethod {
-        get { SortMethod(rawValue: settingsManager.selectedFilesSortMethodRaw()) ?? .nameAscending }
+        get { SortMethod(rawValue: packagingSettings.selectedFilesSortMethodRaw()) ?? .nameAscending }
         set {
             guard newValue != selectedFilesSortMethod else { return }
-            settingsManager.setSelectedFilesSortMethodRaw(newValue.rawValue, commit: true)
+            packagingSettings.setSelectedFilesSortMethodRaw(newValue.rawValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -216,10 +216,10 @@ class PromptViewModel: ObservableObject {
     // MARK: - Model and Format Properties
 
     var fileEditFormat: FileEditFormat {
-        get { FileEditFormat(rawValue: settingsManager.fileEditFormatRaw()) ?? .diff }
+        get { FileEditFormat(rawValue: packagingSettings.fileEditFormatRaw()) ?? .diff }
         set {
             guard newValue != fileEditFormat else { return }
-            settingsManager.setFileEditFormatRaw(newValue.rawValue, commit: true)
+            packagingSettings.setFileEditFormatRaw(newValue.rawValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -420,7 +420,7 @@ class PromptViewModel: ObservableObject {
             persistedAgentRaw: agentRaw,
             persistedModelRaw: modelRaw,
             availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
-            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
+            enabledRecommendationProviders: modelSettings.globalRecommendationProviderFilter()
         )
     }
 
@@ -549,28 +549,28 @@ class PromptViewModel: ObservableObject {
     // MARK: - Model Settings
 
     var modelTemperature: Double {
-        get { settingsManager.modelTemperature() }
+        get { planningSettings.modelTemperature() }
         set {
             guard newValue != modelTemperature else { return }
-            settingsManager.setModelTemperature(newValue, commit: true)
+            planningSettings.setModelTemperature(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     var setModelTemperature: Bool {
-        get { settingsManager.shouldSetModelTemperature() }
+        get { planningSettings.shouldSetModelTemperature() }
         set {
             guard newValue != setModelTemperature else { return }
-            settingsManager.setShouldSetModelTemperature(newValue, commit: true)
+            planningSettings.setShouldSetModelTemperature(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
 
     var customPlanningPrompt: String {
-        get { settingsManager.customPlanningPrompt() }
+        get { planningSettings.customPlanningPrompt() }
         set {
             guard newValue != customPlanningPrompt else { return }
-            settingsManager.setCustomPlanningPrompt(newValue, commit: true)
+            planningSettings.setCustomPlanningPrompt(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -591,7 +591,7 @@ class PromptViewModel: ObservableObject {
 
     var currentAgentModelsEditingScope: AgentModelsEditingScope {
         guard let workspaceID = currentWorkspaceID,
-              settingsManager.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
+              modelSettings.workspaceAgentModelsSettings(for: workspaceID).inheritanceMode == .useWorkspaceOverrides
         else {
             return .global
         }
@@ -599,22 +599,14 @@ class PromptViewModel: ObservableObject {
     }
 
     func currentAgentModelsProfile() -> AgentModelsSettingsProfile {
-        settingsManager.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
+        modelSettings.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
     }
 
     func persistCurrentAgentModelsProfile(
         _ profile: AgentModelsSettingsProfile,
         contextBuilderWriteIntent: ContextBuilderSettingsWriteIntent = .preserveExistingOwnership
     ) {
-        switch currentAgentModelsEditingScope {
-        case .global:
-            settingsManager.setGlobalAgentModelsProfile(
-                profile,
-                contextBuilderWriteIntent: contextBuilderWriteIntent
-            )
-        case let .workspace(workspaceID):
-            settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
-        }
+        modelSettings.setAgentModelsProfile(profile, scope: currentAgentModelsEditingScope, contextBuilderWriteIntent: contextBuilderWriteIntent)
     }
 
     func persistContextBuilderSelectionToEffectiveProfile(modelRaw: String? = nil) {
@@ -653,7 +645,7 @@ class PromptViewModel: ObservableObject {
                   providerID: providerID
               )
         else { return }
-        settingsManager.setAgentModelsContextBuilderModelParameter(
+        modelSettings.setAgentModelsContextBuilderModelParameter(
             selections,
             agentRaw: liveSelection.agent.rawValue,
             modelRaw: liveSelection.modelRaw,
@@ -686,7 +678,7 @@ class PromptViewModel: ObservableObject {
                       resolvedPersistedContextBuilderSelection() == expectedPersisted,
                       contextBuilderAgent == expectedAgent, contextBuilderAgentModelRaw == expectedModel else { return }
                 let existing = currentAgentModelsProfile().contextBuilderModelParametersByAgent?[AgentProviderKind.cursor.rawValue] ?? []
-                settingsManager.setAgentModelsContextBuilderModelParameter(
+                modelSettings.setAgentModelsContextBuilderModelParameter(
                     ACPModelParameterSelection.normalized(existing + [parameter]),
                     agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: option.rawValue, scope: expectedScope
                 )
@@ -696,7 +688,7 @@ class PromptViewModel: ObservableObject {
                       resolvedPersistedContextBuilderSelection() == expectedPersisted,
                       contextBuilderAgent == expectedAgent, contextBuilderAgentModelRaw == expectedModel else { return }
                 let existing = currentAgentModelsProfile().contextBuilderModelParametersByAgent?[AgentProviderKind.cursor.rawValue] ?? []
-                settingsManager.setAgentModelsContextBuilderModelParameter(
+                modelSettings.setAgentModelsContextBuilderModelParameter(
                     existing.filter { $0.identity != identity },
                     agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: option.rawValue, scope: expectedScope
                 )
@@ -1081,10 +1073,10 @@ class PromptViewModel: ObservableObject {
     @AppStorage("includeFilesInClipboard") var includeFilesInClipboard: Bool = true
     @AppStorage("includeUserPromptInClipboard") var includeUserPromptInClipboard: Bool = true
     var includeDatetimeInUserInstructions: Bool {
-        get { settingsManager.includeDatetimeInUserInstructions() }
+        get { packagingSettings.includeDatetimeInUserInstructions() }
         set {
             guard newValue != includeDatetimeInUserInstructions else { return }
-            settingsManager.setIncludeDatetimeInUserInstructions(newValue, commit: true)
+            packagingSettings.setIncludeDatetimeInUserInstructions(newValue, commit: true)
             handlePromptPackagingSettingChanged()
         }
     }
@@ -1168,7 +1160,10 @@ class PromptViewModel: ObservableObject {
 
     // MARK: - Initialization
 
-    let settingsManager: SettingsManaging
+    let settingsManager: any WorkspaceOverlaySettingsManaging
+    private let packagingSettings: any PromptPackagingSettingsManaging
+    private let planningSettings: any OracleAndPlanningSettingsManaging
+    private let modelSettings: any AgentModelsSettingsManaging
     let storedPromptPersistence: any StoredPromptPersistenceServing
     let promptClipboardPasteboard: NSPasteboard
     let perfRecorder: any AgentModePerfRecording
@@ -1189,7 +1184,7 @@ class PromptViewModel: ObservableObject {
         aiQueriesService: AIQueriesService? = nil,
         apiSettingsViewModel: APISettingsViewModel,
         windowID: Int,
-        settingsManager: SettingsManaging,
+        settingsManager: any WorkspaceOverlaySettingsManaging & PromptPackagingSettingsManaging & OracleAndPlanningSettingsManaging & AgentModelsSettingsManaging,
         storedPromptPersistence: (any StoredPromptPersistenceServing)? = nil,
         promptClipboardPasteboard: NSPasteboard = .general,
         refreshAvailableModelsOnInit: Bool = true,
@@ -1204,6 +1199,9 @@ class PromptViewModel: ObservableObject {
         self.apiSettingsViewModel = apiSettingsViewModel
         self.windowID = windowID
         self.settingsManager = settingsManager
+        packagingSettings = settingsManager
+        planningSettings = settingsManager
+        modelSettings = settingsManager
         self.storedPromptPersistence = storedPromptPersistence ?? StoredPromptPersistenceService()
         self.promptClipboardPasteboard = promptClipboardPasteboard
         self.perfRecorder = perfRecorder

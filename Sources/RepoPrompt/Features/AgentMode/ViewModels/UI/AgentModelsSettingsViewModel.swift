@@ -32,7 +32,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     // MARK: - Dependencies
 
     let apiSettingsVM: APISettingsViewModel
-    private let settingsManager: any SettingsManaging
+    private let settingsManager: any AgentModelsSettingsManaging & SettingsStoreProviding
     private let notificationCenter: NotificationCenter
     private let engine: AutoRecommendationEngine
 
@@ -105,7 +105,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         apiSettingsVM: APISettingsViewModel,
         workspaceID: UUID? = nil,
         workspaceName: String? = nil,
-        settingsManager: (any SettingsManaging)? = nil,
+        settingsManager: (any AgentModelsSettingsManaging & SettingsStoreProviding)? = nil,
         settingsStore: GlobalSettingsStore? = nil,
         defaults: UserDefaults = .standard,
         notificationCenter: NotificationCenter = .default,
@@ -972,7 +972,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     private static func inheritanceMode(
-        settingsManager: any SettingsManaging,
+        settingsManager: any AgentModelsSettingsManaging,
         workspaceID: UUID?
     ) -> AgentModelsInheritanceMode {
         guard let workspaceID else { return .useGlobalSettings }
@@ -980,7 +980,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     private static func profile(
-        settingsManager: any SettingsManaging,
+        settingsManager: any AgentModelsSettingsManaging,
         workspaceID: UUID?,
         inheritanceMode: AgentModelsInheritanceMode
     ) -> AgentModelsSettingsProfile {
@@ -998,7 +998,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// `updateSelectedProfile` meaningful: two different read paths could report a difference
     /// that is not really there and reject every edit.
     private static func liveScopedState(
-        settingsManager: any SettingsManaging,
+        settingsManager: any AgentModelsSettingsManaging,
         workspaceID: UUID?
     ) -> (inheritanceMode: AgentModelsInheritanceMode, profile: AgentModelsSettingsProfile) {
         let inheritanceMode = Self.inheritanceMode(

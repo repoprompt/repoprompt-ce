@@ -968,30 +968,6 @@ extension AgentSessionLinkRuntimeBridge {
 
     // MARK: - Atomic idle-only send
 
-    // Why a send never reached the delivery transaction at all.
-    //
-
-    /// How the one-shot workflow for one delivery is supplied.
-    enum SendWorkflowInput {
-        /// An immediate send: the caller's reference, resolved only after the ledger has answered.
-        case unresolved(AgentWorkflowReference?)
-        /// A queued drain: resolved and frozen when the entry was admitted, never re-read. Re-reading
-        /// the store at delivery time would let a rename or delete change what the user authorized.
-        case resolved(AgentWorkflowDefinition?)
-    }
-
-    /// Main-actor hooks a queued drain installs around the authority commit fence.
-    ///
-    /// Immediate sends pass none: there is no pending entry to invalidate, so the fence is the
-    /// authority's alone.
-    struct SendCommitFence {
-        /// Runs immediately before the authority hop. `false` abandons the delivery with no target
-        /// mutation; `true` closes the cancellation window for good.
-        let willCommit: @MainActor () -> Bool
-        /// Runs immediately after a successful commit, still on the main actor.
-        let didCommit: @MainActor () -> Void
-    }
-
     /// Orchestrates one attributed send across the authority ledger and the target's MainActor.
     ///
     /// The reservation is settled on exactly one path: a delivered outcome retains a stable receipt,
@@ -1015,8 +991,7 @@ extension AgentSessionLinkRuntimeBridge {
                 message: message,
                 workflowSelector: AgentWorkflowReference.canonicalSelector(for: workflowReference)
             ),
-            workflow: .unresolved(workflowReference),
-            commitFence: nil
+            workflowReference: workflowReference
         )
     }
 
@@ -1037,27 +1012,18 @@ extension AgentSessionLinkRuntimeBridge {
             message: message,
             idempotencyKey: idempotencyKey,
             messageDigest: AgentSessionLinkMessageDigest.steerDigest(message: message),
-            workflow: .resolved(nil),
-            commitFence: nil,
+            workflowReference: nil,
             delivery: .managedSteer
         )
     }
 
-    /// The single delivery path an immediate `send`, a queued drain, and a managed `steer` run
-    /// through.
-    ///
-    /// - Parameters:
-    ///   - messageDigest: the caller's canonical request identity. Passed in rather than derived so a
-    ///     queued entry commits under the digest it was admitted with, not one recomputed from a
-    ///     workflow selector it no longer holds.
-    func performSend(
+    /// Sends and managed steers share the same ledger, with distinct request digests.
+    private func performSend(
         target: AuthorizedTarget,
         message: String,
         idempotencyKey: String,
         messageDigest: String,
-        workflow workflowInput: SendWorkflowInput,
-        commitFence: SendCommitFence?,
-        startStopFence: AgentRunStartStopFence? = nil,
+        workflowReference: AgentWorkflowReference?,
         delivery: AgentSessionLinkCommandDelivery = .attributedSend
     ) async -> SendOutcome {
         guard let host else { return .rejected(.denied) }
@@ -1086,26 +1052,18 @@ extension AgentSessionLinkRuntimeBridge {
         // resolving on the duplicate path would fail a legitimate retry over a workflow the user
         // edited away. Resolution is a synchronous read of the main-actor store, so it introduces no
         // new suspension point between the reservation and the transaction's own fences.
-        var workflow: AgentWorkflowDefinition?
-        switch workflowInput {
-        case let .resolved(value):
-            workflow = value
-        case let .unresolved(workflowReference):
-            if let workflowReference {
-                guard let resolved = workflowReference.resolved() else {
-                    // Nothing is staged yet, so releasing the reservation is the whole rollback: no
-                    // row, no transcript mutation, and the same key may be retried with a valid
-                    // reference.
-                    await authority.abandonSend(reservation: reservation)
-                    // Releasing a reservation is a ledger settlement like any other. Skipping the
-                    // trigger here would strand every entry parked on this link's in-flight send or
-                    return .workflowUnavailable(reference: workflowReference.reference)
-                }
-                workflow = resolved
+        let workflow: AgentWorkflowDefinition?
+        if let workflowReference {
+            guard let resolved = workflowReference.resolved() else {
+                await authority.abandonSend(reservation: reservation)
+                return .workflowUnavailable(reference: workflowReference.reference)
             }
+            workflow = resolved
+        } else {
+            workflow = nil
         }
 
-        var request = AgentSessionLinkSendRequest(
+        let request = AgentSessionLinkSendRequest(
             linkID: target.lease.linkID,
             linkGeneration: target.lease.linkGeneration,
             // The exact granted incarnation, not its session UUID. The transaction crosses two awaits
@@ -1117,7 +1075,6 @@ extension AgentSessionLinkRuntimeBridge {
             workflow: workflow,
             framing: requiresManagement ? .management : .coordination
         )
-        request.startStopFence = startStopFence
         // Keep the host that supplied this exact candidate through the send transaction. The
         // host itself still fences window teardown and both endpoint incarnations at every probe.
         let liveness: AgentSessionLinkSendLivenessProbe = {
@@ -1128,24 +1085,13 @@ extension AgentSessionLinkRuntimeBridge {
         }
         let authority = authority
         let commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome = {
-            // A queued drain's cancellation cutoff, taken synchronously on the bridge's main
-            // actor immediately before the authority hop. Refusing here is indistinguishable
-            // from losing the authority race: nothing is staged yet, so the delivery unwinds
-            // with no transcript mutation at all.
-            if let commitFence, !commitFence.willCommit() {
-                return .linkRevoked
-            }
-            let outcome = await AgentSessionLinkSendCommitOutcome(
+            await AgentSessionLinkSendCommitOutcome(
                 authority.commitSendAuthorization(
                     reservation: reservation,
                     linkGeneration: reservation.linkGeneration,
                     requiresManagement: requiresManagement
                 )
             )
-            if outcome == .committed {
-                commitFence?.didCommit()
-            }
-            return outcome
         }
         let outcome = await delivery.deliver(
             through: host,
@@ -1293,8 +1239,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// The send ledger is reused as-is: the lease carries the same `send_when_idle` capability, and
     /// the domain-separated compact digest makes a key already spent on a send an
     /// `idempotency_conflict` rather than a replay. A duplicate retry replays the stored receipt
-    /// without reaching the target, and every settlement re-drives parked queued sends, because a
-    /// compaction occupies the same authority-wide in-flight slots.
+    /// without reaching the target.
     func compact(target: AuthorizedTarget, idempotencyKey: String) async -> SendOutcome {
         guard let host else { return .rejected(.denied) }
         guard let observer = await authorizedObserver(target: target, host: host) else { return .rejected(.denied) }

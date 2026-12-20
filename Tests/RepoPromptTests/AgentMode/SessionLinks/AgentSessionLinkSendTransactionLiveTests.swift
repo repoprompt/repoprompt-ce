@@ -1396,15 +1396,12 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
     }
 
-    func testCommittedQueuedDrainCannotDispatchAfterUserStopGenerationAdvances() async throws {
+    func testStopDuringImmediateDeliveryFlushPreventsDispatch() async throws {
         let fixture = try makeFixture()
-        var request = makeRequest(message: "committed queue entry")
-        request.startStopFence = AgentRunStartStopFence(session: fixture.session)
         fixture.driftHook.duringDeliveryFlush = {
-            // The queued entry crossed its commit cutoff, so Stop cannot withdraw it.
             fixture.session.stopState.invalidateScheduledStarts()
         }
-        let outcome = await send(fixture, request: request)
+        let outcome = await send(fixture)
         guard case let .delivered(delivery) = outcome else {
             return XCTFail("expected durable-only delivery, got \(outcome)")
         }
@@ -1412,13 +1409,9 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
     }
 
-    /// Internal lifecycle cancellations (instruction timeout, location change, runtime shutdown)
-    /// fence the target's own deferred starts but never withdraw an overseer's queued send.
-    func testQueuedSendSurvivesInternalLifecycleCancellations() async throws {
+    func testInternalCancellationFencesDeferredStartsWithoutRevokingLocalQueuedInput() throws {
         let fixture = try makeFixture()
-        var request = makeRequest(message: "queued before an internal cancellation")
-        let queuedFence = AgentRunStartStopFence(session: fixture.session)
-        request.startStopFence = queuedFence
+        let fence = AgentRunStartStopFence(session: fixture.session)
         fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .userStop, origin: .internalLifecycle
         )
@@ -1428,30 +1421,28 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .runtimeShutdown, origin: .internalLifecycle
         )
-        XCTAssertFalse(queuedFence.permitsStart(of: fixture.session), "deferred starts stay fenced")
-        XCTAssertTrue(queuedFence.permitsQueuedDelivery(to: fixture.session))
-
-        let outcome = await send(fixture, request: request)
-        guard case let .delivered(delivery) = outcome else {
-            return XCTFail("expected delivery after a non-Stop cancellation, got \(outcome)")
-        }
-        XCTAssertEqual(delivery.deliveryState, .runStarted)
-    }
-
-    func testQueuedSendIsWithdrawnAfterExplicitStop() async throws {
-        let fixture = try makeFixture()
-        var request = makeRequest(message: "queued before the user pressed Stop")
-        request.startStopFence = AgentRunStartStopFence(session: fixture.session)
+        XCTAssertFalse(fence.permitsStart(of: fixture.session))
+        XCTAssertTrue(fence.permitsQueuedDelivery(to: fixture.session))
         fixture.viewModel.prepareAgentRunCancellation(
             session: fixture.session, intent: .userStop, origin: .explicitStop
         )
+        XCTAssertFalse(fence.permitsQueuedDelivery(to: fixture.session))
+    }
 
-        let outcome = await send(fixture, request: request)
-        guard case .blocked(.targetStopped) = outcome else {
-            return XCTFail("expected target_stopped after an explicit Stop, got \(outcome)")
-        }
-        XCTAssertTrue(fixture.session.items.filter { $0.kind == .user }.isEmpty)
+    func testManagedStopRejectsImmediateSendBeforeAuthorization() async throws {
+        let fixture = try makeFixture()
+        let binding = try XCTUnwrap(fixture.session.persistentSessionBindingIdentity)
+        let stopID = UUID()
+        XCTAssertTrue(fixture.session.stopState.claimManagedStop(id: stopID, binding: binding))
+        defer { XCTAssertTrue(fixture.session.stopState.releaseManagedStop(id: stopID, binding: binding)) }
+        let outcome = await send(fixture, commit: {
+            XCTFail("An in-flight Stop must prevent delivery authorization")
+            return .committed
+        })
+        XCTAssertEqual(outcome, .blocked(.targetStopped))
+        XCTAssertTrue(fixture.session.items.isEmpty)
         XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+        XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
     }
 
     func testEndpointDriftAfterTheCommitFenceAbortsBeforeMutating() async throws {

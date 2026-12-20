@@ -71,7 +71,9 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         .adminArchive, .adminUnarchive
     ]
 
-    private let backend: any AgentSessionOrganizingBackend
+    private let backend: any AgentSessionOrganizingReadBackend
+    private let metadata: any AgentSessionOrganizingMetadataBackend
+    private let lifecycle: any AgentSessionOrganizingLifecycleBackend
     private let isLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
     private let isGroupOrderLeaseCurrent: @MainActor (DomainDelegationScopeLease) -> Bool
     /// Whether the scope is still live and its whole chain holds `control`, for targets that turned
@@ -83,7 +85,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
     private var undoLedger: DomainAgentSessionAdministrationUndoLedger<AgentSessionOrganizeUndoPayload>
 
     init(
-        backend: any AgentSessionOrganizingBackend,
+        backend: any AgentSessionOrganizingReadBackend & AgentSessionOrganizingMetadataBackend & AgentSessionOrganizingLifecycleBackend,
         isLeaseCurrent: @escaping @MainActor (DomainDelegationScopeLease) -> Bool,
         holdsControl: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool,
         holdsObserve: @escaping @MainActor (DomainDelegationScopeRecord) -> Bool = { _ in false },
@@ -93,6 +95,8 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         undoLifetime: TimeInterval = 15 * 60
     ) {
         self.backend = backend
+        metadata = backend
+        lifecycle = backend
         self.isLeaseCurrent = isLeaseCurrent
         self.isGroupOrderLeaseCurrent = isGroupOrderLeaseCurrent ?? isLeaseCurrent
         self.holdsControl = holdsControl
@@ -393,7 +397,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     private func rename(_ context: Context, name: String) -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.name == name })
-        let changed = backend.rename(states.map(\.sessionID), to: name)
+        let changed = metadata.rename(states.map(\.sessionID), to: name)
         let after = backend.states(of: Array(changed))
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.compactMap { state in
@@ -406,7 +410,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
 
     private func setPin(_ context: Context, pinned: Bool) -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: false) { $0.isPinned == pinned })
-        let changed = states.isEmpty ? [] : backend.setPinned(pinned, sessionIDs: states.map(\.sessionID))
+        let changed = states.isEmpty ? [] : metadata.setPinned(pinned, sessionIDs: states.map(\.sessionID))
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
             AgentSessionOrganizeFieldRestore(
@@ -456,7 +460,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         guard order.allSatisfy(context.isCurrent) else {
             return Self.scopeNoLongerCurrent(context.batch.request.operation)
         }
-        let changed = writes.isEmpty ? [] : backend.setPinnedRanks(writes.mapValues { Optional($0) })
+        let changed = writes.isEmpty ? [] : metadata.setPinnedRanks(writes.mapValues { Optional($0) })
         let named = Set(order)
         for id in order {
             context.add(id, changed.contains(id) ? .changed : .unchanged)
@@ -488,7 +492,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             for id in ids {
                 writtenOrder[id] = order
             }
-            changed.formUnion(backend.setGroup(group, order: order, sessionIDs: ids))
+            changed.formUnion(metadata.setGroup(group, order: order, sessionIDs: ids))
         }
         record(context, attempted: states, changed: changed)
         return .fields(states.filter { changed.contains($0.sessionID) }.map {
@@ -557,7 +561,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         guard affected.allSatisfy(context.isCurrent) else {
             return Self.scopeNoLongerCurrent(context.batch.request.operation)
         }
-        let outcome = await backend.commitGroupOrderValues(
+        let outcome = await metadata.commitGroupOrderValues(
             writes, workspaceID: workspaceID,
             expected: Set(entries.map { AgentSessionGroupOrderEntry(sessionID: $0.sessionID, group: $0.group, order: $0.order) }),
             affectedSessionIDs: Set(affected), isAuthorized: context.isCurrent
@@ -616,7 +620,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
         let backend = backend
         let holdsControl = holdsControl
         let scope = context.batch.scope
-        var outcome = await backend.archive(ids, isAuthorized: { id in
+        var outcome = await lifecycle.archive(ids, isAuthorized: { id in
             guard context.isCurrent(id) else {
                 refusals.clear(id)
                 return false
@@ -644,7 +648,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
     private func unarchive(_ context: Context) async -> AgentSessionOrganizeUndoPayload? {
         let states = currentOnly(context, eligibleStates(context, archived: true) { _ in false })
         let ids = states.map(\.sessionID)
-        let outcome = await backend.unarchive(ids, isAuthorized: context.isCurrent)
+        let outcome = await lifecycle.unarchive(ids, isAuthorized: context.isCurrent)
         recordUnarchive(context, attempted: ids, outcome: outcome)
         return .archive(ids.filter(outcome.restored.contains))
     }
@@ -730,7 +734,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             await undoFields(restores, context: context)
         case let .unarchive(ids):
             let current = ids.filter(context.isCurrent)
-            let outcome = await backend.unarchive(current, isAuthorized: context.isCurrent)
+            let outcome = await lifecycle.unarchive(current, isAuthorized: context.isCurrent)
             recordUnarchive(context, attempted: ids, outcome: outcome)
             if outcome.restored.isEmpty, !outcome.failures.values.contains(where: \.localChanges) {
                 // A refusal before any effect must not consume the original undo token.
@@ -826,17 +830,17 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
             return true
         }
         let currentNames = names.filter { isCurrent($0.key) }
-        if !currentNames.isEmpty { changed.formUnion(backend.rename(currentNames)) }
+        if !currentNames.isEmpty { changed.formUnion(metadata.rename(currentNames)) }
         for pinned in [false, true] {
             let ids = (pins[pinned] ?? []).filter(isCurrent)
-            if !ids.isEmpty { changed.formUnion(backend.setPinned(pinned, sessionIDs: ids)) }
+            if !ids.isEmpty { changed.formUnion(metadata.setPinned(pinned, sessionIDs: ids)) }
         }
         let restoredRanks = ranksAfterPin.filter { changed.contains($0.key) && isCurrent($0.key) }
-        if !restoredRanks.isEmpty { _ = backend.setPinnedRanks(restoredRanks) }
+        if !restoredRanks.isEmpty { _ = metadata.setPinnedRanks(restoredRanks) }
         let currentRanks = pinRanks.filter { isCurrent($0.key) }
-        if !currentRanks.isEmpty { changed.formUnion(backend.setPinnedRanks(currentRanks)) }
+        if !currentRanks.isEmpty { changed.formUnion(metadata.setPinnedRanks(currentRanks)) }
         let currentGroups = groups.filter { isCurrent($0.key) }
-        if !currentGroups.isEmpty { changed.formUnion(backend.setGroups(currentGroups)) }
+        if !currentGroups.isEmpty { changed.formUnion(metadata.setGroups(currentGroups)) }
         let currentOrders = groupOrders.filter { isCurrent($0.key) }
         if !currentOrders.isEmpty {
             let byWorkspace = Dictionary(grouping: Array(currentOrders.keys), by: { states[$0]?.workspaceID })
@@ -861,7 +865,7 @@ final class AgentSessionOrganizeOperationHandler: AgentSessionAdministrationOper
                     }
                 }
                 guard !ids.isEmpty else { continue }
-                let result = await backend.commitGroupOrderValues(
+                let result = await metadata.commitGroupOrderValues(
                     currentOrders.filter { ids.contains($0.key) }, workspaceID: workspaceID,
                     expected: Set(entries.map { AgentSessionGroupOrderEntry(sessionID: $0.sessionID, group: $0.group, order: $0.order) }),
                     affectedSessionIDs: ids, isAuthorized: context.isCurrent

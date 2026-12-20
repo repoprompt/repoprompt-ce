@@ -1229,18 +1229,6 @@ final class AppAgentSessionLinkHost: AgentSessionLinkEndpointHost, PreparedAgent
         return runtime
     }
 
-    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for candidate: AgentSessionLinkEndpointCandidate) -> Bool {
-        guard let runtime = agentSessionLinkCommandRuntime(for: candidate),
-              let command = runtime.admit(candidate) else { return false }
-        return runtime.admitsWorkflow(workflow, for: command.writer.session)
-    }
-
-    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-        guard let runtime = agentSessionLinkCommandRuntime(for: candidate),
-              let command = runtime.admit(candidate) else { return nil }
-        return AgentRunStartStopFence(session: command.writer.session)
-    }
-
     func agentSessionLinkPerformSend(
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,

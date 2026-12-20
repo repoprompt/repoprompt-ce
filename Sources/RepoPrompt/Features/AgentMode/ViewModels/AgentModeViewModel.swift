@@ -689,11 +689,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         set { runtimeSessionStore.presentation.monitorPropsByEndpoint = newValue }
     }
 
-    /// In-memory palette-slot assignments for overseer sessions, reconciled inside the
-    /// projection mutation boundary so a row re-rendered by the oversight-change notification
-    /// always reads a settled map. Stores slots only; roles stay live via the projections.
-    let agentOversightColourAllocator = AgentOversightColourAllocator()
-
     var sidebarCreatorDisplayNames: [UUID: String] = [:]
 
     /// Latest process-wide durable-oversight level, broadcast by the bridge.
@@ -1172,8 +1167,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var cancellables = Set<AnyCancellable>()
-    // Derived UI availability; execution authority stays in the registry and live binding.
-    var oracleBackgroundLiveEpochs: [OracleBackgroundInvocationRegistry.Owner: UUID] = [:]
     var oracleBackgroundRegistry: OracleBackgroundInvocationRegistry {
         OracleBackgroundInvocationRegistry.shared
     }

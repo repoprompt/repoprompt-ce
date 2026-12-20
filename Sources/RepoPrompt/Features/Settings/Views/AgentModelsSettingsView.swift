@@ -46,7 +46,7 @@ struct AgentModelsSettingsView: View {
         windowID: Int,
         workspaceID: UUID? = nil,
         workspaceName: String? = nil,
-        settingsManager: (any SettingsManaging)? = nil,
+        settingsManager: (any AgentModelsSettingsManaging & SettingsStoreProviding)? = nil,
         onNavigate: ((SettingsTab) -> Void)? = nil,
         viewModel: AgentModelsSettingsViewModel? = nil,
         repromptCurrentProvider: @escaping () -> AgentProviderKind? = { nil }

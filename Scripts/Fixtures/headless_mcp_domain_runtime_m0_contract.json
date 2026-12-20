@@ -29,7 +29,7 @@
       "agent_session_link": ["list", "poll", "wait", "read", "send", "set_waiting_on", "snooze_auto_wake", "request_attention", "get_interaction", "respond", "steer"],
       "history": ["list_sessions", "search", "time", "get_session"]
     },
-    "canonical_discriminated_action_count": 98,
+    "canonical_discriminated_action_count": 97,
     "actionless_tool_count": 12,
     "actionless_tools": {
       "get_code_structure": {

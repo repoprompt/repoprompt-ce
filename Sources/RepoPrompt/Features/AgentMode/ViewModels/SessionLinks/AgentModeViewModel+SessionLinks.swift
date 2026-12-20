@@ -648,11 +648,10 @@ extension AgentModeViewModel {
             sidebarCreatorDisplayNames = creatorNames
         }
         monitorPillPropsByEndpoint = updated
-        agentSessionLinkProjectionDidChange(reconcileRoles: propsChanged)
+        agentSessionLinkProjectionDidChange()
     }
 
-    func agentSessionLinkProjectionDidChange(reconcileRoles: Bool = true) {
-        if reconcileRoles { agentSessionLinkReconcileOversightColourSlots() }
+    func agentSessionLinkProjectionDidChange() {
         syncStatusPillsUIStateIfMonitorStale()
         NotificationCenter.default.post(
             name: .agentSessionLinkOverseerProjectionDidChange,
@@ -758,34 +757,8 @@ extension AgentModeViewModel {
         return agentSessionLinkIsOverseer(tabID: tabID, expectedSessionID: sessionID)
     }
 
-    /// Reconciles the palette allocator with the overseers present in the published projections.
-    /// Runs inside the sole storage-mutation boundary so every change notification already observes
-    /// a settled slot map. A row's overseer appears either in its own inbound rows or, when only the
-    /// overseer's row is projected here, through that row's outbound list.
-    private func agentSessionLinkReconcileOversightColourSlots() {
-        var firstLinkCreatedAt: [UUID: Date] = [:]
-        func consider(_ overseerSessionID: UUID, createdAt: Date) {
-            if let existing = firstLinkCreatedAt[overseerSessionID], existing <= createdAt {
-                return
-            }
-            firstLinkCreatedAt[overseerSessionID] = createdAt
-        }
-        for props in monitorPillPropsByEndpoint.values {
-            for row in props.inbound {
-                consider(row.observerSessionID, createdAt: row.linkCreatedAt ?? .distantFuture)
-            }
-            if let sessionID = props.endpoint?.sessionID ?? props.sessionID {
-                for row in props.outbound {
-                    consider(sessionID, createdAt: row.linkCreatedAt ?? .distantFuture)
-                }
-            }
-        }
-        agentOversightColourAllocator.reconcile(activeOverseerFirstLinkDates: firstLinkCreatedAt)
-    }
-
-    /// The row's oversight roles for the Fb mark model: its own palette slot when it oversees,
-    /// plus its overseers in link-creation order. Everything comes from the published projection
-    /// and the in-memory allocator — no disk reads, no authority hop.
+    /// The row's oversight roles from the published projection: the sessions it oversees
+    /// plus its overseers in link-creation order — no disk reads, no authority hop.
     func agentSidebarOversightRole(
         tabID: UUID,
         expectedSessionID: UUID
@@ -799,20 +772,7 @@ extension AgentModeViewModel {
         else {
             return .none
         }
-        let allocator = agentOversightColourAllocator
-        return AgentSessionOversightRole.make(
-            inbound: props.inbound.map {
-                .init(
-                    observerSessionID: $0.observerSessionID,
-                    displayName: $0.displayName,
-                    linkID: $0.linkID,
-                    linkCreatedAt: $0.linkCreatedAt
-                )
-            },
-            outbound: props.outbound.map { .init(displayName: $0.displayName) },
-            ownSessionID: props.sessionID ?? expectedSessionID,
-            slot: { allocator.slot(for: $0) }
-        )
+        return props.sidebarOversightRole
     }
 
     /// Current target-centric oversight choices for one exact active sidebar row.
