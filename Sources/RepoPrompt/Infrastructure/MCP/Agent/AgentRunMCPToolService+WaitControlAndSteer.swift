@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
@@ -62,7 +63,7 @@ extension AgentRunMCPToolService {
                 args["timeout"],
                 capturedDefaultWaitSeconds: capturedDefaultWaitSeconds
             )
-        let read = windowReadAccess(agentModeVM)
+        let read = windowReadAccess(agentModeVM, sessionIDs: [sessionID])
         return try await executeResolvedWait(sessionID: sessionID, read: read, metadata: metadata, timeoutSeconds: timeoutSeconds)
     }
 
@@ -108,6 +109,7 @@ extension AgentRunMCPToolService {
             return try await executeWait(args: singleArgs)
         }
 
+        let read = windowReadAccess(agentModeVM, sessionIDs: sessionIDs)
         for sessionID in sessionIDs {
             try await requireWorkspaceAdoptionNotFailedIfUnregistered(
                 sessionID: sessionID,
@@ -121,7 +123,7 @@ extension AgentRunMCPToolService {
             args["timeout"],
             capturedDefaultWaitSeconds: capturedDefaultWaitSeconds
         )
-        return try await executeResolvedWaitAny(sessionIDs: sessionIDs, read: windowReadAccess(agentModeVM), metadata: metadata, timeoutSeconds: timeoutSeconds)
+        return try await executeResolvedWaitAny(sessionIDs: sessionIDs, read: read, metadata: metadata, timeoutSeconds: timeoutSeconds)
     }
 
     func executeResolvedWaitAny(
@@ -130,11 +132,15 @@ extension AgentRunMCPToolService {
         precondition(sessionIDs.count > 1, "Single-session waits must use the single-session response shape")
         let initialSnapshots = await collectCurrentSnapshots(sessionIDs: sessionIDs, read: read)
 
-        if let ready = initialSnapshots.first(where: { isInterestingSnapshot($0) }) {
+        // An expired handle must not hide an actionable sibling.
+        if let ready = initialSnapshots.first(where: { $0.status != .expired && isInterestingSnapshot($0) })
+            ?? initialSnapshots.first(where: { $0.status == .expired })
+        {
             return decoratedMultiWaitValue(
                 snapshot: ready,
                 sessionIDs: sessionIDs,
                 result: ready.status == .expired ? "expired" : "snapshot_ready",
+                snapshots: ready.status == .expired ? nil : initialSnapshots,
                 pendingSessionIDs: pendingSessionIDs(from: initialSnapshots)
             )
         }
@@ -553,7 +559,7 @@ extension AgentRunMCPToolService {
             snapshot: snapshot,
             workflow: workflow,
             delivery: delivery,
-            read: windowReadAccess(agentModeVM)
+            read: windowReadAccess(agentModeVM, sessionIDs: [snapshot.sessionID])
         )
     }
 
@@ -561,58 +567,48 @@ extension AgentRunMCPToolService {
         _ args: [String: Value], metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
         workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch, read: RunReadAccess
     ) async throws -> Value {
-        let sessionID = snapshot.sessionID
-        // Steer-and-wait: optionally block until the agent reaches an interesting state
-        let shouldWait: Bool = {
-            if let explicit = parseBool(args["wait"]) {
-                return explicit
-            }
-            if args["timeout_seconds"] != nil {
-                return true
-            }
-            return false
-        }()
-        let capturedDefaultWaitSeconds = Self.capturedDefaultWaitTimeoutSeconds()
-        let rawSteerTimeoutSeconds = args["timeout_seconds"]
-        let ignoredTimeoutWarning: String?
-        let steerTimeoutSeconds: TimeInterval?
-        if shouldWait {
-            ignoredTimeoutWarning = nil
-            steerTimeoutSeconds = try Self.resolvedSteerTimeoutSeconds(
-                rawSteerTimeoutSeconds,
-                capturedDefaultWaitSeconds: capturedDefaultWaitSeconds
-            )
-        } else if rawSteerTimeoutSeconds != nil {
-            ignoredTimeoutWarning = "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting."
-            steerTimeoutSeconds = nil
-        } else {
-            ignoredTimeoutWarning = nil
-            steerTimeoutSeconds = nil
-        }
-        let shouldBlockForSteeredOutput = delivery.isActiveRunDispatch
+        let waitOptions = try AgentRunPostActionWaitOptions.parse(
+            args,
+            defaultWaitSeconds: Self.capturedDefaultWaitTimeoutSeconds(),
+            acceptedWithoutWaitingDescription: "the steering instruction"
+        )
+        let shouldBlock = delivery.isActiveRunDispatch
             ? snapshot.interaction == nil
             : (!snapshot.status.isTerminal && snapshot.interaction == nil)
-        if shouldWait, shouldBlockForSteeredOutput {
-            let timeout = steerTimeoutSeconds ?? capturedDefaultWaitSeconds
-            if timeout > 0 {
-                return try await waitForInterestingState(
-                    sessionID: sessionID,
-                    read: read,
-                    metadata: metadata,
-                    timeoutSeconds: timeout,
-                    stage: "steering",
-                    message: "Waiting for the steered run to finish or request input...",
-                    workflow: workflow,
-                    initialDelivery: delivery,
-                    anchorToIngress: false
-                )
-            }
+        return try await completePostActionWait(
+            waitOptions, shouldBlock: shouldBlock, stage: "steering",
+            message: "Waiting for the steered run to finish or request input...",
+            metadata: metadata, snapshot: snapshot, workflow: workflow, delivery: delivery, read: read
+        )
+    }
+
+    func completeRespond(
+        _ waitOptions: AgentRunPostActionWaitOptions, metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
+        workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch?, read: RunReadAccess
+    ) async throws -> Value {
+        guard read.waitCursor(snapshot.sessionID) != nil else {
+            return decoratedRunValue(snapshot: Self.agentRunExpiredSnapshot(sessionID: snapshot.sessionID), workflow: workflow, delivery: delivery)
+        }
+        return try await completePostActionWait(
+            waitOptions, shouldBlock: !snapshot.isActionableForMCPWait, stage: "responding",
+            message: "Waiting for the agent run to finish or request input...",
+            metadata: metadata, snapshot: snapshot, workflow: workflow, delivery: delivery, read: read
+        )
+    }
+
+    private func completePostActionWait(
+        _ waitOptions: AgentRunPostActionWaitOptions, shouldBlock: Bool, stage: String, message: String,
+        metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
+        workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch?, read: RunReadAccess
+    ) async throws -> Value {
+        if waitOptions.shouldWait, shouldBlock, let timeout = waitOptions.timeoutSeconds, timeout > 0 {
+            return try await waitForInterestingState(
+                sessionID: snapshot.sessionID, read: read, metadata: metadata, timeoutSeconds: timeout,
+                stage: stage, message: message, workflow: workflow, initialDelivery: delivery, anchorToIngress: false
+            )
         }
         return decoratedRunValue(
-            snapshot: snapshot,
-            workflow: workflow,
-            delivery: delivery,
-            warning: ignoredTimeoutWarning
+            snapshot: snapshot, workflow: workflow, delivery: delivery, warning: waitOptions.ignoredTimeoutWarning
         )
     }
 
@@ -758,7 +754,7 @@ extension AgentRunMCPToolService {
         )
         let interactionID = try requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try AgentWorkflowReference.resolve(args: args)
-        let payload = try Self.parseResponsePayload(args: args)
+        let (payload, waitOptions) = try Self.parseRunResponse(args)
         if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
             sessionID: sessionID, agentModeVM: agentModeVM
         ) {
@@ -767,31 +763,30 @@ extension AgentRunMCPToolService {
                 host: host,
                 interactionID: interactionID,
                 payload: payload,
-                workflow: workflow
+                workflow: workflow,
+                metadata: metadata,
+                waitOptions: waitOptions
             )
         }
+        guard let writer = agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID) else {
+            throw MCPError.invalidParams("The requested agent run is no longer active.")
+        }
+        let read = capturedCanonicalRunReadAccess(writer: writer)
         let dispatch = try await agentModeVM.mcpResolvePendingInteraction(
             sessionID: sessionID,
             interactionID: interactionID,
             payload: payload,
             workflow: workflow
         )
-        await Task.yield()
-        return await decoratedRunValue(
-            snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM),
-            workflow: workflow,
-            delivery: dispatch
+        let snapshot = await read.snapshot(sessionID)
+        return try await completeRespond(
+            waitOptions, metadata: metadata, snapshot: snapshot, workflow: workflow, delivery: dispatch, read: read
         )
     }
 
     /// An ambiguous read receipt is not evidence that a run terminated. Do not elect a
     /// context or invent progress; return a non-terminal retry result without enrolling a
     /// waiter against an arbitrary registration.
-    func unavailableControlReadSnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot? {
-        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
-        return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime)
-    }
-
     func unavailableControlReadSnapshot(
         sessionID: UUID, runtime: AgentSessionMCPRuntime, registration: AgentRunSessionStore.Registration? = nil
     ) -> AgentRunMCPSnapshot? {
@@ -812,15 +807,11 @@ extension AgentRunMCPToolService {
         let unavailable: @MainActor @Sendable (UUID) -> AgentRunMCPSnapshot?
     }
 
-    func windowReadAccess(_ agentModeVM: AgentModeViewModel) -> RunReadAccess {
-        RunReadAccess(
-            waitCursor: {
-                AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: $0, agentModeVM: agentModeVM)
-                    .waitCursor(sessionID: $0)
-            },
-            snapshot: { await currentSnapshot(sessionID: $0, agentModeVM: agentModeVM) },
-            unavailable: { unavailableControlReadSnapshot(sessionID: $0, agentModeVM: agentModeVM) }
-        )
+    func windowReadAccess(_ agentModeVM: AgentModeViewModel, sessionIDs: [UUID]) -> RunReadAccess {
+        let runtimes = Dictionary(uniqueKeysWithValues: sessionIDs.map {
+            ($0, AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: $0, agentModeVM: agentModeVM))
+        })
+        return capturedRunReadAccess(runtimes, agentModeVM: agentModeVM)
     }
 
     func waitForInterestingState(
@@ -1511,7 +1502,7 @@ extension AgentRunMCPToolService {
             return try await finalDecoratedSingleWaitValue(
                 from: rawValue,
                 sessionID: sessionID,
-                read: windowReadAccess(agentModeVM),
+                read: windowReadAccess(agentModeVM, sessionIDs: [sessionID]),
                 workflow: nil,
                 initialDelivery: nil
             )

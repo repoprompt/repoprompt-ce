@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 
 /// Resolves whether a physical-window MCP request targets the window's local scope,
 /// a detached-retained canonical `.independent` host (e.g. after `A -> B` switch or
@@ -102,91 +103,17 @@ enum AgentMCPCanonicalSessionResolver {
         revalidateTarget: @escaping @MainActor () async throws -> Void
     ) async throws -> AgentMCPInstructionDispatch {
         try await revalidateTarget()
-        let scope = writer.scope
         let session = writer.session
-        let sessionID = writer.identity.sessionID
-        guard let executor = scope.linkExecution,
-              let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              endpoint.sessionID == sessionID
-        else {
-            throw MCPError.invalidParams("The requested agent run cannot receive active input.")
-        }
         try AgentRunHostStartTransaction.requireWorkflow(
             workflow,
             on: host.effectiveWorkflowRouteToolSupport,
             sessionPolicy: session.workflowSessionPolicy
         )
-        let currentInteraction = scope.mcp.mcpPendingInteraction(for: session)
-        if let currentInteraction, currentInteraction.kind != .instruction {
-            throw MCPError.invalidParams("The run is waiting on \(currentInteraction.kind.rawValue). Use agent_run.respond instead.")
-        }
-        guard session.pendingApplyEditsReview == nil, session.pendingWorktreeMergeReview == nil else {
-            throw MCPError.invalidParams("Resolve the protected review before submitting task input.")
-        }
-        guard let route = executor.agentSessionLinkManagedSteerRoute(for: session) else {
-            throw MCPError.invalidParams("The requested agent run cannot receive active input.")
-        }
-        if let expectedInstructionID {
-            guard currentInteraction?.id == expectedInstructionID, route == .waitingInstruction else {
-                throw MCPError.invalidParams("The pending instruction prompt no longer matches interaction_id.")
-            }
-        }
-        let origin = host.canonicalInputEnvironment(for: session)
-        func inputIsCurrent() -> Bool {
-            guard origin.resourcesAreCurrent(),
-                  isTargetCurrent(),
-                  session.pendingApplyEditsReview == nil,
-                  session.pendingWorktreeMergeReview == nil
-            else { return false }
-            let pending = scope.mcp.mcpPendingInteraction(for: session)
-            if let expectedInstructionID {
-                return pending?.kind == .instruction
-                    && pending?.id == expectedInstructionID
-                    && executor.agentSessionLinkManagedSteerRoute(for: session) == .waitingInstruction
-            }
-            return pending == nil || pending?.kind == .instruction
-        }
-        let environment = AgentSessionLinkExecutionRuntime.ManagedInputEnvironment(
-            workspaceID: origin.workspaceID,
-            resourcesAreCurrent: inputIsCurrent,
-            settings: origin.settings,
-            tools: origin.tools,
-            validateResources: { validatedCommand in
-                guard await origin.validateResources(validatedCommand),
-                      await (try? revalidateTarget()) != nil
-                else { return false }
-                return inputIsCurrent()
-            },
-            captureProviderLaunchInput: origin.captureProviderLaunchInput
+        return try await AgentMCPActiveInput.submit(
+            command: command, text: text, workflow: workflow, expectedInstructionID: expectedInstructionID,
+            origin: host.canonicalInputEnvironment(for: session),
+            isTargetCurrent: isTargetCurrent, revalidateTarget: revalidateTarget
         )
-        let sink = AgentSessionLinkManagedSteerSink()
-        let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: text, sink: sink)
-        guard executor.submitNoncomposerSteer(
-            tabID: session.tabID,
-            session: session,
-            displayText: text,
-            turn: turn,
-            route: route,
-            workflow: workflow,
-            environment: environment,
-            originatingCommand: command
-        ) else {
-            throw MCPError.invalidParams("The requested agent run changed before input could be submitted.")
-        }
-        let result = await sink.awaitOutcome(
-            timeoutSeconds: AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds
-        )
-        switch result {
-        case let .delivered(state):
-            switch state {
-            case .deliveredToWaitingInstruction: return .deliveredIntoWaitingContinuation
-            case .queuedFollowUp: return .queuedFollowUp
-            case .queuedInterrupt: return route == .claudeInterrupt ? .queuedClaudeInterrupt : .queuedACPInterrupt
-            default: return .dispatchedCodexTurn
-            }
-        case let .notAccepted(message), let .unconfirmed(message):
-            throw MCPError.invalidParams(message)
-        }
     }
 
     static func submitDetachedIdleInput(
@@ -385,7 +312,9 @@ extension AgentRunMCPToolService {
         host: AgentSessionRuntimeHost,
         interactionID: UUID,
         payload: AgentModeViewModel.MCPInteractionResponsePayload,
-        workflow: AgentWorkflowDefinition?
+        workflow: AgentWorkflowDefinition?,
+        metadata: RequestMetadata,
+        waitOptions: AgentRunPostActionWaitOptions
     ) async throws -> Value {
         let sessionID = writer.identity.sessionID
         let command = try writer.admitCommand().get()
@@ -420,11 +349,9 @@ extension AgentRunMCPToolService {
                 revalidateTarget: revalidate
             )
         }
-        await Task.yield()
-        return await decoratedRunValue(
-            snapshot: read.snapshot(sessionID),
-            workflow: workflow,
-            delivery: dispatch
+        let snapshot = await read.snapshot(sessionID)
+        return try await completeRespond(
+            waitOptions, metadata: metadata, snapshot: snapshot, workflow: workflow, delivery: dispatch, read: read
         )
     }
 
@@ -581,28 +508,37 @@ extension AgentRunMCPToolService {
         )
     }
 
-    private func capturedCanonicalRunReadAccess(writer: AgentSessionRuntimeStore.Writer) -> RunReadAccess {
-        let sessionID = writer.identity.sessionID
-        let runtime = writer.scope.mcp
-        let registration = runtime.registration(sessionID: sessionID)
+    func capturedCanonicalRunReadAccess(writer: AgentSessionRuntimeStore.Writer) -> RunReadAccess {
+        capturedRunReadAccess([writer.identity.sessionID: writer.scope.mcp])
+    }
+
+    /// A multi-wait can suspend for each sibling. Neither a later read nor a wait cursor
+    /// may adopt a replacement registration with the same session UUID.
+    func capturedRunReadAccess(_ runtimes: [UUID: AgentSessionMCPRuntime], agentModeVM: AgentModeViewModel? = nil) -> RunReadAccess {
+        let targets = runtimes.map { ($0.key, (runtime: $0.value, registration: $0.value.registration(sessionID: $0.key))) }
+        let captured = Dictionary(uniqueKeysWithValues: targets)
         return RunReadAccess(
-            waitCursor: { targetID in
-                guard targetID == sessionID, let registration,
-                      let cursor = runtime.waitCursor(sessionID: sessionID),
-                      cursor.registration == registration else { return nil }
+            waitCursor: { id in
+                guard let target = captured[id], let cursor = target.runtime.waitCursor(sessionID: id),
+                      cursor.registration == target.registration else { return nil }
                 return cursor
             },
-            snapshot: { targetID in
-                guard targetID == sessionID, let registration else {
-                    return Self.agentRunExpiredSnapshot(sessionID: targetID)
+            snapshot: { id in
+                guard let target = captured[id], target.runtime.registration(sessionID: id) == target.registration else {
+                    return Self.agentRunExpiredSnapshot(sessionID: id)
                 }
-                return await currentSnapshot(
-                    sessionID: sessionID, registration: registration, runtime: runtime
-                )
+                let snapshot = await currentSnapshot(sessionID: id, registration: target.registration, runtime: target.runtime) {
+                    guard let agentModeVM else { return nil }
+                    return await currentSnapshotProvider?(id, agentModeVM)
+                }
+                guard target.runtime.registration(sessionID: id) == target.registration else {
+                    return Self.agentRunExpiredSnapshot(sessionID: id)
+                }
+                return snapshot
             },
-            unavailable: { targetID in
-                guard targetID == sessionID else { return nil }
-                return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime, registration: registration)
+            unavailable: { id in
+                guard let target = captured[id] else { return nil }
+                return unavailableControlReadSnapshot(sessionID: id, runtime: target.runtime, registration: target.registration)
             }
         )
     }

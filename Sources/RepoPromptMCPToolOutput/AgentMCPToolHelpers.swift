@@ -135,3 +135,38 @@ package enum AgentMCPToolHelpers {
         return .string(value)
     }
 }
+
+/// Shared post-action wait policy for `agent_run` `steer` and `respond` operations.
+package struct AgentRunPostActionWaitOptions: Equatable {
+    package let shouldWait: Bool
+    package let timeoutSeconds: TimeInterval?
+    package let ignoredTimeoutWarning: String?
+
+    /// Reject malformed controls before consuming the pending interaction, even for a nonblocking reply.
+    package static func response(_ args: [String: Value], defaultWaitSeconds: TimeInterval) throws -> Self {
+        if let wait = args["wait"], AgentMCPToolHelpers.parseBool(wait) == nil {
+            throw MCPError.invalidParams("wait must be a boolean.")
+        }
+        if AgentMCPToolHelpers.parseBool(args["wait"]) == false {
+            _ = try AgentMCPToolHelpers.parseTimeoutSeconds(args["timeout_seconds"])
+        }
+        return try parse(args, defaultWaitSeconds: defaultWaitSeconds, acceptedWithoutWaitingDescription: "the response")
+    }
+
+    package static func parse(
+        _ args: [String: Value],
+        defaultWaitSeconds: TimeInterval,
+        acceptedWithoutWaitingDescription: String
+    ) throws -> Self {
+        let shouldWait = AgentMCPToolHelpers.parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
+        let rawTimeout = args["timeout_seconds"]
+        if shouldWait {
+            let timeout = try AgentMCPToolHelpers.parseTimeoutSeconds(rawTimeout) ?? defaultWaitSeconds
+            return Self(shouldWait: true, timeoutSeconds: timeout, ignoredTimeoutWarning: nil)
+        }
+        let warning = rawTimeout != nil
+            ? "Ignoring timeout_seconds because wait=false; \(acceptedWithoutWaitingDescription) was accepted without waiting."
+            : nil
+        return Self(shouldWait: false, timeoutSeconds: nil, ignoredTimeoutWarning: warning)
+    }
+}

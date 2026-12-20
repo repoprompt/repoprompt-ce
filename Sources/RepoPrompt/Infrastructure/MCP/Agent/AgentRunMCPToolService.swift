@@ -366,7 +366,7 @@ struct AgentRunMCPToolService {
                 delivery: .startedRun, running: false
             )
         }, awaitStartedRun: { result in
-            try await waitForStartedRun(request, result: result, read: windowReadAccess(agentModeVM))
+            try await waitForStartedRun(request, result: result, read: windowReadAccess(agentModeVM, sessionIDs: [result.sessionID]))
         })
     }
 

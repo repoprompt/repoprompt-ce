@@ -1526,6 +1526,14 @@ package enum MCPDomainCanonicalToolDefinitions {
                 of: "- `wait`: Block until the run finishes or needs input. Default 120s. `timeout: 0` = poll.",
                 with: "- `wait`: Block until the run finishes or needs input. Omit `timeout` for the \(phrase); use shorter waits for closer supervision or longer waits for well-scoped independent work. `timeout: 0` = poll."
             )
+            let respondWaitSentence = " Pass `wait: true` (or `timeout_seconds`) to block until the run finishes or requests further input."
+            let respondAnchor = "For MCP elicitation, use `response` (`accept`, `decline`, or `cancel`) plus optional object `content` and `meta`."
+            if !description.contains(respondWaitSentence), description.contains(respondAnchor) {
+                description = description.replacingOccurrences(
+                    of: respondAnchor,
+                    with: respondAnchor + respondWaitSentence
+                )
+            }
         }
 
         if definition.name == MCPWindowToolName.agentExplore {
@@ -1556,11 +1564,26 @@ package enum MCPDomainCanonicalToolDefinitions {
             properties["timeout"] = .object(timeoutProperty)
         }
 
-        if definition.name == MCPWindowToolName.agentRun,
-           case var .object(steerTimeoutProperty)? = properties["timeout_seconds"]
-        {
-            steerTimeoutProperty["description"] = .string(Semantics.agentControlSteerTimeoutPropertyDescription)
-            properties["timeout_seconds"] = .object(steerTimeoutProperty)
+        if definition.name == MCPWindowToolName.agentRun {
+            if case var .object(steerTimeoutProperty)? = properties["timeout_seconds"] {
+                steerTimeoutProperty["description"] = .string(Semantics.agentControlSteerTimeoutPropertyDescription)
+                properties["timeout_seconds"] = .object(steerTimeoutProperty)
+            }
+            if case var .object(waitProperty)? = properties["wait"] {
+                waitProperty["description"] = .string("[steer, respond] Wait for an interesting/terminal state after steering or responding. Implied when timeout_seconds is provided.")
+                properties["wait"] = .object(waitProperty)
+            }
+            if case var .object(sessionIDsProperty)? = properties["session_ids"] {
+                sessionIDsProperty["description"] = .string("[wait, poll] Array of session UUIDs. For wait: returns when the first session reaches an interesting state, alongside current snapshots for all requested sessions. For poll: returns all current snapshots. Mutually exclusive with session_id.")
+                properties["session_ids"] = .object(sessionIDsProperty)
+            }
+            if case let .string(schemaDescription)? = schema["description"] {
+                let respondSchemaOld = "**respond**: session_id (required), interaction_id (required), response? (top-level scalar string; approval example: response=\"accept\"), answers?, amendment?, content?, meta?"
+                let respondSchemaNew = respondSchemaOld + ", wait?, timeout_seconds?"
+                if !schemaDescription.contains(respondSchemaNew), schemaDescription.contains(respondSchemaOld) {
+                    schema["description"] = .string(schemaDescription.replacingOccurrences(of: respondSchemaOld, with: respondSchemaNew))
+                }
+            }
         }
 
         schema["properties"] = .object(properties)

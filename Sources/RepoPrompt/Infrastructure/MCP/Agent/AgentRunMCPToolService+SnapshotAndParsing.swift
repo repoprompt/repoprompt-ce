@@ -619,6 +619,12 @@ extension AgentRunMCPToolService {
         let hasNormalizedFieldNames: Bool
     }
 
+    static func parseRunResponse(_ args: [String: Value]) throws -> (AgentMCPInteractionResponsePayload, AgentRunPostActionWaitOptions) {
+        let options = try AgentRunPostActionWaitOptions.response(args, defaultWaitSeconds: capturedDefaultWaitTimeoutSeconds())
+        let payload = try parseResponsePayload(args: args.filter { $0.key != "wait" && $0.key != "timeout_seconds" })
+        return (payload, options)
+    }
+
     /// Shared with `agent_session_link respond`, so both surfaces accept exactly the same answers.
     static func parseResponsePayload(args: [String: Value]) throws -> AgentModeViewModel.MCPInteractionResponsePayload {
         let parsedAnswers: ParsedAnswers = if let rawAnswers = args["answers"] {

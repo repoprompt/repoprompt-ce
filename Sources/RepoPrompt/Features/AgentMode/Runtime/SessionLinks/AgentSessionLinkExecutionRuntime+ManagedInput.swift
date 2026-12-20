@@ -111,7 +111,8 @@ extension AgentSessionLinkExecutionRuntime {
         tabID: UUID, session: TabSession, displayText: String, turn: AgentNoncomposerTurn,
         route: AgentSessionLinkManagedSteerRoute, workflow: AgentWorkflowDefinition? = nil,
         environment: ManagedInputEnvironment,
-        originatingCommand: AgentSessionRuntimeStore.Command? = nil
+        originatingCommand: AgentSessionRuntimeStore.Command? = nil,
+        onInstructionQueued: (CodexDispatchSerialGate, UInt64) -> Void = { _, _ in }
     ) -> Bool {
         guard let owner = scope, let command = originatingCommand ?? admit(endpoint: turn.endpoint),
               command.isCurrent, command.writer.scope === owner,
@@ -173,14 +174,12 @@ extension AgentSessionLinkExecutionRuntime {
         }
         switch route {
         case .waitingInstruction:
-            dispatchManagedWaitingInstruction(
-                command: command,
-                session: session,
-                text: wrapped,
-                row: row,
-                rollback: rollback,
-                turn: turn,
-                environment: environment
+            dispatchWaitingInstruction(
+                command: command, text: wrapped, environment: environment, onQueued: onInstructionQueued,
+                rejectInput: { [self] _ in
+                    withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn)
+                },
+                acceptInput: { turn.sink.resolve(.delivered(.deliveredToWaitingInstruction)) }
             )
         case .codex:
             dispatchManagedCodex(
@@ -456,23 +455,11 @@ extension AgentSessionLinkExecutionRuntime {
         )
     }
 
-    private func dispatchManagedWaitingInstruction(
-        command: AgentSessionRuntimeStore.Command, session: TabSession, text: String, row: AgentChatItem,
-        rollback: AgentTurnUserAnchorRollbackState, turn: AgentNoncomposerTurn, environment: ManagedInputEnvironment
-    ) {
-        dispatchWaitingInstruction(
-            command: command, text: text, environment: environment,
-            rejectInput: { [self] _ in
-                withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn)
-            },
-            acceptInput: { turn.sink.resolve(.delivered(.deliveredToWaitingInstruction)) }
-        )
-    }
-
     private func dispatchWaitingInstruction(
         command: AgentSessionRuntimeStore.Command, text: String, attachments: [AgentFileAttachment] = [],
         taggedFiles: [AgentTaggedFileAttachment] = [], skipsSlashExpansion: Bool = false,
         localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?, stop: AgentRunStartStopFence? = nil,
+        onQueued: (CodexDispatchSerialGate, UInt64) -> Void = { _, _ in },
         rejectInput: @escaping (String) -> Void, acceptInput: @escaping () -> Void
     ) {
         let owner = command.writer.scope
@@ -481,14 +468,16 @@ extension AgentSessionLinkExecutionRuntime {
         let waitID = session.instructionWaitID
         let controllerID = session.codexController.map(ObjectIdentifier.init)
         let dispatchID = AgentSessionLinkPromptDispatchID.waitingContinuation(waitID: waitID ?? session.tabID)
-        let ticket = session.codexDispatchSerialGate.issueTicket()
+        let gate = session.codexDispatchSerialGate
+        let ticket = gate.issueTicket()
+        onQueued(gate, ticket)
         owner.retainMessageEffect(for: session) { [self] in
             defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
-            guard await session.codexDispatchSerialGate.awaitTurn(ticket) else {
+            guard await gate.awaitTurn(ticket) else {
                 rejectInput("The input queue closed before delivering this reply.")
                 return
             }
-            defer { session.codexDispatchSerialGate.finish(ticket) }
+            defer { gate.finish(ticket) }
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
             @MainActor func isCurrent() -> Bool {
                 guard let waitID else { return false }
