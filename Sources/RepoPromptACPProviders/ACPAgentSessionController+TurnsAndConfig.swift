@@ -776,7 +776,7 @@ extension ACPAgentSessionController {
         case .acceptForSession, .acceptWithExecpolicyAmendment:
             return .noOneTimeOption
         }
-        guard await authorize(),
+        guard await authorize(), !Task.isCancelled, !isRetired,
               permissionStorageKeyByApprovalID[id] == storageKey,
               let pending = pendingPermissionRequests[storageKey],
               pending.request.id == initial.request.id
@@ -806,7 +806,7 @@ extension ACPAgentSessionController {
     ) async -> Bool {
         guard let key = permissionStorageKeyByApprovalID[id],
               pendingPermissionRequests[key]?.request.id == expectedID,
-              await authorize(), state == .promptRunning,
+              await authorize(), !Task.isCancelled, state == .promptRunning,
               permissionStorageKeyByApprovalID[id] == key,
               let pending = pendingPermissionRequests[key], pending.request.id == expectedID
         else { return false }
