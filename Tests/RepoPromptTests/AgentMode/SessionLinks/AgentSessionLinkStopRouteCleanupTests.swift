@@ -113,8 +113,6 @@ final class AgentSessionLinkStopRouteCleanupTests: XCTestCase {
                 observerEndpointIsLive: true, targetEndpointIsLive: true,
                 targetWindowIsClosing: false
             ) },
-            queueHasCommittedDrain: { false },
-            withdrawInbound: { true },
             commitAuthorization: { .committed },
             teardownDeadlineSeconds: 1,
             auditDeadlineSeconds: 1

@@ -83,7 +83,7 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
         let targetOps: Set = [
             "wait", "send", "steer", "poll", "read", "respond", "stop", "compact",
-            "snooze_auto_wake", "retire_lane", "set_model", "cancel_pending_send"
+            "snooze_auto_wake", "retire_lane", "set_model"
         ]
         let isCreate = operation == "create_lane"
         let isTargetOp = targetOps.contains(operation)

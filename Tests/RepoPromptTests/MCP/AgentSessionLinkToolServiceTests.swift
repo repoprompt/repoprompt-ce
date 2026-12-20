@@ -52,7 +52,7 @@ final class AgentSessionLinkStatusWakePollTests: XCTestCase {
     func testLegacyPollAndWaitDoNotImplyCoverage() throws {
         let target = state()
         let row = try XCTUnwrap(AgentSessionLinkResponseRenderer.pollTargetEntryValue(target, autoWakeSnooze: nil, managed: true).objectValue)
-        XCTAssertEqual(Set(row.keys), ["session_id", "snapshot", "wait_cursor", "managed", "auto_wake_snooze", "pending_send", "last_pending_send_result"])
+        XCTAssertEqual(Set(row.keys), ["session_id", "snapshot", "wait_cursor", "managed", "auto_wake_snooze"])
         XCTAssertEqual(row["auto_wake_snooze"], .null)
         let result = DomainAgentSessionLinkWaitResult(outcome: .changed(sessionID: target.sessionID), targets: [target])
         for single in [true, false] {
@@ -70,7 +70,7 @@ final class AgentSessionLinkStatusWakePollTests: XCTestCase {
         let idle = state(running: false)
         func render(_ states: [DomainAgentSessionLinkTargetState], single: Bool) throws -> [String: Value] {
             try XCTUnwrap(AgentSessionLinkResponseRenderer.pollValue(
-                states, isSingle: single, pendingSends: [:], snoozes: [:], inspections: [:],
+                states, isSingle: single, snoozes: [:], inspections: [:],
                 statusWake: [
                     .init(linkID: running.linkID, generation: 1), .init(linkID: stale.linkID, generation: 2),
                     .init(linkID: idle.linkID, generation: 1)
@@ -147,31 +147,10 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let current = try await Self.executeObject(fixture.service, args: args)
         XCTAssertEqual(current["result"]?.stringValue, "timeout")
         XCTAssertNil(current["_meta"]?.objectValue?["wake_reason"])
-    }
-
-    func testLocalInputCancellationPreservesQueuedSendProjectionAndQueue() async throws {
-        let fixture = try await makeReadReleaseFixture()
-        defer { fixture.tearDown() }
-        let targetID = Value.string(fixture.target.sessionID.uuidString)
-        let queued = try await Self.executeObject(fixture.service, args: [
-            "op": .string("send"), "session_id": targetID,
-            "message": .string("review the diff"), "idempotency_key": .string("queued-key"),
-            "delivery": .string("when_sendable")
-        ])
-        XCTAssertEqual(queued["result"]?.stringValue, "queued")
-        var delayed = fixture.service
-        let old = fixture.bridge.captureWaitInput(for: fixture.observer.domainEndpoint)
-        delayed.captureWaitInput = { old }
-        await fixture.bridge.acceptLocalInput(for: fixture.observer.domainEndpoint).value
-        let interrupted = try await Self.executeObject(delayed, args: [
-            "op": .string("wait"), "session_id": targetID, "timeout_seconds": .int(0)
-        ])
-        XCTAssertEqual(interrupted["result"]?.stringValue, "cancelled")
-        XCTAssertEqual(interrupted["pending_send"]?.objectValue?["idempotency_key"], .string("queued-key"))
-        let polled = try await Self.executeObject(fixture.service, args: [
-            "op": .string("poll"), "session_id": targetID
-        ])
-        XCTAssertEqual(polled["pending_send"]?.objectValue?["idempotency_key"], .string("queued-key"))
+        for response in [old, current] {
+            XCTAssertNil(response["pending_send"])
+            XCTAssertNil(response["last_pending_send_result"])
+        }
     }
 
     func testWaitServesRehydratedObserverWithoutCapturedOrigin() async throws {
@@ -264,23 +243,14 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         )
         XCTAssertEqual(
             AgentSessionLinkMCPToolService.sendKeys,
-            [
-                "op", "session_id", "message", "idempotency_key", "workflow_id", "workflow_name",
-                "delivery", "replace_pending"
-            ]
-        )
-        // Cancelling names the exact queued message, and nothing else: it composes no turn, so it
-        // accepts no message, workflow, or delivery field.
-        XCTAssertEqual(
-            AgentSessionLinkMCPToolService.cancelPendingSendKeys,
-            ["op", "session_id", "idempotency_key"]
+            ["op", "session_id", "message", "idempotency_key", "workflow_id", "workflow_name"]
         )
         for keys in [
+            AgentSessionLinkMCPToolService.sendKeys,
             AgentSessionLinkMCPToolService.pollKeys,
             AgentSessionLinkMCPToolService.waitKeys,
             AgentSessionLinkMCPToolService.readKeys,
-            AgentSessionLinkMCPToolService.setWaitingOnKeys,
-            AgentSessionLinkMCPToolService.cancelPendingSendKeys
+            AgentSessionLinkMCPToolService.setWaitingOnKeys
         ] {
             XCTAssertTrue(keys.isDisjoint(with: ["delivery", "replace_pending"]))
         }
@@ -1471,6 +1441,44 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         }
     }
 
+    func testBusyFirstTaskDoesNotQueueOrReplayWhenLaneBecomesSendable() async throws {
+        try await withActivatedLaneFixture { fixture in
+            let request = AgentSessionLaneCreateRequest(
+                idempotencyKey: "busy-first-task", role: "pair", modelID: nil, sessionName: "Busy lane",
+                workspaceSelector: nil, message: "Initial task", workflowReference: nil
+            )
+            let endpoint = fixture.observer.domainEndpoint
+            let first = await fixture.bridge.createLane(observerEndpoint: endpoint, request: request, resolveDestination: {
+                .available(.init(windowID: fixture.window.windowID, workspaceID: UUID(), workspaceName: "Destination"))
+            })
+            let lane = try XCTUnwrap(first.sessionID)
+            XCTAssertEqual(first.result, .created)
+            XCTAssertTrue(first.linked)
+            XCTAssertEqual(first.firstTask, .failed)
+            XCTAssertEqual(first.firstTaskReason, "target_not_idle")
+            XCTAssertTrue(fixture.host.firstTaskRequests.isEmpty)
+
+            fixture.host.acceptFirstTasks = true
+            let replay = await fixture.bridge.createLane(observerEndpoint: endpoint, request: request, resolveDestination: {
+                .unavailable(.callerWindowHasNoWorkspace)
+            })
+            XCTAssertTrue(replay.duplicate)
+            XCTAssertEqual(replay.sessionID, lane)
+            XCTAssertEqual(replay.firstTask, .failed)
+            XCTAssertEqual(replay.firstTaskReason, first.firstTaskReason)
+            XCTAssertEqual(fixture.host.laneCreationCount, 1)
+            XCTAssertTrue(fixture.host.firstTaskRequests.isEmpty)
+
+            let sent = try await fixture.call([
+                "op": .string("send"), "session_id": .string(lane.uuidString),
+                "message": .string("Now ready"), "idempotency_key": .string("explicit-send")
+            ])
+            XCTAssertEqual(sent["result"], .string("delivered"))
+            XCTAssertEqual(fixture.host.firstTaskTargetSessionIDs, [lane])
+            XCTAssertEqual(fixture.host.firstTaskRequests.map(\.message), ["Now ready"])
+        }
+    }
+
     func testActivatedLaneCancelledCallerStillCommitsFirstTaskOnceAndReplayJoinsReceipt() async throws {
         try await withActivatedLaneFixture { fixture in
             fixture.host.acceptFirstTasks = true
@@ -2244,10 +2252,10 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(created?["first_task_subreason"], .string("claim"))
 
         let retired = AgentSessionLaneMCPToolService.render(
-            .notRetired(sessionID: sessionID, reason: .laneInUsePending)
+            .notRetired(sessionID: sessionID, reason: .laneInUseOutbound)
         ).objectValue
         XCTAssertEqual(retired?["reason"], .string("lane_in_use"))
-        XCTAssertEqual(retired?["subreason"], .string("pending"))
+        XCTAssertEqual(retired?["subreason"], .string("outbound"))
     }
 
     /// The missing-op and unsupported-op errors teach the same operation list the schema advertises.
@@ -2703,7 +2711,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             ("wait", targetArgs),
             ("read", targetArgs),
             ("send", ["session_id": sessionID, "message": .string("hello"), "idempotency_key": key]),
-            ("cancel_pending_send", ["session_id": sessionID, "idempotency_key": key]),
             ("compact", ["session_id": sessionID, "idempotency_key": key]),
             ("snooze_auto_wake", targetArgs),
             ("respond", ["session_id": sessionID, "interaction_id": .string(UUID().uuidString), "response": .string("yes")]),
@@ -3160,6 +3167,37 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         ]))
     }
 
+    func testRetiredSendFieldsCannotDeliverOrConsumeTheIdempotencyKey() async throws {
+        let fixture = try await makeReadReleaseFixture()
+        defer { fixture.tearDown() }
+        fixture.host.acceptFirstTasks = true
+        let send: [String: Value] = [
+            "op": .string("send"), "session_id": .string(fixture.target.sessionID.uuidString),
+            "message": .string("One explicit send"), "idempotency_key": .string("retired-send-fields")
+        ]
+        let staleFields: [(String, Value)] = [
+            ("delivery", .string("when_sendable")), ("delivery", .string("immediate")),
+            ("delivery", .null), ("replace_pending", .bool(true)), ("replace_pending", .bool(false))
+        ]
+        for (field, value) in staleFields {
+            var args = send
+            args[field] = value
+            do {
+                _ = try await fixture.call(args)
+                XCTFail("Retired field \(field) must block delivery")
+            } catch let MCPError.invalidParams(message) {
+                let detail = try XCTUnwrap(message)
+                XCTAssertTrue(detail.contains("does not support '\(field)'"), detail)
+            }
+        }
+        XCTAssertTrue(fixture.host.firstTaskRequests.isEmpty)
+        let delivered = try await fixture.call(send)
+        XCTAssertEqual(delivered["result"], .string("delivered"))
+        XCTAssertEqual(delivered["duplicate"], .bool(false))
+        XCTAssertEqual(fixture.host.firstTaskTargetSessionIDs, [fixture.target.sessionID])
+        XCTAssertEqual(fixture.host.firstTaskRequests.map(\.message), ["One explicit send"])
+    }
+
     func testIdleManagedPollReportsTheGrantWithoutAPendingInteraction() async throws {
         let managed = try await makeReadReleaseFixture()
         defer { managed.tearDown() }
@@ -3175,6 +3213,8 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertEqual(managedPoll["managed"], .bool(true))
         XCTAssertNil(managedPoll["pending_interaction"])
         XCTAssertNil(managedPoll["respond_hint"])
+        XCTAssertNil(managedPoll["pending_send"])
+        XCTAssertNil(managedPoll["last_pending_send_result"])
 
         let watchOnly = try await makeReadReleaseFixture(restricted: true)
         defer { watchOnly.tearDown() }
@@ -3643,12 +3683,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         ) else { return XCTFail("expected second link") }
         let firstID = Value.string(fixture.target.sessionID.uuidString)
         let secondID = Value.string(second.sessionID.uuidString)
-        let queued = try await Self.executeObject(fixture.service, args: [
-            "op": .string("send"), "session_id": firstID,
-            "message": .string("review the diff"), "idempotency_key": .string("sibling-key"),
-            "delivery": .string("when_sendable")
-        ])
-        XCTAssertEqual(queued["result"]?.stringValue, "queued")
         let polled = try await Self.executeObject(fixture.service, args: [
             "op": .string("poll"), "session_ids": .array([firstID, secondID])
         ])
@@ -3687,7 +3721,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let sibling = try XCTUnwrap(survivors.first?.objectValue)
         XCTAssertEqual(sibling["session_id"], firstID)
         XCTAssertNotNil(sibling["wait_cursor"]?.stringValue)
-        XCTAssertEqual(sibling["pending_send"]?.objectValue?["idempotency_key"], .string("sibling-key"))
         XCTAssertNil(sibling["pending_interaction"])
         XCTAssertNil(sibling["respond_hint"])
     }
@@ -3842,20 +3875,21 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         let fixture = try await makeReadReleaseFixture()
         defer { fixture.tearDown() }
         for op in [
-            "list", "poll", "wait", "read", "send", "cancel_pending_send", "compact", "set_waiting_on",
-            "snooze_auto_wake", "request_attention", "respond", "steer", "stop", "create_lane", "retire_lane"
+            "list", "poll", "wait", "read", "send", "compact", "set_waiting_on",
+            "snooze_auto_wake", "request_attention", "message_overseer", "respond", "steer", "stop", "set_model", "create_lane", "retire_lane"
         ] {
             XCTAssertTrue(
                 AgentSessionLinkMCPToolService.supportedOperationsSentence.contains(op),
                 "the supported-operation sentence must name \(op)"
             )
         }
+        XCTAssertFalse(AgentSessionLinkMCPToolService.supportedOperationsSentence.contains("cancel_pending_send"))
         XCTAssertFalse(AgentSessionLinkMCPToolService.supportedOperationsSentence.contains("get_interaction"))
         XCTAssertFalse(
             AgentSessionLinkMCPToolService.supportedOperationsSentence.contains("set_passive_updates"),
             "the superseded operation must not be taught by the help text"
         )
-        // Stale clients calling either removed operation get the ordinary unsupported-op error.
+        // Retired operations all get the ordinary unsupported-operation error.
         let retiredDashboardOperation = "mark" + "_done"
         XCTAssertFalse(
             AgentSessionLinkMCPToolService.supportedOperationsSentence
@@ -3866,6 +3900,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             [:],
             ["op": Value.string("get_interaction")],
             ["op": Value.string("set_passive_updates")],
+            ["op": Value.string("cancel_pending_send")],
             ["op": Value.string(retiredDashboardOperation)]
         ] as [[String: Value]] {
             do {
@@ -4040,208 +4075,6 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
         XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseIdempotencyKey(.string(oversized)))
     }
 
-    // MARK: - queued delivery arguments
-
-    func testDeliveryDefaultsToImmediateAndRejectsAnythingElse() throws {
-        XCTAssertEqual(try AgentSessionLinkMCPToolService.parseDelivery(nil), .immediate)
-        XCTAssertEqual(
-            try AgentSessionLinkMCPToolService.parseDelivery(.string(" When_Sendable ")),
-            .whenSendable
-        )
-        XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseDelivery(.string("queued")))
-        XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseDelivery(.string("later")))
-    }
-
-    /// `replace_pending` names a queue slot an immediate send never touches, so accepting it there
-    /// would confirm an intent the call cannot carry out.
-    func testReplacePendingIsRefusedForAnImmediateSend() throws {
-        XCTAssertFalse(try AgentSessionLinkMCPToolService.parseReplacePending(nil, delivery: .immediate))
-        XCTAssertFalse(
-            try AgentSessionLinkMCPToolService.parseReplacePending(.bool(false), delivery: .immediate),
-            "an explicit false is compatible with every delivery mode"
-        )
-        XCTAssertTrue(
-            try AgentSessionLinkMCPToolService.parseReplacePending(.bool(true), delivery: .whenSendable)
-        )
-        XCTAssertThrowsError(
-            try AgentSessionLinkMCPToolService.parseReplacePending(.bool(true), delivery: .immediate)
-        )
-        XCTAssertThrowsError(
-            try AgentSessionLinkMCPToolService.parseReplacePending(
-                .string("true"),
-                delivery: .whenSendable
-            ),
-            "a coerced string would let a malformed call silently displace a queued message"
-        )
-    }
-
-    func testCancelRequiresTheQueuedMessagesKey() throws {
-        XCTAssertEqual(
-            try AgentSessionLinkMCPToolService.parseCancelIdempotencyKey(.string(" abc ")),
-            "abc"
-        )
-        XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseCancelIdempotencyKey(nil))
-        XCTAssertThrowsError(try AgentSessionLinkMCPToolService.parseCancelIdempotencyKey(.string("")))
-        let oversized = String(
-            repeating: "k",
-            count: DomainAgentSessionLinkTextBudget.idempotencyKeyMaxBytes + 1
-        )
-        XCTAssertThrowsError(
-            try AgentSessionLinkMCPToolService.parseCancelIdempotencyKey(.string(oversized))
-        )
-    }
-
-    // MARK: - queue response shapes
-
-    /// The two Booleans are what tell a caller whether its call changed anything, so `queued` carries
-    /// them and every other queue result carries none.
-    func testQueueResultsRenderStableStringsAndNeverClaimDelivery() {
-        let sessionID = UUID()
-        guard case let .object(queued) = AgentSessionLinkResponseRenderer.queuedValue(
-            targetSessionID: sessionID,
-            replaced: true,
-            duplicate: false
-        ) else { return XCTFail("Expected an object payload") }
-        XCTAssertEqual(queued["result"], .string("queued"))
-        XCTAssertEqual(queued["session_id"], .string(sessionID.uuidString))
-        XCTAssertEqual(queued["delivered"], .bool(false))
-        XCTAssertEqual(queued["replaced"], .bool(true))
-        XCTAssertEqual(queued["duplicate"], .bool(false))
-
-        for result in [
-            AgentSessionLinkQueueResult.pendingSendExists,
-            .cancelled,
-            .notPending,
-            .pendingSendMismatch,
-            .tooLate
-        ] {
-            guard case let .object(payload) = AgentSessionLinkResponseRenderer.queueResultValue(
-                result,
-                targetSessionID: sessionID
-            ) else { return XCTFail("Expected an object payload") }
-            XCTAssertEqual(payload["result"], .string(result.rawValue))
-            XCTAssertEqual(payload["delivered"], .bool(false))
-            XCTAssertNotNil(payload["detail"])
-            XCTAssertNil(payload["replaced"])
-            XCTAssertNil(payload["duplicate"])
-        }
-        XCTAssertEqual(
-            [
-                AgentSessionLinkQueueResult.queued,
-                .pendingSendExists,
-                .cancelled,
-                .notPending,
-                .pendingSendMismatch,
-                .tooLate
-            ].map(\.rawValue),
-            ["queued", "pending_send_exists", "cancelled", "not_pending", "pending_send_mismatch", "too_late"]
-        )
-    }
-
-    /// The queue is observable through `poll` alone, so both fields are always present and the pending
-    /// entry reports fixed metadata rather than the body the queue owner already has.
-    func testPendingSendFieldsAreAlwaysPresentAndCarryOnlyBoundedMetadata() {
-        let sessionID = UUID()
-        XCTAssertEqual(
-            AgentSessionLinkResponseRenderer.pendingSendFields(.empty, targetSessionID: sessionID),
-            ["pending_send": .null, "last_pending_send_result": .null]
-        )
-
-        let pending = AgentSessionLinkPendingSend(
-            revision: UUID(),
-            reference: DomainAgentSessionLinkReference(linkID: UUID(), generation: 3),
-            observerEndpoint: DomainAgentSessionLinkEndpointIdentity(
-                windowID: 1,
-                workspaceID: UUID(),
-                tabID: UUID(),
-                sessionID: UUID(),
-                persistentBindingGeneration: UUID(),
-                bindingTransitionGeneration: 1
-            ),
-            targetSessionID: sessionID,
-            targetEndpoint: DomainAgentSessionLinkEndpointIdentity(
-                windowID: 2,
-                workspaceID: UUID(),
-                tabID: UUID(),
-                sessionID: sessionID,
-                persistentBindingGeneration: UUID(),
-                bindingTransitionGeneration: 1
-            ),
-            message: "first line\nsecond\u{7} line",
-            idempotencyKey: "key-1",
-            requestDigest: "digest",
-            workflow: nil,
-            queuedAt: Date(timeIntervalSince1970: 1000)
-        )
-        guard case let .object(payload) = AgentSessionLinkResponseRenderer.pendingSendValue(pending)
-        else { return XCTFail("Expected an object payload") }
-        XCTAssertEqual(payload["idempotency_key"], .string("key-1"))
-        XCTAssertEqual(payload["workflow_id"], .null)
-        XCTAssertEqual(payload["workflow_name"], .null)
-        XCTAssertNotNil(payload["queued_at"])
-        XCTAssertEqual(
-            payload["message_preview"],
-            .string("first line second line"),
-            "the preview is normalized to one line and can never smuggle control scalars"
-        )
-    }
-
-    /// A queued delivery reports the *same* shapes an immediate one does, so a caller has one result
-    /// vocabulary rather than a parallel one for the queue.
-    func testRetainedQueueOutcomeReusesTheImmediateSendShapes() {
-        let sessionID = UUID()
-        let receipt = DomainAgentSessionLinkSendReceipt(
-            targetSessionID: sessionID,
-            targetItemID: "item-1",
-            acceptedAt: Date(timeIntervalSince1970: 1000),
-            deliveryState: .runStarted,
-            resultingRunState: "running"
-        )
-        guard case let .object(delivered) = AgentSessionLinkResponseRenderer.pendingSendResultValue(
-            AgentSessionLinkPendingSendResult(
-                revision: UUID(),
-                idempotencyKey: "key-1",
-                outcome: .delivered(receipt),
-                settledAt: Date(timeIntervalSince1970: 2000)
-            ),
-            targetSessionID: sessionID
-        ) else { return XCTFail("Expected an object payload") }
-        XCTAssertEqual(delivered["result"], .string("delivered"))
-        XCTAssertEqual(delivered["target_item_id"], .string("item-1"))
-        XCTAssertEqual(delivered["idempotency_key"], .string("key-1"))
-        XCTAssertNotNil(delivered["settled_at"])
-
-        guard case let .object(failed) = AgentSessionLinkResponseRenderer.pendingSendResultValue(
-            AgentSessionLinkPendingSendResult(
-                revision: UUID(),
-                idempotencyKey: "key-1",
-                outcome: .failed(.persistenceIndeterminate),
-                settledAt: Date(timeIntervalSince1970: 2000)
-            ),
-            targetSessionID: sessionID
-        ) else { return XCTFail("Expected an object payload") }
-        XCTAssertEqual(failed["result"], .string("persistence_indeterminate"))
-        XCTAssertEqual(failed["delivered"], .bool(false))
-        XCTAssertEqual(failed["retryable"], .bool(false))
-        XCTAssertEqual(failed["delivered_unknown"], .bool(true))
-
-        guard case let .object(rejected) = AgentSessionLinkResponseRenderer.pendingSendResultValue(
-            AgentSessionLinkPendingSendResult(
-                revision: UUID(),
-                idempotencyKey: "key-1",
-                outcome: .rejected(.deliveryLedgerExhausted),
-                settledAt: Date(timeIntervalSince1970: 2000)
-            ),
-            targetSessionID: sessionID
-        ) else { return XCTFail("Expected an object payload") }
-        XCTAssertEqual(rejected["result"], .string("delivery_ledger_exhausted"))
-        XCTAssertEqual(
-            rejected["retryable"],
-            .bool(false),
-            "exhaustion outlives the call, so a queued failure must not read as retryable either"
-        )
-    }
-
     // MARK: - send response shapes
 
     func testDeliveryReceiptRendersEveryStableField() {
@@ -4340,11 +4173,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
     /// this fixture exists to drive the tool service's release decision against a **real** authority
     /// and bridge, not to re-test the bridge.
     private final class ReadReleaseHost: AgentSessionLinkEndpointHost {
-        private let fenceSession = AgentTabSession(tabID: UUID())
-
-        func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-            AgentRunStartStopFence(session: fenceSession)
-        }
+        private let bootstrapSession = AgentTabSession(tabID: UUID())
 
         var candidates: [AgentSessionLinkEndpointCandidate] = []
         var excludedObserverEndpoints: Set<DomainAgentSessionLinkEndpointIdentity> = []
@@ -4367,7 +4196,7 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             guard let candidate = candidates.first(where: { $0.domainEndpoint == endpoint }),
                   laneCreatorByEndpoint[endpoint] == nil,
                   AgentSessionLinkEndpointEligibility.addDisabledReason(candidate.eligibilityInput, roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring) == nil else { return nil }
-            return .init(sessionIdentity: ObjectIdentifier(fenceSession), provider: bootstrapProvider, activation: activations[endpoint])
+            return .init(sessionIdentity: ObjectIdentifier(bootstrapSession), provider: bootstrapProvider, activation: activations[endpoint])
         }
 
         func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal? {

@@ -133,15 +133,7 @@ extension AgentSessionLinkRuntimeBridge {
         if chain.scheduledFrame == nil, facts == nil, lastPublishedSnapshotBySession[sessionID] == snapshot { return }
         // Deduplicate the pair. Private settlement advancement is not public activity/readiness.
         guard chain.scheduledFrame?.snapshot != snapshot || chain.scheduledFrame?.runFacts != facts else { return }
-        let previousSnapshot = lastPublishedSnapshotBySession[sessionID]
-        let publicChanged = previousSnapshot?.hasSamePublishedState(as: snapshot) != true
         lastPublishedSnapshotBySession[sessionID] = snapshot
-        let readOnlyBlocker = AgentSessionLinkDeliveryReadiness.BlockReason.targetSubscriptionReadOnly.rawValue
-        let becameReadOnly = snapshot.board.sendBlockers.contains(readOnlyBlocker)
-            && previousSnapshot?.board.sendBlockers.contains(readOnlyBlocker) != true
-        if publicChanged, snapshot.idleForSend || becameReadOnly {
-            notePendingSendReadiness(forTargetSession: sessionID)
-        }
         let sequence = allocateSourcePublicationSequence(for: sessionID)
         let frame = TargetPublicationFrame(endpoint: endpoint, sourceSequence: sequence, snapshot: snapshot, runFacts: facts)
         chain.scheduledFrame = frame
@@ -312,7 +304,6 @@ extension AgentSessionLinkRuntimeBridge {
         if scope.isFull {
             let live = Set(fullCandidates.map(\.domainEndpoint))
             projectedEndpoints.formIntersection(live)
-            await reconcilePendingSends()
         }
     }
 

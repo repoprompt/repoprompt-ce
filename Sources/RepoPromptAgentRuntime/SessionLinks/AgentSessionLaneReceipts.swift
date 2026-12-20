@@ -25,7 +25,7 @@ package struct AgentSessionLaneCreateReceipt: Equatable, Sendable {
     }
 
     // swiftformat:disable:next redundantSendable
-    package enum FirstTask: Equatable, Sendable { case none, delivered, queued, failed }
+    package enum FirstTask: Equatable, Sendable { case none, delivered, failed }
 
     package let result: Result
     package let sessionID: UUID?
@@ -111,7 +111,6 @@ package enum AgentSessionLaneRetireOutcome: Equatable, Sendable {
         case laneInUseInboundLink = "lane_in_use_in_link"
         case laneInUseInboundGeneration = "lane_in_use_in_gen"
         case laneInUseOutbound = "lane_in_use_outbound"
-        case laneInUsePending = "lane_in_use_pending"
         case laneBusy = "lane_busy"
         case stopFailed = "stop_failed"
         case alreadyStopped = "already_stopped"
@@ -130,7 +129,6 @@ package enum AgentSessionLaneRetireOutcome: Equatable, Sendable {
             case .laneInUseInboundLink: "in_link"
             case .laneInUseInboundGeneration: "in_gen"
             case .laneInUseOutbound: "outbound"
-            case .laneInUsePending: "pending"
             default: nil
             }
         }

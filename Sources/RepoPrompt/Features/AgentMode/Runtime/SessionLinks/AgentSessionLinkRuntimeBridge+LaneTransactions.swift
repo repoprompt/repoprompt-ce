@@ -622,18 +622,6 @@ extension AgentSessionLinkRuntimeBridge {
             workflowReference: request.workflowReference
         ) {
         case .receipt: (.delivered, nil)
-        case .blocked(.targetNotIdle), .blocked(.targetLoading):
-            switch await queueSend(
-                target: target, message: message, idempotencyKey: request.idempotencyKey,
-                workflowReference: request.workflowReference, replacePending: false
-            ) {
-            case .queued: (.queued, nil)
-            case .send(.receipt): (.delivered, nil)
-            case let .send(.blocked(failure)): (.failed, failure.subreason ?? failure.wireResult)
-            case let .send(.rejected(rejection)): (.failed, rejection.rawValue)
-            case .send(.workflowUnavailable): (.failed, "workflow")
-            case let .result(result): (.failed, result.rawValue)
-            }
         case let .blocked(failure): (.failed, failure.subreason ?? failure.wireResult)
         case let .rejected(rejection): (.failed, rejection.rawValue)
         case .workflowUnavailable: (.failed, "workflow")
@@ -654,7 +642,6 @@ extension AgentSessionLinkRuntimeBridge {
             return .laneInUseInboundGeneration
         }
         guard relationships.outbound.items.isEmpty else { return .laneInUseOutbound }
-        guard !hasPendingSend(on: lease.reference) else { return .laneInUsePending }
         return nil
     }
 

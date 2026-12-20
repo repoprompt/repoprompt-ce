@@ -6,7 +6,7 @@ import RepoPromptShared
 // The value model of one cross-session send: request, liveness probe, commit fence, outcomes, the
 // RepoPrompt-authored provider envelope, and the message digest.
 //
-// Everything here is a value the target's MainActor consumes; `AgentModeViewModel+SessionLinkSend`
+// Everything here is a value the target's MainActor consumes; `AgentSessionLinkExecutionRuntime`
 // runs the transaction and `AgentSessionLinkRuntimeBridge` constructs the request. Invariant: the
 // envelope preamble is a reviewed security contract, not prose — it is what tells the receiving
 // model that the body is attributed cross-session coordination rather than its own user, and it is
@@ -48,8 +48,6 @@ package struct AgentSessionLinkSendRequest: Equatable {
     /// a new lane's first task) is assigned work; the final fence re-proves management. Watch-only
     /// sends remain coordination. Neither framing turns task text into approval.
     package var framing: AgentSessionLinkMessageFraming = .coordination
-    /// Queued sends retain their admission-time Stop fence across every drain suspension.
-    package var startStopFence: AgentRunStartStopFence?
 
     /// Canonical session UUID of the granted observer incarnation. Attribution and the provider
     /// envelope are session-scoped by design; only the fences need the full identity.
@@ -72,8 +70,7 @@ package struct AgentSessionLinkSendRequest: Equatable {
         observerDisplayName: String?,
         message: String,
         workflow: AgentWorkflowDefinition?,
-        framing: AgentSessionLinkMessageFraming = .coordination,
-        startStopFence: AgentRunStartStopFence? = nil
+        framing: AgentSessionLinkMessageFraming = .coordination
     ) {
         self.linkID = linkID
         self.linkGeneration = linkGeneration
@@ -82,7 +79,6 @@ package struct AgentSessionLinkSendRequest: Equatable {
         self.message = message
         self.workflow = workflow
         self.framing = framing
-        self.startStopFence = startStopFence
     }
 }
 
@@ -248,10 +244,10 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
     /// A managed `steer` found the target between states (committing its last turn, saving, changing
     /// where it runs, or taking a local submission). Nothing was delivered.
     case targetBusy = "target_busy"
-    /// A queued inbound send was withdrawn when its exact target endpoint was stopped.
+    /// The target could no longer accept this delivery under the current Stop or session state.
     case targetStopped = "target_stopped"
     /// The target is running on a provider path that cannot take live steering. Nothing was
-    /// delivered; the message can be queued with `send` and `delivery: "when_sendable"`.
+    /// delivered; wait until the target is sendable and steer or send again.
     case steerUnavailable = "steer_unavailable"
     /// RepoPrompt withdrew the managed `steer` before any provider accepted it. Nothing was delivered.
     case steerNotAccepted = "steer_not_accepted"
@@ -392,11 +388,10 @@ package enum AgentSessionLinkSendFailure: String, Equatable, Error {
             "The overseen session is between states and cannot take a steer this instant. Nothing "
                 + "was delivered. Wait for a change and try again with the same idempotency_key."
         case .targetStopped:
-            "The queued message was withdrawn because the target was stopped and was not delivered."
+            "The target stopped or became unavailable before delivery. Nothing was sent."
         case .steerUnavailable:
             "This session's provider cannot take live steering while it runs. Nothing was "
-                + "delivered. Steer again once it is idle, or queue a message with send and "
-                + "delivery: \"when_sendable\"."
+                + "delivered. Wait until the session is sendable, then steer or send again."
         case .steerNotAccepted:
             "The provider did not accept the steer, and RepoPrompt withdrew it. Nothing was "
                 + "delivered; the same idempotency_key may be retried."

@@ -15,7 +15,7 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
             sessionName: "Review",
             linked: true,
             reason: nil,
-            firstTask: .queued,
+            firstTask: .delivered,
             laneCount: 3,
             duplicate: true,
             workspaceName: "Café \"QA\"",
@@ -24,7 +24,7 @@ final class AgentSessionLaneMCPToolServiceTests: XCTestCase {
         let payload = AgentSessionLaneMCPToolService.render(receipt).objectValue
         XCTAssertEqual(payload?["result"]?.stringValue, "created")
         XCTAssertEqual(payload?["session_id"]?.stringValue, sessionID.uuidString)
-        XCTAssertEqual(payload?["first_task"]?.stringValue, "queued")
+        XCTAssertEqual(payload?["first_task"]?.stringValue, "delivered")
         XCTAssertEqual(payload?["lanes"]?.stringValue, "3/\(AgentSessionLanePolicy.agentSessionLaneMaximumCount)")
         XCTAssertEqual(payload?["duplicate"], .bool(true))
         XCTAssertNil(payload?["link_reason"])

@@ -501,8 +501,7 @@ extension ACPIntegratedAgentModeRunner {
                 text: AgentChatItem.acpBackgroundCompactionNoteText,
                 sequenceIndex: session.nextSequenceIndex
             ))
-            // Enforced, not only advised: overseer sends and compactions, parked `when_sendable`
-            // sends, and automatic wakes all see this session as not idle until the span ends.
+            // Overseer sends, compactions and automatic wakes see a busy session until the hold ends.
             session.beginACPBackgroundCompactionSettle(duration: Self.acpBackgroundCompactionSettleDuration)
             toolTrackingHooks.requestUIRefresh(session, false)
             toolTrackingHooks.scheduleSave(session)

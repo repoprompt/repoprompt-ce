@@ -13,8 +13,8 @@ import RepoPromptSettingsCore
 // every window's live sessions.
 //
 // Owns the exact-endpoint host protocol, per-target Combine observations and their explicit
-// teardown, the pending-send queue, purposeful-attention enqueue, and the operation bodies behind
-// `agent_session_link` (list, poll, wait, read, send, cancel, set_waiting_on, snooze,
+// teardown, purposeful-attention enqueue, and the operation bodies behind
+// `agent_session_link` (list, poll, wait, read, send, set_waiting_on, snooze,
 // request_attention). It resolves endpoints through `AgentSessionLinkEndpointResolver`, authorizes
 // through `DomainAgentSessionLinkAuthority`, and executes target-side work through the owning
 // `AgentModeViewModel` extensions. Invariants: both live endpoint incarnations are revalidated
@@ -292,10 +292,6 @@ protocol AgentSessionLinkEndpointQueryHost: AnyObject {
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkSendLiveness
-
-    /// Checks the exact target's workflow eligibility before changing its pending send.
-    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for candidate: AgentSessionLinkEndpointCandidate) -> Bool
-    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence?
 }
 
 /// Overseer bootstrap, lane-retirement readiness, activation fencing, and exact-endpoint projection publication.
@@ -514,8 +510,6 @@ protocol AgentSessionLinkCommandHost: AnyObject {
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkStopRequest,
         liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain: @escaping @MainActor () -> Bool,
-        withdrawInbound: @escaping @MainActor () -> Bool,
         commitAuthorization: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome
 
@@ -694,15 +688,6 @@ extension AgentSessionLinkEndpointHost {
 
     func agentSessionLinkForgetDeletedSubagent(_: UUID) {}
 
-    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for _: AgentSessionLinkEndpointCandidate) -> Bool {
-        workflow.builtInWorkflow == nil
-    }
-
-    func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-        // A host without a live session cannot admit a queued send; reject before enqueuing.
-        nil
-    }
-
     /// Fail-closed management defaults: a host that does not model interactions or steering exposes
     /// none, answers none, and steers nothing.
     func agentSessionLinkPerformSteer(
@@ -718,8 +703,6 @@ extension AgentSessionLinkEndpointHost {
         to _: AgentSessionLinkEndpointCandidate,
         request _: AgentSessionLinkStopRequest,
         liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-        queueHasCommittedDrain _: @escaping @MainActor () -> Bool,
-        withdrawInbound _: @escaping @MainActor () -> Bool,
         commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
     ) async -> AgentSessionLinkStopTransactionOutcome {
         .blocked(.endpointInvalidated)

@@ -122,9 +122,6 @@ struct AgentSessionLinkMCPToolService {
             try validateAllowedKeys(args, op: op, allowed: Self.sendKeys)
             if AgentWorkflowReference.isPresent(in: args) { try await AgentWorkflowReference.prepareCatalog() }
             return try await executeSend(args: args)
-        case "cancel_pending_send":
-            try validateAllowedKeys(args, op: op, allowed: Self.cancelPendingSendKeys)
-            return try await executeCancelPendingSend(args: args)
         case "compact":
             try validateAllowedKeys(args, op: op, allowed: Self.compactKeys)
             return try await executeCompact(args: args)
@@ -173,7 +170,7 @@ struct AgentSessionLinkMCPToolService {
     /// Single-sourced so the missing-op and unsupported-op errors can never drift apart, or from the
     /// advertised `op` enum they are teaching.
     static let supportedOperationsSentence =
-        "Use list, poll, wait, read, send, cancel_pending_send, compact, set_waiting_on, snooze_auto_wake, "
+        "Use list, poll, wait, read, send, compact, set_waiting_on, snooze_auto_wake, "
             + "request_attention, message_overseer, respond, steer, stop, set_model, create_lane, or retire_lane."
 
     static func parseModelID(_ value: Value?, allowRoleLabels: Bool = false) throws -> String {
@@ -878,7 +875,6 @@ struct AgentSessionLinkMCPToolService {
         await bridge.refreshLaneBoardCensus(for: targets)
 
         var states: [DomainAgentSessionLinkTargetState] = []
-        var pendingSends: [UUID: AgentSessionLinkPendingSendProjection] = [:]
         var snoozes: [UUID: AgentSessionLinkAutoWakeSnoozeProjection] = [:]
         states.reserveCapacity(targets.count)
         for target in targets {
@@ -886,9 +882,6 @@ struct AgentSessionLinkMCPToolService {
                 throw Self.error(for: .denied, targetSessionID: target.lease.target.sessionID)
             }
             states.append(state)
-            // Read through this caller's own lease, so the queue state one observer staged is
-            // structurally unreachable from another observer of the same target.
-            pendingSends[state.sessionID] = bridge.pendingSendProjection(for: target.lease)
             // Observational: the read removes no elapsed record, arms no deadline, and never
             // re-enters the wake pipeline. All-or-nothing like every other multi-target field — a
             // lane whose exact projection cannot be resolved denies the whole call rather than
@@ -919,7 +912,7 @@ struct AgentSessionLinkMCPToolService {
         bridge.activityRecorder?.record(.watch, links: leases.map(\.activityLink), at: startedAt)
         let statusWake = bridge.statusWakeReferences(leases: leases, states: states)
         return AgentSessionLinkResponseRenderer.pollValue(
-            states, isSingle: request.isSingle, pendingSends: pendingSends, snoozes: snoozes,
+            states, isSingle: request.isSingle, snoozes: snoozes,
             inspections: inspections, statusWake: statusWake
         )
     }
@@ -983,12 +976,10 @@ struct AgentSessionLinkMCPToolService {
                 observerInput: observerInput
             )
             if waitResult.interruptedByLocalInput {
-                let pendingSends = await bridge.pendingSendProjections(for: leases)
                 // Keep the survivor proof as the last suspension before rendering.
                 let survivors = await bridge.terminalWaitSurvivingStates(leases: leases)
                 let rendered = AgentSessionLinkResponseRenderer.waitValue(
                     .init(outcome: .cancelled, targets: survivors, interruptedByLocalInput: true),
-                    pendingSends: pendingSends,
                     isSingle: isSingle
                 )
                 let survivingIDs = Set(survivors.map(\.sessionID))
@@ -998,17 +989,15 @@ struct AgentSessionLinkMCPToolService {
             }
             // A terminal outcome is the authority's answer to a lost lease or runtime. Do not
             // replace it with a generic prompt-inspection denial or disclose a prompt from the
-            // invalidated batch. Refresh surviving siblings' cursors and pending-send metadata.
+            // invalidated batch. Refresh surviving siblings' cursors.
             switch waitResult.outcome {
             case .revoked, .linkUnavailable:
-                let pendingSends = await bridge.pendingSendProjections(for: leases)
                 // The survivor proof is the last suspension before rendering terminal rows.
                 let survivingStates = isSingle
                     ? []
                     : await bridge.terminalWaitSurvivingStates(leases: leases)
                 return AgentSessionLinkResponseRenderer.waitValue(
                     DomainAgentSessionLinkWaitResult(outcome: waitResult.outcome, targets: survivingStates),
-                    pendingSends: pendingSends,
                     isSingle: isSingle
                 )
             case .shuttingDown:
@@ -1017,9 +1006,6 @@ struct AgentSessionLinkMCPToolService {
                  .cursorExpired, .invalidRequest:
                 break
             }
-            // Read after the wait resumes, so a queued send that drained while parked reports
-            // its terminal outcome rather than the entry it had on admission.
-            let pendingSends = await bridge.pendingSendProjections(for: leases)
             // A sibling that lost its lease or endpoint while parked is dropped on its own; the
             // healthy siblings keep their fresh rows and cursors. Denial only when none survive.
             guard let observation = await bridge.pendingInteractionsForWaitObservation(leases: leases) else {
@@ -1034,7 +1020,6 @@ struct AgentSessionLinkMCPToolService {
                         outcome: waitResult.outcome,
                         targets: waitResult.targets.filter { surviving.contains($0.sessionID) }
                     ),
-                    pendingSends: pendingSends,
                     isSingle: isSingle,
                     managedTargets: Set(observation.inspections.keys)
                 ),

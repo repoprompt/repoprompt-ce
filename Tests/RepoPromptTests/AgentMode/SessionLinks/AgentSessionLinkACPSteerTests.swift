@@ -223,8 +223,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         let stop = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
             to: fixture.candidate, request: stopRequest,
-            liveness: { Self.liveness }, queueHasCommittedDrain: { false },
-            withdrawInbound: { true }, commitAuthorization: { .committed }
+            liveness: { Self.liveness },
+            commitAuthorization: { .committed }
         )
         guard case let .settled(receipt) = stop else { return XCTFail("Expected Stop receipt") }
         XCTAssertEqual(receipt.result, .stopped)
@@ -654,8 +654,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         let stop = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
             to: fixture.candidate, request: stopRequest,
-            liveness: { Self.liveness }, queueHasCommittedDrain: { false },
-            withdrawInbound: { true }, commitAuthorization: { .committed }
+            liveness: { Self.liveness },
+            commitAuthorization: { .committed }
         )
         guard case let .settled(receipt) = stop else { return XCTFail("Expected Stop receipt") }
         XCTAssertEqual(receipt.result, .stopped)
@@ -872,8 +872,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         let stop = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
             to: fixture.candidate, request: stopRequest,
-            liveness: { Self.liveness }, queueHasCommittedDrain: { false },
-            withdrawInbound: { true }, commitAuthorization: { .committed }
+            liveness: { Self.liveness },
+            commitAuthorization: { .committed }
         )
         guard case let .settled(receipt) = stop else { return XCTFail("Expected Stop receipt") }
         XCTAssertEqual(receipt.result, .stopped)
@@ -947,8 +947,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         let stop = await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformStop(
             to: fixture.candidate, request: stopRequest,
-            liveness: { Self.liveness }, queueHasCommittedDrain: { false },
-            withdrawInbound: { true }, commitAuthorization: { .committed }
+            liveness: { Self.liveness },
+            commitAuthorization: { .committed }
         )
         guard case let .settled(receipt) = stop else { return XCTFail("Expected Stop receipt") }
         XCTAssertEqual(receipt.result, .notRunning)

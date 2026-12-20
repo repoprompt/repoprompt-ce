@@ -122,37 +122,21 @@ extension AgentSessionLinkMCPToolService {
         // before anything is authorized; *existence* is not, so the lookup itself waits until the
         // link is authorized and the ledger has had its say.
         let workflowReference = try AgentWorkflowReference.parse(args: args)
-        let delivery = try Self.parseDelivery(args["delivery"])
-        let replacePending = try Self.parseReplacePending(args["replace_pending"], delivery: delivery)
 
         let target = try await authorize(
             operation: .monitorSend,
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID
         )
-        switch delivery {
-        case .immediate:
-            return try await Self.sendOutcomeValue(
-                bridge.send(
-                    target: target,
-                    message: message,
-                    idempotencyKey: idempotencyKey,
-                    workflowReference: workflowReference
-                ),
-                targetSessionID: targetSessionID
-            )
-        case .whenSendable:
-            return try await Self.queueOutcomeValue(
-                bridge.queueSend(
-                    target: target,
-                    message: message,
-                    idempotencyKey: idempotencyKey,
-                    workflowReference: workflowReference,
-                    replacePending: replacePending
-                ),
-                targetSessionID: targetSessionID
-            )
-        }
+        return try await Self.sendOutcomeValue(
+            bridge.send(
+                target: target,
+                message: message,
+                idempotencyKey: idempotencyKey,
+                workflowReference: workflowReference
+            ),
+            targetSessionID: targetSessionID
+        )
     }
 
     // MARK: - compact
@@ -220,38 +204,7 @@ extension AgentSessionLinkMCPToolService {
         }
     }
 
-    // MARK: - cancel_pending_send
-
-    /// Removes this observer's own queued message for one target, if it is still cancellable.
-    ///
-    /// The key is required and matched exactly, so a cancel issued against an entry that has since
-    /// been replaced reports `pending_send_mismatch` instead of silently discarding the newer one.
-    func executeCancelPendingSend(args: [String: Value]) async throws -> Value {
-        let observerEndpoint = try await resolveCallerEndpointIdentity()
-        guard let rawSessionID = AgentMCPToolHelpers.normalizedString(args["session_id"]),
-              let targetSessionID = UUID(uuidString: rawSessionID)
-        else {
-            throw MCPError.invalidParams(
-                "agent_session_link cancel_pending_send requires a canonical session_id."
-            )
-        }
-        let idempotencyKey = try Self.parseCancelIdempotencyKey(args["idempotency_key"])
-        let target = try await authorize(
-            operation: .monitorSend,
-            observerEndpoint: observerEndpoint,
-            targetSessionID: targetSessionID
-        )
-        return try await Self.queueOutcomeValue(
-            bridge.cancelPendingSend(target: target, idempotencyKey: idempotencyKey),
-            targetSessionID: targetSessionID
-        )
-    }
-
-    /// Shared rendering for every outcome the ordinary send path can produce.
-    ///
-    /// Single-sourced because an immediate send, a `when_sendable` call that drained straight away,
-    /// and a queued admission that replayed a settled key must be indistinguishable to the caller:
-    /// all three are the same delivery reported the same way.
+    /// Shared rendering for every outcome the send path can produce.
     static func sendOutcomeValue(
         _ outcome: AgentSessionLinkRuntimeBridge.SendOutcome,
         targetSessionID: UUID
@@ -283,69 +236,6 @@ extension AgentSessionLinkMCPToolService {
                 )
             }
         }
-    }
-
-    static func queueOutcomeValue(
-        _ outcome: AgentSessionLinkRuntimeBridge.QueueOutcome,
-        targetSessionID: UUID
-    ) throws -> Value {
-        switch outcome {
-        case let .queued(replaced, duplicate):
-            AgentSessionLinkResponseRenderer.queuedValue(
-                targetSessionID: targetSessionID,
-                replaced: replaced,
-                duplicate: duplicate
-            )
-        case let .result(result):
-            AgentSessionLinkResponseRenderer.queueResultValue(
-                result,
-                targetSessionID: targetSessionID
-            )
-        case let .send(sendOutcome):
-            try sendOutcomeValue(sendOutcome, targetSessionID: targetSessionID)
-        }
-    }
-
-    /// When the message is delivered. `immediate` is the historical behaviour and stays the default,
-    /// so an existing caller's `send` is byte-for-byte the call it always was.
-    enum SendDelivery: String, CaseIterable, Equatable {
-        case immediate
-        case whenSendable = "when_sendable"
-    }
-
-    static func parseDelivery(_ value: Value?) throws -> SendDelivery {
-        guard let raw = AgentMCPToolHelpers.normalizedString(value)?.lowercased() else {
-            return .immediate
-        }
-        guard let delivery = SendDelivery(rawValue: raw) else {
-            throw MCPError.invalidParams(
-                "agent_session_link send delivery must be immediate or when_sendable."
-            )
-        }
-        return delivery
-    }
-
-    /// Rejected outright for an immediate send rather than ignored: `replace_pending` names a queue
-    /// slot an immediate call never touches, so accepting it would confirm an intent the call cannot
-    /// carry out.
-    static func parseReplacePending(_ value: Value?, delivery: SendDelivery) throws -> Bool {
-        let replacePending: Bool
-        switch value {
-        case let .bool(flag):
-            replacePending = flag
-        case .none, .some(.null):
-            replacePending = false
-        default:
-            throw MCPError.invalidParams(
-                "agent_session_link send replace_pending must be a Boolean."
-            )
-        }
-        guard !replacePending || delivery == .whenSendable else {
-            throw MCPError.invalidParams(
-                "agent_session_link send replace_pending is only valid with delivery: \"when_sendable\"."
-            )
-        }
-        return replacePending
     }
 
     /// Requires a genuine string. Coercing a number or bool into a message would let a malformed
@@ -408,19 +298,6 @@ extension AgentSessionLinkMCPToolService {
             throw MCPError.invalidParams(
                 "agent_session_link \(op) requires idempotency_key. Use a new key for a new message "
                     + "and reuse a key only to retry the same delivery."
-            )
-        }
-        return try boundedIdempotencyKey(key)
-    }
-
-    /// The key names *which* queued message to cancel, so it is required for the same reason the
-    /// cancel is matched on it: a keyless cancel would remove whatever happened to occupy the slot,
-    /// including a replacement the caller has not seen.
-    static func parseCancelIdempotencyKey(_ value: Value?) throws -> String {
-        guard let key = AgentMCPToolHelpers.normalizedString(value) else {
-            throw MCPError.invalidParams(
-                "agent_session_link cancel_pending_send requires the idempotency_key of the queued "
-                    + "message. Poll the session to see the current pending_send."
             )
         }
         return try boundedIdempotencyKey(key)
@@ -609,12 +486,10 @@ extension AgentSessionLinkMCPToolService {
         "op", "session_id", "cursor", "from", "max_items", "max_output_bytes"
     ]
     static let sendKeys: Set<String> = [
-        "op", "session_id", "message", "idempotency_key", "workflow_id", "workflow_name",
-        "delivery", "replace_pending"
+        "op", "session_id", "message", "idempotency_key", "workflow_id", "workflow_name"
     ]
-    static let cancelPendingSendKeys: Set<String> = ["op", "session_id", "idempotency_key"]
     /// Deliberately no text field: the provider command is fixed by RepoPrompt, so there is nothing
-    /// a caller could phrase, and no `session_ids`, queue, or workflow form either.
+    /// a caller could phrase, and no `session_ids` or workflow form either.
     static let compactKeys: Set<String> = ["op", "session_id", "idempotency_key"]
     static let setWaitingOnKeys: Set<String> = ["op", "summary", "clear"]
     /// `clear` is shared with `set_waiting_on` and `duration_seconds` belongs to nothing else: the two

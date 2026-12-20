@@ -1104,30 +1104,6 @@ package enum DomainAgentSessionLinkSendReservationDisposition: Equatable, Sendab
     case rejected(DomainAgentSessionLinkError)
 }
 
-/// Non-mutating view of what the send ledger already holds for one exact
-/// `(link generation, idempotency key)` pair.
-///
-/// It exists for queued admission, which has to consult the ledger *before* it resolves a workflow:
-/// an already-settled duplicate must replay its stored outcome even when the workflow it originally
-/// named has since been renamed or deleted. `beginSend` cannot answer that question without also
-/// reserving, and a reservation held for a message that will not be delivered until the target next
-/// becomes sendable would occupy the in-flight ceiling for that entire time.
-///
-/// Nothing here is a promise about a *future* call: `unused` only means the ledger held no outcome
-/// at the instant it was read, and admission is still decided by `beginSend` at delivery time.
-package enum DomainAgentSessionLinkSendLedgerProbe: Equatable, Sendable {
-    case unused
-    /// Same key, same digest, already settled with a receipt.
-    case duplicate(DomainAgentSessionLinkSendReceipt)
-    /// Same key, same digest, still settling.
-    case inProgress
-    /// Same key, same digest, settled with an undetermined durable outcome.
-    case indeterminate
-    /// Same key, different digest.
-    case conflict
-    case rejected(DomainAgentSessionLinkError)
-}
-
 package enum DomainAgentSessionLinkSendCommitDisposition: Equatable, Sendable {
     /// The authorization linearization fence was won before manual revocation.
     case committed
