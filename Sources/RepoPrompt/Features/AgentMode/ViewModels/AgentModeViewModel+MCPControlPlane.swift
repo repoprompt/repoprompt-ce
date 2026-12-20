@@ -1420,7 +1420,15 @@ extension AgentModeViewModel {
         }
 
         return try await interactionRuntime.resolveMCPResponse(command: command, interactionID: interactionID, payload: payload) { text in
-            try await mcpDispatchInstruction(sessionID: sessionID, text: text, allowStartingRun: false, workflow: workflow)
+            guard session.autoEffortJudgmentID == nil else {
+                throw MCPError.invalidParams("Auto effort is already choosing effort for this session. Retry after that turn starts.")
+            }
+            let host = runtimeHost
+            let environment = host.workspaceActivation == nil ? managedInputEnvironment() : host.canonicalInputEnvironment(for: session)
+            return try await AgentMCPActiveInput.submit(
+                command: command, text: text, workflow: workflow, expectedInstructionID: interactionID,
+                origin: environment, isTargetCurrent: { !host.route.isClosing && command.isCurrent }
+            )
         }
     }
 }

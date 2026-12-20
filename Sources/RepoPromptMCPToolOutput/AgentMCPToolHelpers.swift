@@ -142,6 +142,17 @@ package struct AgentRunPostActionWaitOptions: Equatable {
     package let timeoutSeconds: TimeInterval?
     package let ignoredTimeoutWarning: String?
 
+    /// Reject malformed controls before consuming the pending interaction, even for a nonblocking reply.
+    package static func response(_ args: [String: Value], defaultWaitSeconds: TimeInterval) throws -> Self {
+        if let wait = args["wait"], AgentMCPToolHelpers.parseBool(wait) == nil {
+            throw MCPError.invalidParams("wait must be a boolean.")
+        }
+        if AgentMCPToolHelpers.parseBool(args["wait"]) == false {
+            _ = try AgentMCPToolHelpers.parseTimeoutSeconds(args["timeout_seconds"])
+        }
+        return try parse(args, defaultWaitSeconds: defaultWaitSeconds, acceptedWithoutWaitingDescription: "the response")
+    }
+
     package static func parse(
         _ args: [String: Value],
         defaultWaitSeconds: TimeInterval,

@@ -13,6 +13,7 @@ extension AgentSessionInteractionRuntime {
         payload: AgentMCPInteractionResponsePayload,
         dispatchInstruction: (String) async throws -> AgentMCPInstructionDispatch
     ) async throws -> AgentMCPInstructionDispatch? {
+        try Task.checkCancellation()
         let session = command.writer.session
         let sessionID = command.identity.sessionID
         guard let scope, command.writer.scope === scope, command.isCurrent,
@@ -21,6 +22,8 @@ extension AgentSessionInteractionRuntime {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
         }
 
+        let registration = session.mcpControlContext?.registration
+        var delivery: AgentMCPInstructionDispatch?
         let kind: AgentRunMCPSnapshot.Interaction.Kind
         if session.pendingApproval(matching: interactionID) != nil {
             kind = .approval
@@ -45,7 +48,7 @@ extension AgentSessionInteractionRuntime {
             guard !text.isEmpty else {
                 throw MCPError.invalidParams("response is required for instruction prompts.")
             }
-            return try await dispatchInstruction(text)
+            delivery = try await dispatchInstruction(text)
         case .question, .mcpElicitation, .userInput, .approval:
             let resolution = try mcpPendingInteractionResolution(
                 for: session,
@@ -54,8 +57,6 @@ extension AgentSessionInteractionRuntime {
                 payload: payload
             )
             try applyPendingInteractionResolution(resolution, command: command)
-            await scope.mcp.publishObservedMCPStateChangeNow(for: session)
-            return nil
         case .hookApproval:
             guard let request = session.pendingCodexHookReview,
                   request.id == interactionID
@@ -141,9 +142,11 @@ extension AgentSessionInteractionRuntime {
             } catch {
                 throw MCPError.invalidParams("The hook approval operation could not be completed. Review the current interaction and retry.")
             }
-            await scope.mcp.publishObservedMCPStateChangeNow(for: session)
-            return nil
         }
+        if command.isCurrent, session.mcpControlContext?.registration == registration {
+            await scope.mcp.publishObservedMCPStateChangeNow(for: session)
+        }
+        return delivery
     }
 
     private typealias MCPCodexHookAction = AgentSessionMCPRuntime.MCPCodexHookAction
@@ -182,6 +185,121 @@ extension AgentSessionInteractionRuntime {
                 )
             }
             return canonical
+        }
+    }
+}
+
+/// Each caller admits the target. All three routes wait for the same physical receipt
+/// before reporting an instruction as delivered or enrolling a new wait.
+@MainActor
+enum AgentMCPActiveInput {
+    static func submit(
+        command: AgentSessionRuntimeStore.Command, text: String, workflow: AgentWorkflowDefinition?,
+        expectedInstructionID: UUID?, origin: AgentSessionLinkExecutionRuntime.ManagedInputEnvironment,
+        isTargetCurrent: @escaping @MainActor () -> Bool,
+        revalidateTarget: @escaping @MainActor () async throws -> Void = {}
+    ) async throws -> AgentMCPInstructionDispatch {
+        try Task.checkCancellation()
+        let writer = command.writer
+        let scope = writer.scope
+        let session = writer.session
+        let sessionID = writer.identity.sessionID
+        let registration = session.mcpControlContext?.registration
+        guard let executor = scope.linkExecution,
+              let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              endpoint.sessionID == sessionID
+        else {
+            throw MCPError.invalidParams("The requested agent run cannot receive active input.")
+        }
+        let currentInteraction = scope.mcp.mcpPendingInteraction(for: session)
+        if let currentInteraction, currentInteraction.kind != .instruction {
+            throw MCPError.invalidParams("The run is waiting on \(currentInteraction.kind.rawValue). Use agent_run.respond instead.")
+        }
+        guard session.pendingApplyEditsReview == nil, session.pendingWorktreeMergeReview == nil else {
+            throw MCPError.invalidParams("Resolve the protected review before submitting task input.")
+        }
+        guard let route = executor.agentSessionLinkManagedSteerRoute(for: session) else {
+            throw MCPError.invalidParams("The requested agent run cannot receive active input.")
+        }
+        if let expectedInstructionID {
+            guard currentInteraction?.id == expectedInstructionID, route == .waitingInstruction else {
+                throw MCPError.invalidParams("The pending instruction prompt no longer matches interaction_id.")
+            }
+        }
+        let sink = AgentSessionLinkManagedSteerSink()
+        func inputIsCurrent() -> Bool {
+            if route == .waitingInstruction, sink.outcome != nil { return false }
+            guard origin.resourcesAreCurrent(),
+                  isTargetCurrent(), command.isCurrent,
+                  expectedInstructionID == nil || session.mcpControlContext?.registration == registration,
+                  session.pendingApplyEditsReview == nil,
+                  session.pendingWorktreeMergeReview == nil
+            else { return false }
+            let pending = scope.mcp.mcpPendingInteraction(for: session)
+            if let expectedInstructionID {
+                return pending?.kind == .instruction
+                    && pending?.id == expectedInstructionID
+                    && executor.agentSessionLinkManagedSteerRoute(for: session) == .waitingInstruction
+            }
+            return pending == nil || pending?.kind == .instruction
+        }
+        let environment = AgentSessionLinkExecutionRuntime.ManagedInputEnvironment(
+            workspaceID: origin.workspaceID,
+            resourcesAreCurrent: inputIsCurrent,
+            settings: origin.settings,
+            tools: origin.tools,
+            externalInputFence: origin.externalInputFence,
+            validateResources: { validatedCommand in
+                guard await origin.validateResources(validatedCommand),
+                      await (try? revalidateTarget()) != nil
+                else { return false }
+                return inputIsCurrent()
+            },
+            captureProviderLaunchInput: origin.captureProviderLaunchInput
+        )
+        let turn = AgentNoncomposerTurn(endpoint: endpoint, providerText: text, sink: sink)
+        guard executor.submitNoncomposerSteer(
+            tabID: session.tabID,
+            session: session,
+            displayText: text,
+            turn: turn,
+            route: route,
+            workflow: workflow,
+            environment: environment,
+            originatingCommand: command
+        ) else {
+            throw MCPError.invalidParams("The requested agent run changed before input could be submitted.")
+        }
+        let result = await awaitDelivery(sink, route: route)
+        switch result {
+        case let .delivered(state):
+            switch state {
+            case .deliveredToWaitingInstruction: return .deliveredIntoWaitingContinuation
+            case .queuedFollowUp: return .queuedFollowUp
+            case .queuedInterrupt: return route == .claudeInterrupt ? .queuedClaudeInterrupt : .queuedACPInterrupt
+            default: return .dispatchedCodexTurn
+            }
+        case let .notAccepted(message), let .unconfirmed(message):
+            throw MCPError.invalidParams(message)
+        }
+    }
+
+    /// Serialize withdrawal with the continuation's final liveness check and physical receipt.
+    /// Provider turns already in flight retain their usual unconfirmed outcome on timeout.
+    private static func awaitDelivery(
+        _ sink: AgentSessionLinkManagedSteerSink, route: AgentSessionLinkManagedSteerRoute
+    ) async -> AgentSessionLinkManagedSteerOutcome {
+        let limit = AgentSessionLinkExecutionRuntime.agentSessionLinkManagedSteerOutcomeTimeoutSeconds
+        guard route == .waitingInstruction else { return await sink.awaitOutcome(timeoutSeconds: limit) }
+        let expiry = Task { @MainActor in
+            try await Task.sleep(for: .seconds(limit))
+            sink.resolve(.notAccepted(message: "The instruction timed out before delivery."))
+        }
+        defer { expiry.cancel() }
+        return await withTaskCancellationHandler {
+            await sink.awaitOutcome(timeoutSeconds: nil)
+        } onCancel: {
+            Task { @MainActor in sink.resolve(.notAccepted(message: "The instruction was cancelled before delivery.")) }
         }
     }
 }

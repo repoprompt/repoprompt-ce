@@ -1795,10 +1795,13 @@ actor InteractiveMCPClientSession {
                 false
             }
             guard shouldWait else { return nil }
+            if operation == "respond", arguments["timeout_seconds"].flatMap(parsedNonNegativeFiniteSeconds) == 0 {
+                return nil
+            }
             return AgentLifecycleWaitIntent(
                 timeoutKey: "timeout_seconds",
                 blocksWhenTimeoutOmitted: true,
-                performsSetupBeforeWait: operation == "steer"
+                performsSetupBeforeWait: true
             )
         default:
             return nil

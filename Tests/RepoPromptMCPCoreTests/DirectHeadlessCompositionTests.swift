@@ -210,7 +210,20 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             toolName: "agent_run",
             arguments: ["op": .string("respond"), "wait": .bool(true), "timeout_seconds": .int(600)]
         )
-        XCTAssertEqual(explicitWait, 600 + MCPTimeoutPolicy.cliSemanticWaitResponseMarginSeconds)
+        XCTAssertEqual(
+            explicitWait,
+            600 + MCPTimeoutPolicy.agentLifecycleSetupAllowanceSeconds + MCPTimeoutPolicy.cliSemanticWaitResponseMarginSeconds
+        )
+        let inferredWait = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "timeout_seconds": .int(600)]
+        )
+        XCTAssertEqual(inferredWait, explicitWait)
+        let immediate = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(true), "timeout_seconds": .int(0)]
+        )
+        XCTAssertEqual(immediate, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
 
         let ignoredTimeout = await session.test_resolvedToolCallTimeout(
             toolName: "agent_run",

@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -188,6 +189,60 @@ final class CodexHookReviewRuntimeTests: XCTestCase {
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: workspaceID))
         XCTAssertEqual(command.rejection, .staleWriter)
         XCTAssertThrowsError(try command.requireCurrent())
+    }
+
+    @MainActor
+    func testAgentRunWaitControlsAreSeparateFromHookConsent() async throws {
+        for strict in [false, true] {
+            let fixture = try Fixture(strict: strict)
+            let session = fixture.session
+            let id = fixture.command.identity.sessionID
+            let registration = await AgentRunSessionStore.register(sessionID: id)
+            addTeardownBlock { await AgentRunSessionStore.cleanup(registration: registration) }
+            session.mcpControlContext = AgentMCPControlContext(
+                sessionID: id, activationID: UUID(), writerIdentity: fixture.command.identity, registration: registration,
+                currentEpoch: nil, preparedEpoch: nil, originatingConnectionID: nil,
+                interactionTransport: .mcp(sessionID: id, originatingConnectionID: nil),
+                suppressUserNotifications: true, forceAutoEditEnabled: false,
+                autoEditEnabledBeforeOverride: session.autoEditEnabled, taskLabelKind: .explore, autoEditOverride: nil
+            )
+            let gate = Task { try await fixture.start() }
+            defer {
+                gate.cancel()
+                session.mcpControlContext = nil
+                fixture.cleanup()
+            }
+            try await AsyncTestWait.waitUntil("hook review installed") {
+                session.pendingCodexHookReview?.phase == .reviewRequired && session.codexHookReviewContinuation != nil
+            }
+            let request = try XCTUnwrap(session.pendingCodexHookReview)
+            var args: [String: MCP.Value] = [
+                "op": .string("respond"), "session_id": .string(id.uuidString), "interaction_id": .string(request.id.uuidString),
+                "response": .string(strict ? "trust_all" : "continue_without_hooks")
+            ]
+            if strict { args["timeout_seconds"] = .int(0) } else { args["wait"] = .bool(false) }
+            func respond(_ input: [String: MCP.Value]) async throws {
+                let (payload, _) = try AgentRunMCPToolService.parseRunResponse(input)
+                _ = try await fixture.runtime.resolveMCPResponse(
+                    command: fixture.command, interactionID: request.id, payload: payload
+                ) { _ in throw MCPError.internalError("Unexpected instruction dispatch") }
+            }
+            do {
+                try await respond(args.merging(["unexpected": .bool(true)]) { _, rhs in rhs })
+                XCTFail("Only validated wait controls should bypass strict hook argument validation")
+            } catch let error as MCPError {
+                XCTAssertEqual(error.code, -32602)
+            }
+            XCTAssertEqual(fixture.trustCalls, 0)
+            XCTAssertEqual(session.pendingCodexHookReview?.id, request.id)
+            try await respond(args)
+            let completed = try await gate.value
+            let token = try XCTUnwrap(completed)
+            session.finishCodexHookGateOwnerDispatch(token: token, succeeded: true)
+            XCTAssertNil(session.pendingCodexHookReview)
+            XCTAssertEqual(fixture.trustCalls, strict ? 1 : 0)
+            XCTAssertEqual(session.codexHookGateAudit?.status, strict ? .approvedAll : .continuedWithoutHooks)
+        }
     }
 
     @MainActor

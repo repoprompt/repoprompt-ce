@@ -106,38 +106,43 @@ final class MCPToolOutputContractTests: XCTestCase {
         XCTAssertEqual(markdown, "# Oracle Review\n\nLooks solid")
     }
 
-    func testPostActionWaitOptionsParsingForSteerAndRespond() throws {
-        let defaultNoWait = try AgentRunPostActionWaitOptions.parse(
+    func testRespondRejectsMalformedWaitControlsBeforeDispatch() {
+        XCTAssertThrowsError(try AgentRunPostActionWaitOptions.response(
+            ["wait": .bool(false), "timeout_seconds": .int(-1)], defaultWaitSeconds: 120
+        ))
+        XCTAssertThrowsError(try AgentRunPostActionWaitOptions.response(
+            ["wait": .string("later")], defaultWaitSeconds: 120
+        ))
+    }
+
+    func testPostActionWaitOptionsParsingForRespond() throws {
+        let defaultNoWait = try AgentRunPostActionWaitOptions.response(
             [:],
-            defaultWaitSeconds: 120,
-            acceptedWithoutWaitingDescription: "the response"
+            defaultWaitSeconds: 120
         )
         XCTAssertFalse(defaultNoWait.shouldWait)
         XCTAssertNil(defaultNoWait.timeoutSeconds)
         XCTAssertNil(defaultNoWait.ignoredTimeoutWarning)
 
-        let implicitWait = try AgentRunPostActionWaitOptions.parse(
+        let implicitWait = try AgentRunPostActionWaitOptions.response(
             ["timeout_seconds": .int(45)],
-            defaultWaitSeconds: 120,
-            acceptedWithoutWaitingDescription: "the response"
+            defaultWaitSeconds: 120
         )
         XCTAssertTrue(implicitWait.shouldWait)
         XCTAssertEqual(implicitWait.timeoutSeconds, 45)
         XCTAssertNil(implicitWait.ignoredTimeoutWarning)
 
-        let explicitWaitDefaultTimeout = try AgentRunPostActionWaitOptions.parse(
+        let explicitWaitDefaultTimeout = try AgentRunPostActionWaitOptions.response(
             ["wait": .bool(true)],
-            defaultWaitSeconds: 300,
-            acceptedWithoutWaitingDescription: "the response"
+            defaultWaitSeconds: 300
         )
         XCTAssertTrue(explicitWaitDefaultTimeout.shouldWait)
         XCTAssertEqual(explicitWaitDefaultTimeout.timeoutSeconds, 300)
         XCTAssertNil(explicitWaitDefaultTimeout.ignoredTimeoutWarning)
 
-        let waitFalseWithTimeout = try AgentRunPostActionWaitOptions.parse(
+        let waitFalseWithTimeout = try AgentRunPostActionWaitOptions.response(
             ["wait": .bool(false), "timeout_seconds": .int(30)],
-            defaultWaitSeconds: 120,
-            acceptedWithoutWaitingDescription: "the response"
+            defaultWaitSeconds: 120
         )
         XCTAssertFalse(waitFalseWithTimeout.shouldWait)
         XCTAssertNil(waitFalseWithTimeout.timeoutSeconds)
@@ -146,10 +151,9 @@ final class MCPToolOutputContractTests: XCTestCase {
             "Ignoring timeout_seconds because wait=false; the response was accepted without waiting."
         )
 
-        XCTAssertThrowsError(try AgentRunPostActionWaitOptions.parse(
+        XCTAssertThrowsError(try AgentRunPostActionWaitOptions.response(
             ["wait": .bool(true), "timeout_seconds": .int(-1)],
-            defaultWaitSeconds: 120,
-            acceptedWithoutWaitingDescription: "the response"
+            defaultWaitSeconds: 120
         ))
     }
 }

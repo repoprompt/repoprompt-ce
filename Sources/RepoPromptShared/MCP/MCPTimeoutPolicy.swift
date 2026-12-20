@@ -194,10 +194,10 @@ public enum MCPTimeoutPolicy {
     )
 
     /// Factory default for otherwise-quiet RP-managed subagent lifecycle waits
-    /// (start post-launch, wait, steer-and-wait). Not a startup, execution, or notification interval.
+    /// (start post-launch, wait, steer-and-wait, respond-and-wait). Not a startup, execution, or notification interval.
     public static let agentLifecycleDefaultWaitSeconds: TimeInterval = 120
 
-    /// Session setup (worktree binding, provider startup, steer reactivation) runs before a
+    /// Session setup (worktree binding, provider startup, steer reactivation, instruction delivery) runs before a
     /// lifecycle wait begins, and the server starts the caller's full wait only afterwards.
     /// Client deadlines add this allowance so setup cannot consume the requested wait.
     public static let agentLifecycleSetupAllowanceSeconds: TimeInterval = 180
