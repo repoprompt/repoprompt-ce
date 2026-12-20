@@ -390,20 +390,21 @@ extension CodexAgentModeCoordinator {
         scope: CodexNativeSessionController.ItemScope?,
         session: AgentTabSession
     ) {
+        let previousID = scope.flatMap { session.codexAssistantRowIDByScope[$0] }
+        let rowID: UUID
         if let targetIndex = assistantRowIndex(scope: scope, session: session) {
+            rowID = session.items[targetIndex].id
             session.flushCodexAssistantText(delta, at: targetIndex)
-            if let scope {
-                session.codexAssistantRowIDByScope[scope] = session.items[targetIndex].id
-            }
         } else {
             guard AgentDisplayableText.hasDisplayableBody(delta) else { return }
             var assistantItem = AgentChatItem.assistant(delta, sequenceIndex: session.nextSequenceIndex)
             assistantItem.isStreaming = true
+            rowID = assistantItem.id
             session.appendItem(assistantItem)
-            if let scope {
-                session.codexAssistantRowIDByScope[scope] = assistantItem.id
-            }
         }
+        // A synchronous transcript refresh can trim the prefix or reassign this scope.
+        guard let scope, session.codexAssistantRowIDByScope[scope] == previousID else { return }
+        session.codexAssistantRowIDByScope[scope] = session.liveItemIDs.contains(rowID) ? rowID : nil
     }
 
     private func reconcileAssistantCompletion(

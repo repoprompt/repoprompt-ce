@@ -9,11 +9,9 @@ final class CodexAssistantNormalizationTests: XCTestCase {
 
     func testOriginalAndOneShotMatchExpectedBytes() {
         for (text, delta, expected) in Fixtures.examples {
-            let original = Original.normalizedAssistantDeltaForAppend(existingText: text, delta: delta)
-            let actual = CodexProviderHelpers.normalizedAssistantDeltaForAppend(existingText: text, delta: delta)
-            XCTAssertEqual(Array(original.utf8), Array(expected.utf8), "\(text) + \(delta)")
-            XCTAssertEqual(Array(actual.utf8), Array(expected.utf8), "\(text) + \(delta)")
-            checkBurst(row: text, deltas: [delta])
+            let result = checkBurst(row: text, deltas: [delta])
+            XCTAssertEqual(Array(result.pending.utf8), Array(expected.utf8), "\(text) + \(delta)")
+            XCTAssertEqual(Array(result.flushed.utf8), Array(expected.utf8), "\(text) + \(delta)")
         }
     }
 

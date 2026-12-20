@@ -328,12 +328,6 @@ package enum CodexProviderHelpers {
         case .externalOverrideTooOld: "override-version-too-old"
         }
     }
-
-    package static func normalizedAssistantDeltaForAppend(existingText: String, delta: String) -> String {
-        var state = CodexAssistantNormalizationState()
-        state.append(existingText)
-        return state.normalizedDelta(delta, row: existingText)
-    }
 }
 
 /// Code parity through the last complete Character. Only the final grapheme can grow on append.

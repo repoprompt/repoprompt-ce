@@ -62,6 +62,49 @@ import XCTest
             XCTAssertEqual(session.items.map(\.text), ["```done.Next end.After", "done.\nNext"])
         }
 
+        func testScopedFlushKeepsRowIdentityWhenAnObserverTrimsThePrefix() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let scope = CodexItemScope(turnID: "turn", itemID: "answer")
+            session.appendItem(.assistant("old"))
+            coordinator.test_enqueueAssistantDelta("Answer.", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            let rowID = session.items.last?.id
+            XCTAssertEqual(session.items.count, 2)
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items.removeFirst()
+            }
+            coordinator.test_enqueueAssistantDelta("Next sentence", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.items.map(\.text), ["Answer.\nNext sentence"])
+            XCTAssertEqual(session.codexAssistantRowIDByScope[scope], rowID)
+        }
+
+        func testScopedFlushRespectsReplacementAndRemovalDuringNotification() {
+            let coordinator = makeCoordinator()
+            let session = AgentTabSession(tabID: UUID())
+            let scope = CodexItemScope(turnID: "turn", itemID: "answer")
+            let replacement = AgentChatItem.assistant("new", isStreaming: true)
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items = [replacement]
+                session.codexAssistantRowIDByScope[scope] = replacement.id
+            }
+            coordinator.test_enqueueAssistantDelta("old", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertEqual(session.codexAssistantRowIDByScope[scope], replacement.id)
+
+            session.onSourceItemsChanged = { session, _ in
+                session.onSourceItemsChanged = nil
+                session.items = []
+            }
+            coordinator.test_enqueueAssistantDelta(" text", scope: scope, session: session)
+            coordinator.test_flushPendingAssistantDelta(session)
+            XCTAssertTrue(session.items.isEmpty)
+            XCTAssertNil(session.codexAssistantRowIDByScope[scope])
+        }
+
         func testLinearCodeScanAcrossEnqueueAndFlush() {
             let coordinator = makeCoordinator()
             let ordinary = String(repeating: "word ", count: 12) + "word"
