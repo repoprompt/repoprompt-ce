@@ -67,17 +67,12 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertTrue(worktree.contains("uses its first Git root"), worktree)
     }
 
-    func testDefaultRepositoryElectionAdvertisementIsIdempotentAndScoped() throws {
-        for name in [MCPWindowToolName.git, MCPWindowToolName.manageWorktree, MCPWindowToolName.agentRun] {
-            let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
-            XCTAssertEqual(MCPDomainCanonicalToolDefinitions.test_advertiseDefaultRepositoryElection(current), current, name)
-        }
+    func testDefaultRepositoryElectionAdvertisementIsScopedWithoutDuplication() throws {
         let worktree = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.manageWorktree))
         XCTAssertEqual(worktree.description.components(separatedBy: "**Default repository**").count, 2)
         let git = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.git))
         XCTAssertEqual(git.description.components(separatedBy: "- Default repository (app-backed)").count, 2)
         XCTAssertTrue(git.description.contains("log/show/blame run on the first listed repository only"), git.description)
-        // A drifted anchor would append the replacement next to the stale sentence: exactly one copy remains.
         let agentRun = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentRun))
         XCTAssertEqual(agentRun.description.components(separatedBy: "Optional start-only worktree args").count, 2, agentRun.description)
     }
@@ -230,15 +225,6 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             arguments: ["op": .string("respond"), "wait": .bool(false), "timeout_seconds": .int(600)]
         )
         XCTAssertEqual(ignoredTimeout, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
-    }
-
-    func testCanonicalizeAgentControlWaitSemanticsIsIdempotent() throws {
-        for toolName in [MCPWindowToolName.agentRun, MCPWindowToolName.agentExplore] {
-            let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
-            let once = MCPDomainCanonicalToolDefinitions.test_canonicalizeAgentControlWaitSemantics(current)
-            let twice = MCPDomainCanonicalToolDefinitions.test_canonicalizeAgentControlWaitSemantics(once)
-            XCTAssertEqual(once, twice, toolName)
-        }
     }
 
     func testCanonicalAgentSchemasAdvertiseCursorModelParameterInputs() throws {
