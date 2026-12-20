@@ -1232,12 +1232,12 @@ extension AgentModeViewModel {
         let requestedUnpinnedCount = max(0, visibleSessionCount ?? sessionSidebarVisibleSessionCount)
         // Pins and their required visible ancestors are exempt from the ordinary-row page cap.
         #if DEBUG
-            let requestedVisibleCount = Self.sidebarPageRows(
+            let requestedVisibleCount = AgentSidebarSessionPaging.pageRows(
                 containingUnpinned: requestedUnpinnedCount, in: filteredSessions
             ).count
         #endif
         let activeIndex = currentTabID.flatMap { tabID in filteredSessions.firstIndex { $0.tabID == tabID } }
-        let result = Self.sidebarPageRows(
+        let result = AgentSidebarSessionPaging.pageRows(
             containingUnpinned: requestedUnpinnedCount, in: filteredSessions, throughIndex: activeIndex
         ).count
         #if DEBUG
@@ -1255,40 +1255,6 @@ extension AgentModeViewModel {
             )
         #endif
         return result
-    }
-
-    /// Page ordinary rows independently from pins and their required visible ancestors. A prefix
-    /// cannot do this: ordinary siblings can exhaust it before the next pin-bearing thread.
-    /// Flattened depths already account for missing parents and cycles promoted to roots.
-    private static func sidebarPageRows(
-        containingUnpinned unpinnedLimit: Int,
-        in rows: [SidebarSession],
-        throughIndex: Int? = nil
-    ) -> [SidebarSession] {
-        var parentIndexByIndex = [Int?](repeating: nil, count: rows.count)
-        var stack: [Int] = []
-        for index in rows.indices {
-            while let parent = stack.last, rows[parent].depth >= rows[index].depth {
-                stack.removeLast()
-            }
-            parentIndexByIndex[index] = stack.last
-            stack.append(index)
-        }
-        var pinBearing = rows.map(\.isPinned)
-        for index in rows.indices.reversed() where pinBearing[index] {
-            if let parent = parentIndexByIndex[index] {
-                pinBearing[parent] = true
-            }
-        }
-
-        var unpinnedSeen = 0
-        return rows.indices.compactMap { index in
-            if !pinBearing[index] {
-                guard unpinnedSeen < unpinnedLimit || index <= (throughIndex ?? -1) else { return nil }
-                unpinnedSeen += 1
-            }
-            return rows[index]
-        }
     }
 
     func effectiveSidebarVisibleSessionCount(
@@ -1317,7 +1283,7 @@ extension AgentModeViewModel {
         // The Overseers tab is small and grouped; paging would split children from their overseer.
         guard ui.sessionSidebar.snapshot.sidebarTab != .overseers else { return filteredSessions }
         let activeIndex = currentTabID.flatMap { tabID in filteredSessions.firstIndex { $0.tabID == tabID } }
-        return Self.sidebarPageRows(
+        return AgentSidebarSessionPaging.pageRows(
             containingUnpinned: max(0, visibleSessionCount ?? sessionSidebarVisibleSessionCount),
             in: filteredSessions, throughIndex: activeIndex
         )
