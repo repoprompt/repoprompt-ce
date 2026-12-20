@@ -1167,8 +1167,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var cancellables = Set<AnyCancellable>()
-    // Derived UI availability; execution authority stays in the registry and live binding.
-    var oracleBackgroundLiveEpochs: [OracleBackgroundInvocationRegistry.Owner: UUID] = [:]
     var oracleBackgroundRegistry: OracleBackgroundInvocationRegistry {
         OracleBackgroundInvocationRegistry.shared
     }

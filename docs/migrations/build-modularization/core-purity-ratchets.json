@@ -21,8 +21,8 @@
       "main_actor": 2
     },
     "RepoPromptAgentRuntime": {
-      "import_combine": 6,
-      "main_actor": 250,
+      "import_combine": 5,
+      "main_actor": 220,
       "userdefaults_standard": 3
     },
     "RepoPromptClaudeProvider": {
@@ -149,13 +149,6 @@
     },
     "Sources/RepoPromptAgentRuntime/History/HistoryMCPToolService+GroupingAndRendering.swift": {
       "userdefaults_standard": 1
-    },
-    "Sources/RepoPromptAgentRuntime/Oracle/OracleBackgroundAwareness.swift": {
-      "main_actor": 1
-    },
-    "Sources/RepoPromptAgentRuntime/Oracle/OracleBackgroundInvocationRegistry.swift": {
-      "import_combine": 1,
-      "main_actor": 29
     },
     "Sources/RepoPromptAgentRuntime/Primitives/ListenerRegistry.swift": {
       "main_actor": 5
