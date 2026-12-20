@@ -54,7 +54,7 @@ extension AgentSessionInteractionRuntime {
                 payload: payload
             )
             try applyPendingInteractionResolution(resolution, command: command)
-            scope.mcp.handleObservedMCPStateChange(for: session)
+            await scope.mcp.publishObservedMCPStateChangeNow(for: session)
             return nil
         case .hookApproval:
             guard let request = session.pendingCodexHookReview,
@@ -135,16 +135,13 @@ extension AgentSessionInteractionRuntime {
                 decision = .retryDiscovery
             }
             do {
-                try await submitCodexHookReviewDecision(
-                    command: command,
-                    requestID: request.id,
-                    decision: decision
-                )
+                try await submitCodexHookReviewDecision(command: command, requestID: request.id, decision: decision)
             } catch let error as AgentCodexHookReviewResolutionError {
                 throw MCPError.invalidParams(error.localizedDescription)
             } catch {
                 throw MCPError.invalidParams("The hook approval operation could not be completed. Review the current interaction and retry.")
             }
+            await scope.mcp.publishObservedMCPStateChangeNow(for: session)
             return nil
         }
     }

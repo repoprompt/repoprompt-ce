@@ -1229,38 +1229,34 @@ final class AgentSessionMCPRuntime {
             )
     }
 
-    func handleObservedMCPStateChange(
-        for session: AgentTabSession,
-        store: DomainAgentRunSessionStore = AgentRunSessionStore.shared
-    ) {
-        guard !session.terminalCommitInProgress else { return }
+    private struct ObservedMCPStatePublication {
+        let scope: AgentSessionRuntimeStore.Scope
+        let binding: AgentSessionRestorationBindingToken?
+        let snapshot: AgentRunMCPSnapshot
+        let context: AgentMCPControlContext
+        let cursor: AgentRunSessionStore.WaitCursor
+    }
+
+    private func prepareObservedMCPStatePublication(
+        for session: AgentTabSession
+    ) -> ObservedMCPStatePublication? {
+        guard !session.terminalCommitInProgress else { return nil }
         // Terminal waiter publication is owned exclusively by AgentRunTerminalCommitBarrier.
         // Legacy/special-purpose state changes without a canonical revision must not race it.
         if session.runState.isTerminalForCommit {
-            return
+            return nil
         }
         guard let snapshot = mcpSnapshot(for: session),
               let context = session.mcpControlContext
         else {
-            return
+            return nil
         }
-        guard let scope, scope.sessions[session.tabID] === session else { return }
+        guard let scope, scope.sessions[session.tabID] === session else { return nil }
         let binding = session.currentRestorationBindingToken
-
         let cursor = AgentRunSessionStore.WaitCursor(
             registration: context.registration,
             epoch: context.currentEpoch
         )
-        Task { [self, scope, session] in
-            guard matchesObservedControl(
-                session: session, scope: scope, binding: binding, sessionID: snapshot.sessionID, context: context
-            )
-            else {
-                return
-            }
-            await store.noteSnapshot(snapshot, cursor: cursor)
-        }
-
         if snapshot.status.isTerminal {
             if session.mcpControlCleanupTask == nil {
                 session.mcpControlCleanupTask = Task {}
@@ -1269,6 +1265,52 @@ final class AgentSessionMCPRuntime {
             session.mcpControlCleanupTask?.cancel()
             session.mcpControlCleanupTask = nil
         }
+        return ObservedMCPStatePublication(
+            scope: scope,
+            binding: binding,
+            snapshot: snapshot,
+            context: context,
+            cursor: cursor
+        )
+    }
+
+    func handleObservedMCPStateChange(
+        for session: AgentTabSession,
+        store: DomainAgentRunSessionStore = AgentRunSessionStore.shared
+    ) {
+        guard let publication = prepareObservedMCPStatePublication(for: session) else { return }
+        Task { [self, session] in
+            guard matchesObservedControl(
+                session: session,
+                scope: publication.scope,
+                binding: publication.binding,
+                sessionID: publication.snapshot.sessionID,
+                context: publication.context
+            ) else {
+                return
+            }
+            await store.noteSnapshot(publication.snapshot, cursor: publication.cursor)
+        }
+    }
+
+    /// Publishes the current observed snapshot before returning so callers entering
+    /// `waitUntilInteresting` immediately after answering an interaction never wake on
+    /// the stale just-answered `waiting_for_input` snapshot.
+    func publishObservedMCPStateChangeNow(
+        for session: AgentTabSession,
+        store: DomainAgentRunSessionStore = AgentRunSessionStore.shared
+    ) async {
+        guard let publication = prepareObservedMCPStatePublication(for: session) else { return }
+        guard matchesObservedControl(
+            session: session,
+            scope: publication.scope,
+            binding: publication.binding,
+            sessionID: publication.snapshot.sessionID,
+            context: publication.context
+        ) else {
+            return
+        }
+        await store.noteSnapshot(publication.snapshot, cursor: publication.cursor)
     }
 
     func makeTerminalPublicationEnvelope(

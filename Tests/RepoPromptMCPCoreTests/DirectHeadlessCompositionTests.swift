@@ -177,6 +177,46 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let runProperties = try XCTUnwrap(runSchema["properties"]?.objectValue)
         let steerTimeoutDescription = try XCTUnwrap(runProperties["timeout_seconds"]?.objectValue?["description"]?.stringValue)
         XCTAssertEqual(steerTimeoutDescription, MCPTimeoutPolicy.agentControlSteerTimeoutPropertyDescription)
+        let waitDescription = try XCTUnwrap(runProperties["wait"]?.objectValue?["description"]?.stringValue)
+        XCTAssertTrue(waitDescription.contains("[steer, respond]"))
+        let sessionIDsDescription = try XCTUnwrap(runProperties["session_ids"]?.objectValue?["description"]?.stringValue)
+        XCTAssertTrue(sessionIDsDescription.contains("current snapshots for all requested sessions"))
+        XCTAssertTrue(runDefinition.description.contains("Pass `wait: true` (or `timeout_seconds`) to block until the run finishes or requests further input."))
+        let schemaDescription = try XCTUnwrap(runSchema["description"]?.stringValue)
+        XCTAssertTrue(schemaDescription.contains("**respond**:"))
+        XCTAssertTrue(schemaDescription.contains("meta?, wait?, timeout_seconds?"))
+    }
+
+    func testCLIInteractiveTimeoutExtendsForAgentRunRespondWithWait() async {
+        let session = InteractiveMCPClientSession(sessionToken: "test", clientName: "respond-wait-timeout")
+        let defaultTimeout = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond")]
+        )
+        XCTAssertEqual(defaultTimeout, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
+        let implicitNone = await session.test_implicitBlockingLifecycleIntent(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond")]
+        )
+        XCTAssertNil(implicitNone)
+
+        let implicitWait = await session.test_implicitBlockingLifecycleIntent(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(true)]
+        )
+        XCTAssertEqual(implicitWait, "timeout_seconds")
+
+        let explicitWait = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(true), "timeout_seconds": .int(600)]
+        )
+        XCTAssertEqual(explicitWait, 600 + MCPTimeoutPolicy.cliSemanticWaitResponseMarginSeconds)
+
+        let ignoredTimeout = await session.test_resolvedToolCallTimeout(
+            toolName: "agent_run",
+            arguments: ["op": .string("respond"), "wait": .bool(false), "timeout_seconds": .int(600)]
+        )
+        XCTAssertEqual(ignoredTimeout, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
     }
 
     func testCanonicalizeAgentControlWaitSemanticsIsIdempotent() throws {

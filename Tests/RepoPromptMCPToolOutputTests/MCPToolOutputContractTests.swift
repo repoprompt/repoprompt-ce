@@ -105,4 +105,51 @@ final class MCPToolOutputContractTests: XCTestCase {
         ))
         XCTAssertEqual(markdown, "# Oracle Review\n\nLooks solid")
     }
+
+    func testPostActionWaitOptionsParsingForSteerAndRespond() throws {
+        let defaultNoWait = try AgentRunPostActionWaitOptions.parse(
+            [:],
+            defaultWaitSeconds: 120,
+            acceptedWithoutWaitingDescription: "the response"
+        )
+        XCTAssertFalse(defaultNoWait.shouldWait)
+        XCTAssertNil(defaultNoWait.timeoutSeconds)
+        XCTAssertNil(defaultNoWait.ignoredTimeoutWarning)
+
+        let implicitWait = try AgentRunPostActionWaitOptions.parse(
+            ["timeout_seconds": .int(45)],
+            defaultWaitSeconds: 120,
+            acceptedWithoutWaitingDescription: "the response"
+        )
+        XCTAssertTrue(implicitWait.shouldWait)
+        XCTAssertEqual(implicitWait.timeoutSeconds, 45)
+        XCTAssertNil(implicitWait.ignoredTimeoutWarning)
+
+        let explicitWaitDefaultTimeout = try AgentRunPostActionWaitOptions.parse(
+            ["wait": .bool(true)],
+            defaultWaitSeconds: 300,
+            acceptedWithoutWaitingDescription: "the response"
+        )
+        XCTAssertTrue(explicitWaitDefaultTimeout.shouldWait)
+        XCTAssertEqual(explicitWaitDefaultTimeout.timeoutSeconds, 300)
+        XCTAssertNil(explicitWaitDefaultTimeout.ignoredTimeoutWarning)
+
+        let waitFalseWithTimeout = try AgentRunPostActionWaitOptions.parse(
+            ["wait": .bool(false), "timeout_seconds": .int(30)],
+            defaultWaitSeconds: 120,
+            acceptedWithoutWaitingDescription: "the response"
+        )
+        XCTAssertFalse(waitFalseWithTimeout.shouldWait)
+        XCTAssertNil(waitFalseWithTimeout.timeoutSeconds)
+        XCTAssertEqual(
+            waitFalseWithTimeout.ignoredTimeoutWarning,
+            "Ignoring timeout_seconds because wait=false; the response was accepted without waiting."
+        )
+
+        XCTAssertThrowsError(try AgentRunPostActionWaitOptions.parse(
+            ["wait": .bool(true), "timeout_seconds": .int(-1)],
+            defaultWaitSeconds: 120,
+            acceptedWithoutWaitingDescription: "the response"
+        ))
+    }
 }

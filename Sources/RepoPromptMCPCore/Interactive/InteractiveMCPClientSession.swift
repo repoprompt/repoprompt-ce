@@ -1785,7 +1785,7 @@ actor InteractiveMCPClientSession {
                 blocksWhenTimeoutOmitted: waitsAfterLaunch,
                 performsSetupBeforeWait: waitsAfterLaunch
             )
-        case "steer":
+        case let operation where operation == "steer" || operation == "respond":
             guard toolName == "agent_run" else { return nil }
             let shouldWait: Bool = if let explicit = parseBool(arguments["wait"]) {
                 explicit
@@ -1798,7 +1798,7 @@ actor InteractiveMCPClientSession {
             return AgentLifecycleWaitIntent(
                 timeoutKey: "timeout_seconds",
                 blocksWhenTimeoutOmitted: true,
-                performsSetupBeforeWait: true
+                performsSetupBeforeWait: operation == "steer"
             )
         default:
             return nil

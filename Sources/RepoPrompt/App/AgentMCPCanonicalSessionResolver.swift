@@ -3,6 +3,7 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 
 /// Resolves whether a physical-window MCP request targets the window's local scope,
 /// a detached-retained canonical `.independent` host (e.g. after `A -> B` switch or
@@ -385,7 +386,9 @@ extension AgentRunMCPToolService {
         host: AgentSessionRuntimeHost,
         interactionID: UUID,
         payload: AgentModeViewModel.MCPInteractionResponsePayload,
-        workflow: AgentWorkflowDefinition?
+        workflow: AgentWorkflowDefinition?,
+        metadata: RequestMetadata,
+        waitOptions: AgentRunPostActionWaitOptions
     ) async throws -> Value {
         let sessionID = writer.identity.sessionID
         let command = try writer.admitCommand().get()
@@ -421,10 +424,14 @@ extension AgentRunMCPToolService {
             )
         }
         await Task.yield()
-        return await decoratedRunValue(
-            snapshot: read.snapshot(sessionID),
+        let snapshot = await read.snapshot(sessionID)
+        return try await completeRespond(
+            waitOptions,
+            metadata: metadata,
+            snapshot: snapshot,
             workflow: workflow,
-            delivery: dispatch
+            delivery: dispatch,
+            read: read
         )
     }
 

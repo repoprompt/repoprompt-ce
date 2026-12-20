@@ -252,20 +252,43 @@ extension AgentRunHostAdmission {
         let interactionID = try tools.requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try AgentWorkflowReference.resolve(args: args)
         let payload = try AgentRunMCPToolService.parseResponsePayload(args: args)
+        let waitOptions = try AgentRunPostActionWaitOptions.parse(
+            args,
+            defaultWaitSeconds: AgentRunMCPToolService.capturedDefaultWaitTimeoutSeconds(),
+            acceptedWithoutWaitingDescription: "the response"
+        )
         try await requireReadTargets(targets, operation: .runRespond)
         let delivery = try await interactions.resolveMCPResponse(command: target.command, interactionID: interactionID, payload: payload) { text in
             try await submitExactActiveControlInput(target, text: text, workflow: workflow, operation: .runRespond, expectedInstructionID: interactionID)
         }
         await Task.yield()
-        let candidate = await readAccess(for: targets, operation: .runRespond).snapshot(sessionID)
-        let snapshot: AgentRunMCPSnapshot = if await (try? requireReadTargets(targets, operation: .runRespond)) != nil {
-            candidate
-        } else {
+        let access = readAccess(for: targets, operation: .runRespond)
+        let candidate = await access.snapshot(sessionID)
+        guard await (try? requireReadTargets(targets, operation: .runRespond)) != nil else {
             // The response already settled on the exact interaction. Do not project a successor,
             // and do not misreport the accepted effect as a refusal to answer.
-            AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID)
+            return tools.decoratedRunValue(
+                snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID),
+                workflow: workflow,
+                delivery: delivery
+            )
         }
-        return tools.decoratedRunValue(snapshot: snapshot, workflow: workflow, delivery: delivery)
+        let value = try await makeHostToolService(waitTargets: targets, waitOperation: .runRespond).completeRespond(
+            waitOptions,
+            metadata: invocation.metadata,
+            snapshot: candidate,
+            workflow: workflow,
+            delivery: delivery,
+            read: access
+        )
+        guard await (try? requireReadTargets(targets, operation: .runRespond)) != nil else {
+            return tools.decoratedRunValue(
+                snapshot: AgentRunMCPToolService.agentRunExpiredSnapshot(sessionID: sessionID),
+                workflow: workflow,
+                delivery: delivery
+            )
+        }
+        return value
     }
 
     func submitExactActiveControlInput(

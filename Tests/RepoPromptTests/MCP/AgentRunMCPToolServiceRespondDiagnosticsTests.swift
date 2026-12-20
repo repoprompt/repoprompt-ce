@@ -217,6 +217,183 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testRespondWithWaitBlocksUntilNextApprovalAndClearsStaleStoreSnapshot() async throws {
+        let fixture = try await ControlledApprovalSessionFixture.make()
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        let viewModel = fixture.window.agentModeViewModel
+        let firstID = fixture.installACPApproval(title: "read_file first")
+        await viewModel.mcpRuntime.publishObservedMCPStateChangeNow(for: fixture.session)
+
+        let storedBefore = try await AgentRunSessionStore.snapshot(
+            for: XCTUnwrap(viewModel.mcpRuntime.registration(sessionID: fixture.sessionID))
+        )
+        XCTAssertEqual(storedBefore?.status, .waitingForInput)
+        XCTAssertEqual(storedBefore?.interaction?.id, firstID)
+
+        let waitTask = Task { @MainActor in
+            try await fixture.service.execute(args: [
+                "op": .string("respond"),
+                "session_id": .string(fixture.sessionID.uuidString),
+                "interaction_id": .string(firstID.uuidString),
+                "response": .string("accept"),
+                "wait": .bool(true),
+                "timeout_seconds": .int(5)
+            ])
+        }
+        defer { waitTask.cancel() }
+
+        try await AsyncTestWait.waitUntil("first approval resolved and store cleared stale waiting snapshot") {
+            guard fixture.session.pendingApproval == nil,
+                  let registration = viewModel.mcpRuntime.registration(sessionID: fixture.sessionID),
+                  let snapshot = await AgentRunSessionStore.snapshot(for: registration)
+            else { return false }
+            return snapshot.status == .running && snapshot.interaction == nil
+        }
+
+        let secondID = fixture.installACPApproval(title: "read_file second")
+        fixture.session.runState = .waitingForApproval
+        viewModel.mcpRuntime.handleObservedMCPStateChange(for: fixture.session)
+
+        let value = try await waitTask.value
+        XCTAssertEqual(value.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(value.objectValue?["interaction_id"]?.stringValue, secondID.uuidString)
+    }
+
+    func testRespondWithWaitReturnsNextQueuedApprovalImmediately() async throws {
+        let fixture = try await ControlledApprovalSessionFixture.make()
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        let firstID = fixture.installACPApproval(title: "first queued")
+        let secondID = fixture.installACPApproval(title: "second queued")
+        await fixture.window.agentModeViewModel.mcpRuntime.publishObservedMCPStateChangeNow(for: fixture.session)
+
+        let value = try await fixture.service.execute(args: [
+            "op": .string("respond"),
+            "session_id": .string(fixture.sessionID.uuidString),
+            "interaction_id": .string(firstID.uuidString),
+            "response": .string("accept"),
+            "wait": .bool(true),
+            "timeout_seconds": .int(5)
+        ])
+        XCTAssertEqual(value.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(value.objectValue?["interaction_id"]?.stringValue, secondID.uuidString)
+        XCTAssertEqual(fixture.session.pendingApproval?.id, secondID)
+    }
+
+    func testRespondRejectsInvalidTimeoutBeforeMutatingPendingApprovalAndWarnsWhenWaitFalse() async throws {
+        let fixture = try await ControlledApprovalSessionFixture.make()
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        let approvalID = fixture.installACPApproval(title: "guarded approval")
+
+        do {
+            _ = try await fixture.service.execute(args: [
+                "op": .string("respond"),
+                "session_id": .string(fixture.sessionID.uuidString),
+                "interaction_id": .string(approvalID.uuidString),
+                "response": .string("accept"),
+                "wait": .bool(true),
+                "timeout_seconds": .int(-5)
+            ])
+            XCTFail("Expected invalidParams for negative timeout_seconds")
+        } catch let error as MCPError {
+            XCTAssertEqual(error.code, -32602)
+        }
+        XCTAssertEqual(fixture.session.pendingApproval?.id, approvalID, "Invalid timeout_seconds must not consume approval")
+
+        let noWaitValue = try await fixture.service.execute(args: [
+            "op": .string("respond"),
+            "session_id": .string(fixture.sessionID.uuidString),
+            "interaction_id": .string(approvalID.uuidString),
+            "response": .string("accept"),
+            "wait": .bool(false),
+            "timeout_seconds": .int(30)
+        ])
+        XCTAssertNil(fixture.session.pendingApproval)
+        XCTAssertEqual(noWaitValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.running.rawValue)
+        XCTAssertEqual(
+            noWaitValue.objectValue?["warning"]?.stringValue,
+            "Ignoring timeout_seconds because wait=false; the response was accepted without waiting."
+        )
+    }
+
+    func testMultiSessionWaitAlreadyReadyReturnsAllActionableSnapshots() async throws {
+        let fixture = try await ControlledApprovalSessionFixture.make()
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        let window = fixture.window
+        let viewModel = window.agentModeViewModel
+
+        let lane1ID = fixture.sessionID
+        let approval1 = fixture.installACPApproval(title: "lane 1 read_file")
+
+        func makeControlledLane() async throws -> (UUID, AgentModeViewModel.TabSession) {
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let createdTab = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
+            let tab = try XCTUnwrap(createdTab)
+            let session = await viewModel.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false)
+            let sessionID = UUID()
+            let binding = viewModel.test_installPersistentSessionBinding(
+                sessionID: sessionID,
+                on: session,
+                compareAndSetInWorkspaceID: workspace.id
+            )
+            _ = try XCTUnwrap(binding)
+            session.hasLoadedPersistedState = true
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.markCurrentBindingHydrated()
+            try await viewModel.mcpActivateControlContext(
+                forTabID: tab.id,
+                sessionID: sessionID,
+                originatingConnectionID: nil,
+                startPending: true
+            )
+            return (sessionID, session)
+        }
+
+        let (lane2ID, lane2Session) = try await makeControlledLane()
+        let approval2 = UUID()
+        lane2Session.enqueuePendingApproval(AgentApprovalRequest(
+            id: approval2,
+            requestID: .acp(UUID().uuidString),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "thread-2",
+            turnID: "turn-2",
+            itemID: "item-2",
+            reason: "lane 2 read_file",
+            plainApproveAvailable: true
+        ))
+        lane2Session.runState = .waitingForApproval
+
+        let (lane3ID, lane3Session) = try await makeControlledLane()
+        lane3Session.runState = .running
+
+        let value = try await fixture.service.execute(args: [
+            "op": .string("wait"),
+            "session_ids": .array([
+                .string(lane1ID.uuidString),
+                .string(lane2ID.uuidString),
+                .string(lane3ID.uuidString)
+            ]),
+            "timeout": .int(5)
+        ])
+
+        XCTAssertEqual(value.objectValue?["session_id"]?.stringValue, lane1ID.uuidString)
+        XCTAssertEqual(value.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(value.objectValue?["interaction_id"]?.stringValue, approval1.uuidString)
+        XCTAssertEqual(
+            value.objectValue?["wait"]?.objectValue?["pending_session_ids"],
+            .array([.string(lane3ID.uuidString)])
+        )
+        let snapshots = try XCTUnwrap(value.objectValue?["snapshots"]?.arrayValue)
+        XCTAssertEqual(snapshots.count, 3)
+        XCTAssertEqual(snapshots[0].objectValue?["session_id"]?.stringValue, lane1ID.uuidString)
+        XCTAssertEqual(snapshots[0].objectValue?["interaction_id"]?.stringValue, approval1.uuidString)
+        XCTAssertEqual(snapshots[1].objectValue?["session_id"]?.stringValue, lane2ID.uuidString)
+        XCTAssertEqual(snapshots[1].objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(snapshots[1].objectValue?["interaction_id"]?.stringValue, approval2.uuidString)
+        XCTAssertEqual(snapshots[2].objectValue?["session_id"]?.stringValue, lane3ID.uuidString)
+        XCTAssertEqual(snapshots[2].objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.running.rawValue)
+    }
+
     private func assertInvalidParams(
         service: AgentRunMCPToolService,
         sessionID: UUID,
@@ -316,6 +493,23 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
                 grantRoot: privacySentinels ? "SCOPE_SENTINEL" : nil,
                 proposedExecpolicyAmendmentJSON: privacySentinels ? "AMENDMENT_SENTINEL" : nil,
                 details: privacySentinels ? [.init(label: "OPTION_SENTINEL", value: "RESPONSE_SENTINEL")] : []
+            ))
+            return id
+        }
+
+        @discardableResult
+        func installACPApproval(title: String) -> UUID {
+            let id = UUID()
+            session.enqueuePendingApproval(AgentApprovalRequest(
+                id: id,
+                requestID: .acp(UUID().uuidString),
+                method: "session/request_permission",
+                kind: .commandExecution,
+                threadID: "acp-thread",
+                turnID: "acp-turn",
+                itemID: UUID().uuidString,
+                reason: title,
+                plainApproveAvailable: true
             ))
             return id
         }

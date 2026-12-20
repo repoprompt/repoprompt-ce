@@ -2341,6 +2341,56 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertNil(session.pendingApproval)
         XCTAssertNotEqual(respondValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.expired.rawValue)
 
+        // Detached respond with wait=true clears the answered approval in the store and blocks until the next prompt.
+        let chainedApprovalA = AgentApprovalRequest(
+            id: UUID(),
+            requestID: .acp("detached-wait-a"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "detached-thread",
+            turnID: "detached-turn",
+            itemID: "detached-item-a",
+            reason: "first detached tool",
+            plainApproveAvailable: true
+        )
+        session.enqueuePendingApproval(chainedApprovalA)
+        session.runState = .waitingForApproval
+        await host.scope.mcp.publishObservedMCPStateChangeNow(for: session)
+
+        let detachedRespondWait = Task { @MainActor in
+            try await runService.executeRespond(args: [
+                "session_id": .string(sessionID.uuidString),
+                "interaction_id": .string(chainedApprovalA.id.uuidString),
+                "response": .string("accept"),
+                "wait": .bool(true),
+                "timeout_seconds": .int(5)
+            ])
+        }
+        defer { detachedRespondWait.cancel() }
+        try await AsyncTestWait.waitUntil("detached respond cleared first approval") {
+            session.pendingApproval == nil && session.runState == .running
+        }
+        let chainedApprovalB = AgentApprovalRequest(
+            id: UUID(),
+            requestID: .acp("detached-wait-b"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "detached-thread",
+            turnID: "detached-turn",
+            itemID: "detached-item-b",
+            reason: "second detached tool",
+            plainApproveAvailable: true
+        )
+        session.enqueuePendingApproval(chainedApprovalB)
+        session.runState = .waitingForApproval
+        host.scope.mcp.handleObservedMCPStateChange(for: session)
+        let detachedWaitedValue = try await detachedRespondWait.value
+        XCTAssertEqual(detachedWaitedValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(detachedWaitedValue.objectValue?["interaction_id"]?.stringValue, chainedApprovalB.id.uuidString)
+        session.clearPendingApprovals()
+        session.runState = .running
+        await host.scope.mcp.publishObservedMCPStateChangeNow(for: session)
+
         do {
             let links = try XCTUnwrap(host.scope.linkExecution)
             let waitID = UUID()

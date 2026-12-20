@@ -210,7 +210,7 @@ public enum MCPTimeoutPolicy {
         "[start, wait] Max wait seconds. 0 = poll. Omitted timeout uses the \(configuredSubagentWaitDiscoveryPhrase)."
 
     public static let agentControlSteerTimeoutPropertyDescription =
-        "[steer] Max wait seconds when wait=true. 0 = immediate post-steer snapshot. Omitted timeout uses the \(configuredSubagentWaitDiscoveryPhrase)."
+        "[steer, respond] Max wait seconds when wait=true. 0 = immediate post-action snapshot. Omitted timeout uses the \(configuredSubagentWaitDiscoveryPhrase)."
 
     /// App-wide subagent wait choices exposed in Settings and `app_settings`.
     public static let supportedSubagentDefaultWaitSeconds: [Int] = [120, 300, 600, 1200, 1800, 3600]

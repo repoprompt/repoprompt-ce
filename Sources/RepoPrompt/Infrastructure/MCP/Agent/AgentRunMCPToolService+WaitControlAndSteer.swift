@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptVCS
@@ -135,6 +136,7 @@ extension AgentRunMCPToolService {
                 snapshot: ready,
                 sessionIDs: sessionIDs,
                 result: ready.status == .expired ? "expired" : "snapshot_ready",
+                snapshots: ready.status == .expired ? nil : initialSnapshots,
                 pendingSessionIDs: pendingSessionIDs(from: initialSnapshots)
             )
         }
@@ -561,58 +563,46 @@ extension AgentRunMCPToolService {
         _ args: [String: Value], metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
         workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch, read: RunReadAccess
     ) async throws -> Value {
-        let sessionID = snapshot.sessionID
-        // Steer-and-wait: optionally block until the agent reaches an interesting state
-        let shouldWait: Bool = {
-            if let explicit = parseBool(args["wait"]) {
-                return explicit
-            }
-            if args["timeout_seconds"] != nil {
-                return true
-            }
-            return false
-        }()
-        let capturedDefaultWaitSeconds = Self.capturedDefaultWaitTimeoutSeconds()
-        let rawSteerTimeoutSeconds = args["timeout_seconds"]
-        let ignoredTimeoutWarning: String?
-        let steerTimeoutSeconds: TimeInterval?
-        if shouldWait {
-            ignoredTimeoutWarning = nil
-            steerTimeoutSeconds = try Self.resolvedSteerTimeoutSeconds(
-                rawSteerTimeoutSeconds,
-                capturedDefaultWaitSeconds: capturedDefaultWaitSeconds
-            )
-        } else if rawSteerTimeoutSeconds != nil {
-            ignoredTimeoutWarning = "Ignoring timeout_seconds because wait=false; the steering instruction was accepted without waiting."
-            steerTimeoutSeconds = nil
-        } else {
-            ignoredTimeoutWarning = nil
-            steerTimeoutSeconds = nil
-        }
-        let shouldBlockForSteeredOutput = delivery.isActiveRunDispatch
+        let waitOptions = try AgentRunPostActionWaitOptions.parse(
+            args,
+            defaultWaitSeconds: Self.capturedDefaultWaitTimeoutSeconds(),
+            acceptedWithoutWaitingDescription: "the steering instruction"
+        )
+        let shouldBlock = delivery.isActiveRunDispatch
             ? snapshot.interaction == nil
             : (!snapshot.status.isTerminal && snapshot.interaction == nil)
-        if shouldWait, shouldBlockForSteeredOutput {
-            let timeout = steerTimeoutSeconds ?? capturedDefaultWaitSeconds
-            if timeout > 0 {
-                return try await waitForInterestingState(
-                    sessionID: sessionID,
-                    read: read,
-                    metadata: metadata,
-                    timeoutSeconds: timeout,
-                    stage: "steering",
-                    message: "Waiting for the steered run to finish or request input...",
-                    workflow: workflow,
-                    initialDelivery: delivery,
-                    anchorToIngress: false
-                )
-            }
+        return try await completePostActionWait(
+            waitOptions, shouldBlock: shouldBlock, stage: "steering",
+            message: "Waiting for the steered run to finish or request input...",
+            metadata: metadata, snapshot: snapshot, workflow: workflow, delivery: delivery, read: read
+        )
+    }
+
+    func completeRespond(
+        _ waitOptions: AgentRunPostActionWaitOptions, metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
+        workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch?, read: RunReadAccess
+    ) async throws -> Value {
+        let shouldBlock = !snapshot.status.isTerminal && snapshot.interaction == nil
+        return try await completePostActionWait(
+            waitOptions, shouldBlock: shouldBlock, stage: "responding",
+            message: "Waiting for the agent run to finish or request input...",
+            metadata: metadata, snapshot: snapshot, workflow: workflow, delivery: delivery, read: read
+        )
+    }
+
+    private func completePostActionWait(
+        _ waitOptions: AgentRunPostActionWaitOptions, shouldBlock: Bool, stage: String, message: String,
+        metadata: RequestMetadata, snapshot: AgentRunMCPSnapshot,
+        workflow: AgentWorkflowDefinition?, delivery: AgentMCPInstructionDispatch?, read: RunReadAccess
+    ) async throws -> Value {
+        if waitOptions.shouldWait, shouldBlock, let timeout = waitOptions.timeoutSeconds, timeout > 0 {
+            return try await waitForInterestingState(
+                sessionID: snapshot.sessionID, read: read, metadata: metadata, timeoutSeconds: timeout,
+                stage: stage, message: message, workflow: workflow, initialDelivery: delivery, anchorToIngress: false
+            )
         }
         return decoratedRunValue(
-            snapshot: snapshot,
-            workflow: workflow,
-            delivery: delivery,
-            warning: ignoredTimeoutWarning
+            snapshot: snapshot, workflow: workflow, delivery: delivery, warning: waitOptions.ignoredTimeoutWarning
         )
     }
 
@@ -759,6 +749,11 @@ extension AgentRunMCPToolService {
         let interactionID = try requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try AgentWorkflowReference.resolve(args: args)
         let payload = try Self.parseResponsePayload(args: args)
+        let waitOptions = try AgentRunPostActionWaitOptions.parse(
+            args,
+            defaultWaitSeconds: Self.capturedDefaultWaitTimeoutSeconds(),
+            acceptedWithoutWaitingDescription: "the response"
+        )
         if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
             sessionID: sessionID, agentModeVM: agentModeVM
         ) {
@@ -767,7 +762,9 @@ extension AgentRunMCPToolService {
                 host: host,
                 interactionID: interactionID,
                 payload: payload,
-                workflow: workflow
+                workflow: workflow,
+                metadata: metadata,
+                waitOptions: waitOptions
             )
         }
         let dispatch = try await agentModeVM.mcpResolvePendingInteraction(
@@ -777,10 +774,15 @@ extension AgentRunMCPToolService {
             workflow: workflow
         )
         await Task.yield()
-        return await decoratedRunValue(
-            snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM),
+        let read = windowReadAccess(agentModeVM)
+        let snapshot = await read.snapshot(sessionID)
+        return try await completeRespond(
+            waitOptions,
+            metadata: metadata,
+            snapshot: snapshot,
             workflow: workflow,
-            delivery: dispatch
+            delivery: dispatch,
+            read: read
         )
     }
 
