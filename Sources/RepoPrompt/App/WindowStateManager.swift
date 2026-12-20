@@ -291,7 +291,7 @@ class WindowStatesManager: ObservableObject {
     static let shared: WindowStatesManager = {
         let manager = WindowStatesManager()
         WorkspaceWindowRegistryAccess.currentProvider = { manager }
-        SettingsProviderRuntimeAccess.currentProvider = { manager }
+        SettingsProviderRuntimeAccess.install(manager)
         return manager
     }()
 
@@ -1855,7 +1855,7 @@ extension WindowStatesManager: WorkspaceWindowRegistry {
     }
 }
 
-extension WindowStatesManager: SettingsProviderRuntimeHost {
+extension WindowStatesManager: SettingsProviderQuotaRuntimeHost, SettingsProviderClaudeUsageRuntimeHost, SettingsRemoteGatewayHost, SettingsManagedAuthHost {
     var codexQuotaUI: ProviderQuotaUIStore {
         providerQuotaRuntime.codexUI
     }

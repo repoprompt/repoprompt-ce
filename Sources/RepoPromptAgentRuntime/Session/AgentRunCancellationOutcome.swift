@@ -5,9 +5,8 @@ import RepoPromptDomainRuntime
 package struct AgentRunStopState {
     package private(set) var cancellationGeneration = UUID()
     package private(set) var cancellationCount: UInt64 = 0
-    /// Advanced only by an explicit user or managed Stop. Queued cross-session deliveries key
-    /// on this, so internal lifecycle cancellations (location change, instruction timeout,
-    /// runtime shutdown) never withdraw an overseer's queued message as stopped.
+    /// Local queued input tracks explicit user or managed Stop independently of internal
+    /// lifecycle cancellations such as a location change or an attachment restart.
     package private(set) var explicitStopGeneration = UUID()
     package private(set) var activeManagedStopID: UUID?
     package private(set) var activeManagedStopBinding: AgentPersistentSessionBindingIdentity?
@@ -137,8 +136,7 @@ package extension AgentRunStartStopFence {
         return true
     }
 
-    /// A queued inbound send survives internal lifecycle cancellations; only an explicit
-    /// Stop (or a rebind or in-flight managed Stop) withdraws it.
+    /// Local queued input survives internal cancellation unless a rebind or managed Stop intervenes.
     @MainActor
     func permitsQueuedDelivery(to session: AgentTabSession) -> Bool {
         binding == session.persistentSessionBindingIdentity

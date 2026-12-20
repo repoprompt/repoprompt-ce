@@ -460,27 +460,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var sendLivenessReadings: [AgentSessionLinkSendLiveness] = []
         /// Overrides the target window's teardown state without removing its candidate.
         var targetWindowIsClosing = false
-        var providesStartStopFence = true
-        private let fenceSession = AgentTabSession(tabID: UUID())
-        var routeToolSupport: MCPRouteToolSupport = .unrestricted
-        var workflowSessionPolicy = AgentWorkflowAvailability.SessionPolicy()
-
-        func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for _: AgentSessionLinkEndpointCandidate) -> Bool {
-            AgentWorkflowAvailability.current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: workflowSessionPolicy) == .available
-        }
-
-        func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
-            providesStartStopFence ? AgentRunStartStopFence(session: fenceSession) : nil
-        }
-
         /// When true the fake invokes the commit fence exactly as the real host does.
         var invokesSendCommit = true
         var readsLivenessAfterCommit = false
         /// Runs after the reservation exists but before the commit fence, so a test can land a
         /// revocation exactly in the window the fence is designed to arbitrate.
         var beforeSendCommit: (() async -> Void)?
-        /// Runs immediately after the commit fence returned, which is the only window in which a
-        /// queued entry is past its cancellation cutoff but has not settled yet.
+        /// Runs after authorization commits but before the delivery settles.
         var afterSendCommit: (() async -> Void)?
         /// Per-session call counts, so a test can prove which projection path the UI actually uses.
         var observationSnapshotCalls: [UUID: Int] = [:]

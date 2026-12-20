@@ -1353,7 +1353,7 @@ final class CommandCenterSidebarProjectionTests: XCTestCase {
         }
         var pinned = row(a, "Parent", now, .working, session: parent)
         pinned.isPinned = true
-        pinned.oversightRole = .init(ownOverseerSlot: 0, overseers: [], overseeingNames: ["Child"])
+        pinned.oversightRole = .init(overseers: [], overseeingNames: ["Child"])
         var child = row(a, "Child", now.addingTimeInterval(-86400), .saved)
         child.parentSessionID = parent
         child.createdByOverseerSessionID = parent

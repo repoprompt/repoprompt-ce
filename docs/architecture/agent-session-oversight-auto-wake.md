@@ -730,7 +730,7 @@ The controls are the user's, and they are the ones that already exist:
 | Effective lane deselection | With master Auto-wake off and that lane's toggle off, routine status and overflow stop admitting; exact purposeful attention may still admit without changing either setting |
 | `Limit routine wake-ups` + `Minimum interval` | Routine status and overflow must wait a minimum interval after the observer's last oversight wake; exact purposeful attention and `Wake now` bypass it without changing it |
 | `Wake now` | Processes the currently pending updates in one turn, ignoring routine selection, snooze, the interval, and failure suppression for that one attempt and changing none of them |
-| Unlink / revocation | The grant and its queued sends or pending attention are gone; this remains a hard gate with no attention exception |
+| Unlink / revocation | Revocation removes the grant and its pending attention. Even an attention request cannot bypass this check. |
 
 New live sessions start with the observer-level Auto-wake preference enabled. That is only a
 creation default: hydration replaces it with the durable session value, and payloads written before
@@ -1248,11 +1248,10 @@ command's billed prompt count cannot. A proven no-send restores the withdrawn vo
 newer occupancy replaced it. Instant silent completion may mean background work that the
 session's next prompt would cancel, so it adds a fixed transcript hint and starts a 90-second
 settle hold (`AgentTabSession.beginACPBackgroundCompactionSettle`). While it lasts, delivery
-readiness is `target_not_idle` — refusing `send`, `compact`, and parked `when_sendable` drains —
-Auto-wake and periodic wakes are not admitted, and `poll` reports `idle_for_send: false` with
-`send_blockers: ["background_compaction_settling"]`. Expiry publishes a readiness change, so parked
-work resumes without polling; any new run start (the session's own user is never held) ends the
-hold early. It is a cancellation guard, not completion proof. Duplicate receipts retain the
+readiness is `target_not_idle`. The target refuses `send`, `compact`, Auto-wake and periodic wakes.
+`poll` reports `idle_for_send: false` with `send_blockers: ["background_compaction_settling"]`.
+An observer can `wait` for a sendable target and then call `send`. Expiry publishes a readiness
+change to waiters. A new run started by the session's own user ends the hold early. It is a cancellation guard, not completion proof. Duplicate receipts retain the
 background metadata.
 
 A failed last run is not a readiness blocker, so a target that died on context length is admissible;

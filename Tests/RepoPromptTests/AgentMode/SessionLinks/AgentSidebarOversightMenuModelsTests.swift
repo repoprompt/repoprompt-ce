@@ -967,16 +967,11 @@ final class AgentSidebarOversightMenuModelsTests: XCTestCase {
 
 // MARK: - Oversight colour assignment
 
-/// Fb iconography support types: the palette slot allocator, the per-row role derivation, and
-/// the palette's contrast contract against the sidebar background in both appearances.
+/// Per-row oversight role derivation from published monitor projections.
 @MainActor
-final class AgentOversightColourAssignmentTests: XCTestCase {
+final class AgentSessionOversightRoleTests: XCTestCase {
     private func id(_ seed: UInt8) -> UUID {
         UUID(uuidString: String(format: "00000000-0000-0000-0000-%012X", seed))!
-    }
-
-    private func endpoint(sessionID: UUID) -> DomainAgentSessionLinkEndpointIdentity {
-        AgentSessionLinkIdentityTestSupport.endpoint(sessionID: sessionID)
     }
 
     private func inbound(
@@ -984,106 +979,43 @@ final class AgentOversightColourAssignmentTests: XCTestCase {
         linkID: UUID = UUID(),
         linkCreatedAt: Date? = nil,
         displayName: String = "Overseer"
-    ) -> AgentSessionOversightRole.OverseerLink {
+    ) -> AgentMonitorPillProps.Inbound {
         .init(
-            observerSessionID: overseerSessionID,
-            displayName: displayName,
-            linkID: linkID,
-            linkCreatedAt: linkCreatedAt
+            linkID: linkID, generation: 1, observerSessionID: overseerSessionID,
+            observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: overseerSessionID),
+            linkCreatedAt: linkCreatedAt, displayName: displayName, providerDisplayName: nil
         )
     }
 
-    private func outbound(
-        targetSessionID _: UUID,
-        linkCreatedAt _: Date? = nil,
-        displayName: String = "Lane"
-    ) -> AgentSessionOversightRole.OverseeingLink {
-        .init(displayName: displayName)
+    private func outbound(displayName: String = "Lane") -> AgentMonitorPillProps.Outbound {
+        let endpoint = AgentSessionLinkIdentityTestSupport.endpoint(sessionID: id(90))
+        return .init(
+            linkID: UUID(), generation: 1, targetSessionID: endpoint.sessionID, targetEndpoint: endpoint,
+            displayName: displayName, providerDisplayName: nil, locationLabel: nil, status: .idle
+        )
     }
 
-    // MARK: - Allocator
-
-    func testAllocatorTakesLowestFreeSlotAndKeepsItAcrossChurn() {
-        let allocator = AgentOversightColourAllocator()
-        let a = id(1)
-        let b = id(2)
-        let c = id(3)
-        let now = Date()
-
-        allocator.reconcile(activeOverseerFirstLinkDates: [a: now, b: now, c: now])
-        XCTAssertEqual(allocator.slot(for: a), 0)
-        XCTAssertEqual(allocator.slot(for: b), 1)
-        XCTAssertEqual(allocator.slot(for: c), 2)
-
-        // Removing the middle holder frees its slot but never reshuffles the survivors.
-        allocator.reconcile(activeOverseerFirstLinkDates: [a: now, c: now])
-        XCTAssertEqual(allocator.slot(for: a), 0)
-        XCTAssertEqual(allocator.slot(for: c), 2)
-
-        // A newcomer fills the vacated lowest slot rather than appending.
-        let d = id(4)
-        allocator.reconcile(activeOverseerFirstLinkDates: [a: now, c: now, d: now])
-        XCTAssertEqual(allocator.slot(for: d), 1)
-    }
-
-    func testAllocatorReleasesOnLastLinkAndReassignsInLinkOrder() {
-        let allocator = AgentOversightColourAllocator()
-        let early = id(1)
-        let late = id(2)
-        let t0 = Date(timeIntervalSince1970: 100)
-        let t1 = Date(timeIntervalSince1970: 200)
-
-        allocator.reconcile(activeOverseerFirstLinkDates: [early: t0, late: t1])
-        XCTAssertEqual(allocator.slot(for: early), 0)
-        XCTAssertEqual(allocator.slot(for: late), 1)
-
-        // Last link gone: the slot is released and a later appearance starts over.
-        allocator.reconcile(activeOverseerFirstLinkDates: [:])
-        XCTAssertEqual(allocator.slotsByOverseerID, [:])
-
-        // Reappearing overseers are assigned in link-creation order, not dictionary order.
-        allocator.reconcile(activeOverseerFirstLinkDates: [late: t1, early: t0])
-        XCTAssertEqual(allocator.slot(for: early), 0)
-        XCTAssertEqual(allocator.slot(for: late), 1)
-    }
-
-    func testAllocatorWrapsPastTenOverseers() {
-        let allocator = AgentOversightColourAllocator()
-        let now = Date()
-        var active: [UUID: Date] = [:]
-        for index in 0 ..< 11 {
-            active[id(UInt8(index + 1))] = now + TimeInterval(index)
-        }
-        allocator.reconcile(activeOverseerFirstLinkDates: active)
-
-        XCTAssertEqual(Set(active.keys).count, 11)
-        // The eleventh distinct overseer wraps onto slot 0 rather than extending the palette.
-        XCTAssertEqual(allocator.slotsByOverseerID[id(11)], 0)
-        XCTAssertEqual(allocator.slotsByOverseerID.count, 11)
+    private func role(
+        inbound: [AgentMonitorPillProps.Inbound],
+        outbound: [AgentMonitorPillProps.Outbound]
+    ) -> AgentSessionOversightRole {
+        AgentMonitorPillProps(
+            sessionID: id(1), outbound: outbound, inbound: inbound, recentNotices: [], canAddReason: nil
+        ).sidebarOversightRole
     }
 
     // MARK: - Role derivation
 
     func testRoleIsNoneWithoutLinks() {
-        let role = AgentSessionOversightRole.make(
-            inbound: [],
-            outbound: [],
-            ownSessionID: id(1)
-        ) { _ in 0 }
+        let role = role(inbound: [], outbound: [])
         XCTAssertFalse(role.hasMark)
     }
 
-    func testRoleOverseerOnlyGetsOwnSlotAndTargetNames() {
-        let me = id(1)
-        let role = AgentSessionOversightRole.make(
+    func testRoleOverseerOnlyCapturesTargetNames() {
+        let role = role(
             inbound: [],
-            outbound: [outbound(targetSessionID: id(9), displayName: "Lane A")],
-            ownSessionID: me
-        ) { sessionID in
-            XCTAssertEqual(sessionID, me)
-            return 4
-        }
-        XCTAssertEqual(role.ownOverseerSlot, 4)
+            outbound: [outbound(displayName: "Lane A")]
+        )
         XCTAssertTrue(role.isOverseer)
         XCTAssertFalse(role.isOverseen)
         XCTAssertEqual(role.overseeingNames, ["Lane A"])
@@ -1094,85 +1026,44 @@ final class AgentOversightColourAssignmentTests: XCTestCase {
         let second = id(11)
         let t0 = Date(timeIntervalSince1970: 10)
         let t1 = Date(timeIntervalSince1970: 20)
-        let role = AgentSessionOversightRole.make(
+        let role = role(
             inbound: [
                 // Listed in reverse creation order to prove the sort, not the input order.
                 inbound(overseerSessionID: second, linkCreatedAt: t1, displayName: "Late"),
                 inbound(overseerSessionID: first, linkCreatedAt: t0, displayName: "Early")
             ],
-            outbound: [],
-            ownSessionID: id(1)
-        ) { sessionID in
-            sessionID == first ? 3 : 7
-        }
+            outbound: []
+        )
         XCTAssertEqual(role.overseers.map(\.sessionID), [first, second])
-        XCTAssertEqual(role.overseers.map(\.slot), [3, 7])
-        XCTAssertNil(role.ownOverseerSlot)
+        XCTAssertFalse(role.isOverseer)
         XCTAssertTrue(role.hasMark)
     }
 
+    func testRoleUsesFirstObserverNameAndOrdersUndatedLinksByID() {
+        let earlier = inbound(overseerSessionID: id(2), linkID: id(7), linkCreatedAt: .distantPast, displayName: "First")
+        let other = inbound(overseerSessionID: id(3), linkID: id(4), displayName: "Second")
+        let last = inbound(overseerSessionID: id(4), linkID: id(5), displayName: "Third")
+        let duplicate = inbound(overseerSessionID: id(2), linkID: id(9), displayName: "Duplicate")
+        let projected = role(inbound: [last, duplicate, other, earlier], outbound: [outbound()])
+        XCTAssertEqual(projected.overseers.map(\.displayName), ["First", "Second", "Third"])
+        XCTAssertEqual(projected, role(inbound: [other, last, earlier], outbound: [outbound()]))
+        XCTAssertTrue(projected.isOverseen)
+        XCTAssertTrue(projected.isOverseer)
+    }
+
     func testRoleBothRolesAndDuplicateIncarnationDedupes() {
-        let me = id(1)
         let overseer = id(10)
-        let role = AgentSessionOversightRole.make(
+        let role = role(
             inbound: [
-                // Same overseer session projected through two incarnations stays one group.
+                // Same overseer session projected through two incarnations stays one entry.
                 inbound(overseerSessionID: overseer, linkCreatedAt: Date(timeIntervalSince1970: 5)),
                 inbound(overseerSessionID: overseer, linkCreatedAt: Date(timeIntervalSince1970: 9))
             ],
-            outbound: [outbound(targetSessionID: id(20))],
-            ownSessionID: me
-        ) { $0 == me ? 0 : 2 }
-        XCTAssertEqual(role.ownOverseerSlot, 0)
-        XCTAssertEqual(role.overseers.count, 1)
-        XCTAssertEqual(role.overseers.first?.slot, 2)
-    }
-
-    // MARK: - Palette
-
-    func testPaletteWrapsAndContrastsWithTheSidebarBackground() {
-        // Approximate sidebar backgrounds; a material backdrop only ever reduces contrast, so the
-        // flat colours are the conservative bound.
-        let lightBackground = NSColor(srgbRed: 0.925, green: 0.925, blue: 0.925, alpha: 1)
-        let darkBackground = NSColor(srgbRed: 0.118, green: 0.118, blue: 0.118, alpha: 1)
-
-        for slot in 0 ..< AgentOversightPalette.slotCount {
-            let light = AgentOversightPalette.resolvedColor(for: slot, darkAppearance: false)
-            let dark = AgentOversightPalette.resolvedColor(for: slot, darkAppearance: true)
-            XCTAssertGreaterThanOrEqual(
-                Self.contrastRatio(light, lightBackground), 3.0,
-                "slot \(slot) light variant fails the non-text contrast floor"
-            )
-            XCTAssertGreaterThanOrEqual(
-                Self.contrastRatio(dark, darkBackground), 3.0,
-                "slot \(slot) dark variant fails the non-text contrast floor"
-            )
-        }
-
-        // Slots wrap rather than indexing past the palette.
-        let first = AgentOversightPalette.resolvedColor(for: 0, darkAppearance: false)
-        let wrapped = AgentOversightPalette.resolvedColor(
-            for: AgentOversightPalette.slotCount,
-            darkAppearance: false
+            outbound: [outbound()]
         )
-        XCTAssertEqual(first, wrapped)
-    }
-
-    /// WCAG relative-luminance contrast ratio.
-    private static func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
-        func luminance(_ color: NSColor) -> Double {
-            guard let srgb = color.usingColorSpace(.sRGB) else { return 0 }
-            func linear(_ channel: CGFloat) -> Double {
-                let c = Double(channel)
-                return c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
-            }
-            return 0.2126 * linear(srgb.redComponent)
-                + 0.7152 * linear(srgb.greenComponent)
-                + 0.0722 * linear(srgb.blueComponent)
-        }
-        let bright = max(luminance(a), luminance(b))
-        let dark = min(luminance(a), luminance(b))
-        return (bright + 0.05) / (dark + 0.05)
+        XCTAssertTrue(role.isOverseer)
+        XCTAssertEqual(role.overseers.count, 1)
+        XCTAssertEqual(role.overseers.first?.sessionID, overseer)
     }
 }
 
@@ -1306,7 +1197,7 @@ final class AgentOversightMarkRenderTests: XCTestCase {
             (NSAppearance.Name.darkAqua, NSColor(srgbRed: 1, green: 179 / 255, blue: 64 / 255, alpha: 1)),
             (NSAppearance.Name.aqua, NSColor(srgbRed: 194 / 255, green: 106 / 255, blue: 0, alpha: 1))
         ] {
-            var selectedRow = row(role: role(own: 0, overseers: 0), interactive: true)
+            var selectedRow = row(role: role(isOverseer: true, overseers: 0), interactive: true)
             selectedRow.isSelected = true
             let (rep, window) = rasterize(selectedRow, appearance: appearance)
             XCTAssertGreaterThanOrEqual(
@@ -1320,8 +1211,7 @@ final class AgentOversightMarkRenderTests: XCTestCase {
     /// Worker grey must survive the native menu label path, including a selected row.
     func testInteractiveOverseenMarkKeepsWorkerGrey() {
         let role = AgentSessionOversightRole(
-            ownOverseerSlot: nil,
-            overseers: [.init(sessionID: id(1), displayName: "Overseer", slot: 0)],
+            overseers: [.init(sessionID: id(1), displayName: "Overseer")],
             overseeingNames: []
         )
         let expected = NSColor.systemGray
@@ -1354,8 +1244,7 @@ final class AgentOversightMarkRenderTests: XCTestCase {
     /// Passive role marks use the same vector and colour as interactive marks.
     func testNonInteractiveOverseenMarkKeepsWorkerGrey() {
         let role = AgentSessionOversightRole(
-            ownOverseerSlot: nil,
-            overseers: [.init(sessionID: id(1), displayName: "Overseer", slot: 0)],
+            overseers: [.init(sessionID: id(1), displayName: "Overseer")],
             overseeingNames: []
         )
         let expected = NSColor.systemGray
@@ -1373,20 +1262,18 @@ final class AgentOversightMarkRenderTests: XCTestCase {
     /// Dual-role rows retain both the amber hub and grey worker, plus the inbound count.
     func testInteractiveBothRolesMarkKeepsBothRoleColours() {
         let role = AgentSessionOversightRole(
-            ownOverseerSlot: 1,
             overseers: [
-                .init(sessionID: id(1), displayName: "Overseer A", slot: 0),
-                .init(sessionID: id(2), displayName: "Overseer B", slot: 3)
+                .init(sessionID: id(1), displayName: "Overseer A"),
+                .init(sessionID: id(2), displayName: "Overseer B")
             ],
             overseeingNames: ["Lane B"]
         )
         // Keep the count out of this render assertion: it also paints grey pixels.
         let singleInboundRole = AgentSessionOversightRole(
-            ownOverseerSlot: role.ownOverseerSlot,
             overseers: Array(role.overseers.prefix(1)),
             overseeingNames: role.overseeingNames
         )
-        let (controlRep, controlWindow) = rasterize(row(role: self.role(own: 1, overseers: 0), interactive: true))
+        let (controlRep, controlWindow) = rasterize(row(role: self.role(isOverseer: true, overseers: 0), interactive: true))
         defer { controlWindow.close() }
         let (rep, window) = rasterize(row(role: singleInboundRole, interactive: true))
         defer { window.close() }
@@ -1497,13 +1384,12 @@ final class AgentOversightMarkRenderTests: XCTestCase {
 
     // MARK: - Passive-mark switch
 
-    private func role(own: Int?, overseers: Int) -> AgentSessionOversightRole {
+    private func role(isOverseer: Bool, overseers: Int) -> AgentSessionOversightRole {
         AgentSessionOversightRole(
-            ownOverseerSlot: own,
             overseers: (0 ..< overseers).map {
-                .init(sessionID: id(UInt8($0 + 1)), displayName: "Overseer \($0)", slot: $0)
+                .init(sessionID: id(UInt8($0 + 1)), displayName: "Overseer \($0)")
             },
-            overseeingNames: own == nil ? [] : ["Lane B"]
+            overseeingNames: isOverseer ? ["Lane B"] : []
         )
     }
 
@@ -1511,18 +1397,18 @@ final class AgentOversightMarkRenderTests: XCTestCase {
     func testMarkSwitchOffOpensMenuForAllRoles() {
         agentOversightRoleMarksArePassive = false
         defer { agentOversightRoleMarksArePassive = true }
-        XCTAssertTrue(agentSessionRowOversightMarkIsInteractive(role: role(own: 0, overseers: 0)))
-        XCTAssertTrue(agentSessionRowOversightMarkIsInteractive(role: role(own: nil, overseers: 1)))
-        XCTAssertTrue(agentSessionRowOversightMarkIsInteractive(role: role(own: 0, overseers: 1)))
+        XCTAssertTrue(agentSessionRowOversightMarkIsInteractive(role: role(isOverseer: true, overseers: 0)))
+        XCTAssertTrue(agentSessionRowOversightMarkIsInteractive(role: role(isOverseer: false, overseers: 1)))
+        XCTAssertTrue(agentSessionRowOversightMarkIsInteractive(role: role(isOverseer: true, overseers: 1)))
     }
 
     /// Switch ON (current default): every role mark is a passive tooltip-only indicator.
     func testPassiveSwitchOnMakesAllMarksPassive() {
         agentOversightRoleMarksArePassive = true
         defer { agentOversightRoleMarksArePassive = true }
-        XCTAssertFalse(agentSessionRowOversightMarkIsInteractive(role: role(own: 0, overseers: 0)))
-        XCTAssertFalse(agentSessionRowOversightMarkIsInteractive(role: role(own: nil, overseers: 1)))
-        XCTAssertFalse(agentSessionRowOversightMarkIsInteractive(role: role(own: 0, overseers: 1)))
+        XCTAssertFalse(agentSessionRowOversightMarkIsInteractive(role: role(isOverseer: true, overseers: 0)))
+        XCTAssertFalse(agentSessionRowOversightMarkIsInteractive(role: role(isOverseer: false, overseers: 1)))
+        XCTAssertFalse(agentSessionRowOversightMarkIsInteractive(role: role(isOverseer: true, overseers: 1)))
     }
 
     // MARK: - ID-less rows (option a)

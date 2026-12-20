@@ -28,7 +28,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     /// The session a tab is explicitly bound to right now, or `nil` when unbound or ambiguous.
     private let liveBoundSession: @MainActor (UUID) -> UUID?
     private var handlers: [DomainAgentSessionTargetOperation: any AgentSessionAdministrationOperationHandler] = [:]
-    private var organizingBackend: (any AgentSessionOrganizingBackend)?
+    private var organizingBackend: (any AgentSessionOrganizingReadBackend & AgentSessionOrganizingMetadataBackend)?
     private weak var undoer: (any AgentSessionAdministrationUndoing)?
     private var retainedHandlers: [any AgentSessionAdministrationOperationHandler] = []
     private var idempotency = DomainAgentSessionAdministrationIdempotencyLedger<Value>()
@@ -135,7 +135,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
     }
 
     /// Registers Lane B's inventory, organize, and release handlers on the core.
-    func registerOrganizingHandlers(backend: any AgentSessionOrganizingBackend, links: any AgentSessionLinkReleasing) {
+    func registerOrganizingHandlers(backend: any AgentSessionOrganizingReadBackend & AgentSessionOrganizingMetadataBackend & AgentSessionOrganizingLifecycleBackend, links: any AgentSessionLinkReleasing) {
         organizingBackend = backend
         let scopes = scopes
         let context = SessionAdminHandlerContext(scopes: scopes, projector: projector)

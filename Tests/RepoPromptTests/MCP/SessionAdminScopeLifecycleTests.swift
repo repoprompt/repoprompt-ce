@@ -5272,7 +5272,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
     typealias FakeProvenance = SessionAdminScopeLifecycleTests.FakeProvenance
 
     @MainActor
-    final class FakeOrganizer: AgentSessionOrganizingBackend {
+    final class FakeOrganizer: AgentSessionOrganizingReadBackend, AgentSessionOrganizingMetadataBackend, AgentSessionOrganizingLifecycleBackend {
         var states: [UUID: AgentSessionOrganizeState] = [:]
         var stopped: [UUID] = []
         /// Distinguishes cancellation admission from its terminal outcome in receipt regressions.
@@ -5305,10 +5305,6 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
 
         func state(of sessionID: UUID) -> AgentSessionOrganizeState? {
             states[sessionID]
-        }
-
-        func loadedSessionIDs() -> [UUID] {
-            Array(states.keys)
         }
 
         func pinnedSessionOrder(workspaceID: UUID) -> [UUID]? {
@@ -5365,7 +5361,7 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
             return changed
         }
 
-        func setGroupOrderValues(_ values: [UUID: Int?]) -> Set<UUID> {
+        private func setGroupOrderValues(_ values: [UUID: Int?]) -> Set<UUID> {
             var changed: Set<UUID> = []
             for (id, value) in values where states[id]?.sidebarGroup != nil && states[id]?.sidebarGroupOrder != value {
                 states[id]?.sidebarGroupOrder = value
@@ -5640,6 +5636,24 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
     }
 
     // MARK: - Authority
+
+    func testReleasePreviewRequiresNoMetadataWriteAccess() throws {
+        let fixture = Fixture()
+        let session = fixture.member("Deploy")
+        let backend: any AgentSessionOrganizingReadBackend & AgentSessionOrganizingLifecycleBackend = fixture.organizer
+        let handler = AgentSessionReleaseOperationHandler(
+            backend: backend, links: fixture.links,
+            isLeaseCurrent: { _ in false }, isMember: { _, _ in false }, holdsControl: { _ in false }
+        )
+        let request = AgentSessionAdministrationRequest(
+            operation: .adminRelease, caller: .agentSession(fixture.overseer), targetSessionIDs: [session]
+        )
+        let preview = try handler.confirmationItems(for: request, scope: fixture.grant())
+        XCTAssertEqual(preview.map(\.sessionID), [session])
+        XCTAssertEqual(preview.map(\.title), ["Deploy"])
+        XCTAssertTrue(fixture.organizer.written.isEmpty)
+        XCTAssertTrue(fixture.organizer.stopped.isEmpty)
+    }
 
     func testSetPinActsOnMembersAndDeniesOutsidersAndMissingCapability() async throws {
         let fixture = Fixture()

@@ -32,7 +32,7 @@ enum ContextBuilderExecutionService {
         }
     }
 
-    static func discoverySelection(availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, settingsManager: GlobalSettingsStore) -> AgentModelCatalog.NormalizedAgentSelection? {
+    static func discoverySelection(availability: AgentModelCatalog.AvailabilityContext, workspaceID: UUID?, settingsManager: any AgentModelSelectionProviding) -> AgentModelCatalog.NormalizedAgentSelection? {
         let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID)
         let agentRaw = profile.contextBuilderAgentRaw
         let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
@@ -46,7 +46,7 @@ enum ContextBuilderExecutionService {
 
     static func resolveAuthority(
         identity: WorkspaceSelectionIdentity, nestedTabContext: MCPTabContextSnapshot, workspaceContext: ContextBuilderWorkspaceContext?,
-        workspace: WorkspaceModel, settingsManager: GlobalSettingsStore, validationComplete: Bool, availability: AgentModelCatalog.AvailabilityContext,
+        workspace: WorkspaceModel, settingsManager: any ContextBuilderSettingsProviding, validationComplete: Bool, availability: AgentModelCatalog.AvailabilityContext,
         reconciliationGuidance: String?, targetIsActive: Bool, responseType: String?, oraclePreset: String?, resolver: OracleExecutionResolver
     ) async throws -> ContextBuilderResolvedRunAuthority {
         guard validationComplete else {

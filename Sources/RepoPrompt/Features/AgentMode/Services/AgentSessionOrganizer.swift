@@ -94,20 +94,26 @@ final class AgentSessionRunStateRefusals {
     }
 }
 
-/// The organizing mutations a handler may perform, all on loaded sessions only.
+/// Read-only inspection of loaded sessions and their live run state.
 @MainActor
-protocol AgentSessionOrganizingBackend: AnyObject {
+protocol AgentSessionOrganizingReadBackend: AnyObject {
     /// `nil` when the session is not in any open window's active workspace.
     func state(of sessionID: UUID) -> AgentSessionOrganizeState?
     /// Fresh values for one synchronous read region, never an authority cache.
     func states(of sessionIDs: [UUID]) -> [UUID: AgentSessionOrganizeState]
-    /// Every loaded session, active and archived.
-    func loadedSessionIDs() -> [UUID]
     /// Displayed pinned order (sidebar order) for one loaded workspace.
     func pinnedSessionOrder(workspaceID: UUID) -> [UUID]?
     /// Group mirrors for every active tab in one loaded workspace.
     func groupEntries(workspaceID: UUID) -> [(sessionID: UUID, group: String, order: Int?)]?
+    /// Run state aggregated across every open window: `running` if any window runs the session,
+    /// otherwise `unknown` if any lookup fails, otherwise `idle` (also for sessions with no live run).
+    func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState
+    func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
+}
 
+/// Naming, pinning, and grouping mutations on loaded sessions.
+@MainActor
+protocol AgentSessionOrganizingMetadataBackend: AnyObject {
     func rename(_ sessionID: UUID, to name: String) -> Bool
     func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID>
     func rename(_ names: [UUID: String]) -> Set<UUID>
@@ -119,9 +125,6 @@ protocol AgentSessionOrganizingBackend: AnyObject {
     /// Returns the sessions whose group changed.
     func setGroup(_ group: String?, order: Int?, sessionIDs: [UUID]) -> Set<UUID>
     func setGroups(_ groups: [UUID: (name: String?, order: Int?)]) -> Set<UUID>
-    /// Writes group order values, only to sessions that are still grouped and active. Writes nothing
-    /// else. Returns the sessions whose value changed.
-    func setGroupOrderValues(_ values: [UUID: Int?]) -> Set<UUID>
     /// Group order is a workspace presentation edit, not a session payload write. The backend
     /// compares the captured mirrors and authority at commit, and acknowledges its one writer.
     func commitGroupOrderValues(
@@ -129,10 +132,11 @@ protocol AgentSessionOrganizingBackend: AnyObject {
         expected: Set<AgentSessionGroupOrderEntry>, affectedSessionIDs: Set<UUID>,
         isAuthorized: @escaping @MainActor (UUID) -> Bool
     ) async -> AgentSessionGroupOrderWriteOutcome
-    /// Run state aggregated across every open window: `running` if any window runs the session,
-    /// otherwise `unknown` if any lookup fails, otherwise `idle` (also for sessions with no live run).
-    func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState
-    func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
+}
+
+/// Archiving, unarchiving, and run-stop lifecycle operations on loaded sessions.
+@MainActor
+protocol AgentSessionOrganizingLifecycleBackend: AnyObject {
     /// Archives (stashes) active sessions, one stash per session. `isAuthorized(sessionID)` is folded
     /// into that session's stash mutation-context check, which the stash re-evaluates after its own
     /// suspensions and immediately before it commits. Durable success requires an exact stash readback.
@@ -149,23 +153,7 @@ protocol AgentSessionOrganizingBackend: AnyObject {
     ) async -> AgentSessionRunStopOutcome
 }
 
-extension AgentSessionOrganizingBackend {
-    func commitGroupOrderValues(
-        _ values: [UUID: Int?], workspaceID: UUID,
-        expected: Set<AgentSessionGroupOrderEntry>, affectedSessionIDs: Set<UUID>,
-        isAuthorized: @escaping @MainActor (UUID) -> Bool
-    ) async -> AgentSessionGroupOrderWriteOutcome {
-        guard let entries = groupEntries(workspaceID: workspaceID),
-              Set(entries.map { AgentSessionGroupOrderEntry(sessionID: $0.sessionID, group: $0.group, order: $0.order) }) == expected
-        else { return .init(failure: "group_state_changed") }
-        guard !Task.isCancelled, affectedSessionIDs.allSatisfy(isAuthorized) else {
-            return .init(failure: "scope_no_longer_current")
-        }
-        let changed = setGroupOrderValues(values)
-        return changed == Set(values.keys) ? .init(changed: changed)
-            : .init(changed: changed, failure: "workspace_writer_unavailable", localChanges: !changed.isEmpty)
-    }
-
+extension AgentSessionOrganizingMetadataBackend {
     func rename(_ names: [UUID: String]) -> Set<UUID> {
         Set(names.compactMap { id, name in rename(id, to: name) ? id : nil })
     }
@@ -178,6 +166,12 @@ extension AgentSessionOrganizingBackend {
         return changed
     }
 
+    func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
+        Set(sessionIDs.filter { rename($0, to: name) })
+    }
+}
+
+extension AgentSessionOrganizingReadBackend {
     func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState] {
         Dictionary(Set(sessionIDs).map { ($0, runState(of: $0)) }, uniquingKeysWith: { first, _ in first })
     }
@@ -189,17 +183,13 @@ extension AgentSessionOrganizingBackend {
         }
         return result
     }
-
-    func rename(_ sessionIDs: [UUID], to name: String) -> Set<UUID> {
-        Set(sessionIDs.filter { rename($0, to: name) })
-    }
 }
 
 // MARK: - Production backend
 
 /// Organizing over every open window's active workspace.
 @MainActor
-final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
+final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingReadBackend, AgentSessionOrganizingMetadataBackend, AgentSessionOrganizingLifecycleBackend {
     private struct Location {
         let window: WindowState
         let workspaceID: UUID
@@ -259,7 +249,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         )
     }
 
-    // MARK: AgentSessionOrganizingBackend
+    // MARK: - Loaded sessions
 
     func state(of sessionID: UUID) -> AgentSessionOrganizeState? {
         states(of: [sessionID])[sessionID]
@@ -394,16 +384,6 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             guard tab.sidebarGroup != group.name || tab.sidebarGroupOrder != order else { return false }
             tab.sidebarGroup = group.name
             tab.sidebarGroupOrder = order
-            return true
-        }
-    }
-
-    func setGroupOrderValues(_ values: [UUID: Int?]) -> Set<UUID> {
-        writeActiveTabField(Array(values.keys)) { tab, sessionID in
-            guard tab.sidebarGroup != nil, let value = values[sessionID], tab.sidebarGroupOrder != value else {
-                return false
-            }
-            tab.sidebarGroupOrder = value
             return true
         }
     }

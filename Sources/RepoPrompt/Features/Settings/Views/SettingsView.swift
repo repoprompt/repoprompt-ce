@@ -329,7 +329,7 @@ struct SettingsView: View {
             TelemetrySettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .remote:
-            if let runtimeHost = SettingsProviderRuntimeAccess.current {
+            if let runtimeHost = SettingsProviderRuntimeAccess.gateway {
                 RemoteSettingsView(
                     gateway: runtimeHost.remoteGatewayController,
                     onAppearConfigure: {
