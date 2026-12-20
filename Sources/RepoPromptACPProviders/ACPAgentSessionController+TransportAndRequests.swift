@@ -48,9 +48,21 @@ extension ACPAgentSessionController {
     /// Revoke the raw stdin descriptor before suspending. Shutdown and failures
     /// join the same cleanup while the observer remains the sole child reaper.
     @discardableResult
-    func retireProcess(stdinEOFGrace: TimeInterval = 0) -> Task<Void, Never>? {
-        guard let process, let observer = processExitObserver else { return processRetirementTask }
-        self.process = nil
+    func retireProcess(
+        stdinEOFGrace: TimeInterval = 0,
+        failure: ControllerError = .transportClosed
+    ) -> Task<Void, Never> {
+        if let processRetirementTask { return processRetirementTask }
+        let finishAfterFailure = state != .closing && state != .closed
+        if finishAfterFailure {
+            clearAdvertisedCommands()
+            failAllPromptSettlementWaiters(with: failure)
+            failPendingRequests(with: failure)
+            promptImagesSupported = false
+        }
+        let retiring = process
+        let observer = processExitObserver
+        process = nil
         processExitObserver = nil
         stdoutConsumerTask?.cancel()
         stderrConsumerTask?.cancel()
@@ -60,14 +72,24 @@ extension ACPAgentSessionController {
         stderrChannel = nil
         stdoutConsumerTask = nil
         stderrConsumerTask = nil
-        process.stdin?.closeFile()
-        let group = process.processGroupID
+        retiring?.stdin?.closeFile()
+        let group = retiring?.processGroupID
+        // Revoking the process also fences its exit callback. This task owns finalization
+        // for every retirement path, including failures during bootstrap or an idle session.
         let retirement = Task {
-            if stdinEOFGrace > 0 {
-                // Allow a child that just received session/cancel to read it and exit on stdin EOF.
-                _ = await observer.wait(timeout: stdinEOFGrace)
+            await oracleRequestContext?.heartbeat?.stop()
+            if let observer {
+                if stdinEOFGrace > 0 {
+                    // Let the child read session/cancel and exit on stdin EOF.
+                    _ = await observer.wait(timeout: stdinEOFGrace)
+                }
+                await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
             }
-            await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
+            await expectedPIDRegistration?.value
+            await clearExpectedAgentPIDIfNeeded()
+            await cleanupLaunchArtifacts()
+            await host.finishControllerResources()
+            if finishAfterFailure { finishEventsIfNeeded() }
         }
         processRetirementTask = retirement
         return retirement
@@ -76,6 +98,7 @@ extension ACPAgentSessionController {
     func handleStdoutChunk(_ data: Data) {
         stdoutByteCount += data.count
         stdoutFramer.feed(data) { lineData in
+            guard processRetirementTask == nil, state != .closing, state != .closed else { return }
             handleJSONLine(lineData)
         }
     }
@@ -778,7 +801,6 @@ extension ACPAgentSessionController {
 
     func handleProcessExit(_ exitCode: Int32, timedOut: Bool) async {
         guard process != nil else { return }
-        await oracleRequestContext?.heartbeat?.stop()
         if state != .closing, state != .closed, let stderrConsumerTask {
             // Process termination can overtake the final pipe data. Drain through the
             // existing reader, but do not hang if a descendant inherited the stderr FD.
@@ -795,11 +817,7 @@ extension ACPAgentSessionController {
             drain.cancel()
             timeout.cancel()
         }
-        guard state != .closing, state != .closed else {
-            finishEventsIfNeeded()
-            return
-        }
-        guard process != nil else { return }
+        guard process != nil, state != .closing, state != .closed else { return }
 
         // EOF may be held open by a descendant even though the exited process's
         // final unterminated diagnostic is already buffered by our reader.
@@ -819,24 +837,12 @@ extension ACPAgentSessionController {
         let failure: ControllerError = lastStderrPreview != nil
             ? .requestFailed(message)
             : .transportClosed
-        failAllPromptSettlementWaiters(with: failure)
-        failPendingRequests(with: failure)
-        promptImagesSupported = false
         state = .failed
-        await retireProcess()?.value
-        await clearExpectedAgentPIDIfNeeded()
-        await cleanupLaunchArtifacts()
-        finishEventsIfNeeded()
+        await retireProcess(failure: failure).value
     }
 
     func handleProcessWaitFailure(_ error: Error) async {
-        guard process != nil else { return }
-        await oracleRequestContext?.heartbeat?.stop()
-        guard state != .closing, state != .closed else {
-            finishEventsIfNeeded()
-            return
-        }
-        guard process != nil else { return }
+        guard process != nil, state != .closing, state != .closed else { return }
 
         let message = "ACP process termination observation failed: \(error.localizedDescription)"
         if state == .promptRunning || !didEmitTerminal {
@@ -844,21 +850,22 @@ extension ACPAgentSessionController {
             emitTerminal(state: .failed, errorText: message)
         }
 
-        failAllPromptSettlementWaiters(with: ControllerError.transportClosed)
-        failPendingRequests(with: ControllerError.transportClosed)
-        promptImagesSupported = false
         state = .failed
-        await retireProcess()?.value
-        await clearExpectedAgentPIDIfNeeded()
-        await cleanupLaunchArtifacts()
-        finishEventsIfNeeded()
+        await retireProcess().value
     }
 
     func registerExpectedAgentPIDIfNeeded(_ pid: pid_t) async {
         guard let clientName = mcpClientNameHint else { return }
-        await host.registerExpectedAgentPID(pid, clientName: clientName, runID: expectedMCPRunID)
-        registeredExpectedAgentPID = pid
-        log("Registered expected MCP parent PID \(pid) for \(clientName) runID=\(expectedMCPRunID?.uuidString ?? "nil")")
+        // Retirement can start during host registration. Clear only after the host
+        // has actually installed the PID, even if shutdown wins the race.
+        let registration = Task {
+            await host.registerExpectedAgentPID(pid, clientName: clientName, runID: expectedMCPRunID)
+            registeredExpectedAgentPID = pid
+            log("Registered expected MCP parent PID \(pid) for \(clientName) runID=\(expectedMCPRunID?.uuidString ?? "nil")")
+        }
+        expectedPIDRegistration = registration
+        await registration.value
+        expectedPIDRegistration = nil
     }
 
     func clearExpectedAgentPIDIfNeeded() async {
@@ -1176,15 +1183,11 @@ extension ACPAgentSessionController {
     }
 
     func handleProtocolViolation(_ message: String) {
+        guard state != .closing, state != .closed, processRetirementTask == nil else { return }
         emit(.stream(AIStreamResult(type: "error", text: message)))
-        failPendingRequests(with: ControllerError.protocolViolation(message))
-        if state == .promptRunning {
-            emitTerminal(state: .failed, errorText: message)
-        }
-        if state != .closing, state != .closed {
-            state = .failed
-            retireProcess()
-        }
+        emitTerminal(state: .failed, errorText: message)
+        state = .failed
+        retireProcess(failure: .protocolViolation(message))
     }
 
     func requestTimeoutInterval(for method: String) -> TimeInterval? {

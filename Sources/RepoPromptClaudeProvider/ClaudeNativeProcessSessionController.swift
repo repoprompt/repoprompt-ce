@@ -63,6 +63,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     private var hasWrittenRawEventLogHeader = false
 
     private var process: SpawnedProcess?
+    private var processExitObserver: ChildProcessExitObserver?
     /// Captured for one process launch; cleanup never asks for a run's latest registrar.
     package struct ExpectedAgentPIDRegistrar {
         package let register: @Sendable (pid_t, String, UUID) async -> Void
@@ -222,20 +223,15 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     ///
     /// Normal owners must call async `shutdown()`, which can reap the process and
     /// clear expected PID registrations. `deinit` cannot await that path, so this
-    /// method closes the pipes and transfers the sole reap to a detached task.
+    /// method closes the pipes and transfers cleanup to the original exit observer.
     private func performSynchronousDeinitCleanup() {
+        finishEventsStreamIfNeeded()
         closeOutputChannelsAndInput()
 
-        if let process {
-            let pid = process.pid
-            let processGroupID = process.processGroupID
-            ProcessTermination.signalProcessGroupOrPID(
-                pid: pid,
-                processGroupID: processGroupID,
-                signal: SIGTERM
-            )
+        if let process, let observer = processExitObserver {
+            let group = process.processGroupID
             Task.detached(priority: .utility) {
-                _ = await ProcessTermination.terminateAndReap(pid: pid, processGroupID: processGroupID)
+                await ProcessTermination.terminateObservedProcessFamily(observer: observer, processGroupID: group)
             }
         }
 
@@ -865,19 +861,20 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
         closeOutputChannelsAndInput()
 
-        let process = process
-        self.process = nil
-        let task = Task { await self.finishShutdown(process: process) }
+        let group = process?.processGroupID
+        let observer = processExitObserver
+        process = nil
+        processExitObserver = nil
+        let task = Task { await self.finishShutdown(observer: observer, group: group) }
         shutdownTask = task
         await task.value
     }
 
-    private func finishShutdown(process: SpawnedProcess?) async {
-        if let process {
-            let pid = process.pid
-            _ = await ProcessTermination.terminateAndReap(
-                pid: pid,
-                processGroupID: process.processGroupID,
+    private func finishShutdown(observer: ChildProcessExitObserver?, group: pid_t?) async {
+        if let observer {
+            await ProcessTermination.terminateObservedProcessFamily(
+                observer: observer,
+                processGroupID: group,
                 logger: config.enableDebugLogging ? { print("[ClaudeNativeSession] \($0)") } : { _ in }
             )
         }
@@ -1327,6 +1324,15 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         let stderr = FileHandleChunkChannel(adopting: process.stderr, label: "RepoPrompt.Claude.stderr")
         stdoutChunkChannel = stdout
         stderrChunkChannel = stderr
+        // A descendant can inherit both pipes and prevent EOF after the direct
+        // child exits. Bound the drain on this launch's channels only. The single
+        // stdout consumer still processes buffered frames and owns EOF handling.
+        processExitObserver = ChildProcessExitObserver.observe(pid: process.pid) { _ in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(500)) { [weak stdout, weak stderr] in
+                stdout?.close()
+                stderr?.close()
+            }
+        }
         stdoutConsumerTask = Task { [weak self] in
             for await chunk in stdout.stream {
                 guard let self, !Task.isCancelled else { return }
@@ -2766,7 +2772,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             }
         }
         // A closed stdout is not proof of process exit. Keep the process until
-        // shutdown takes ownership of the pipes, PID registration and sole reap.
+        // shutdown joins its observer and retires the pipes and PID registration.
         if process != nil {
             await shutdown()
         } else {

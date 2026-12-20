@@ -24,7 +24,7 @@ extension ServerNetworkManager {
         let binding: Binding
         let policyID: UUID
         let route: AgentSessionLinkRunCatalogRouteToken
-        let socket: RunCatalogSocketIncarnation
+        let socket: MCPRunCatalogSocketIncarnation
         let peer: MCPApprovalProcessIdentity
         let provider: MCPApprovalProcessIdentity
         let origin: UUID

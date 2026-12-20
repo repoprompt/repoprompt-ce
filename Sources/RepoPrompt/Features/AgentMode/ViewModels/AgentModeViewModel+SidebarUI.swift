@@ -131,9 +131,9 @@ extension AgentModeViewModel {
         setSessionSidebarSearchText("")
     }
 
-    func showMoreSidebarSessions() {
-        sessionSidebarVisibleSessionCount += Self.sessionSidebarPageSize
-        syncSidebarUIState()
+    func showMoreSidebarSessions(after rows: [SidebarSession]) {
+        let shown = AgentSidebarSessionPaging.ordinaryCount(in: rows)
+        sessionSidebarVisibleSessionCount = max(sessionSidebarVisibleSessionCount, shown) + Self.sessionSidebarPageSize
     }
 
     func showMoreArchivedSidebarSessions() {

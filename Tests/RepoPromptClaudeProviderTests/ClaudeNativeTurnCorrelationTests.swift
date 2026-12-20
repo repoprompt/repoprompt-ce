@@ -181,11 +181,62 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             XCTAssertEqual(cleared.count, launch)
             let descriptors = endpoints.withLock { $0 }
             XCTAssertEqual(descriptors.count, 2)
-            for (fd, inode) in descriptors {
-                var info = Darwin.stat()
-                XCTAssertFalse(fstat(fd, &info) == 0 && info.st_ino == inode)
+            func remaining() -> Int {
+                descriptors.count(where: { fd, inode in
+                    var info = Darwin.stat()
+                    return fstat(fd, &info) == 0 && info.st_ino == inode
+                })
+            }
+            // DispatchIO owns the last read callback and closes the FD asynchronously.
+            let deadline = ContinuousClock.now + .seconds(2)
+            while remaining() > 0, ContinuousClock.now < deadline {
+                await Task.yield()
+            }
+            XCTAssertEqual(remaining(), 0)
+        }
+    }
+
+    func testDirectExitWithInheritedStdoutSettlesPendingInitialization() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("claude-descendant-fixture")
+        // The descendant inherits stdout and blocks on stdin until the controller
+        // retires this launch. Waiting for EOF before noticing the direct exit deadlocks.
+        try """
+        #!/bin/sh
+        IFS= read -r line || exit 1
+        exec 3<&0
+        /bin/cat <&3 &
+        exit 7
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let config = root.appendingPathComponent("mcp.json")
+        try "{}".write(to: config, atomically: true, encoding: .utf8)
+        let controller = ClaudeNativeProcessSessionController(
+            host: OwnerHost(launchLease: .init(url: config)), runID: UUID(), tabID: UUID(), windowID: 1,
+            workspacePath: root.path, config: ownerConfig(command: executable.path, toolContext: .agentRun),
+            environmentResolver: OwnerResolver()
+        )
+        let cleared = expectation(description: "direct child reaped and PID retired despite inherited stdout")
+        let registrar = ClaudeNativeProcessSessionController.ExpectedAgentPIDRegistrar(
+            register: { _, _, _ in }, clear: { pid, _, _ in
+                XCTAssertEqual(kill(pid, 0), -1)
+                XCTAssertEqual(errno, ESRCH)
+                cleared.fulfill()
+            }
+        )
+        let start = Task {
+            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await controller.startOrResume(
+                    existingSessionID: nil, model: nil, effortLevel: nil,
+                    systemPromptOverride: nil, expectedAgentPIDRegistrar: registrar
+                )
             }
         }
+        await fulfillment(of: [cleared], timeout: 5)
+        await controller.shutdown()
+        if case .success = await start.result { XCTFail("The exited child cannot complete initialization") }
     }
 
     func testShutdownJoinsOriginatingPIDRegistrationAndActualProcessExit() async throws {

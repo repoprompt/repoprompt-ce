@@ -111,21 +111,20 @@ struct AgentMessageBubble: View {
                 } else {
                     askUserQuestionPendingView
                 }
-            } else if isReadOnly {
-                toolCallBubble
-            } else if normalizedToolName == "context_builder", let contextBuilderContext {
+            } else if !isReadOnly, normalizedToolName == "context_builder", let contextBuilderContext {
                 ContextBuilderCallCard(item: item, context: contextBuilderContext)
             } else {
                 ToolCardRouter.callView(
                     for: item,
-                    oracleOpenContext: .init(
+                    isReadOnly: isReadOnly,
+                    oracleOpenContext: isReadOnly ? nil : .init(
                         windowID: windowID,
                         workspaceID: currentWorkspaceID,
                         tabID: currentTabID
                     ),
-                    contextBuilder: contextBuilderContext,
-                    showRunScopedToolCancel: showRunScopedToolCancel,
-                    cancelActiveToolsAction: cancelActiveToolsAction
+                    contextBuilder: isReadOnly ? nil : contextBuilderContext,
+                    showRunScopedToolCancel: isReadOnly ? false : showRunScopedToolCancel,
+                    cancelActiveToolsAction: isReadOnly ? nil : cancelActiveToolsAction
                 )
             }
         case .toolResult:
@@ -133,22 +132,21 @@ struct AgentMessageBubble: View {
                 EmptyView()
             } else if isAskUserTool(renderItem.toolName) {
                 askUserQuestionExchangeView(for: renderItem)
-            } else if isReadOnly {
-                toolResultBubble
-            } else if normalizedToolName == "context_builder", let contextBuilderContext {
+            } else if !isReadOnly, normalizedToolName == "context_builder", let contextBuilderContext {
                 ContextBuilderResultCard(item: renderItem, context: contextBuilderContext)
                     .id(rawToolResultPayloadRenderRevision)
             } else {
                 ToolCardRouter.resultView(
                     for: renderItem,
-                    isMostRecentEditBubble: isMostRecentEditBubble,
-                    oracleOpenContext: .init(
+                    isReadOnly: isReadOnly,
+                    isMostRecentEditBubble: isReadOnly ? false : isMostRecentEditBubble,
+                    oracleOpenContext: isReadOnly ? nil : .init(
                         windowID: windowID,
                         workspaceID: currentWorkspaceID,
                         tabID: currentTabID
                     ),
-                    contextBuilder: contextBuilderContext,
-                    promptManager: promptManager
+                    contextBuilder: isReadOnly ? nil : contextBuilderContext,
+                    promptManager: isReadOnly ? nil : promptManager
                 )
                 .id(rawToolResultPayloadRenderRevision)
             }
@@ -391,111 +389,6 @@ struct AgentMessageBubble: View {
             )
         #endif
         return needsCollapse
-    }
-
-    // MARK: - Tool Call Bubble
-
-    private var toolCallBubble: some View {
-        let presentation = toolCallBubblePresentation(toolName: item.toolName, args: item.toolArgsJSON)
-        return HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 8) {
-                    // Header with tool icon and name
-                    HStack(spacing: 6) {
-                        Image(systemName: presentation.iconName)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                            .foregroundColor(.orange)
-
-                        Text(presentation.title)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .semibold))
-                            .foregroundColor(.primary)
-
-                        // Show key argument inline for common tools
-                        if let summary = presentation.summary {
-                            Text(summary)
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        Spacer()
-
-                        MessageTimestampText(date: item.timestamp)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                            .foregroundColor(.secondary)
-                    }
-
-                    // Arguments (if present and not already summarized inline)
-                    if let args = item.toolArgsJSON, !args.isEmpty, shouldShowFullArgs(toolName: item.toolName) {
-                        AgentTranscriptCodePreview(
-                            content: formatJSON(args),
-                            language: "json",
-                            previewLineCount: 5
-                        )
-                    }
-                }
-                .padding(10)
-                .background(BubbleColors.toolCallBackground(colorScheme: colorScheme))
-                .cornerRadius(12)
-            }
-
-            Spacer(minLength: 40)
-        }
-    }
-
-    // MARK: - Tool Result Bubble
-
-    private var toolResultBubble: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 8) {
-                    // Header with tool-specific icon
-                    HStack(spacing: 6) {
-                        Image(systemName: toolResultIconName(for: item.toolName))
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                            .foregroundColor(.green)
-
-                        Text(toolResultDisplayName(for: item.toolName))
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: .medium))
-                            .foregroundColor(.secondary)
-
-                        // Show result summary if available
-                        if let summary = toolResultSummary(toolName: item.toolName, result: item.toolResultJSON) {
-                            Text(summary)
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                                .foregroundColor(.secondary.opacity(0.8))
-                                .lineLimit(1)
-                        }
-
-                        Spacer()
-
-                        MessageTimestampText(date: item.timestamp)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                            .foregroundColor(.secondary)
-                    }
-
-                    // Result content with appropriate rendering
-                    if let result = item.toolResultJSON, !result.isEmpty {
-                        ToolResultContentView(
-                            content: result,
-                            toolName: item.toolName,
-                            previewLineCount: previewLineCount(for: item.toolName)
-                        )
-                    } else if !item.text.isEmpty {
-                        Text(item.text)
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(10)
-                .background(BubbleColors.toolResultBackground(colorScheme: colorScheme))
-                .cornerRadius(12)
-            }
-
-            Spacer(minLength: 40)
-        }
     }
 
     // MARK: - Ask User Question Views
@@ -1039,233 +932,5 @@ struct AgentMessageBubble: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
         didCopyCodexManagedDeviceCode = true
-    }
-
-    private func formatJSON(_ jsonString: String) -> String {
-        ToolJSON.prettyPrinted(jsonString)
-    }
-
-    // MARK: - Tool Display Helpers
-
-    private struct ToolCallBubblePresentation {
-        let iconName: String
-        let title: String
-        let summary: String?
-    }
-
-    private func toolCallBubblePresentation(toolName: String?, args: String?) -> ToolCallBubblePresentation {
-        let normalized = normalizedToolCardName(toolName) ?? toolName
-        let argsObject = parseJSONObject(args)
-        let webPresentation = AgentWebToolActionPresentation.classify(AgentWebToolActionInput(
-            rawToolName: toolName,
-            normalizedToolName: normalized,
-            argsObject: argsObject,
-            resultObject: nil
-        ))
-        return ToolCallBubblePresentation(
-            iconName: toolIconName(forNormalizedToolName: normalized),
-            title: webPresentation?.title ?? toolDisplayName(forNormalizedToolName: normalized),
-            summary: webPresentation?.subtitle ?? toolArgsSummary(normalizedToolName: normalized, argsObject: argsObject)
-        )
-    }
-
-    /// Get appropriate icon for tool call
-    private func toolIconName(forNormalizedToolName normalized: String?) -> String {
-        switch normalized {
-        case "ask_user_question", "ask_user": "questionmark.circle"
-        case "read_file": "doc.text"
-        case "apply_edits": "pencil"
-        case "file_actions": "doc.badge.plus"
-        case "file_search": "magnifyingglass.circle"
-        case "search", "web_read": "globe"
-        case "get_file_tree": "folder"
-        case "get_code_structure": "list.bullet.indent"
-        case "manage_selection": "checkmark.circle"
-        case "workspace_context": "square.stack.3d.up"
-        case "ask_oracle", "oracle_send": "brain"
-        case "oracle_utils": "brain.head.profile"
-        case "chat_send": "bubble.left.and.bubble.right"
-        case "context_builder": "sparkles"
-        default: "gearshape.fill"
-        }
-    }
-
-    /// Get human-readable display name for tool
-    private func toolDisplayName(forNormalizedToolName normalized: String?) -> String {
-        switch normalized {
-        case "ask_user_question", "ask_user": "User Question"
-        case "read_file": "Read File"
-        case "apply_edits": "Edit File"
-        case "file_actions": "File Action"
-        case "file_search": "Search"
-        case "search": "Web Search"
-        case "web_read": "Read Web Page"
-        case "get_file_tree": "File Tree"
-        case "get_code_structure": "Code Structure"
-        case "manage_selection": "Selection"
-        case "workspace_context": "Context"
-        case "ask_oracle", "oracle_send": "Oracle"
-        case "oracle_utils": "Oracle Utils"
-        case "chat_send": "Chat"
-        case "context_builder": "Context Builder"
-        case let name?: name
-        default: "Tool Call"
-        }
-    }
-
-    /// Extract key argument for inline display
-    private func toolArgsSummary(normalizedToolName: String?, argsObject json: [String: Any]?) -> String? {
-        guard let json else { return nil }
-
-        switch normalizedToolName {
-        case "ask_user_question", "ask_user":
-            if let question = json["question"] as? String {
-                return compactSingleLine(question, maxLength: 80)
-            }
-        case "read_file":
-            if let path = json["path"] as? String {
-                return shortenPath(path)
-            }
-        case "apply_edits":
-            if let path = json["path"] as? String {
-                return shortenPath(path)
-            }
-        case "file_search":
-            if let pattern = json["pattern"] as? String {
-                return "\"\(pattern)\""
-            }
-        case "get_file_tree":
-            if let path = json["path"] as? String {
-                return shortenPath(path)
-            }
-        case "manage_selection":
-            if let op = json["op"] as? String {
-                return op
-            }
-        case "ask_oracle":
-            if let mode = json["mode"] as? String, !mode.isEmpty {
-                return mode
-            }
-            if let message = json["message"] as? String, !message.isEmpty {
-                return compactSingleLine(message, maxLength: 80)
-            }
-        default:
-            break
-        }
-        return nil
-    }
-
-    /// Whether to show full args block (hide for simple tools with inline summary)
-    private func shouldShowFullArgs(toolName: String?) -> Bool {
-        switch toolName {
-        case "ask_user_question", "ask_user":
-            false
-        case "read_file", "get_file_tree":
-            false // Path shown inline
-        case "manage_selection":
-            true // Show full args to see paths
-        default:
-            true
-        }
-    }
-
-    /// Shorten a file path for display
-    private func shortenPath(_ path: String) -> String {
-        let components = path.split(separator: "/")
-        if components.count <= 2 {
-            return path
-        }
-        // Show last 2 components
-        return "..." + components.suffix(2).joined(separator: "/")
-    }
-
-    // MARK: - Tool Result Display Helpers
-
-    /// Get icon for tool result
-    private func toolResultIconName(for toolName: String?) -> String {
-        switch toolName {
-        case "ask_user_question", "ask_user": "questionmark.circle.fill"
-        case "read_file": "doc.text.fill"
-        case "apply_edits": "checkmark.circle.fill"
-        case "file_search": "magnifyingglass"
-        case "get_file_tree": "folder.fill"
-        case "get_code_structure": "list.bullet.indent"
-        case "ask_oracle", "oracle_send", "chat_send": "sparkles"
-        default: "arrow.turn.down.right"
-        }
-    }
-
-    /// Get display name for tool result
-    private func toolResultDisplayName(for toolName: String?) -> String {
-        switch toolName {
-        case "ask_user_question", "ask_user": "User Question"
-        case "read_file": "File Content"
-        case "apply_edits": "Edit Result"
-        case "file_search": "Search Results"
-        case "get_file_tree": "File Tree"
-        case "get_code_structure": "Code Structure"
-        case "manage_selection": "Selection Updated"
-        case "ask_oracle", "oracle_send": "Oracle Response"
-        case "oracle_utils": "Oracle Result"
-        case "chat_send": "Chat Response"
-        case let name?: "\(name) Result"
-        default: "Result"
-        }
-    }
-
-    /// Extract summary from tool result for header display
-    private func toolResultSummary(toolName: String?, result: String?) -> String? {
-        guard let result else { return nil }
-
-        switch toolName {
-        case "ask_user_question", "ask_user":
-            if let resultObject = parseJSONObject(result) {
-                let skipped = resultObject["skipped"] as? Bool ?? false
-                let timedOut = resultObject["timed_out"] as? Bool ?? false
-                let response = resultObject["response"] as? String
-                let structuredAnswers = resultObject["answers"] as? [String: Any]
-                if skipped {
-                    return "Skipped"
-                }
-                if timedOut {
-                    return "Timed out"
-                }
-                if response?.isEmpty == false || structuredAnswers?.isEmpty == false {
-                    return "Answered"
-                }
-            }
-        case "read_file":
-            let lines = result.components(separatedBy: "\n").count
-            return "\(lines) lines"
-        case "file_search":
-            // Look for match count in result
-            if result.contains("matches") || result.contains("match") {
-                if let range = result.range(of: #"(\d+)\s*(match|result)"#, options: .regularExpression) {
-                    return String(result[range])
-                }
-            }
-        case "apply_edits":
-            if result.contains("✅") || result.lowercased().contains("success") {
-                return "Success"
-            } else if result.contains("❌") || result.lowercased().contains("failed") {
-                return "Failed"
-            }
-        default:
-            break
-        }
-        return nil
-    }
-
-    /// Get preview line count based on tool type
-    private func previewLineCount(for toolName: String?) -> Int {
-        switch toolName {
-        case "ask_user_question", "ask_user": 5
-        case "apply_edits": 20 // Show more for diffs
-        case "read_file": 15
-        case "file_search": 15
-        case "get_file_tree": 25
-        case "get_code_structure": 20
-        default: 10
-        }
     }
 }

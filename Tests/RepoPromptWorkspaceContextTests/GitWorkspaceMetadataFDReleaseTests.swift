@@ -624,6 +624,246 @@ import XCTest
             XCTAssertEqual(finalAuthority.reusableSnapshotAliasCount, 0)
         }
 
+        func testRetiringEphemeralLeaseCannotEvictPrefixEvidenceInstalledDuringRelease() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(named: "repo", files: ["a": "a\n"])
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let captured = try await GitService(workspaceStateAuthority: GitWorkspaceStateAuthority())
+                .workspaceAuthoritySnapshot(in: layout, prefix: prefix, cacheMode: .bypassReadAndAdmission)
+            let authority = GitWorkspaceStateAuthority()
+            let monitor = await authority.metadataMonitorForTesting()
+            let old = try await authority.retainMetadataObservation(for: layout)
+            let lease = try await authority.install(captured.snapshot)
+            let footer = Self.prefixFooter
+            _ = try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) { footer }
+
+            let gate = ReleasePauseGate()
+            defer { gate.open() }
+            await monitor.setBeforeReleaseWaitForTesting { await gate.pauseOnce(for: $0) }
+            let retire = Task { await authority.retireEphemeralAuthorityLease(lease, observationToken: old) }
+            guard await XCTWaiter.fulfillment(of: [gate.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected directory retirement to suspend")
+            }
+            await monitor.setBeforeReleaseWaitForTesting(nil)
+            let reopened = try await authority.retainMetadataObservation(for: layout)
+            _ = try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) { footer }
+            let refilled = await authority.snapshotForTesting()
+            XCTAssertEqual(refilled.prefixControlCacheAdmissionCount, 2)
+            gate.open()
+            await retire.value
+            _ = try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) {
+                XCTFail("Retirement of the old lease removed the replacement cache entry")
+                return footer
+            }
+            let current = await authority.snapshotForTesting()
+            XCTAssertEqual(current.prefixControlCacheHitCount, refilled.prefixControlCacheHitCount + 1)
+            await authority.releaseMetadataObservation(reopened)
+            await authority.metadataDidChange(repositoryKey: GitWorkspaceAuthorityRepositoryKey(layout: layout), kinds: [.monitorGap])
+            let final = await monitor.snapshotForTesting()
+            XCTAssertEqual(final.retainTokenCount, 0)
+        }
+
+        func testMutationFencesNewLinkedWorktreeBeforeMonitorReleaseSuspends() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(named: "repo", files: ["a": "a\n"])
+            let linked = fixture.sandbox.appendingPathComponent("linked", isDirectory: true)
+            _ = try fixture.runGit(["worktree", "add", "--detach", linked.path, "HEAD"], at: repo)
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let linkedLayout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: linked))
+            let key = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let scope = GitWorkspaceAuthorityScopeKey(
+                repositoryKey: GitWorkspaceAuthorityRepositoryKey(layout: linkedLayout),
+                repositoryRelativeRootPrefix: prefix
+            )
+            XCTAssertNotEqual(key, scope.repositoryKey)
+            let authority = GitWorkspaceStateAuthority()
+            let monitor = await authority.metadataMonitorForTesting()
+            let footer = Self.prefixFooter
+            _ = try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) { footer }
+            let gate = ReleasePauseGate()
+            defer { gate.open() }
+            await monitor.setBeforeReleaseWaitForTesting { await gate.pauseOnce(for: $0) }
+            let mutation = Task { await authority.beginMutation(repositoryKey: key, kind: .fetch) }
+            guard await XCTWaiter.fulfillment(of: [gate.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected mutation to retire prefix coverage")
+            }
+            if case .failure(.mutationInProgress) = await authority.beginCollection(scopeKey: scope) {
+                // The new worktree has no authority record yet, but shares the mutation.
+            } else {
+                XCTFail("A linked worktree began collecting during mutation")
+            }
+            gate.open()
+            let token = await mutation.value
+            await authority.finishMutation(token, outcome: .succeeded)
+            _ = try await authority.beginCollection(scopeKey: scope).get()
+        }
+
+        func testOverlappingColdPrefixMissesRetainOneCollectorAndReleaseBothWatchers() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(named: "repo", files: ["a": "a\n"])
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let key = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+            let authority = GitWorkspaceStateAuthority()
+            let monitor = await authority.metadataMonitorForTesting()
+            let retain = ReleasePauseGate()
+            let collecting = ReleasePauseGate()
+            let redundant = ReleasePauseGate()
+            defer {
+                retain.open()
+                collecting.open()
+                redundant.open()
+            }
+            let footer = Self.prefixFooter
+            await authority.setBeforeMetadataMonitorRetainForTesting { await retain.pauseOnce(for: $0) }
+            let delayed = Task {
+                try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) {
+                    XCTFail("A second collector replaced the already admitted flight")
+                    return footer
+                }
+            }
+            guard await XCTWaiter.fulfillment(of: [retain.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected the first cold lookup to suspend")
+            }
+            await authority.setBeforeMetadataMonitorRetainForTesting(nil)
+            let admitted = Task {
+                try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) {
+                    await collecting.pauseOnce(for: key)
+                    return footer
+                }
+            }
+            guard await XCTWaiter.fulfillment(of: [collecting.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected the second lookup to own collection")
+            }
+            await monitor.setBeforeReleaseWaitForTesting { await redundant.pauseOnce(for: $0) }
+            retain.open()
+            guard await XCTWaiter.fulfillment(of: [redundant.entered], timeout: 5) == .completed else {
+                return XCTFail("The delayed caller leaked its redundant observation token")
+            }
+            await monitor.setBeforeReleaseWaitForTesting(nil)
+            redundant.open()
+            collecting.open()
+            let results = try await [delayed.value, admitted.value]
+            XCTAssertEqual(results, [footer, footer])
+            let snapshot = await authority.snapshotForTesting()
+            XCTAssertEqual(snapshot.prefixControlPhysicalScanCount, 1)
+            XCTAssertEqual(snapshot.pendingPrefixControlAdmissionCount, 0)
+            XCTAssertEqual(snapshot.pendingPrefixControlResidentBytes, 0)
+            await authority.metadataDidChange(repositoryKey: key, kinds: [.monitorGap])
+            let final = await monitor.snapshotForTesting()
+            XCTAssertEqual(final.retainTokenCount, 0)
+        }
+
+        func testUncachedScanCannotReturnEvidenceAfterMutation() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(named: "repo", files: ["a": "a\n"])
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let key = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let linked = fixture.sandbox.appendingPathComponent("linked", isDirectory: true)
+            _ = try fixture.runGit(["worktree", "add", "--detach", linked.path, "HEAD"], at: repo)
+            let linkedLayout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: linked))
+            let mutatingKey = GitWorkspaceAuthorityRepositoryKey(layout: linkedLayout)
+            XCTAssertNotEqual(key, mutatingKey)
+            let authority = Self.limitedAuthority(pendingBytes: 1)
+            let gate = ReleasePauseGate()
+            defer { gate.open() }
+            let footer = Self.prefixFooter
+            let collecting = Task {
+                try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) {
+                    await gate.pauseOnce(for: key)
+                    return footer
+                }
+            }
+            guard await XCTWaiter.fulfillment(of: [gate.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected an uncached scan under byte pressure")
+            }
+            let mutation = await authority.beginMutation(repositoryKey: mutatingKey, kind: .branchSwitch)
+            await authority.finishMutation(mutation, outcome: .succeeded)
+            gate.open()
+            do {
+                _ = try await collecting.value
+                XCTFail("The pre-mutation scan published stale evidence")
+            } catch GitPrefixControlEvidenceCacheError.invalidatedDuringCollection {}
+            let monitor = await authority.metadataMonitorForTesting()
+            let final = await monitor.snapshotForTesting()
+            XCTAssertEqual(final.retainTokenCount, 0)
+        }
+
+        func testAdmissionBudgetFallbackRechecksAfterReleasingCoverage() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(named: "repo", files: ["a": "a\n"])
+            let layout = try XCTUnwrap(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo))
+            let key = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+            let prefix = try GitRepositoryRelativeRootPrefix("")
+            let authority = Self.limitedAuthority(pendingBytes: 16 * 1024)
+            let monitor = await authority.metadataMonitorForTesting()
+            let occupying = ReleasePauseGate()
+            let releasing = ReleasePauseGate()
+            defer {
+                occupying.open()
+                releasing.open()
+            }
+            let footer = Self.prefixFooter
+            let first = Task {
+                try await authority.prefixControlEvidence(
+                    in: layout, prefix: prefix, cacheMode: .automatic, policyAuthorityIdentity: "other"
+                ) {
+                    await occupying.pauseOnce(for: key)
+                    return footer
+                }
+            }
+            guard await XCTWaiter.fulfillment(of: [occupying.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected the unrelated scan to hold the admission budget")
+            }
+            await monitor.setBeforeReleaseWaitForTesting { await releasing.pauseOnce(for: $0) }
+            let delayed = Task {
+                try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) {
+                    XCTFail("A fallback duplicated an admission made during monitor release")
+                    return footer
+                }
+            }
+            guard await XCTWaiter.fulfillment(of: [releasing.entered], timeout: 5) == .completed else {
+                return XCTFail("Expected fallback to release its watcher")
+            }
+            await monitor.setBeforeReleaseWaitForTesting(nil)
+            occupying.open()
+            _ = try await first.value
+            _ = try await authority.prefixControlEvidence(in: layout, prefix: prefix, cacheMode: .automatic) { footer }
+            releasing.open()
+            let result = try await delayed.value
+            XCTAssertEqual(result, footer)
+            let snapshot = await authority.snapshotForTesting()
+            XCTAssertEqual(snapshot.prefixControlPhysicalScanCount, 2)
+            XCTAssertEqual(snapshot.prefixControlCacheHitCount, 1)
+            await authority.metadataDidChange(repositoryKey: key, kinds: [.monitorGap])
+            let final = await monitor.snapshotForTesting()
+            XCTAssertEqual(final.retainTokenCount, 0)
+        }
+
+        private static func limitedAuthority(pendingBytes: Int) -> GitWorkspaceStateAuthority {
+            GitWorkspaceStateAuthority(prefixControlCacheLimits: GitPrefixControlEvidenceCacheLimits(
+                maximumEntryCount: 4,
+                maximumEntriesPerRepository: 4,
+                maximumResidentBytes: 64 * 1024,
+                maximumArtifactBytes: 0,
+                maximumPendingAdmissionCount: 1,
+                maximumPendingResidentBytes: pendingBytes,
+                maximumPendingArtifactBytes: 0
+            ))
+        }
+
+        private static let prefixFooter = GitPrefixControlEvidenceManifestFooter(
+            recordCount: 0,
+            recordPayloadByteCount: 0,
+            pathPayloadByteCount: 0,
+            ignoreControlDigest: Data(repeating: 0x11, count: 32),
+            attributeControlDigest: Data(repeating: 0x22, count: 32),
+            artifactDigest: Data(repeating: 0x33, count: 32)
+        )
+
         private final class ReleasePauseGate: @unchecked Sendable {
             let entered = XCTestExpectation(description: "Paused during monitor token release")
             private let state = OSAllocatedUnfairLock(initialState: (paused: false, key: GitWorkspaceAuthorityRepositoryKey?.none))

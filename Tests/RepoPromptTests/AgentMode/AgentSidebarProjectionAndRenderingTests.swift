@@ -474,6 +474,55 @@ final class AgentSidebarSearchFieldDeferralTests: XCTestCase {
         )
     }
 
+    func testSelectedParentExtendsPageThroughAllVisibleChildren() {
+        let viewModel = makeViewModel()
+        let preceding = (0 ..< AgentModeViewModel.sessionSidebarPageSize - 1).map {
+            row(tabID: id(100 + $0), title: "Session \($0)", sessionID: id(200 + $0))
+        }
+        let parentSessionID = id(500)
+        let parent = row(tabID: id(300), title: "Overseer", sessionID: parentSessionID)
+        let children = (0 ..< 9).map {
+            row(tabID: id(400 + $0), title: "Subagent \($0)", sessionID: id(600 + $0), parentSessionID: parentSessionID, depth: 1)
+        }
+        let trailing = row(tabID: id(700), title: "Older session", sessionID: id(800))
+        let rows = preceding + [parent] + children + [trailing]
+
+        let paged = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        XCTAssertEqual(
+            paged.map(\.tabID),
+            (preceding + [parent] + children).map(\.tabID),
+            "Selecting an expanded parent must keep all of its visible subagent children on the page"
+        )
+        XCTAssertEqual(
+            viewModel.effectiveSidebarVisibleSessionCount(filteredSessions: rows, currentTabID: parent.tabID),
+            paged.count
+        )
+    }
+
+    func testShowMoreStartsAfterExpandedChildrenWithoutChargingForPinsOrTheirAncestors() {
+        let viewModel = makeViewModel()
+        let size = AgentModeViewModel.sessionSidebarPageSize
+        let leading = (0 ..< size - 1).map { row(tabID: id(100 + $0), title: "Earlier") }
+        let parent = row(tabID: id(300), title: "Selected", sessionID: id(301))
+        let children = (0 ..< size).map {
+            row(tabID: id(400 + $0), title: "Child", parentSessionID: id(301), depth: 1)
+        }
+        let older = (0 ..< size + 2).map { row(tabID: id(500 + $0), title: "Older") }
+        let pinnedThread = [
+            row(tabID: id(600), title: "Ancestor", sessionID: id(601)),
+            row(tabID: id(602), title: "Pinned", isPinned: true, parentSessionID: id(601), depth: 1)
+        ]
+        let selected = leading + [parent] + children
+        let rows = selected + older + pinnedThread
+        let shown = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        XCTAssertEqual(shown.map(\.tabID), (selected + pinnedThread).map(\.tabID))
+
+        viewModel.showMoreSidebarSessions(after: shown)
+        let more = viewModel.pagedSidebarSessions(filteredSessions: rows, currentTabID: parent.tabID)
+        let expected = selected + Array(older.prefix(size)) + pinnedThread
+        XCTAssertEqual(more.map(\.tabID), expected.map(\.tabID))
+    }
+
     func testSearchExpandsStoredCollapsedGroupsForRenderingSelectionAndNavigation() throws {
         let viewModel = makeViewModel()
         let tabs = [

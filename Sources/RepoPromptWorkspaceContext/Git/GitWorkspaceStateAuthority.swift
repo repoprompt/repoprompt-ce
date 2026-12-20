@@ -444,7 +444,7 @@ package actor GitWorkspaceStateAuthority {
             #if DEBUG
                 recorder?.recordPreparationReason(.rootIdentityChanged)
             #endif
-            await cancelPendingPrefixControlAdmission(replacedKey, invalidated: true)
+            cancelPendingPrefixControlAdmission(replacedKey, invalidated: true)
         }
 
         if var entry = prefixControlCacheEntries[key] {
@@ -489,7 +489,9 @@ package actor GitWorkspaceStateAuthority {
                     recorder?.recordPreparationReason(.authorityGenerationChanged)
                 }
             #endif
-            await removePrefixControlCacheEntry(key, invalidated: true)
+            if prefixControlCacheEntries[key]?.id == expectedEntryID {
+                await removePrefixControlCacheEntry(key, invalidated: true)
+            }
         }
 
         if let pending = pendingPrefixControlAdmissions[key] {
@@ -510,7 +512,6 @@ package actor GitWorkspaceStateAuthority {
                 #endif
                 let evidence = try await waitForPendingPrefixControlAdmission(key: key, flightID: pending.id)
                 if requiresCollectionDetail, evidence.collectionDetail == nil {
-                    await removePrefixControlCacheEntry(key, invalidated: false)
                     return try await prefixControlCollectedEvidence(
                         in: layout,
                         prefix: prefix,
@@ -526,7 +527,7 @@ package actor GitWorkspaceStateAuthority {
                 recorder?.recordPreparationReason(.staleCurrentness)
                 lookupSpan?.end()
             #endif
-            await cancelPendingPrefixControlAdmission(key, invalidated: true)
+            cancelPendingPrefixControlAdmission(key, invalidated: true)
             throw GitPrefixControlEvidenceCacheError.resourceAdmission
         }
 
@@ -563,6 +564,9 @@ package actor GitWorkspaceStateAuthority {
             recorder?.recordPreparationReason(.absent)
             lookupSpan?.end()
         #endif
+        #if DEBUG
+            await beforeMetadataMonitorRetainForTesting?(repositoryKey)
+        #endif
         let observationToken: GitWorkspaceMetadataMonitor.RetainToken
         do {
             observationToken = try await metadataMonitor.retainPrefixControlScope(
@@ -583,6 +587,29 @@ package actor GitWorkspaceStateAuthority {
             return try await validatedCollector()
         }
 
+        func hasConcurrentLookup() -> Bool {
+            prefixControlCacheEntries[key] != nil || pendingPrefixControlAdmissions[key] != nil
+                || pendingUncachedPrefixControlFlights[key] != nil
+        }
+        func recheckLookup() async throws -> GitPrefixControlCollectedEvidence {
+            try Task.checkCancellation()
+            return try await prefixControlCollectedEvidence(
+                in: layout,
+                prefix: prefix,
+                cacheMode: cacheMode,
+                policyAuthorityIdentity: policyAuthorityIdentity,
+                requiresCollectionDetail: requiresCollectionDetail,
+                collector: collector
+            )
+        }
+
+        // Retaining coverage suspended the actor. Another cold miss can now
+        // own this key, its waiters, byte reservation and watcher. Re-enter the
+        // ordinary hit/join path instead of overwriting that flight.
+        if hasConcurrentLookup() {
+            await metadataMonitor.release(observationToken)
+            return try await recheckLookup()
+        }
         let currentness = prefixControlCurrentness(for: scopeKey)
         guard currentness.mutationDepth == 0,
               (try? Self.prefixControlRootIdentity(for: layout.workTreeRoot)) == rootIdentity
@@ -609,6 +636,14 @@ package actor GitWorkspaceStateAuthority {
               nextPendingArtifactBytes <= prefixControlCacheLimits.maximumPendingArtifactBytes
         else {
             await metadataMonitor.release(observationToken)
+            try Task.checkCancellation()
+            // Releasing a redundant watcher also suspends. A regular admission
+            // may now own this key, or a mutation may have begun. The last release itself
+            // can advance the watermark, before the uncached scan has even begun.
+            guard prefixControlCurrentness(for: scopeKey).mutationDepth == 0,
+                  (try? Self.prefixControlRootIdentity(for: layout.workTreeRoot)) == rootIdentity
+            else { throw GitPrefixControlEvidenceCacheError.invalidatedDuringCollection }
+            if hasConcurrentLookup() { return try await recheckLookup() }
             #if DEBUG
                 recorder?.recordPreparationReason(.fallback)
             #endif
@@ -695,7 +730,7 @@ package actor GitWorkspaceStateAuthority {
         waiter.resume(throwing: CancellationError())
         if pending.waiters.isEmpty {
             pendingPrefixControlAdmissions[key] = pending
-            await cancelPendingPrefixControlAdmission(key, invalidated: false)
+            cancelPendingPrefixControlAdmission(key, invalidated: false)
         } else {
             pendingPrefixControlAdmissions[key] = pending
         }
@@ -806,7 +841,8 @@ package actor GitWorkspaceStateAuthority {
         reservedResidentBytes: Int,
         collector: @escaping @Sendable () async throws -> GitPrefixControlCollectedEvidence
     ) async throws -> GitPrefixControlCollectedEvidence {
-        if let pending = pendingUncachedPrefixControlFlights[key], !pending.isCancelled {
+        if let pending = pendingUncachedPrefixControlFlights[key] {
+            guard !pending.isCancelled else { throw GitPrefixControlEvidenceCacheError.resourceAdmission }
             prefixControlCacheCoalescedWaiterCount &+= 1
             #if DEBUG
                 WorkspacePreparationInstrumentation.currentRecorder?
@@ -1547,7 +1583,13 @@ package actor GitWorkspaceStateAuthority {
         kind: GitWorkspaceMutationKind,
         correlationID: UUID? = nil
     ) async -> GitWorkspaceMutationToken {
+        // Prefix-only callers can own a watcher or pending scan without ever
+        // retaining full metadata coverage or creating a repository record.
+        let prefixKeys = Set(prefixControlCacheEntries.keys.map(\.repositoryKey))
+            .union(pendingPrefixControlAdmissions.keys.map(\.repositoryKey))
+            .union(pendingUncachedPrefixControlFlights.keys.map(\.repositoryKey))
         let affectedKeys = Set(records.keys.filter { Self.sameCommonDirectory($0, repositoryKey) })
+            .union(prefixKeys.filter { Self.sameCommonDirectory($0, repositoryKey) })
             .union([repositoryKey])
         let token = GitWorkspaceMutationToken(
             id: UUID(),
@@ -1569,9 +1611,10 @@ package actor GitWorkspaceStateAuthority {
                 kind: .mutationBegan(kind)
             )
         }
-        await invalidatePrefixControlCache(for: affectedKeys)
-        await removeReusableSnapshotAliases(for: affectedKeys)
+        // A newly discovered linked worktree has no record yet. Fence its
+        // common directory before releasing any watcher can suspend this actor.
         activeMutations[token.id] = token
+        await invalidateEvidence(for: affectedKeys)
         return token
     }
 
@@ -1614,14 +1657,14 @@ package actor GitWorkspaceStateAuthority {
             record: record,
             kind: .metadata(kinds)
         )
-        await invalidatePrefixControlCache(for: [repositoryKey])
-        await removeReusableSnapshotAliases(for: [repositoryKey])
+        await invalidateEvidence(for: [repositoryKey])
     }
 
-    private func removeReusableSnapshotAliases(
+    private func invalidateEvidence(
         for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
     ) async {
         let tokensToRelease = detachReusableSnapshotAliases(for: repositoryKeys)
+            + detachPrefixControlCache(for: repositoryKeys)
         for token in tokensToRelease {
             await metadataMonitor.release(token)
         }
@@ -1670,7 +1713,9 @@ package actor GitWorkspaceStateAuthority {
         records[key] = record
         updateSynchronousState(repositoryKey: key, record: record)
         if recoveredMonitorCoverage {
-            await invalidatePrefixControlCache(for: [key])
+            for retired in detachPrefixControlCache(for: [key]) {
+                await metadataMonitor.release(retired)
+            }
         }
         return token
     }
@@ -1699,13 +1744,11 @@ package actor GitWorkspaceStateAuthority {
     ) async {
         let key = observationToken.repositoryKey
         removeExternalObservationToken(observationToken)
-        let retiredInstalledLease: Bool
-        var detachedAliasTokens: [GitWorkspaceMetadataMonitor.RetainToken] = []
+        let retiredTokens: [GitWorkspaceMetadataMonitor.RetainToken]
         if var record = records[lease.repositoryKey],
            record.publicationGenerationByScope[lease.scopeKey] == lease.authorityGeneration,
            record.snapshotsByScope[lease.scopeKey] == lease.snapshot
         {
-            retiredInstalledLease = true
             record.monitorCoverageUnavailable = true
             record.invalidationGeneration &+= 1
             record.snapshotsByScope.removeAll(keepingCapacity: true)
@@ -1713,19 +1756,14 @@ package actor GitWorkspaceStateAuthority {
             record.hasUnlapsedFullCoverageState = false
             records[lease.repositoryKey] = record
             updateSynchronousState(repositoryKey: lease.repositoryKey, record: record)
-            detachedAliasTokens = detachReusableSnapshotAliases(for: [lease.repositoryKey])
+            // A reopen may install new evidence while the old directories close.
+            // Capture only this retirement's ownership before the first await.
+            retiredTokens = detachReusableSnapshotAliases(for: [lease.repositoryKey])
+                + detachPrefixControlCache(for: [lease.repositoryKey])
         } else {
-            retiredInstalledLease = false
-            detachedAliasTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: key)
+            retiredTokens = detachIdleAliasCoverageAndRecordLapseIfNeeded(for: key)
         }
-        await metadataMonitor.release(observationToken)
-        for aliasToken in detachedAliasTokens {
-            await metadataMonitor.release(aliasToken)
-        }
-        if retiredInstalledLease {
-            await invalidatePrefixControlCache(for: [lease.repositoryKey])
-        }
-        await releaseIdleAliasCoverageIfNeeded(for: key)
+        await releaseTokens([observationToken] + retiredTokens, revalidating: [key])
     }
 
     package func releaseMetadataObservation(_ token: GitWorkspaceMetadataMonitor.RetainToken) async {
@@ -1937,7 +1975,7 @@ package actor GitWorkspaceStateAuthority {
     private func cancelPendingPrefixControlAdmission(
         _ key: PrefixControlCacheKey,
         invalidated: Bool
-    ) async {
+    ) {
         guard var pending = pendingPrefixControlAdmissions[key],
               !pending.isCancelled
         else { return }
@@ -1981,30 +2019,45 @@ package actor GitWorkspaceStateAuthority {
         _ key: PrefixControlCacheKey,
         invalidated: Bool
     ) async {
-        guard let removed = prefixControlCacheEntries.removeValue(forKey: key) else { return }
+        if let token = detachPrefixControlCacheEntry(key, invalidated: invalidated) {
+            await metadataMonitor.release(token)
+        }
+    }
+
+    private func detachPrefixControlCacheEntry(
+        _ key: PrefixControlCacheKey,
+        invalidated: Bool
+    ) -> GitWorkspaceMetadataMonitor.RetainToken? {
+        guard let removed = prefixControlCacheEntries.removeValue(forKey: key) else { return nil }
         prefixControlCacheResidentBytes = max(0, prefixControlCacheResidentBytes - removed.residentBytes)
         prefixControlCacheArtifactBytes = prefixControlCacheArtifactBytes >= removed.artifactBytes
             ? prefixControlCacheArtifactBytes - removed.artifactBytes
             : 0
         if invalidated { prefixControlCacheInvalidationCount &+= 1 }
-        await metadataMonitor.release(removed.observationToken)
+        return removed.observationToken
     }
 
-    private func invalidatePrefixControlCache(
+    /// Detach all matching generations synchronously. A cancelled collector keeps
+    /// its reservation and token until its own completion releases them by ID.
+    private func detachPrefixControlCache(
         for repositoryKeys: Set<GitWorkspaceAuthorityRepositoryKey>
-    ) async {
-        let entryKeys = prefixControlCacheEntries.keys.filter {
-            repositoryKeys.contains($0.repositoryKey)
-        }
-        for key in entryKeys {
-            await removePrefixControlCacheEntry(key, invalidated: true)
-        }
-        let pendingKeys = pendingPrefixControlAdmissions.keys.filter {
-            repositoryKeys.contains($0.repositoryKey)
-        }
+    ) -> [GitWorkspaceMetadataMonitor.RetainToken] {
+        let pendingKeys = pendingPrefixControlAdmissions.keys.filter { repositoryKeys.contains($0.repositoryKey) }
         for key in pendingKeys {
-            await cancelPendingPrefixControlAdmission(key, invalidated: true)
+            cancelPendingPrefixControlAdmission(key, invalidated: true)
         }
+        let uncachedKeys = pendingUncachedPrefixControlFlights.keys.filter { repositoryKeys.contains($0.repositoryKey) }
+        for key in uncachedKeys {
+            guard var pending = pendingUncachedPrefixControlFlights[key], !pending.isCancelled else { continue }
+            pending.isCancelled = true
+            let waiters = pending.waiters
+            pending.waiters.removeAll()
+            pendingUncachedPrefixControlFlights[key] = pending
+            pending.task.cancel()
+            waiters.values.forEach { $0.resume(throwing: GitPrefixControlEvidenceCacheError.invalidatedDuringCollection) }
+        }
+        let entryKeys = prefixControlCacheEntries.keys.filter { repositoryKeys.contains($0.repositoryKey) }
+        return entryKeys.compactMap { detachPrefixControlCacheEntry($0, invalidated: true) }
     }
 
     private func evictPrefixControlCacheIfNeeded() async {

@@ -194,7 +194,9 @@ extension ACPAgentSessionController {
                 return
             }
         }
-        if steersWithoutCancellingPrompt, activePromptTurnID != promptTurnID {
+        // A later line in the same read can retire the transport before this
+        // response resumes. It must never reopen the failed session or emit a stop.
+        if state != .promptRunning || (steersWithoutCancellingPrompt && activePromptTurnID != promptTurnID) {
             settlePromptTurn(promptTurnID, result: .success(()))
             return
         }
@@ -1212,7 +1214,6 @@ extension ACPAgentSessionController {
     }
 
     func performShutdown() async {
-        await oracleRequestContext?.heartbeat?.stop()
         recentDevinToolCalls.removeAll()
         recentDevinToolCallIDs.removeAll()
         promptImagesSupported = false
@@ -1222,11 +1223,7 @@ extension ACPAgentSessionController {
         failAllPromptSettlementWaiters(with: ControllerError.transportClosed)
         failPendingRequests(with: ControllerError.transportClosed)
 
-        await retireProcess()?.value
-
-        await clearExpectedAgentPIDIfNeeded()
-        await cleanupLaunchArtifacts()
-        await host.finishControllerResources()
+        await retireProcess().value
 
         processRetirementTask = nil
         discoveredSessionModels = nil

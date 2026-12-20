@@ -356,13 +356,13 @@ final class AgentSessionLinkToolCardActivationTests: XCTestCase {
 
     private struct ActivationStyle: PrimitiveButtonStyle {
         let recorder: ActivationRecorder
-        let mounted: XCTestExpectation
+        let onMount: () -> Void
 
         func makeBody(configuration: Configuration) -> some View {
             PlainButtonStyle().makeBody(configuration: configuration)
                 .onAppear {
                     recorder.press = { configuration.trigger() }
-                    mounted.fulfill()
+                    onMount()
                 }
         }
     }
@@ -384,6 +384,50 @@ final class AgentSessionLinkToolCardActivationTests: XCTestCase {
         try await assertNameActivation(item, target: target)
     }
 
+    func testReadOnlySessionLinksDoNotMountWindowNavigation() async {
+        let target = UUID()
+        let args = #"{"op":"send","session_id":"\#(target)"}"#
+        let items: [AgentChatItem] = [
+            .toolCall(name: "agent_session_link", argsJSON: args),
+            .toolResult(name: "agent_session_link", argsJSON: args, resultJSON: #"{"status":"success"}"#, isError: false)
+        ]
+        for item in items {
+            // Measuring a detached host need not create the button body. Mount both
+            // routes together and wait for a positive signal from each subtree.
+            let live = ActivationRecorder()
+            let retained = ActivationRecorder()
+            let linkMounted = expectation(description: "Live session link mounted")
+            let historyMounted = expectation(description: "Retained card mounted")
+            let host = NSHostingView(
+                rootView: VStack {
+                    AgentMessageBubble(item: item, windowID: 0, isReadOnly: true)
+                        .environment(\.agentSessionLinkButtonStyle, ActivationStyle(recorder: retained) {
+                            XCTFail("Retained history mounted a session navigation button")
+                        })
+                        .onAppear { historyMounted.fulfill() }
+                    AgentMessageBubble(item: item, windowID: 0)
+                        .environment(\.agentSessionLinkButtonStyle, ActivationStyle(recorder: live) {
+                            linkMounted.fulfill()
+                        })
+                }
+                .frame(width: 640, alignment: .leading)
+            )
+            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 640, height: 400), styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer {
+                live.press = nil
+                retained.press = nil
+                window.contentView = nil
+                window.close()
+            }
+            host.layoutSubtreeIfNeeded()
+            await fulfillment(of: [historyMounted, linkMounted], timeout: 3)
+            XCTAssertNotNil(live.press)
+            XCTAssertNil(retained.press)
+        }
+    }
+
     private func assertNameActivation(_ item: AgentChatItem, target: UUID) async throws {
         let recorder = ActivationRecorder()
         let mounted = expectation(description: "Session name Button mounted in the routed card")
@@ -392,7 +436,7 @@ final class AgentSessionLinkToolCardActivationTests: XCTestCase {
         let card = item.kind == .toolCall ? ToolCardRouter.callView(for: item) : ToolCardRouter.resultView(for: item)
         let host = NSHostingView(
             rootView: card
-                .environment(\.agentSessionLinkButtonStyle, ActivationStyle(recorder: recorder, mounted: mounted))
+                .environment(\.agentSessionLinkButtonStyle, ActivationStyle(recorder: recorder) { mounted.fulfill() })
                 .environment(\.navigateToLoadedAgentSession) { id in
                     recorder.navigatedIDs.append(id)
                     navigated.fulfill()
