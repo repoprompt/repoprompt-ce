@@ -337,7 +337,7 @@ package enum CodexProviderHelpers {
 }
 
 /// Code parity through the last complete Character. Only the final grapheme can grow on append.
-package struct CodexAssistantNormalizationState: Sendable {
+package struct CodexAssistantNormalizationState {
     private var last: Character?
     private var previousIsLowercase = false
     private var oddFences = false
