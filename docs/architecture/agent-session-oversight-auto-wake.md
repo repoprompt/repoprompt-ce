@@ -6,9 +6,9 @@ target purposefully requests attention, RepoPrompt may start an automatic follow
 observer — an **Auto-wake** — so the model learns about it without its user having to ask.
 
 This document covers the parts that are easy to break because their invariants are enforced in one
-file and depended on in another. For the tool contract a model sees, read the `agent_session_link`
-definition in `MCPDomainCanonicalToolDefinitions.swift`; for the guidance the model is taught, read
-`AgentSessionLinkPrompts.swift`. For choosing child versus managed-lane control, binding recovery,
+file and depended on in another. The [`agent_session_link` definition](../../Sources/RepoPromptDomainRuntime/CanonicalToolDefinitions/MCPDomainCanonicalToolDefinitions+AgentsAndHistory.swift)
+describes the tool contract a model sees. [AgentSessionLinkPrompts.swift](../../Sources/RepoPromptAgentRuntime/SessionLinks/AgentSessionLinkPrompts.swift)
+provides the model guidance. For choosing child versus managed-lane control, binding recovery,
 exact prompt decisions, and validation receipts, see [Agent orchestration guidance](agent-orchestration-guidance.md).
 
 ## One request, one exact-target approval

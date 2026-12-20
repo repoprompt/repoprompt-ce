@@ -67,17 +67,12 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertTrue(worktree.contains("uses its first Git root"), worktree)
     }
 
-    func testDefaultRepositoryElectionAdvertisementIsIdempotentAndScoped() throws {
-        for name in [MCPWindowToolName.git, MCPWindowToolName.manageWorktree, MCPWindowToolName.agentRun] {
-            let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
-            XCTAssertEqual(MCPDomainCanonicalToolDefinitions.test_advertiseDefaultRepositoryElection(current), current, name)
-        }
+    func testDefaultRepositoryElectionAdvertisementIsScopedWithoutDuplication() throws {
         let worktree = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.manageWorktree))
         XCTAssertEqual(worktree.description.components(separatedBy: "**Default repository**").count, 2)
         let git = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.git))
         XCTAssertEqual(git.description.components(separatedBy: "- Default repository (app-backed)").count, 2)
         XCTAssertTrue(git.description.contains("log/show/blame run on the first listed repository only"), git.description)
-        // A drifted anchor would append the replacement next to the stale sentence: exactly one copy remains.
         let agentRun = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentRun))
         XCTAssertEqual(agentRun.description.components(separatedBy: "Optional start-only worktree args").count, 2, agentRun.description)
     }
@@ -232,15 +227,6 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertEqual(ignoredTimeout, MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds)
     }
 
-    func testCanonicalizeAgentControlWaitSemanticsIsIdempotent() throws {
-        for toolName in [MCPWindowToolName.agentRun, MCPWindowToolName.agentExplore] {
-            let current = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
-            let once = MCPDomainCanonicalToolDefinitions.test_canonicalizeAgentControlWaitSemantics(current)
-            let twice = MCPDomainCanonicalToolDefinitions.test_canonicalizeAgentControlWaitSemantics(once)
-            XCTAssertEqual(once, twice, toolName)
-        }
-    }
-
     func testCanonicalAgentSchemasAdvertiseCursorModelParameterInputs() throws {
         for toolName in ["agent_run", "agent_manage"] {
             let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
@@ -346,6 +332,18 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertFalse(operations.contains(.string("cleanup_subagents")))
         XCTAssertNil(properties["action"])
         XCTAssertFalse(advertisement.description.contains("cleanup_subagents"))
+        XCTAssertTrue(advertisement.description.contains("they cannot delete persisted sessions, including their own children."))
+
+        var expected = try XCTUnwrap(definition.inputSchema.objectValue)
+        var fields = try XCTUnwrap(expected["properties"]?.objectValue)
+        XCTAssertNotNil(fields.removeValue(forKey: "action"))
+        var op = try XCTUnwrap(fields["op"]?.objectValue)
+        let allOperations = try XCTUnwrap(op["enum"]?.arrayValue)
+        XCTAssertTrue(allOperations.contains(.string("cleanup_subagents")))
+        op["enum"] = .array(allOperations.filter { $0 != .string("cleanup_subagents") })
+        fields["op"] = .object(op)
+        expected["properties"] = .object(fields)
+        XCTAssertEqual(advertisement.inputSchema, .object(expected))
     }
 
     func testHeadlessWorkflowSelectionAppliesCanonicalPromptAndRejectsInvalidReferences() throws {

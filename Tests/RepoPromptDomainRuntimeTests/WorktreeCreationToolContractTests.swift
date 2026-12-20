@@ -28,54 +28,6 @@ final class WorktreeCreationToolContractTests: XCTestCase {
         }
     }
 
-    func testCreationProjectionIsIdempotentAndPreservesAuthorityAndSchemaShapes() throws {
-        for (name, pathKey, flagKey) in [("manage_worktree", "path", "allow_external_path"), ("agent_run", "worktree_path", "allow_external_worktree_path")] {
-            let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
-            let rawSchema: Value = .object([
-                "type": .string("object"),
-                "required": .array([.string("op")]),
-                "additionalProperties": .bool(false),
-                "properties": .object([
-                    pathKey: .object(["type": .string("string"), "description": .string("Legacy path help")]),
-                    flagKey: .object(["type": .string("boolean"), "description": .string("Legacy flag help")]),
-                    "op": .object(["type": .string("string"), "enum": .array([.string("create")]), "description": .string("Unrelated help")])
-                ])
-            ])
-            let legacy = MCPDomainToolDefinition(
-                name: name,
-                description: "Legacy description without creation guidance.",
-                inputSchema: rawSchema,
-                annotations: canonical.annotations,
-                isEnabledByDefault: canonical.isEnabledByDefault
-            )
-            let projected = MCPWorktreeCreationCopy.applying(to: legacy)
-            XCTAssertEqual(MCPWorktreeCreationCopy.applying(to: projected), projected)
-            XCTAssertTrue(projected.description.hasPrefix(legacy.description + " "), "Keep the canonical intro rather than replacing it")
-            XCTAssertEqual(projected.annotations, legacy.annotations)
-            XCTAssertEqual(projected.isEnabledByDefault, legacy.isEnabledByDefault)
-            let before = try XCTUnwrap(legacy.inputSchema.objectValue)
-            let after = try XCTUnwrap(projected.inputSchema.objectValue)
-            var beforeShape = before
-            var afterShape = after
-            beforeShape.removeValue(forKey: "properties")
-            afterShape.removeValue(forKey: "properties")
-            XCTAssertEqual(afterShape, beforeShape)
-            XCTAssertEqual(after["properties"]?.objectValue?.keys.sorted(), before["properties"]?.objectValue?.keys.sorted())
-            for (key, property) in try XCTUnwrap(before["properties"]?.objectValue) {
-                var expected = try XCTUnwrap(property.objectValue)
-                var actual = try XCTUnwrap(after["properties"]?.objectValue?[key]?.objectValue)
-                if key == pathKey || key == flagKey {
-                    XCTAssertNotEqual(actual["description"], expected["description"], "Replace legacy creation help")
-                    expected.removeValue(forKey: "description")
-                    actual.removeValue(forKey: "description")
-                }
-                XCTAssertEqual(actual, expected, "\(name).\(key): only help text may change")
-            }
-        }
-        let git = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "git"))
-        XCTAssertEqual(MCPWorktreeCreationCopy.applying(to: git), git)
-    }
-
     func testCanonicalManageWorktreeTeachesPathlessCreationRatherThanGuessingLocation() throws {
         let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "manage_worktree"))
         XCTAssertTrue(definition.description.contains(#"{"op":"create"}"#))

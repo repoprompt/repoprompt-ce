@@ -5,9 +5,8 @@ import RepoPromptDomainRuntime
 /// Direct-headless advertises only capabilities its actual adapter can honor.
 enum DirectHeadlessToolAdvertisement {
     static func project(_ definition: MCPDomainToolDefinition) -> (description: String, inputSchema: Value) {
-        if definition.name == MCPWindowToolName.agentManage,
-           let agentManage = MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup
-        {
+        if definition.name == MCPWindowToolName.agentManage {
+            let agentManage = MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup
             return (agentManage.description, agentManage.inputSchema)
         }
         guard definition.name == "context_builder",
