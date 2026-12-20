@@ -102,8 +102,7 @@ import XCTest
                 let root = f.base.appendingPathComponent("chosen", isDirectory: true)
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
                 let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
-                let proposed = await client.planAgentFolder(root.path)
-                let approved = try XCTUnwrap(proposed)
+                let approved = try await client.planAgentFolder(root.path).get()
                 XCTAssertEqual(approved.destination?.repoPaths, [approved.folder.path])
                 let competing = WorkspaceModel(name: "Other", repoPaths: [root.path, "/Applications"], isSavedWorkspace: true)
                 let saved = try await client.create(competing, fileURL: f.workspaceURL(for: competing))
@@ -112,8 +111,8 @@ import XCTest
                     root.path, approved: approved, fileURL: f.workspaceURL(for:), canDispatch: { true }
                 )
                 XCTAssertEqual(result, .unavailable)
-                let current = await client.planAgentFolder(root.path)
-                XCTAssertEqual(current?.destination, competing.agentOpenDestination)
+                let current = try await client.planAgentFolder(root.path).get()
+                XCTAssertEqual(current.destination, competing.agentOpenDestination)
                 let after = await client.store.catalogSummarySnapshot()
                 XCTAssertEqual(after.entries.count, Fixture.standardSeeds.count + 1)
             }
@@ -134,8 +133,7 @@ import XCTest
                     }
                     try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
                     var client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
-                    let proposed = await client.planAgentFolder(alias.path)
-                    let approved = try XCTUnwrap(proposed)
+                    let approved = try await client.planAgentFolder(alias.path).get()
                     client.commandWillExecuteForTesting = { _ in await MainActor.run { gate.eligible = false } }
                     let result = try await client.resolveAgentFolder(
                         alias.path, approved: approved, fileURL: f.workspaceURL(for:), canDispatch: { gate.eligible }
@@ -168,8 +166,7 @@ import XCTest
             }) { f in
                 let manager = f.makeManager()
                 let client = DomainWorkspaceAuthorityClient(store: f.runtime.workspaceStore, windowID: -12062)
-                let planned = await client.planAgentFolder(f.base.appendingPathComponent("chosen").path)
-                let plan = try XCTUnwrap(planned)
+                let plan = try await client.planAgentFolder(f.base.appendingPathComponent("chosen").path).get()
                 let lookup = await manager.savedAgentOpenDestination(id: Fixture.requestedID, client: client)
                 let saved = try XCTUnwrap(lookup)
                 XCTAssertEqual(plan.destination, saved.agentOpenDestination)
@@ -218,8 +215,8 @@ import XCTest
                 }
                 let result = try await client.resolveAgentFolder(root.path, fileURL: f.workspaceURL(for:), canDispatch: { true })
                 XCTAssertEqual(result, .unavailable)
-                let final = await client.planAgentFolder(root.path)
-                XCTAssertEqual(final?.destination?.id, updated.id)
+                let final = try await client.planAgentFolder(root.path).get()
+                XCTAssertEqual(final.destination?.id, updated.id)
                 let catalog = await client.store.catalogSummarySnapshot()
                 XCTAssertEqual(catalog.entries.count, Fixture.standardSeeds.count)
             }

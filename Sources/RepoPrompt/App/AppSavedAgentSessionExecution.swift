@@ -111,16 +111,22 @@ enum AppSavedAgentSessionExecution {
     ) async throws -> Lookup {
         let snapshots: [DomainWorkspaceSnapshot]
         let catalogRevision: UInt64?
+        let unavailableIDs: Set<UUID>
         if let workspaceID {
             guard let exact = await store.canonicalWorkspaceSnapshot(workspaceID), exact.health.acceptsMutations else {
                 throw AgentSavedSessionTargetLoader.Failure.changed
             }
             snapshots = [exact]
             catalogRevision = nil
+            unavailableIDs = []
         } else {
             let catalog = await store.snapshot()
             guard catalog.isBootstrapped else { throw AgentSavedSessionTargetLoader.Failure.changed }
-            guard catalog.unavailableWorkspaceIDs.isEmpty else { throw AgentSavedSessionTargetLoader.Failure.catalogIncomplete }
+            unavailableIDs = catalog.unavailableWorkspaceIDs
+            if !unavailableIDs.isEmpty, await !store.unavailableWorkspacesAreProvenAbsent(unavailableIDs) {
+                guard !Task.isCancelled, isStillAuthorized() else { throw AgentSavedSessionTargetLoader.Failure.changed }
+                throw AgentSavedSessionTargetLoader.Failure.catalogIncomplete
+            }
             snapshots = catalog.workspaces.filter { $0.health != .removed }
             catalogRevision = catalog.catalogRevision
         }
@@ -137,12 +143,23 @@ enum AppSavedAgentSessionExecution {
             isCurrent: { _ in isStillAuthorized() }
         ).get()
         let validate: (Target) async -> Bool = { candidate in
+            let current: DomainWorkspaceSnapshot?
             if let catalogRevision {
+                // A temporary folder can return without a catalog revision change. Re-prove
+                // absence and check the same membership after the probe suspends.
+                if !unavailableIDs.isEmpty, await !store.unavailableWorkspacesAreProvenAbsent(unavailableIDs) { return false }
                 let latest = await store.snapshot()
-                guard latest.catalogRevision == catalogRevision, latest.unavailableWorkspaceIDs.isEmpty else { return false }
+                guard latest.catalogRevision == catalogRevision, latest.unavailableWorkspaceIDs == unavailableIDs else { return false }
+                if !unavailableIDs.isEmpty {
+                    let loadedIDs = latest.workspaces.lazy.filter { $0.health != .removed }.map(\.document.workspaceID)
+                    guard latest.health.acceptsMutations, Set(loadedIDs) == Set(workspaces.map(\.id)) else { return false }
+                }
+                current = latest.workspaces.first { $0.document.workspaceID == candidate.workspace.id }
+            } else {
+                current = await store.canonicalWorkspaceSnapshot(candidate.workspace.id)
             }
             guard let original = snapshots.first(where: { $0.document.workspaceID == candidate.workspace.id }),
-                  let current = await store.canonicalWorkspaceSnapshot(candidate.workspace.id), current.health != .removed,
+                  let current, current.health != .removed,
                   current.document.fileURL == original.document.fileURL,
                   workspaceID == nil || current.health.acceptsMutations,
                   let decoded = try? WorkspaceModel.sessionWorkspace(from: current.document) else { return false }

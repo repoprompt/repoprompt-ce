@@ -58,8 +58,10 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         let workspaceRoot = directory.appendingPathComponent("workspaces")
         try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
         let missingID = UUID()
+        let missingStorage = directory.appendingPathComponent("unavailable", isDirectory: true)
+        try FileManager.default.createDirectory(at: missingStorage, withIntermediateDirectories: true)
         let missing = WorkspaceIndexEntry(
-            id: missingID, name: "Unavailable workspace", customStoragePath: nil, isSystemWorkspace: false, isHiddenInMenus: false
+            id: missingID, name: "Unavailable workspace", customStoragePath: missingStorage, isSystemWorkspace: false, isHiddenInMenus: false
         )
         try JSONEncoder().encode([missing]).write(to: workspaceRoot.appendingPathComponent("workspacesIndex.json"))
 
@@ -99,6 +101,13 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         } catch let failure as AgentSavedSessionTargetLoader.Failure {
             XCTAssertEqual(failure, .catalogIncomplete)
         }
+
+        try FileManager.default.removeItem(at: missingStorage)
+        let lookup = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime) { true }
+        let validate = try XCTUnwrap(lookup.catalog.validateCanonicalTarget)
+        try FileManager.default.createDirectory(at: missingStorage, withIntermediateDirectories: true)
+        let stillValid = await validate(lookup.target)
+        XCTAssertFalse(stillValid, "A returning directory invalidates the proof even without a catalog reload")
 
         do {
             _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: missingID) { true }

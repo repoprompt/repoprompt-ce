@@ -171,7 +171,7 @@ struct DomainPersistenceBootstrap {
         let fileMetadata: DomainFileMetadata
     }
 
-    struct UnavailableWorkspace {
+    struct UnavailableWorkspace: Equatable {
         let workspaceID: UUID
         let fileURL: URL
         let reason: String
@@ -424,6 +424,10 @@ package struct DomainPersistenceCoordinator {
 
     private func validateMetadata(_ url: URL) throws {
         try configuration.metadataPathPolicy?.validate(url)
+    }
+
+    private func validateReadOnlyNonReleasePath(_ url: URL) throws {
+        try configuration.metadataPathPolicy?.validateReadOnlyNonReleasePath(url)
     }
 
     private func withValidatedLock<T>(at url: URL, cancellation: DomainBlockingCancellation?, _ body: () throws -> T) throws -> T {
@@ -1028,6 +1032,160 @@ package struct DomainPersistenceCoordinator {
         } catch {
             return nil
         }
+    }
+
+    /// Read-only probe shared by workspace creation and saved-target lookup.
+    /// Never acquire persistence locks: even opening a lock can recreate a directory.
+    func unavailableDocumentsAreProvenAbsent(
+        _ candidates: [DomainPersistenceBootstrap.UnavailableWorkspace],
+        catalogRevision: UInt64 = 0,
+        registrations: [UUID: URL] = [:]
+    ) async -> Bool {
+        do {
+            return try await DomainBlockingIO.run { cancellation in
+                guard let device = try absenceProofReferenceDevice() else { return false }
+                var verifiedTemporaryRoots: [String: String] = [:]
+                // Reject an uncertain batch before reading any potentially large working journals.
+                for candidate in candidates {
+                    try cancellation.check()
+                    guard try hasMissingTemporaryParent(
+                        candidate.fileURL,
+                        device: device,
+                        verifiedRoots: &verifiedTemporaryRoots
+                    ) else { return false }
+                }
+                for candidate in candidates {
+                    try cancellation.check()
+                    let url = journalURL(candidate.workspaceID)
+                    try validateMetadata(url)
+                    var info = stat()
+                    if lstat(url.path, &info) != 0 {
+                        guard errno == ENOENT else { return false }
+                        continue
+                    }
+                    // Decode only the journal. Recovery can follow a dirty journal to a
+                    // revision record, which a read-only absence check must never consult.
+                    guard info.st_mode & S_IFMT == S_IFREG, info.st_dev == device else { return false }
+                    let journal = try decoder.decode(DomainWorkingJournal.self, from: Data(contentsOf: url))
+                    guard journal.version == DomainWorkingJournal.schemaVersion,
+                          journal.workspaceID == candidate.workspaceID,
+                          journal.fileURL.standardizedFileURL == candidate.fileURL.standardizedFileURL,
+                          journal.workingDocument == nil, journal.pendingSave == nil, journal.revisions.dirtyRevision == nil,
+                          journal.revisions.workingRevision == journal.revisions.savedRevision else { return false }
+                }
+                try cancellation.check()
+                guard try absenceProofReferenceDevice() == device else { return false }
+                return try catalogMatches(revision: catalogRevision, registrations: registrations)
+            }
+        } catch {
+            // Cancellation and metadata policy refusals are uncertainty, never evidence of absence.
+            return false
+        }
+    }
+
+    // Another runtime can change membership while this authority's snapshot is still cached.
+    // Match both the revision and the registered URLs, including legacy profiles at revision zero.
+    private func catalogMatches(revision: UInt64, registrations: [UUID: URL]) throws -> Bool {
+        try validateMetadata(catalogURL)
+        var info = stat()
+        let entries: [RuntimeWorkspaceCatalog.Entry]
+        if lstat(catalogURL.path, &info) == 0 {
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+            let catalog = try decoder.decode(RuntimeWorkspaceCatalog.self, from: Data(contentsOf: catalogURL))
+            guard catalog.version == RuntimeWorkspaceCatalog.schemaVersion, catalog.revision == revision,
+                  !(catalog.deletions ?? []).contains(where: { registrations[$0.workspaceID] != nil }) else { return false }
+            entries = catalog.entries
+        } else {
+            guard errno == ENOENT, revision == 0 else { return false }
+            try validateMetadata(indexURL)
+            guard lstat(indexURL.path, &info) == 0 else { return errno == ENOENT && registrations.isEmpty }
+            guard info.st_mode & S_IFMT == S_IFREG else { return false }
+            entries = try legacyCatalogEntries()
+        }
+        try validateUniqueCatalogEntries(entries)
+        guard entries.count == registrations.count,
+              entries.allSatisfy({ registrations[$0.workspaceID] == $0.fileURL }) else { return false }
+
+        // A restored catalog may predate a deletion sidecar. Read the directory names
+        // once without following or decoding individual tombstones.
+        try validateMetadata(deletionDirectory)
+        guard lstat(deletionDirectory.path, &info) == 0 else { return errno == ENOENT }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return false }
+        let names = try fileManager.contentsOfDirectory(atPath: deletionDirectory.path)
+        return !names.contains { name in
+            guard name.hasSuffix(".json"), let id = UUID(uuidString: String(name.dropLast(5))) else { return false }
+            return registrations[id] != nil
+        }
+    }
+
+    private func absenceProofReferenceDevice() throws -> dev_t? {
+        // Walk from the owned root down, even when the journal directory already exists.
+        var directories = [journalDirectory]
+        while let directory = directories.last, directory.path != configuration.storageDirectory.path {
+            let parent = directory.deletingLastPathComponent()
+            guard parent.path != directory.path else { return nil }
+            directories.append(parent)
+        }
+        var device: dev_t?
+        for directory in directories.reversed() {
+            try validateMetadata(directory)
+            var info = stat()
+            if lstat(directory.path, &info) != 0 {
+                return errno == ENOENT ? device : nil
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR, access(directory.path, R_OK | X_OK) == 0,
+                  device == nil || info.st_dev == device else { return nil }
+            device = info.st_dev
+        }
+        return device
+    }
+
+    private func verifiedTemporaryRoot(_ root: String, device: dev_t) -> String? {
+        guard let resolved = realpath(root, nil) else { return nil }
+        defer { free(resolved) }
+        let ancestor = String(cString: resolved)
+        var info = stat()
+        guard ancestor == (root.hasPrefix("/private/") ? root : "/private" + root),
+              lstat(ancestor, &info) == 0, info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        return ancestor
+    }
+
+    /// Only local macOS temporary storage qualifies. ENOENT elsewhere can mean an offline volume.
+    /// Resolve the system alias alone; walk descendants without following even a dangling link.
+    private func hasMissingTemporaryParent(
+        _ url: URL,
+        device: dev_t,
+        verifiedRoots: inout [String: String]
+    ) throws -> Bool {
+        let path = url.path
+        guard url.isFileURL, url.baseURL == nil, path.hasPrefix("/"), !path.utf8.contains(0),
+              url == URL(fileURLWithPath: path, isDirectory: false), path.hasSuffix("/workspace.json"),
+              let root = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"].first(where: { path.hasPrefix($0 + "/") })
+        else { return false }
+        let components = path.dropFirst(root.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count >= 2, !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return false }
+        let resolvedRoot: String
+        if let cached = verifiedRoots[root] {
+            resolvedRoot = cached
+        } else {
+            guard let verified = verifiedTemporaryRoot(root, device: device) else { return false }
+            verifiedRoots[root] = verified
+            resolvedRoot = verified
+        }
+        var ancestor = resolvedRoot
+        var info = stat()
+        for component in components.dropLast() {
+            let child = ancestor + "/" + component
+            if lstat(child, &info) != 0 {
+                guard errno == ENOENT, access(ancestor, R_OK | X_OK) == 0 else { return false }
+                // Canonicalization must not traverse an unchecked symlink first.
+                try validateReadOnlyNonReleasePath(url)
+                return lstat(path, &info) != 0 && errno == ENOENT
+            }
+            guard info.st_dev == device, info.st_mode & S_IFMT == S_IFDIR else { return false }
+            ancestor = child
+        }
+        return false // An existing parent could be mid-save, even with no document.
     }
 
     func refreshWorkspace(

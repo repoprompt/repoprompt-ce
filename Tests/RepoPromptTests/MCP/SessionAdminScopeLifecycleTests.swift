@@ -10430,6 +10430,84 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         try await assertExactTargetFlow(placement: "historical", checksLookout: true)
     }
 
+    func testLinkToInactiveSavedTabRequiresProofOfUnrelatedTemporaryWorkspaceAbsence() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let root = directory.appendingPathComponent("workspaces", isDirectory: true)
+            let unrelated = root.appendingPathComponent("unrelated", isDirectory: true)
+            try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: true)
+            let missing = WorkspaceIndexEntry(
+                id: UUID(), name: "Unrelated", customStoragePath: unrelated, isSystemWorkspace: false, isHiddenInMenus: false
+            )
+            try JSONEncoder().encode([missing]).write(to: root.appendingPathComponent("workspacesIndex.json"))
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "saved-link-\(UUID())", storageDirectory: directory,
+                workspaceStorageDirectory: root, eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            do {
+                try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+                    let observerID = UUID(), targetID = UUID()
+                    let fixture = try await LoadedWindowFixture.make(
+                        activeID: observerID, parentID: nil, stashedID: targetID, processRuntime: runtime, commitCarriersBeforeActivation: true
+                    )
+                    let manager = WindowStatesManager.shared
+                    manager.attachAgentSessionLinkBridge()
+                    let host = SessionAdminWindowsStructureHost()
+                    @MainActor func cleanup() async {
+                        _ = await host.stopLink(observer: observerID, target: targetID, isStillAuthorized: { true })
+                        manager.sessionLinkHost.schedulePreparedOversightCleanup()
+                        await manager.sessionLinkHost.preparedOversightCleanupTask?.value
+                        await fixture.cleanup()
+                    }
+                    do {
+                        let workspace = try XCTUnwrap(fixture.carriers)
+                        let tab = try XCTUnwrap(workspace.stashedTabs.first?.tab)
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: targetID, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name,
+                            agentKind: AgentProviderKind.claudeCode.rawValue
+                        ), for: workspace)
+                        let before = await runtime.workspaceStore.snapshot()
+                        XCTAssertEqual(before.unavailableWorkspaceIDs, [missing.id])
+                        let refused = await host.addLink(observer: observerID, target: targetID, isStillAuthorized: { true })
+                        guard case let .failed(message) = refused, message.hasPrefix("workspace_catalog_incomplete:") else {
+                            throw SessionAdminHostError.invalid("An existing parent must block saved lookup: \(refused)")
+                        }
+                        XCTAssertFalse(manager.sessionLinkHost.hasPreparedRuntime(targetID))
+                        let link = await AgentSessionLinkRuntimeBridge.shared.delegationActiveLink(
+                            observerSessionID: observerID, targetSessionID: targetID
+                        )
+                        XCTAssertNil(link)
+
+                        // Only the on-disk evidence changes; the unavailable registration stays in the catalog.
+                        try FileManager.default.removeItem(at: unrelated)
+                        let result = await host.addLink(observer: observerID, target: targetID, isStillAuthorized: { true })
+                        guard case .linked = result else { throw SessionAdminHostError.invalid("Saved link failed: \(result)") }
+                        let command = try XCTUnwrap(SessionAdminWindows.command(for: targetID))
+                        XCTAssertEqual(command.identity.workspaceID, workspace.id)
+                        XCTAssertEqual(command.writer.session.tabID, tab.id)
+                        XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, workspace.activeComposeTabID)
+                        XCTAssertNil(fixture.window.agentModeViewModel.sessions[tab.id])
+                        let after = await runtime.workspaceStore.snapshot()
+                        XCTAssertEqual(after.unavailableWorkspaceIDs, before.unavailableWorkspaceIDs)
+                        XCTAssertEqual(after.catalogRevision, before.catalogRevision)
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: unrelated.path))
+                    } catch {
+                        await cleanup()
+                        throw error
+                    }
+                    await cleanup()
+                }
+            } catch {
+                _ = await runtime.shutdown()
+                throw error
+            }
+            _ = await runtime.shutdown()
+        }
+    }
+
     func testCanonicalSavedOwnerIsReleasedAfterLinkRetirement() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             let observerID = UUID(), targetID = UUID()

@@ -394,12 +394,17 @@ struct DomainWorkspaceAuthorityClient {
         }
     }
 
+    enum AgentFolderPlanRefusal: Error, Equatable {
+        case folderUnavailable, catalogUnavailable, catalogIncomplete, cancelled
+    }
+
     /// Resolve the whole saved destination before displaying an approval.
     /// An unmatched folder creates only an in-memory proposal at this point.
     @MainActor
-    func planAgentFolder(_ input: String) async -> AgentFolderPlan? {
+    func planAgentFolder(_ input: String) async -> Result<AgentFolderPlan, AgentFolderPlanRefusal> {
         let summary = await store.catalogSummarySnapshot()
-        guard summary.isBootstrapped, !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return .failure(.cancelled) }
+        guard summary.isBootstrapped else { return .failure(.catalogUnavailable) }
         let entries = summary.entries
         let sample: (AgentFolder, [DomainWorkspaceCatalogEntry])? = await Self.folderProbe.read {
             guard let folder = AgentFolder(input) else { return nil }
@@ -409,17 +414,24 @@ struct DomainWorkspaceAuthorityClient {
             }
             return (folder, matches)
         }
-        guard let (folder, matches) = sample, !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return .failure(.cancelled) }
+        guard let (folder, matches) = sample else { return .failure(.folderUnavailable) }
         var proposed: WorkspaceModel?
         if matches.isEmpty {
-            guard summary.health.acceptsMutations, summary.unavailableWorkspaceIDs.isEmpty else { return nil }
+            guard summary.health.acceptsMutations else { return .failure(.catalogUnavailable) }
+            // Repeated under the creation gate: approval cannot outlive a missing document's return.
+            if !summary.unavailableWorkspaceIDs.isEmpty {
+                let absent = await store.unavailableWorkspacesAreProvenAbsent(summary.unavailableWorkspaceIDs)
+                guard !Task.isCancelled else { return .failure(.cancelled) }
+                guard absent else { return .failure(.catalogIncomplete) }
+            }
             let name = Self.uniqueFolderWorkspaceName(
                 baseName: URL(fileURLWithPath: folder.path, isDirectory: true).lastPathComponent,
                 existingNames: summary.entries.map(\.name)
             )
             proposed = WorkspaceModel(name: name, repoPaths: [folder.path], isSavedWorkspace: true)
         }
-        return AgentFolderPlan(folder: folder, matches: matches, creation: proposed, catalogRevision: summary.catalogRevision)
+        return .success(AgentFolderPlan(folder: folder, matches: matches, creation: proposed, catalogRevision: summary.catalogRevision))
     }
 
     @MainActor
@@ -430,7 +442,9 @@ struct DomainWorkspaceAuthorityClient {
     ) async throws -> AgentFolderResolution {
         try Task.checkCancellation()
         guard canDispatch() else { return .ineligible }
-        guard let current = await planAgentFolder(input) else { return .unavailable }
+        let replanned = await planAgentFolder(input)
+        try Task.checkCancellation()
+        guard case let .success(current) = replanned else { return .unavailable }
         guard canDispatch() else { return .ineligible }
         let plan = approved ?? current
         guard plan.folder == current.folder else { return .unavailable }
@@ -452,12 +466,13 @@ struct DomainWorkspaceAuthorityClient {
         // An edit to another workspace's roots can change the match without
         // advancing the catalog revision. Re-read under the authority's gate.
         let validatesCreation: @MainActor @Sendable () async -> Bool = {
-            guard let latest = await planAgentFolder(input), latest.folder == plan.folder,
+            guard case let .success(latest) = await planAgentFolder(input), latest.folder == plan.folder,
                   latest.creation?.name == workspace.name, latest.matches.isEmpty else { return false }
             return !Task.isCancelled && canDispatch()
         }
         let outcome = await store.createAgentWorkspace(envelope, validatesOrigin: validatesCreation)
         guard outcome.isSuccessfulDomainMutation, outcome.workspace?.document.workspaceID == workspace.id else {
+            try Task.checkCancellation()
             return canDispatch() ? .unavailable : .ineligible
         }
         NotificationCenter.default.post(name: .workspaceDidCreate, object: nil, userInfo: ["workspaceID": workspace.id])
