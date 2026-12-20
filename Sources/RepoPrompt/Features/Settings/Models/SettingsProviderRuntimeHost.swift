@@ -2,36 +2,65 @@ import Foundation
 import RepoPromptCodexProvider
 import RepoPromptSettingsCore
 
-/// Narrow app-runtime surface consumed by `Features/Settings` without depending on `App/WindowStateManager`.
+/// Provider quota UI stores and display/consent runtime hooks consumed by `Features/Settings`.
 @MainActor
-protocol SettingsProviderRuntimeHost: AnyObject {
+protocol SettingsProviderQuotaRuntimeHost: AnyObject {
     var codexQuotaUI: ProviderQuotaUIStore { get }
     var claudeQuotaUI: ProviderQuotaUIStore { get }
     var antigravityQuotaUI: ProviderQuotaUIStore { get }
-    var currentClaudeUsageProfileID: String { get }
-    var remoteGatewayController: RemoteGatewayController { get }
 
     func invalidateClaudeQuota() async
-    func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult
     func applyAcquisitionConsent()
     func applyCodexUsageEnabled(_ enabled: Bool)
     func applyUsageDisplayEnabled(_ enabled: Bool)
     func applyAntigravityUsageEnabled(_ enabled: Bool)
+}
+
+/// Claude usage connection and setup lifecycle consumed by `Features/Settings`.
+@MainActor
+protocol SettingsProviderClaudeUsageRuntimeHost: AnyObject {
+    var currentClaudeUsageProfileID: String { get }
+
     func connectClaudeUsage(startReading: Bool)
     func disconnectClaudeUsage()
     func prepareClaudeUsageSetup() async throws -> URL
     func completeClaudeUsageSetup() async throws
+}
+
+@MainActor
+protocol SettingsRemoteGatewayHost: AnyObject {
+    var remoteGatewayController: RemoteGatewayController { get }
     func configureRemoteGateway()
 }
 
 @MainActor
-enum SettingsProviderRuntimeAccess {
-    /// Installed by app composition (`WindowStatesManager`) so Settings views and view models
-    /// can access quota and sign-out runtime operations without importing `App/`.
-    static var currentProvider: (@MainActor () -> any SettingsProviderRuntimeHost)?
+protocol SettingsManagedAuthHost: AnyObject {
+    func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult
+}
 
-    static var current: (any SettingsProviderRuntimeHost)? {
-        currentProvider?()
+/// App composition installs one host. Each Settings surface can access only its role.
+@MainActor
+enum SettingsProviderRuntimeAccess {
+    private static var host: (any SettingsProviderQuotaRuntimeHost & SettingsProviderClaudeUsageRuntimeHost & SettingsRemoteGatewayHost & SettingsManagedAuthHost)?
+
+    static func install(_ host: some SettingsProviderQuotaRuntimeHost & SettingsProviderClaudeUsageRuntimeHost & SettingsRemoteGatewayHost & SettingsManagedAuthHost) {
+        self.host = host
+    }
+
+    static var quota: (any SettingsProviderQuotaRuntimeHost)? {
+        host
+    }
+
+    static var claudeUsage: (any SettingsProviderClaudeUsageRuntimeHost)? {
+        host
+    }
+
+    static var gateway: (any SettingsRemoteGatewayHost)? {
+        host
+    }
+
+    static var managedAuth: (any SettingsManagedAuthHost)? {
+        host
     }
 }
 
@@ -40,14 +69,14 @@ enum SettingsProviderRuntimeAccess {
 @MainActor
 enum UsageLimitsDisplayRuntimeBridge {
     static var applyEnabled: (Bool) -> Void = { enabled in
-        SettingsProviderRuntimeAccess.current?.applyUsageDisplayEnabled(enabled)
+        SettingsProviderRuntimeAccess.quota?.applyUsageDisplayEnabled(enabled)
     }
 }
 
 @MainActor
 enum CodexUsageQuotaRuntimeBridge {
     static var applyEnabled: (Bool) -> Void = { enabled in
-        SettingsProviderRuntimeAccess.current?.applyCodexUsageEnabled(enabled)
+        SettingsProviderRuntimeAccess.quota?.applyCodexUsageEnabled(enabled)
     }
 }
 
@@ -57,6 +86,6 @@ enum ClaudeUsageQuotaRuntimeBridge {
     /// (diagnostics OR connected usage display), so turning diagnostics off never stops the
     /// display's own telemetry.
     static var applyEnabled: (Bool) -> Void = { _ in
-        SettingsProviderRuntimeAccess.current?.applyAcquisitionConsent()
+        SettingsProviderRuntimeAccess.quota?.applyAcquisitionConsent()
     }
 }

@@ -34,7 +34,7 @@
     "app_type_families_over_10000_lines": 6,
     "app_type_families_over_5000_lines": 13,
     "app_userdefaults_standard_uses": 234,
-    "app_wrong_way_file_edges": 603,
+    "app_wrong_way_file_edges": 595,
     "first_party_swift_lines": 933937,
     "tests_app_target_swift_files": 350,
     "tests_app_target_swift_lines": 331759,
@@ -44,11 +44,11 @@
   "declaration_type_family_ceiling_threshold": 2500,
   "mega_protocol_max_requirements": 15,
   "declaration_type_family_ceilings": {
-    "ACPIntegratedAgentModeRunner": 3384,
+    "ACPIntegratedAgentModeRunner": 3379,
     "APISettingsViewModel": 4615,
     "AgentModeChatDetailView": 6162,
     "AgentModeRunService": 2543,
-    "AgentModeViewModel": 32420,
+    "AgentModeViewModel": 32348,
     "AgentRunMCPToolService": 4050,
     "AgentSessionInteractionRuntime": 2716,
     "AgentSessionLinkExecutionRuntime": 9182,
@@ -56,12 +56,12 @@
     "AgentSessionRuntimeHost": 3018,
     "CLIProvidersSettingsView": 3091,
     "ClaudeAgentModeCoordinator": 2940,
-    "CodexAgentModeCoordinator": 12829,
+    "CodexAgentModeCoordinator": 12805,
     "ContextBuilderAgentViewModel": 5990,
     "MCPServerViewModel": 14626,
     "OracleViewModel": 7046,
     "PromptViewModel": 8116,
-    "ServerNetworkManager": 23956,
+    "ServerNetworkManager": 23930,
     "WindowRoutingService": 3135,
     "WindowState": 3492,
     "WorkspaceFilesViewModel": 12864,
@@ -82,9 +82,5 @@
     "Infrastructure/MCP/ViewModels -> App": 11,
     "Infrastructure/MCP/WindowTools -> Features/Prompt": 8
   },
-  "mega_protocol_ceilings": {
-    "AgentSessionOrganizingBackend": 19,
-    "SettingsManaging": 50,
-    "SettingsProviderRuntimeHost": 16
-  }
+  "mega_protocol_ceilings": {}
 }

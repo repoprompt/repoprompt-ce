@@ -689,11 +689,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         set { runtimeSessionStore.presentation.monitorPropsByEndpoint = newValue }
     }
 
-    /// In-memory palette-slot assignments for overseer sessions, reconciled inside the
-    /// projection mutation boundary so a row re-rendered by the oversight-change notification
-    /// always reads a settled map. Stores slots only; roles stay live via the projections.
-    let agentOversightColourAllocator = AgentOversightColourAllocator()
-
     var sidebarCreatorDisplayNames: [UUID: String] = [:]
 
     /// Latest process-wide durable-oversight level, broadcast by the bridge.
